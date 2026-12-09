@@ -20,6 +20,7 @@ import { Ratios } from "../model/ratio";
 import { tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -27,14 +28,16 @@ import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
-import { connectionOf, definitionRun, template } from "./means";
+import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { unreadOf, unreadProblems } from "./settings/carried";
+import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
 import { type OpenTurn, Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
@@ -48,6 +51,8 @@ import { openWindows, ProcessWindows, type SharedWindows, windowReader } from ".
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
+import type { PictureMeans } from "../tools/picture";
+import { Images } from "./images";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
 export { DEFAULT_SETTINGS, type Settings } from "./settings";
@@ -88,6 +93,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     id: ids,
     uuid: () => crypto.randomUUID(),
     log: (text, fields) => env.log.info(text, fields),
+    warn: (text, fields) => env.log.warn(text, fields),
     fetch: options.fetch ?? globalThis.fetch,
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
@@ -100,8 +106,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
-  // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work, and the sessions' lines kept there.
-  const seats = env.durable !== undefined ? new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable) : undefined;
+  // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -112,13 +118,17 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const { scope } = file;
       if (scope.chat !== undefined) listing.keep(scope, viewOf(file, scope, env.clock.now()), file.log.leftTurns());
     },
-    ...(seats !== undefined && env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
+    ...(env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
-  const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
+  // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
+  const machine = new NodeExecutionEnv({ cwd: process.cwd() });
+  const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
+  // The one picture processor of the harness, found and compiled at its first use, and the model layer's draw: what `picture_draw` works with in every run.
+  const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images: new Images(env.log) };
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
-  const records = seats !== undefined && env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log) : undefined;
+  const records = env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log, env.clock) : undefined;
   // The newest turn each chat was asked in this process, and its scene's session: the chat's head as the harness knows it; after a restart, its newest scene's file says.
   const heads = new Map<string, { session: string; turn: string }>();
   const head = async (user: string, chat: string): Promise<{ session: string; turn?: string }> => {
@@ -196,11 +206,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, ratios });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs, ratios };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing, windows: inProcess, ratios };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, ratios });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, jobs, ratios };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, standing, windows: inProcess, ratios };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({
@@ -230,7 +240,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
     const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
-    return { guidance, settings, registry: new Registry(listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : [], await external.tools(guidance, settings, () => undefined)) };
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : []];
+    return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name))) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
   // the briefing) the reply contract in the form its connection's replies take, its tools as its definition words them, each family
@@ -239,11 +250,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     const { guidance, settings, registry } = await registryOf(scope);
     const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
     const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
-    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
+    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, {})).form;
     const tools = definition === undefined ? [] : await worded(registry.hold(definition.tools).tools, guidance.as(agent));
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
-    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
+    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
     return { block, tools, settings, registry };
   };
   // A lead's opening as its session holds it, where the session in the scope is open: what its runs send until Apply now or a new session.
@@ -267,11 +278,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         { name: "Live items waiting for a listener", count: live.waiting, chars: null },
         { name: "Jobs held in memory", count: jobsHeld.live, chars: null },
         { name: "Jobs waiting for a place", count: jobsHeld.queued, chars: null },
-        { name: "Session databases open", count: seats?.size ?? 0, chars: null },
+        { name: "Session databases open", count: seats.size, chars: null },
+        { name: "Sessions held in memory alone", count: seats.inMemory, chars: null },
         { name: "Talks with a run going on", count: talks?.size ?? 0, chars: null },
       ];
     },
-    external: { list: (scope) => external.list(scope) },
+    external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
@@ -306,16 +318,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       return book.with(scope, async (file) => {
         const run = haltedRun(file.log);
         if ("refused" in run || tooOld(run.at, settings.resume.keepHours, env.clock.now())) return undefined;
-        const whole = (run.halted?.whole ?? true) && seats !== undefined;
+        const whole = (run.halted?.whole ?? true) && seats.kept;
         if (!whole && !settings.resume.fromRebuilt) return undefined;
         // A run a restart cut off left no mark of what its lead ran on: its connection and model as they resolve now.
         let lead = run.halted?.lead;
         if (lead === undefined) {
           const name = file.log.turn(run.turn)?.lead ?? "";
-          const definition = (await guidance.definition(name)) ?? { name };
-          const list = await layer.api.list(scope.user).catch(() => undefined);
-          const now = list === undefined ? undefined : definitionRun(list, settings, definition);
-          lead = { definition: name, connection: now?.connection?.name ?? agentConnection(settings, definition).value ?? "default", model: now?.model ?? "" };
+          const now = await runMeans({ connections: layer.api, scope, log: env.log, guidance, settings }, name, {});
+          lead = { definition: name, connection: now.connection.name ?? "default", model: now.resolved.model.value ?? "" };
         }
         return resumableOf(file.log, scope, run, lead, whole);
       });
@@ -370,7 +380,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       listing,
       closed: sessionClosed,
-      ...(seats !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
+      ...(env.durable !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
       standing,
       log: env.log,
       told,
@@ -382,7 +392,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const run = ids();
         let seq = 0;
         const trace: HookTrace = { event: (agent, parent, event) => port.event({ seq: ++seq, run, scope, at: env.clock.now(), ...(agent !== undefined ? { agent } : {}), ...(parent !== undefined ? { parent } : {}), event }) };
-        return new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace, log: env.log }).run("session-close", { scope: scopeJson(scope), ...facts }, {});
+        return new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: machine, user: scope.user, settings: hookSettings(settings), trace, log: env.log }).run("session-close", { scope: scopeJson(scope), ...facts }, {});
       },
     }),
 
@@ -403,7 +413,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         return facts;
       },
       switch: (scope, rule, on, level) => switchRule(env, scope, rule, on, level),
-      test: (scope, rule, turn) => testRule({ env, book, hub, models: options.models ?? layer, connections: layer.api, ids }, scope, rule, turn),
+      test: (scope, rule, turn) => testRule({ env, shell: machine, book, hub, models: options.models ?? layer, connections: layer.api, ids, seats }, scope, rule, turn),
     },
 
     live: hub,
@@ -412,18 +422,17 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     jobs,
 
     definitions: {
-      // Each with what it runs on and is held to at the scope, as a run of it resolves them (`definitionRun`): its own settings, the profile in force, its connection's effort setting, its header; with where each comes from.
+      // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
       list: async (scope) => {
         const guidance = loadGuidance(env.files, scope);
         const [views, connections, settings] = await Promise.all([guidance.definitions(), layer.api.list(scope.user), readSettings(guidance, env, scope)]);
         return Promise.all(
           views.map(async (view) => {
-            const definition = await guidance.definition(view.name);
-            const limits = definition === undefined ? undefined : agentLimits(settings, definition);
-            const run = definitionRun(connections, settings, view);
+            const means = await runMeans({ connections: { list: async () => connections }, scope, log: env.log, guidance, settings }, view.name, {});
+            const run = definitionRun(means.resolved);
             // The level its model is really sent: the nearest it has where it has none as high as the one set.
             const sent = run.connection === null || run.effort === null ? null : await layer.sentEffort({ user: scope.user, scope, connectionId: run.connection.id, model: isConnectionOwn(run.from.model) ? null : run.model, effort: run.effort });
-            return { ...view, runsOn: { ...run, sent, ...(limits !== undefined ? { limits: limitsWritten(limits) } : {}) } };
+            return { ...view, runsOn: { ...run, sent, ...(means.limits !== undefined ? { limits: limitsWritten(means.limits) } : {}) } };
           }),
         );
       },
@@ -448,7 +457,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const made = new Map<string, Opening>();
         for (const lead of leads) {
           const definition = await guidance.definition(lead);
-          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, connection: await connectionOf(layer.api, scope, definition, env.log, settings), contract, slice });
+          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, connection: await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, lead, {}), contract, slice });
           if (opened === undefined || opened === "no-tags") env.log.warn("Apply now could not make a lead's opening block afresh; its next run makes it.", { agent: lead, why: opened === undefined ? "no-definition" : opened });
           else made.set(lead, opened);
         }
@@ -499,6 +508,17 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const kept = opened === undefined ? undefined : { opening: tokensOf(opened.text, per), tools: tokensOf(JSON.stringify(registry.opened(opened.tools, opened.declared, async () => ({ content: [], error: true })).tools.map(declarationOf)), per) };
         return { agent, opening, tools: { list, ...whole, most: settings.fixedTokens }, total: opening.tokens + whole.tokens, ...(kept !== undefined ? { kept } : {}) };
       },
+      // The order of today against the one order of the agent's files (`compare.ts`), as a host runs it at install.
+      compare: async (scope, agent, run) => {
+        const guidance = loadGuidance(env.files, scope);
+        return (await comparing(guidance, env, scope, await layer.api.list(scope.user).catch(() => undefined))).one(agent, run);
+      },
+      compareAll: async (scope) => {
+        const guidance = loadGuidance(env.files, scope);
+        return (await comparing(guidance, env, scope, await layer.api.list(scope.user).catch(() => undefined))).all();
+      },
+      // The keys a config file sets where they are no longer read, each with where it lives now: what a host's carry writes and records (`carried.ts`).
+      unread: (scope) => unreadOf(loadGuidance(env.files, scope), env, scope),
     },
 
     models: layer.api,
@@ -510,11 +530,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
-      const [found, leaving, named] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed()]);
-      if (leaving.length === 0 && named.length === 0) return found;
+      // A per-agent key a config file sets where it is no longer read, which the host did not carry, is a problem of that file.
+      const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(), unreadProblems(guidance, env, scope)]);
+      if (leaving.length === 0 && named.length === 0) return [...found, ...unread];
       // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
       const tools = (await registryOf(scope)).registry.all();
-      return [...found, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
+      return [...found, ...unread, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
     },
 
     async close() {
@@ -532,7 +553,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await usage.settled();
       await book.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.
-      await seats?.close();
+      await seats.close();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

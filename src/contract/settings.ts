@@ -78,6 +78,15 @@ export interface SettingDef {
   readonly name?: string;
   /** One line on what it is for, on the Settings page. Words for the owner, never sent to a model; every setting RPH lists has them. */
   readonly about?: string;
+  /**
+   * Where the setting now lives, for one that is a key of an agent's files or of a profile's folder
+   * (`4.01-definitions.md`, sections 6 and 8.1): no config file's value of it is read. `file` is the
+   * file of the agent's folder (its own, or `_all` for a session's) that holds it at the level a page
+   * writes it at, or `profile` for a row of a profile's folder (`<folder>/config.yml` under
+   * `.profiles/<slug>/`); `key` is its path in that file, a section's included, with the key's named
+   * part where it names one (`limits.calls`, `as.job.profile`, `session.<key>.profile`, `sizes.tellTokens`).
+   */
+  readonly file?: { readonly file: "agent.yml" | "config.yml" | "skills.yml" | "context.yml" | "profile"; readonly key: string };
 }
 
 /**

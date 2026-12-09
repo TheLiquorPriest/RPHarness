@@ -111,7 +111,7 @@ describe("the one order", () => {
     expect(keeper?.effort).toBe("low");
     expect(keeper?.keys.key("config", "effort")?.source).toEqual({ key: "effort", path: "@character/agents/keeper/config.yml", level: "character", line: 1 });
     expect(keeper?.limits.calls).toBe(7);
-    expect(keeper?.keys.key("config", "limits.calls")).toEqual({ value: 7, ours: false, source: { key: "limits.calls", path: "@global/.agents/keeper/config.yml", level: "global", line: 3 } });
+    expect(keeper?.keys.key("config", "limits.calls")).toEqual({ value: 7, ours: false, section: "", source: { key: "limits.calls", path: "@global/.agents/keeper/config.yml", level: "global", line: 3 } });
   });
 
   test("at one level the agent's own folder decides over its lane's, its lane's over its tier's, and its tier's over every agent's", async () => {
@@ -368,7 +368,8 @@ describe("read", () => {
     const g = loadGuidance(b.host.files, scope);
     const keeper = await g.definition("keeper");
     if (keeper?.toolStates === undefined) throw new Error("The folder's tools.yml says where its tools stand.");
-    expect(keeper.toolStates).toEqual({ sections: [{ tools: { lantern: "off", wick: "reach" }, families: { beacons: "out" }, every: "reach" }] });
+    // Before what its files say, the right to draw it was not given: `picture_draw` is off, whatever they say.
+    expect(keeper.toolStates).toEqual({ sections: [{ tools: { picture_draw: "off" }, families: {} }, { tools: { lantern: "off", wick: "reach" }, families: { beacons: "out" }, every: "reach" }] });
     const stands = (name: string, family: string) => [toolState(keeper.toolStates!, { name, family }), keeper.keys.entry("tools", "tools", [name], family)?.state];
     expect(stands("lantern", "beacons")).toEqual(["off", "off"]);
     expect(stands("wick", "beacons")).toEqual(["reach", "reach"]);

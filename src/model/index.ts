@@ -4,13 +4,14 @@
 // user it acts for (his documents read and kept through the host by his scope, pi-ai's models over
 // his sign-ins, his sign-in flows), and every way in names the user. `createModelLayer` gives:
 //
-// - for each agent, the model pi's `Agent` runs on, the level it thinks at and the stream function
+// - for each agent, the model its loop runs on, the level it thinks at and the stream function
 //   it calls its model through (`agentModel`, whose choice names the user the agent acts for); each
 //   call is shaped from the agent's connection as it stands at the time of the call;
 // - the host's way in (the contract's `ModelsApi`): the connections as the Connections page keeps
-//   them, a connection's test call and its models, each model's limits, the sign-ins to Anthropic
-//   and OpenAI, requests passed through, and the vectors of texts for a host's search by meaning
-//   (embed.ts), each for the user it names;
+//   them, the kinds it offers (pi-ai's providers, kinds.ts), a connection's test call and its
+//   models, each model's limits, the sign-ins pi-ai has (signin.ts), requests passed through, the
+//   vectors of texts for a host's search by meaning (embed.ts), and pictures drawn on the
+//   connection for pictures (draw.ts), each for the user it names;
 // - the end of an agent session's prompt cache (`ended`), the user's session alone;
 // - a turn's start (`turnStarting`): the user's connections are read again through the host, so that
 //   a hand edit made since holds from the turn's first call.
@@ -30,7 +31,8 @@ import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/p
 import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { ConnectionView, Effort, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
+import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -38,11 +40,12 @@ import type { Connection } from "./book";
 import { Book, providerIdOf, withoutValues } from "./book";
 import type { CallDeps } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
-import { type ConnectionProvider, type Listed, connectionProvider } from "./provider";
+import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
+import { type DrawCall, draw, kindDraws } from "./draw";
 import { isRecord } from "../contract/json";
-import { KINDS, builtInProviders, kindOf } from "./kinds";
+import { builtInProviders, kindOf, kinds, offerOf } from "./kinds";
 import { reportedOf } from "./limits";
 import { Warmer } from "./warm";
 import { passRequest } from "./pass";
@@ -73,6 +76,8 @@ export interface ModelLayerDeps {
   /** A new random UUID: this installation's id for OpenAI's sign-in, made once and kept. */
   uuid(): string;
   log(text: string, fields?: Record<string, JsonValue>): void;
+  /** The layer's log at warn: what the user set that a call does not do. */
+  warn(text: string, fields?: Record<string, JsonValue>): void;
   /** How HTTP goes out: a provider's calls, where pi-ai's client for its API takes it, and a server's list of models. */
   fetch: typeof globalThis.fetch;
   setTimeout(run: () => void, ms: number): unknown;
@@ -81,7 +86,7 @@ export interface ModelLayerDeps {
   appName: string;
   /** pi-ai providers that stand in for the built-in ones of the same id: tests give pi-ai's faux provider. */
   providers?: readonly Provider[];
-  /** The process's environment, `process.env` when not given: what the SDKs under pi-ai would read in it for themselves (`STEERING`) is taken out as the layer is made. */
+  /** The process's environment, `process.env` when not given: what the SDKs under pi-ai would read in it for themselves (`STEERING`) is taken out as the layer is made, and again as each call and each sign-in begins. */
   env?: Record<string, string | undefined>;
   /**
    * The layer's settings (`calls.*`) at a scope's levels, read as each is used: an agent's call reads
@@ -117,28 +122,38 @@ export interface ModelLayer extends ModelSource {
   turnStarting(user: string): Promise<readonly string[]>;
   /** The value of a secret his tools and servers send (C4), for their calls alone: never a page's, a trace's or a model's. */
   toolSecret(user: string, name: string): Promise<string | undefined>;
+  /** His MCP servers' sign-ins as the secrets document keeps them (`SecretsDoc.servers`), by `mcp__<server>|<address>`: for the external side's sign-ins alone, never a page's, a trace's or a model's. */
+  serverSignIns(user: string): ServerSignIns;
   /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts), each holding no secret of his. The harness's own, for its seats: never handed to a host. */
   models(user: string): Models;
+  /** A picture drawn for an agent (the tool `picture_draw`): on the connection for pictures of the user its scope names, under that scope's settings, its waits and tries told and its spend in pi-ai's report handed on as `call` asks. */
+  draw(ask: DrawAsk, call: DrawCall, signal?: AbortSignal): Promise<Drawn>;
   /** Ends open sign-ins and waits for the documents to be written. */
   close(): Promise<void>;
+}
+
+/** One user's servers' sign-ins in the secrets document, each read and written whole. */
+export interface ServerSignIns {
+  load(key: string): Promise<JsonObject | undefined>;
+  /** Keeps it, or (null) lets it go; written at once. */
+  save(key: string, state: JsonObject | null): Promise<void>;
 }
 
 /** Mebibytes, as `calls.maxModelListMiB` counts them, in bytes. */
 const MEGABYTE = 1024 * 1024;
 
-/** pi-ai reads credentials from nowhere but the book: no environment variable, no file of another program's, ever signs a call. */
-const NOWHERE = { env: async (): Promise<string | undefined> => undefined, fileExists: async (): Promise<boolean> => false };
-
 /**
- * What the SDKs under pi-ai, and pi-ai itself, read in the environment for themselves, past pi-ai's
- * own lookup (`NOWHERE`): each could sign a call, send it or a sign-in somewhere else, add to what a
- * call carries, or write what it sent to the log. Only the user's connections may decide those, so
- * they are taken out of the environment before anything reads them. Some are read today only where
- * pi-ai passes no value of its own (a key, an address): they go too, so that a pi-ai that stops
- * passing one lets none in.
+ * What the SDKs under pi-ai read in the environment for themselves: each could sign a call, send it
+ * or a sign-in somewhere else, add to what a call carries, or write what it sent to the log. Only the
+ * user's connections may decide those, so they are taken out of the environment before anything
+ * reads them. Some are read today only where pi-ai passes no value of its own (a key, an address):
+ * they go too, so that a pi-ai that stops passing one lets none in. pi-ai's own reads of the
+ * environment (an Azure address, a Cloudflare account, a sign-in's callback host, Kimi's sign-in
+ * host, a cache kept longer) are switched off as the layer is made (`setProviderEnvFallback`): they
+ * read only what a call's own `env` gives.
  */
 const STEERING: readonly string[] = [
-  // Anthropic's SDK: headers added to every call after its key (an `x-api-key` line replaces the key), its own key, token and address, its log of requests with their headers, and its profiles and workload federation (pi-ai reads the federation's too).
+  // Anthropic's SDK: headers added to every call after its key (an `x-api-key` line replaces the key), its own key, token and address, its log of requests with their headers, and its profiles and workload federation.
   "ANTHROPIC_CUSTOM_HEADERS",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -153,7 +168,7 @@ const STEERING: readonly string[] = [
   "ANTHROPIC_IDENTITY_TOKEN",
   "ANTHROPIC_IDENTITY_TOKEN_FILE",
   "ANTHROPIC_SCOPE",
-  // OpenAI's SDK, which calls OpenRouter, DeepSeek, Groq, xAI and the compatible servers too: headers added to every call, the organization and project sent with each, its keys and address, its log of requests.
+  // OpenAI's SDK, which calls every provider of OpenAI's shapes: headers added to every call, the organization and project sent with each, its keys and address, its log of requests; and its Azure client's key, address and API version.
   "OPENAI_CUSTOM_HEADERS",
   "OPENAI_ORG_ID",
   "OPENAI_PROJECT_ID",
@@ -161,17 +176,25 @@ const STEERING: readonly string[] = [
   "OPENAI_ADMIN_KEY",
   "OPENAI_BASE_URL",
   "OPENAI_LOG",
-  // Google's SDK: Vertex AI in place of the Gemini API, another address, its keys.
+  "AZURE_OPENAI_API_KEY",
+  "AZURE_OPENAI_ENDPOINT",
+  "OPENAI_API_VERSION",
+  // Google's SDK (Gemini's API and Vertex AI's): Vertex AI in place of the Gemini API, another address or API version, its keys, its project and location.
   "GOOGLE_GENAI_USE_VERTEXAI",
   "GOOGLE_GENAI_USE_ENTERPRISE",
   "GOOGLE_GEMINI_BASE_URL",
   "GOOGLE_VERTEX_BASE_URL",
+  "GOOGLE_GENAI_API_VERSION",
   "GOOGLE_API_KEY",
   "GEMINI_API_KEY",
-  // pi-ai: the address a sign-in's callback listens on, and a prompt cache kept longer than a call asks.
-  "PI_OAUTH_CALLBACK_HOST",
-  "PI_CACHE_RETENTION",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  // Google's auth library, which Google's SDK signs through where it has no key: the machine's credentials.
+  "GOOGLE_APPLICATION_CREDENTIALS",
 ];
+
+/** What the AWS SDK under Bedrock's calls reads in the environment for itself, each setting of it under this prefix: its region, profile, keys, tokens, endpoints (`AWS_ENDPOINT_URL_<SERVICE>` among them), config files and credential services. */
+const STEERING_PREFIXES: readonly string[] = ["AWS_"];
 
 /** A response's body as text, or null when it runs past `max` bytes: no more of it than that is read. */
 async function cappedText(response: Response, max: number): Promise<string | null> {
@@ -201,10 +224,30 @@ interface Desk {
 
 export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   const env = deps.env ?? process.env;
-  const steering = STEERING.filter((name) => env[name] !== undefined);
-  for (const name of steering) delete env[name];
-  // Their names alone: a value may be a credential.
-  if (steering.length > 0) deps.log(`took out of the environment what would sign or steer model calls and sign-ins: ${steering.join(", ")}`);
+  /**
+   * Takes out of the environment what the SDKs read in it for themselves (`STEERING`), said in the log
+   * only when it finds one. A name may be set at any time, and an SDK reads it as pi-ai makes its
+   * client for a request (the AWS SDK as it sends): so it runs as the layer is made, as each request
+   * is handed to pi-ai (`request`, where every client of an SDK is made: a call's, after its waits, a
+   * warm read's, a passed request's, a connection's test), as each payload is let go (`onPayload`,
+   * the last of the layer's code before an SDK sends), as each of the layer's own requests leaves
+   * (`fetch`: a listing of models, vectors, and every request an SDK sends by the layer's fetch), and
+   * as each sign-in begins.
+   */
+  const unsteer = (): void => {
+    const steering = [...STEERING.filter((name) => env[name] !== undefined), ...Object.keys(env).filter((name) => env[name] !== undefined && STEERING_PREFIXES.some((prefix) => name.startsWith(prefix))).sort()];
+    for (const name of steering) delete env[name];
+    // Their names alone: a value may be a credential.
+    if (steering.length > 0) deps.log(`took out of the environment what would sign or steer model calls and sign-ins: ${steering.join(", ")}`);
+  };
+  unsteer();
+  /** The layer's fetch: every request it sends by a fetch leaves through it, the environment cleaned first. */
+  const fetch: typeof globalThis.fetch = Object.assign((input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
+    unsteer();
+    return deps.fetch(input, init);
+  }, deps.fetch);
+  // pi-ai's own reads of the environment give only what a call's own `env` holds, for every desk (see `STEERING`).
+  setProviderEnvFallback(false);
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
   registerLazyOAuthFlows();
 
@@ -245,11 +288,13 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const request: CallDeps["request"] = (model, context, options) => {
       const provider = pi.getProvider(model.provider);
       if (provider === undefined) throw new Error(`The connection names a provider that isn't offered.`);
+      // pi-ai makes the SDK's client before its first wait: cleaned here, nothing set after reaches it.
+      unsteer();
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
-    const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
+    const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };
     desks.set(user, desk);
     // A user the host refused, as one it does not serve, keeps no desk: his name holds nothing here.
@@ -299,7 +344,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const headers = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
     const wait = deadline(settings, (ms) => `it didn't answer within ${ms}.`);
     try {
-      const response = await deps.fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...headers }, redirect: "error", signal: AbortSignal.any([signal, wait.signal]) });
+      const response = await fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...headers }, redirect: "error", signal: AbortSignal.any([signal, wait.signal]) });
       const text = await cappedText(response, settings.listMost * MEGABYTE);
       if (text === null) throw new Error(`${response.ok ? "" : `${response.status}: `}its answer is larger than ${settings.listMost} MB, more than is read. ${settingWords(MODELS.listMost)} says how much of it is read.`);
       if (!response.ok) throw new Error(failureWords(`${response.status}: ${text}`));
@@ -326,10 +371,11 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
 
   const api: ModelsApi = {
     async list(user) {
-      const { book } = deskOf(user);
+      const { book, calls } = deskOf(user);
       const chosen = await book.defaultId();
       const views = await Promise.all((await book.connections()).map((c) => viewOf(book, c, chosen)));
-      return { connections: views, default: chosen, providers: KINDS.map((k) => ({ id: k.id, name: k.name, auth: [...k.auth], apis: [...k.apis], needsBaseUrl: k.needsBaseUrl, embeds: k.embeddings !== undefined })) };
+      // Each kind as the page is told of it, with whether the user's pi-ai draws on it.
+      return { connections: views, default: chosen, providers: await Promise.all(kinds().map(async (k) => ({ ...(await offerOf(k)), draws: kindDraws(calls, k) }))) };
     },
     async save(user, input, key, id) {
       const { book } = deskOf(user);
@@ -362,14 +408,26 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         wait?.clear();
       }
     },
-    async models(user, connectionId) {
+    async models(user, connectionId, of) {
       const desk = deskOf(user);
       const { book, calls } = desk;
       const c = await book.connection(connectionId);
       if (c === null) throw new Error(connectionId === null ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
-      if (!kind.needsBaseUrl) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
+      // Its kind's image models as pi's catalogue lists them: none for a provider pi draws nothing on.
+      if (of === "picture") return calls.pi.getModelsOfType("image", kind.id).map((m) => ({ id: m.id, name: m.name }));
+      if (kind.compatible === undefined) {
+        // A connection by a key, and one that signs in before any sign-in is there, list the whole catalogue.
+        if (c.auth !== "signin" || (await book.signin(kind.id)) === undefined) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
+        // Once signed in, a sign-in's models are its provider's as the provider's own policy gives them to that sign-in (an account's, on GitHub Copilot), its catalogue refreshed first where the provider fetches one; a refresh that failed leaves the catalogue last known, and the log says why.
+        if (calls.pi.getProvider(kind.id)?.refreshModels !== undefined) {
+          const { errors } = await calls.pi.refresh({ providers: [kind.id], force: true });
+          const failed = errors.get(kind.id);
+          if (failed !== undefined) deps.log(`${kind.name}'s list of models was not refreshed: ${redact(errorWords(failed), await book.secretValues(), await deps.settings({ user }))}`);
+        }
+        return (await calls.pi.getAvailable(kind.id)).map((m) => ({ id: m.id, name: m.name }));
+      }
       // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
       const id = providerIdOf(c.id);
       const provider = calls.pi.getProvider(id) as ConnectionProvider | undefined;
@@ -392,6 +450,16 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken);
     },
     embed: (user, texts, signal) => embed(deskOf(user).calls, texts, signal),
+    // A host's own picture has no chat in view: its settings are the levels every chat shares, and each try that failed is said in the log, with its facts.
+    draw: (user, ask, signal) =>
+      draw(deskOf(user).calls, ask, {
+        scope: { user },
+        told: (event) => {
+          if (event.kind !== "try_failed") return;
+          const { kind: _kind, usage: _usage, ...facts } = event;
+          deps.log("A try at drawing a picture failed.", facts);
+        },
+      }, signal),
     signIn: (user) => deskOf(user).signIn,
     pass: (user, request, sink, signal) => passRequest(deskOf(user).calls, request, sink, signal),
     toolSecrets: (user) => deskOf(user).book.toolSecretNames(),
@@ -425,7 +493,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     },
     turnStarting: (user) => deskOf(user).book.refresh(),
     toolSecret: (user, name) => deskOf(user).book.toolSecret(name),
+    serverSignIns: (user) => ({ load: (key) => deskOf(user).book.serverSignIn(key), save: (key, state) => deskOf(user).book.setServerSignIn(key, state) }),
     models: (user) => deskOf(user).calls.pi,
+    draw: (ask, call, signal) => draw(deskOf(call.scope.user).calls, ask, call, signal),
     async close() {
       for (const desk of desks.values()) {
         desk.signIn.close();

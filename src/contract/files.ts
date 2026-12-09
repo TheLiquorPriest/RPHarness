@@ -13,6 +13,7 @@
 // their mounts, and nothing of a character's or a chat's; it writes nowhere.
 
 import type { AgentRef, RunScope, Scope, UserScope } from "./common";
+import type { JsonValue } from "./json";
 
 /** A level of the tree, farthest first: shipped < global < character < chat (§5.2). The nearer level wins a conflict. */
 export type LayerLevel = "shipped" | "global" | "character" | "chat";
@@ -20,16 +21,19 @@ export type LayerLevel = "shipped" | "global" | "character" | "chat";
 /**
  * The kinds of guidance that live in folders of their own at each level (§5.4). `workflows`: a
  * workflow per file (`<workflows>/<name>.md`), which an agent chooses from its index and follows,
- * or which the briefing is handed whole when a situation it names holds.
+ * or which the briefing is handed whole when a situation it names holds. `profiles`: a profile per
+ * folder (`<profiles>/<slug>/`, `4.01-definitions.md`, section 3.2), its name in its `profile.yml`
+ * and a `config.yml` of `connection`, `model` and `effort` in each of its folders, read at the user's
+ * own level alone; a host gives it there.
  */
-export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools" | "workflows";
+export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools" | "workflows" | "profiles";
 
 /**
  * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in its index
  * of skills, for an agent that can load one; `always` its whole text in the agent's opening; `off`
  * neither, and not to be loaded; `when` not listed, loaded by name, and put before the agent by a
  * rule that names it; `brief` a few lines of the skill (its `brief:`) in every call of the agent, its
- * whole text on load. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
+ * whole text on load. An agent's files' `skills` (a folder's `skills.yml`, a whole file's `skills:`) say which.
  */
 export type SkillMode = "off" | "listed" | "always" | "when" | "brief";
 
@@ -134,6 +138,31 @@ export interface FileText {
   modified: number;
 }
 
+/** Bytes of a file to read: `length` of them from `offset`, counted from 0. Past the end: as many as there are. */
+export interface ByteSpan {
+  offset: number;
+  length: number;
+}
+
+/** A file read as bytes: `data` is exactly the span asked (the whole file with none); `size`, `hash` and `modified` are the whole file's. */
+export interface FileBytes {
+  status: "bytes";
+  /** The path as normalized. */
+  path: string;
+  level: LayerLevel;
+  kind: FileKind;
+  data: Uint8Array;
+  /** The whole file's size in bytes. */
+  size: number;
+  /** SHA-256 of the whole file, lower-case hex. */
+  hash: string;
+  /** When the file last changed, in milliseconds since 1970. */
+  modified: number;
+}
+
+/** What a read of bytes gives: the bytes, nothing there, or a refusal because the path leaves the view. */
+export type FileBytesRead = FileBytes | FileMissing | Refused;
+
 /** Nothing to read at the path: no file there, or a folder (`folder`; list it with `find`). */
 export interface FileMissing {
   status: "missing";
@@ -209,12 +238,13 @@ export interface Found {
 }
 
 /**
- * A change to one file. `write` makes or replaces it whole; `append` adds to its end, making it if
- * it is not there; `edit` replaces `old` with `new`, which must appear exactly once unless `all`;
- * `delete` removes it.
+ * A change to one file. `write` makes or replaces it whole; `bytes` does the same with `data`, kept
+ * exactly as given (a picture); `append` adds to its end, making it if it is not there; `edit` replaces
+ * `old` with `new`, which must appear exactly once unless `all`; `delete` removes it.
  */
 export type FileOp =
   | { op: "write"; text: string }
+  | { op: "bytes"; data: Uint8Array }
   | { op: "append"; text: string }
   | { op: "edit"; old: string; new: string; all?: boolean }
   | { op: "delete" };
@@ -307,6 +337,20 @@ export interface Moved {
   added?: { readonly tools?: readonly string[]; readonly families?: readonly string[] };
 }
 
+/**
+ * A key of a level's config file that the host carried into an agent's files or a profile's folder
+ * (`4.01-definitions.md`, section 8.1): the level, the key as the file writes it, each part its own
+ * (`["agents", "gm", "limits", "calls"]`, `["standing", "character:mara", "profile"]`,
+ * `["profiles", "Quiet nights", "lane:story", "effort"]`), and the value carried. The harness reads
+ * no per-agent key of a config file: one set there that no record holds at its level with the value
+ * the file holds now is reported where the file's problems are.
+ */
+export interface CarriedKey {
+  level: LayerLevel;
+  key: readonly string[];
+  value: JsonValue;
+}
+
 export interface FilesPort {
   /**
    * The levels in load order, farthest first: shipped < global < character < chat (§5.2). The chat
@@ -321,11 +365,20 @@ export interface FilesPort {
   places(scope: RunScope, agent?: AgentRef): Promise<Places>;
   /** The names that moved for a scope, and what was added (`Moved`). Without it, no name moved and nothing was added. */
   moved?(scope: Scope | UserScope): Promise<Moved>;
+  /** The keys of the scope's config files the host has carried (`CarriedKey`). Without it, none was carried. */
+  carried?(scope: Scope | UserScope): Promise<CarriedKey[]>;
   /**
    * Reads a file, or the lines `range` names. With a scope that names only the user, a path at a
    * character's or a chat's level (the root among them) is refused as `outside`, `writable` empty.
    */
   read(scope: Scope | UserScope, path: string, range?: Range): Promise<FileRead>;
+  /**
+   * Reads a file as its bytes, exactly as they are on disk: the whole file, or the bytes `span` names.
+   * The view's rules are `read`'s: a path that leaves the view is refused, nothing there or a folder
+   * is `missing`, and with a scope that names only the user a path at a character's or a chat's level
+   * (the root among them) is refused as `outside`, `writable` empty.
+   */
+  readBytes(scope: Scope | UserScope, path: string, span?: ByteSpan): Promise<FileBytesRead>;
   /**
    * Lists a folder, matches paths by a glob, or finds lines by a pattern. Hits come in the order of
    * their paths, a folder's path read with "/" after it. Links are never followed. A `path` that
@@ -338,11 +391,12 @@ export interface FilesPort {
   /**
    * Changes one file. A place this writer may not write is `Refused`, and nothing changes (§5.1).
    * Every write of an agent is recorded against `scope.turn` where there is one (§5.1: "notes
-   * follow the turn"), so a swipe or a delete puts it back, wherever it may write; save what RPH
-   * keeps in an agent's own folder (`Places.own`) under its `cache/`, a whole a line of the agent's
-   * points at, which RPH writes as that agent and which is not the turn's: no drop or swipe takes it
-   * away. A scope that names only the user writes nowhere but the global config, by the owner's own
-   * press: every other write so named is refused, `writable` empty.
+   * follow the turn"), so a swipe or a delete puts it back, wherever it may write, bytes as they
+   * were as well as text; save what RPH keeps in an agent's own folder (`Places.own`) under its
+   * `cache/`, a whole a line of the agent's points at, which RPH writes as that agent and which is
+   * not the turn's: no drop or swipe takes it away. A scope that names only the user writes nowhere
+   * but the global config, by the owner's own press: every other write so named is refused,
+   * `writable` empty. `Written.bytes` and `hash` are of the file's bytes, whatever wrote them.
    */
   write(scope: Scope | UserScope, path: string, op: FileOp, by: Writer | OwnerWrite): Promise<Written | Refused | Unapplied>;
 }

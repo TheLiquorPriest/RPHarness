@@ -861,17 +861,54 @@ export interface DefinitionView {
 }
 
 /**
- * Where one of what an agent runs on comes from (Q5): its own setting, the profile in force and the row that named it, its
- * connection's effort setting, its definition's header, the user's default connection, the connection's own, or the provider's own.
+ * How an agent is run (`4.01-definitions.md`, section 4): a piece of its own standing session's work,
+ * a helper started for one piece of work, a copy of its caller, a job's first agent, a helper inside a
+ * job, one call to answer a question about a source, or the agent the user talks with.
+ */
+export type AgentWay = "session" | "helper" | "fork" | "job" | "job-helper" | "reader" | "talk";
+
+/**
+ * One run of an agent, as its definition and what it runs on are resolved for it
+ * (`4.01-definitions.md`, sections 3.1, 3.2 and 4): how it is run, the more particular way first (a
+ * job whose first agent is a piece of a standing session is `["session", "job"]`); what it is for;
+ * whether it plays the user's own character; its session's key; whether it was woken through a
+ * window made weighty, so that its purpose's `weightyProfile` is read; and a connection given
+ * outright (a resumed run's, `calls.refusalFallback`'s), which stands before every other source of
+ * its connection. Every part absent: the general run, which reads the files' general keys alone.
+ */
+export interface RunAs {
+  ways?: readonly AgentWay[];
+  purpose?: string;
+  playsUser?: true;
+  session?: string;
+  weighty?: true;
+  connection?: string;
+}
+
+/**
+ * Where one of what an agent runs on comes from (Q5; `4.01-definitions.md`, section 3.2): a
+ * connection given outright; a key of the agent's files, with where it is set; a profile; the
+ * connection's effort setting; the user's default connection; the connection's own; the provider's.
+ * `setting` and `definition` are what the order of today answers with in a comparison
+ * (`DefinitionsApi.compare`), and nothing else.
  */
 export type RunSource =
-  /** `agents.<definition>.connection`, `.model` or `.effort`, at the nearest level that sets it. */
-  | { by: "setting" }
-  /** The profile in force (`profile`), by the row of its table that named it (`profiles.<profile>.<selector>`): the definition's name, `lane:<lane>`, `tier:<tier>` or `*`. */
-  | { by: "profile"; profile: string; selector: string }
+  /** The connection given outright (`RunAs.connection`): a resumed run's, or `calls.refusalFallback`'s (connection only). */
+  | { by: "given" }
+  /** A key of the agent's files (its key with its section, `as.job.effort`; its file, level and line), and whether that is ours: the shipped level, or a whole file read in its place. */
+  | { by: "key"; source: DefinitionKeySource; ours: boolean }
+  /**
+   * A profile, by its row that named the value: the profile in force (`profile`), or the one a
+   * section names (`section`: `session.<key>`, `as.job`, `for.<purpose>`), its row as a selector (the
+   * definition's name, `lane:<lane>`, `tier:<tier>`, `*`), and the row's file and line where it is a
+   * folder's (absent in the order of today, whose rows are a config file's table).
+   */
+  | { by: "profile"; profile: string; selector: string; section?: string; path?: string; line?: number }
   /** `connections.<connection>.effort` (effort only). */
   | { by: "connection-setting" }
-  /** The definition's header: its `model:` or `effort:`. */
+  /** The order of today alone: `agents.<definition>.connection`, `.model` or `.effort`, or another per-agent key of a config file, at the nearest level that sets it. */
+  | { by: "setting" }
+  /** The order of today alone: the definition's header, or ours as the files stand now. */
   | { by: "definition" }
   /** The user's default connection, where nothing names one (connection only). */
   | { by: "default" }
@@ -882,26 +919,73 @@ export type RunSource =
 
 /**
  * What a definition runs on, resolved among the user's connections for the scope it is listed for
- * (C28), as the Agents page shows it, each of the three field by field: the definition's own settings
- * at that scope (`agents.<definition>.connection`, `.model`, `.effort`), over the profile in force,
- * over `connections.<connection>.effort` (effort only), over its header, over the user's default
- * connection and the connection's own.
+ * (C28), as the Agents page shows it, in the general run, each of the three by the one order: a
+ * section's key and profile, the user's own files, the profile in force, `connections.<connection>.effort`
+ * (effort only), ours, the user's default connection and the connection's own.
  */
 export interface DefinitionRun {
   /** The connection it runs on, by name or id; `default`, or none named, his default. Null where none is there. */
   connection: { id: string; name: string } | null;
-  /** The model it is sent on that connection: one a setting or the profile names, else the connection's own; null where neither names one, or no connection resolves and none is named. */
+  /** The model it is sent on that connection: one its files or a profile name, else the connection's own; null where none names one, or no connection resolves and none is named. */
   model: string | null;
-  /** The effort it thinks at: its setting's, else the profile's, else its connection's setting (`connections.<connection>.effort`), else its definition's, else its connection's own; null for its provider's own default. */
+  /** The effort it thinks at: its files', else the profile's, else its connection's setting (`connections.<connection>.effort`), else ours, else its connection's own; null for its provider's own default. */
   effort: Effort | null;
   /** The level its model is sent for `effort`: the same, or the nearest the model has where it has none so high (a model with no `max` is sent `high`); null where the provider's own default stands, or no connection resolves. */
   sent: Effort | null;
-  /** The limits it is held to: its header's, each one the settings set for it standing over it (`~` lifting it); absent where none holds. */
+  /** The limits it is held to, by its files (`~` lifting ours); absent where none holds. */
   limits?: DefinitionLimitsView;
   /** Where each of the three comes from. */
   from: { connection: RunSource; model: RunSource; effort: RunSource };
   /** The profile in force for the scope it is listed for; null where none is named, or the name is no profile. */
   profile: string | null;
+}
+
+/**
+ * What an agent runs on in one run, each value with where it comes from: its connection (as named,
+ * and as found among the user's connections), model, effort, cache lifetime, sampling, limits, jobs at
+ * once and skills. A limit's value null is no limit; a skill keyed `*` is every skill not named. A
+ * value nothing sets is absent.
+ */
+export interface RunsOnResolved {
+  connection: { named: string | null; value: { id: string; name: string } | null; from: RunSource };
+  model: { value: string | null; from: RunSource };
+  effort: { value: Effort | null; from: RunSource };
+  cacheRetention?: { value: "none" | "short" | "long" | "auto"; from: RunSource };
+  sampling: Record<string, { value: number; from: RunSource }>;
+  limits: Partial<Record<keyof DefinitionLimitsView, { value: number | null; from: RunSource }>>;
+  jobsAtOnce?: { value: number; from: RunSource };
+  skills: Record<string, { mode: SkillMode; from: RunSource }>;
+  /** The profile in force; null where none is named, or the name is no profile. */
+  profile: string | null;
+}
+
+/** What an agent runs on in one run by the order of today and by the one order, and each value that differs, by its key under the agent as its files write it (`connection`, `effort`, `limits.calls` in seconds as written, `sampling.temperature`, `skills.tides`), absent on a side as null. */
+export interface RunsOnCompared {
+  agent: string;
+  run: RunAs;
+  today: RunsOnResolved;
+  now: RunsOnResolved;
+  differ: { key: string; today: JsonValue; now: JsonValue }[];
+}
+
+/**
+ * A key of a config file that is no longer read and that the host's record does not hold with its
+ * value (`FilesPort.carried`): where it lives now, or why it has no place (`4.01-definitions.md`,
+ * section 8.1). A host's carry writes its places and records it; the harness says the same keys in
+ * words, at their lines, among a scope's problems.
+ */
+export interface UnreadKey {
+  level: LayerLevel;
+  /** The config file, in the agents' view, and the key's line there. */
+  path: string;
+  line?: number;
+  key: readonly string[];
+  value: JsonValue;
+  /** Where a carry writes it, at the same level: each a file under the agents' folder (or, with `profile`, under that profile's folder), a key there with its section, and the value written. Absent where it has none. */
+  places?: readonly { file: string; key: string; value: JsonValue; profile?: string }[];
+  /** Why it has no place, or (`agent`) what of it has none: `entry`, `never`, `level` (not read at this level; `levels` those it was read from, absent where no level's config file was ever read for it, the agents' own files alone), `lead` (a profile for the lead's own session, where the lead is no standing agent), `refused` (a value its setting does not take, by the check the settings were read with: not carried, so it no longer hides what a farther level sets for it), `agent` (a whole agent's entry: its model and effort, set at a farther level, have no form). */
+  none?: "entry" | "never" | "level" | "lead" | "refused" | "agent";
+  levels?: readonly LayerLevel[];
 }
 
 /** A definition in force for a scope, as `definitions.list` gives it: with what it runs on. */
@@ -1076,6 +1160,24 @@ export interface DefinitionsApi {
   workflows(scope: Scope): Promise<WorkflowView[]>;
   /** What `agent` is handed before it does anything, for a scope, counted. A read. */
   handed(scope: Scope, agent: string): Promise<Handed>;
+  /**
+   * What `agent` runs on in one run (`run`; the general run where absent), its skills and its limits,
+   * by the order of today (`agents.<definition>.*`, the profiles' tables and `standing.<key>.profile`
+   * of the scope's config files, over the agent's files as they stand now) and by the one order of its
+   * files (`4.01-definitions.md`, sections 3.1, 3.2 and 8.1), and where the two differ. A read.
+   */
+  compare(scope: Scope, agent: string, run?: RunAs): Promise<RunsOnCompared>;
+  /**
+   * `compare` for every agent of the scope, in every run in which either order reads a source of its
+   * own: the general run; each way; each session key a config file's `standing.<key>.profile` or a
+   * `session.<key>` section names, alone and as a job's; each purpose and `playing.user` a section of
+   * the agent's `config.yml` or `skills.yml` names, and a purpose's run that is weighty where its
+   * section names a `weightyProfile`; and each of those on the connection `calls.refusalFallback`
+   * names, where it names one. How many runs were compared, and each that differs. A read.
+   */
+  compareAll(scope: Scope | UserScope): Promise<{ compared: number; differing: RunsOnCompared[] }>;
+  /** Every per-agent key the scope's config files set that is no longer read and that the host has not carried (`FilesPort.carried`), each with where it lives now. A read. */
+  unread(scope: Scope | UserScope): Promise<UnreadKey[]>;
 }
 
 /** How one skill stands before one definition's agents at a scope, as a run reads it. */
@@ -1084,13 +1186,13 @@ export interface DefinitionSkill {
   skill: string;
   mode: SkillMode;
   /**
-   * What says so, the first that names it in this order: the setting `agents.<definition>.skills`'s
-   * entry for the skill, the definition's `skills:` entry for it, the setting's `*`, the header's
-   * `*`; else nothing, and the skill is `listed`. `entry` is the skill's name or `*`; a setting's
-   * `level` and `path` are those of the config file that decides it, a header's those of the
-   * definition's file.
+   * What says so, the first that names it by the one order (`4.01-definitions.md`, section 3.1): the
+   * skill's own entry at any level and folder, then `*` at any; else nothing, and the skill is
+   * `listed`. `setting` is an entry of the user's own `skills.yml`, `header` one of ours (the shipped
+   * level's, or a whole file's `skills:` read in its place). `entry` is the skill's name or `*`;
+   * `level`, `path` and `line` are those of the file and the entry that decide it.
    */
-  from: { by: "setting"; entry: string; level: LayerLevel; path: string } | { by: "header"; entry: string; level: LayerLevel; path: string } | { by: "default" };
+  from: { by: "setting"; entry: string; level: LayerLevel; path: string; line?: number } | { by: "header"; entry: string; level: LayerLevel; path: string; line?: number } | { by: "default" };
   /** The rules in force for the definition whose `skills:` names the skill: each puts it before the agent when it fires, whatever its mode. */
   rules: { name: string; path: string; level: LayerLevel; trigger: RuleTrigger }[];
   /** For a definition whose fixed list holds `workflow`: the phases of workflows in force that give the skill whole. */

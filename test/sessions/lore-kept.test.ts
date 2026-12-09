@@ -60,6 +60,7 @@ test("two turns of one session with the same two entries: the first keeps each i
     answers: [answered(1), answered(2), answered(3), answered(4)],
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
+      readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
       places: (scope) => inner.places(scope),
       find: (scope, query) => inner.find(scope, query),
       read: (scope, path, range) => inner.read(scope, path, range),

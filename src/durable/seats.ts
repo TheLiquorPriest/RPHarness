@@ -1,15 +1,19 @@
-// The seats RPH holds open (build 2's design, §3): one for each root session whose database something
-// is working on, found by the host's `DurablePort`. A turn, a job or a talk holds its root session's
-// seat while it works; once nothing holds it, it stays open for `durable.idleSeconds`, so the next
-// turn of a scene opens nothing again, and is then closed.
+// The seats RPH holds open (build 2's design, §3): one for each root session something is working
+// on. Where the host gives a `DurablePort`, a seat is over the root session's database the port
+// places: a turn, a job or a talk holds it while it works; once nothing holds it, it stays open for
+// `durable.idleSeconds`, so the next turn of a scene opens nothing again, and is then closed. Where
+// the host gives none, and for a turn or a job whose database could not be opened (`memory`), a
+// seat is in memory: pi durable's memory storage, which keeps nothing, so it is closed as soon as
+// nothing holds it.
 //
 // One process opens a database once, whatever harness of the process asks for it and however its
-// path is written: seats are kept for the whole process by the file's real path, and every holder of
-// the same file shares its seat (a second open of it would be a second writer). A seat whose storage
-// failed is let go and closed at once, so the next hold opens the database again and what was held
-// meanwhile is written then. At a harness's close the seats it opened that nothing holds are closed.
-// A host's backup copies a database through its seat where one is open, and by opening the file for
-// the copy alone where none is, a seat asked for meanwhile waiting for that copy as for a close.
+// path is written: seats over a database are kept for the whole process by the file's real path,
+// and every holder of the same file shares its seat (a second open of it would be a second writer).
+// A seat in memory is this harness's alone. A seat whose storage failed is let go and closed at
+// once, so the next hold opens the database again and what was held meanwhile is written then. At a
+// harness's close the seats it opened that nothing holds are closed. A host's backup copies a
+// database through its seat where one is open, and by opening the file for the copy alone where none
+// is, a seat asked for meanwhile waiting for that copy as for a close.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { DurablePort, Log, StoreCopy } from "../contract";
@@ -87,23 +91,31 @@ function realFile(file: string, make: boolean): string {
 }
 
 export class Seats {
-  readonly #port: DurablePort;
+  readonly #port: DurablePort | undefined;
   readonly #log: Log;
   /** Each root session held at least once, by its owner, and its database's real path: what `live` asks without asking the port, so a look at a session makes nothing. */
   readonly #files = new Map<string, string>();
   /** The real paths of the seats this harness opened or held, which its close closes where nothing holds them. */
   readonly #mine = new Set<string>();
+  /** Its seats in memory, by their owners: none is any other harness's. */
+  readonly #memory = new Map<string, Open>();
   /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
   latest: SeatSettings;
 
-  /** How a database is opened: `Seat.open`, but for a test that must see what pi durable reports. */
+  /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
 
-  constructor(port: DurablePort, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options)) {
+  /** `port`: the host's place for each root session's database; none, and every seat is in memory. */
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options)) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
+  }
+
+  /** Whether the host keeps each root session's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
+  get kept(): boolean {
+    return this.#port !== undefined;
   }
 
   /**
@@ -117,22 +129,80 @@ export class Seats {
   }
 
   /**
-   * The root session's seat, opened where it is not open, held until the answer's `release`. A hold
-   * that fails is known for one (`failedOpen`), with the database's path where it was found.
+   * The root session's seat, opened where it is not open, held until the answer's `release`: over
+   * its database where the host gives a port, else in memory. A hold that fails is known for one
+   * (`failedOpen`), with the database's path where it was found.
    */
   async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+    if (this.#port === undefined) return this.memory(owner, settings);
     try {
-      return await this.#holding(owner, settings);
+      return await this.#holding(this.#port, owner, settings);
     } catch (error) {
       if (typeof error === "object" && error !== null) FAILED_OPENS.set(error, this.#files.get(ownerKey(owner)));
       throw error;
     }
   }
 
-  async #holding(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+  /**
+   * The root session's seat in memory, held until the answer's `release`: a turn's or a job's whose
+   * database could not be opened, and every seat where the host gives no port. It keeps nothing: it
+   * is closed as soon as nothing holds it, and the next hold begins another, empty.
+   */
+  async memory(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
-    const readOnly = this.#port.readOnly === true;
-    const file = realFile(await this.#port.file(owner), !readOnly);
+    const key = ownerKey(owner);
+    let open = this.#memory.get(key);
+    if (open === undefined) {
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
+      opening.seat = this.#open({
+        memory: true,
+        restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
+        progressMs: settings.progressMs,
+        persistWithinMs: settings.persistWithinMs,
+        report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
+      });
+      open = opening;
+      this.#memory.set(key, open);
+      open.seat.catch(() => {
+        if (this.#memory.get(key) === opening) this.#memory.delete(key);
+      });
+    }
+    const held = open;
+    held.holds += 1;
+    let seat: Seat;
+    try {
+      seat = await held.seat;
+    } catch (error) {
+      held.holds -= 1;
+      throw error;
+    }
+    let released = false;
+    const drop = async (): Promise<void> => {
+      if (this.#memory.get(key) !== held) return;
+      this.#memory.delete(key);
+      seat.forget();
+      await seat.close().catch((error: unknown) => this.#log.error("A session's seat in memory could not be closed.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
+    };
+    return {
+      seat,
+      release: () => {
+        if (released) return;
+        released = true;
+        held.holds -= 1;
+        // Nothing works on it now, and nothing of it is kept: it is closed.
+        if (held.holds === 0) void drop();
+      },
+      close: async () => {
+        released = true;
+        await drop();
+      },
+    };
+  }
+
+  async #holding(port: DurablePort, owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+    this.latest = settings;
+    const readOnly = port.readOnly === true;
+    const file = realFile(await port.file(owner), !readOnly);
     this.#files.set(ownerKey(owner), file);
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
@@ -225,19 +295,26 @@ export class Seats {
     CLOSING.set(file, closed);
   }
 
-  /** How many seats this harness has open now. */
+  /** How many seats over a database this harness has open now. */
   get size(): number {
     let size = 0;
     for (const file of this.#mine) if (OPEN.has(file)) size += 1;
     return size;
   }
 
+  /** How many seats in memory this harness has open now. */
+  get inMemory(): number {
+    return this.#memory.size;
+  }
+
   /**
    * A consistent copy of the root session's database, written whole to `to` (`SessionsApi.copyStore`):
    * through its seat where one is open in this process, between two of its commits; by opening the
-   * file for the copy alone where none is; none where the session has no database, and none is made.
+   * file for the copy alone where none is; none where the session has no database, and none is made,
+   * and none where the host gives no port.
    */
   async copy(owner: SeatOwner, to: string): Promise<StoreCopy> {
+    if (this.#port === undefined) return { copied: false, reason: "none" };
     const file = realFile(await this.#port.file(owner), false);
     for (;;) {
       if (OPEN.has(file)) {
@@ -275,7 +352,9 @@ export class Seats {
       const open = OPEN.get(file);
       if (open !== undefined && open.holds === 0) this.#drop(file, open);
     }
-    await Promise.allSettled([...this.#mine].map((file) => CLOSING.get(file)));
+    const memory = [...this.#memory].filter(([, open]) => open.holds === 0);
+    for (const [key] of memory) this.#memory.delete(key);
+    await Promise.allSettled([...[...this.#mine].map((file) => CLOSING.get(file)), ...memory.map(([, open]) => open.seat.then((seat) => seat.close()))]);
     this.#files.clear();
   }
 }

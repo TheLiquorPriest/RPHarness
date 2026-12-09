@@ -20,6 +20,7 @@ test("the lines a turn makes while an append is under way reach the file togethe
   let appends = 0;
   const filesPort = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
+    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: (scope) => inner.places(scope),
     find: (scope, query) => inner.find(scope, query),
     read: (scope, path, range) => inner.read(scope, path, range),

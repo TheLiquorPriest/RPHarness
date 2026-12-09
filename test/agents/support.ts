@@ -12,6 +12,7 @@ import { onTestFinished } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, FilesPort, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
 import { agentMessage, AGENT_TOOLS, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
@@ -19,14 +20,15 @@ import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
 import { LiveHub } from "../../src/harness/live";
 import { userMessage } from "../../src/harness/prompt";
-import { agentLimits, callTerms, readSettings } from "../../src/harness/settings";
+import { runMeans } from "../../src/harness/means";
+import { callTerms, readSettings } from "../../src/harness/settings";
 import { UsageBook } from "../../src/harness/usage";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { layLead } from "../lead-file";
 import { type AgentOutcome, AgentRunner, Budget, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../../src/loop";
 import { type FileToolsDeps, fileFind, fileRead, fileWrite, type HeldTool, Registry, type ToolText, type Words } from "../../src/tools";
-import { type Answer, FakeClock, scriptedModel, type ScriptedModel, scriptedSource } from "../../src/testing/rig";
+import { type Answer, FakeClock, memorySeat, scriptedModel, type ScriptedModel, scriptedSource } from "../../src/testing/rig";
 import type { Seat } from "../../src/durable/seat";
 import { TraceRecorder } from "../loop/support";
 
@@ -83,7 +85,7 @@ export interface StageOptions {
   store?: (inner: StorePort) => StorePort;
   /** How the agents' files are reached: a test can narrow what an agent's places give. */
   filesPort?: (inner: FilesPort) => FilesPort;
-  /** The seat the turn's agents run on (build 2): the lead on the session's conversation, what its calls start on conversations its calls own. None: in memory. */
+  /** The seat the turn's agents run on (build 2): the lead on the session's conversation, what its calls start on conversations its calls own. None: a seat in memory of the stage's own. */
   seat?: Seat;
   /** What else the turn's team is given (standing sessions, shared windows, a shared count…), over the stage's. */
   team?: Partial<TeamDeps>;
@@ -174,9 +176,9 @@ function toolText(part: PromptPart | undefined): ToolText | undefined {
 }
 
 /** The connection a definition names, in the rig: its `model:` is the scripted model's name. */
-async function connectionOf(definition: AgentDefinition) {
-  const name = definition.model ?? "default";
-  return { choice: { user: USER, connectionId: name, model: null, ...(definition.effort !== undefined ? { effort: definition.effort } : {}) }, label: name };
+async function connectionOf(definition: Pick<AgentDefinition, "model" | "effort"> | undefined) {
+  const name = definition?.model ?? "default";
+  return { choice: { user: USER, connectionId: name, model: null, ...(definition?.effort !== undefined ? { effort: definition.effort } : {}) }, id: name, name, label: name };
 }
 
 export async function stage(options: StageOptions): Promise<Stage> {
@@ -242,6 +244,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const source = scriptedSource(models, USER);
   const hub = new LiveHub();
   const usage = new UsageBook({ store: env.store, clock, log: env.log, files: env.files });
+  // The seat every play's agents run on: the one given, or one in memory the stage closes.
+  const { seat, close: closeSeat } = options.seat !== undefined ? { seat: options.seat, close: async (): Promise<void> => {} } : await memorySeat();
   const progress: string[] = [];
   /** Every play's agents at work, so a close stops each. */
   const plays: Set<{ runner: AgentRunner; work: Work }>[] = [];
@@ -285,7 +289,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       guidance,
       ids,
       models: source,
-      connection: connectionOf,
+      // What an agent runs on, by the one order over the stage's files, on the connection its `model:` names in the rig.
+      means: async (name, run) => ({ ...(await runMeans({ connections: { list: async () => ({ connections: [], default: null, providers: [] }) }, scope, log: env.log, guidance, settings }, name, run)), connection: await connectionOf(await guidance.definition(name, run)) }),
       hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => env.log.warn("Tools a sub-agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: [...tools] }),
       gate: gateFor,
@@ -294,9 +299,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       budget: () => budget,
       settings: () => settings.subAgents,
       perCall: () => settings.perCall,
-      terms: (definition) => callTerms(settings, definition),
-      limits: (definition) => agentLimits(settings, definition),
-      skills: (definition) => settings.agents[definition]?.skills,
+      terms: (sampling) => callTerms(settings, sampling),
       track: (entry) => {
         working.add(entry);
         return () => working.delete(entry);
@@ -312,7 +315,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       receiptTokens: () => settings.taskReceiptTokens,
       answerReceiptTokens: () => settings.answerReceiptTokens,
       reader: () => settings.reader ?? undefined,
-      ...(options.seat !== undefined ? { loops: options.seat.teamLoops() } : {}),
+      loops: seat.teamLoops(),
       ...options.team,
     });
     const own = new Map<string, ToolText>();
@@ -329,12 +332,12 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     const connection = await connectionOf(leadDefinition);
     const model = await source.agentModel(connection.choice);
     const held = registry.hold(leadDefinition.tools);
-    const leadLoop = options.seat !== undefined ? await options.seat.loop(await options.seat.conversation(scope.session), { fresh: true }) : undefined;
+    const leadLoop = await seat.loop(await seat.conversation(scope.session, BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
     const runner = new AgentRunner({
-      ...(leadLoop !== undefined ? { loop: leadLoop } : {}),
+      loop: leadLoop,
       agent: lead,
       trace: run,
-      terms: callTerms(settings, "lead"),
+      terms: callTerms(settings, (await runMeans({ connections: { list: async () => ({ connections: [], default: null, providers: [] }) }, scope, log: env.log, guidance, settings }, "lead", {})).sampling),
       model: model.model,
       streamFn: model.streamFn,
       connection: connection.label,
@@ -404,6 +407,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
             await Promise.allSettled(left.map(({ work }) => work.done));
           }
           await usage.settled();
+          await closeSeat();
           await host.close();
         } finally {
           await rm(dir, { recursive: true, force: true });

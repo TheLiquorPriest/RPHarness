@@ -46,7 +46,10 @@ describe("the connections", () => {
     expect(view).toMatchObject({ name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", default: true, key: { set: true, waiting: false } });
     const list = await r.layer.api.list(USER);
     expect(JSON.stringify(list)).not.toContain(KEY);
-    expect(list.providers.map((p) => p.id)).toEqual(["anthropic", "openai", "google", "openrouter", "deepseek", "xai", "groq", "mistral", "openai-compatible", "anthropic-compatible"]);
+    // pi-ai's providers in pi-ai's order, today's among them, then the two compatible servers.
+    const offered = list.providers.map((p) => p.id);
+    expect(offered).toEqual(expect.arrayContaining(["anthropic", "openai", "google", "openrouter", "deepseek", "xai", "groq", "mistral"]));
+    expect(offered.slice(-2)).toEqual(["openai-compatible", "anthropic-compatible"]);
     expect(JSON.stringify(r.store.connectionsDoc)).not.toContain(KEY);
     expect(r.store.secretsDoc).toEqual({ v: 1, keys: { id1: KEY }, signins: {}, places: { id1: '["anthropic",null]' } });
   });

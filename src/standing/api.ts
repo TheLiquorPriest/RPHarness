@@ -8,6 +8,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { TeamLoops } from "../agents/team";
 import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
@@ -93,6 +94,8 @@ export type HandedItems = Record<string, string>;
 export interface BegunStretch {
   record: StretchRecord;
   loop: LoopMaker;
+  /** The loops of what the stretch's agent starts and of its runs apart from a call, on its session's seat. */
+  loops: TeamLoops;
   window?: KeptWindow;
   since?: string;
   sinceAt?: number;
@@ -161,6 +164,8 @@ export interface StretchInput {
   /** Its handle in the run: the key's safe form, `-<n>` added for the session's nth stretch in the same run. */
   handle: string;
   loop: LoopMaker;
+  /** What its agent starts runs on its session's seat: a helper as a child of the call that starts it, a fork as a fork of its conversation (`BegunStretch.loops`). */
+  loops: TeamLoops;
   parent?: ParentCall;
   purpose?: string;
   leave?: string[];

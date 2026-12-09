@@ -141,14 +141,15 @@ export class Keys implements DefinitionKeys {
   }
 
   #settled(place: Place, kind: FolderFileKind, section: string, path: string, value: JsonValue, line: number | undefined): Settled {
-    return { value, source: this.#source(place, kind, section, path.split("."), line), ours: !isUsers(place) };
+    return { value, source: this.#source(place, kind, section, path.split("."), line), ours: !isUsers(place), section };
   }
 
-  key(kind: FolderFileKind, path: string): Settled | undefined {
+  /** A key's value for this run by the one order; with `only`, in that one section of the run's alone (`""` its general keys), as a section's own key is put before the profile it names. */
+  key(kind: FolderFileKind, path: string, only?: string): Settled | undefined {
     const back = TAKEN_BACK[kind]?.(path) === true;
     const dot = path.lastIndexOf(".");
     const parent = dot < 0 ? undefined : path.slice(0, dot);
-    for (const section of sectionsOf(this.#run, kind)) {
+    for (const section of only === undefined ? sectionsOf(this.#run, kind) : [only]) {
       let passed = false;
       for (const place of this.#places(kind, path)) {
         if (passed && isUsers(place)) continue;
@@ -367,6 +368,18 @@ export class Keys implements DefinitionKeys {
       return { tools, families, ...(all !== undefined ? { every: all.state as "reach" | "off" } : {}) };
     });
     return { sections: sections.filter((one) => Object.keys(one.tools).length > 0 || Object.keys(one.families).length > 0 || one.every !== undefined) };
+  }
+
+  /** Every section any place sets in a file of this kind (`as.job`, `for.table`, `session.<key>`), whatever this run reads: the runs in which the files read a source of their own. */
+  sections(kind: FolderFileKind): string[] {
+    const out = new Set<string>();
+    for (const place of this.#chain.places) for (const section of place.files[kind]?.sections.keys() ?? []) if (section !== "") out.add(section);
+    return [...out];
+  }
+
+  /** These places' ours alone (the shipped level, or a whole file read in its place), for the general run: what an agent's header said, as the order of today reads it. */
+  ours(): Keys {
+    return new Keys({ places: this.#chain.places.filter((place) => !isUsers(place)), ...(this.#chain.whole !== undefined ? { whole: this.#chain.whole } : {}) }, {});
   }
 
   /** Each key the user set that a whole file keeps from standing (section 8.2), with where it is set: listed, not in force. */

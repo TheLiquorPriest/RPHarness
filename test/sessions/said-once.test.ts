@@ -25,6 +25,7 @@ function refusing(refused: (path: string, change: FileOp) => boolean): { port: (
     count: () => count,
     port: (inner) => ({
       layers: (scope) => inner.layers(scope),
+      readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
       places: (scope) => inner.places(scope),
       find: (scope, query) => inner.find(scope, query),
       read: (scope, path, range) => inner.read(scope, path, range),

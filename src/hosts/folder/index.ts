@@ -18,6 +18,7 @@
 //   host/chats/<chat>/asks/, answers/      a Confirm's question and its answer (approvals.ts)
 //   host/lore/*.json                       lore entries, one per file
 //   host/facts.json                        the facts the host declares, and their values by chat
+//   host/carried.json                      the keys of the config files carried into the agents' files and the profiles' folders (`FilesPort.carried`): { "carried": [{ "level", "key": [], "value" }] }, written by a person or a test
 //   host/tools.json                        the tools manifest, unless the host is given another; a tool naming `command` runs once switched on
 //   host/maps/<preset>.json                prompt maps, one per preset
 //   host/config.json                       the host's own limits (config.ts) and its web search's address (web.ts)
@@ -36,6 +37,7 @@
 // It serves one user or several; a chat whose `chat.json` names its user is refused to anyone else.
 // Two users' chats are told apart by their ids: one chat id is one chat.
 
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { join } from "node:path";
 import type { Clock, Environment, Log, Scope } from "../../contract/index";
 import { folderApprovals } from "./approvals";
@@ -78,7 +80,7 @@ export interface FolderHostOptions {
   clock?: Clock;
   /** Lines of `host/log.jsonl` when absent. */
   log?: Log;
-  /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `"read"`: every database is opened to read alone, for a host that only looks. `false`: every agent runs in memory and every session is its `.jsonl` file, as before build 2. */
+  /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `"read"`: every database is opened to read alone, for a host that only looks. `false`: every agent runs on a seat in memory and every session is its `.jsonl` file, as before build 2. */
   durable?: boolean | "read";
 }
 
@@ -114,7 +116,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     lore: folderLore(site),
     prompt: folderPrompt(site, clock),
     stores: folderStores(site),
-    tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches),
+    tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches, new NodeExecutionEnv({ cwd: process.cwd() })),
     searchers: await folderSearchers(site),
     web: folderWeb(site),
     approvals: folderApprovals(site),

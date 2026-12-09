@@ -1,6 +1,6 @@
 // The connection a definition runs on among one user's connections (C28), by its name or its id
 // (`default`, or none named, his default connection). Which name holds, and the model and effort on
-// it, the harness's settings resolve (`agentConnection`, `agentModel`, `agentEffort`); a run's agents
+// it, the one order over the agent's files resolves (`../harness/runs-on.ts`); a run's agents
 // are made on the connection `connectionNamed` finds, and the Agents page shows the same.
 
 import type { ConnectionList, ConnectionView } from "../contract";

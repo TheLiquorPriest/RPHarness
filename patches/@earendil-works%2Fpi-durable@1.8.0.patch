@@ -66,3 +66,1256 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b1
  		"./tools": {
  			"source": "./src/tools/index.ts",
  			"types": "./dist/tools/index.d.ts",
+diff --git a/dist/harness/generation.js b/dist/harness/generation.js
+index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3ca2d8326 100644
+--- a/dist/harness/generation.js
++++ b/dist/harness/generation.js
+@@ -22,11 +22,12 @@ const DEFAULT_POLL_AFTER_MS = 5000;
+  */
+ export const GenerationTask = defineTask({
+     name: "pi.generation",
+-    version: 3,
++    version: 4,
+     initial: () => ({ phase: "prepare", attempt: 1 }),
+     // Version 2 leaves calls to tools not offered in a sequential round's `pending`, flagged `unoffered` in their slots.
+     // A version 1 Harness would start their tool tasks unflagged, resolving the name, so it leaves version 2 blocked
+-    // instead. Version 3 adds the `afterTools` and `yield` phases. Older checkpoints are kept as they are.
++    // instead. Version 3 adds the `afterTools` and `yield` phases. Version 4 parks a run in `prepare` at a `beforeTurn`
++    // gate, `gated` in its checkpoint, which an older Harness would pass by. Older checkpoints are kept as they are.
+     migrate: (input, checkpoint) => ({
+         input: input,
+         checkpoint: checkpoint,
+@@ -41,6 +42,12 @@ export const GenerationTask = defineTask({
+         prepare: async (task, runtime, context) => {
+             if (cutOffTooOften(task, runtime))
+                 return endCutOff(runtime, task, context);
++            // The run's gates first (spec suspendable §5.2): every wake asks them again from the top.
++            const gate = await turnGate(task, runtime, context);
++            if (gate !== undefined)
++                return parkBeforeTurn(runtime, task.state.checkpoint, gate, context);
++            if (task.state.checkpoint.gated === true)
++                await placeAfterGate(runtime, context);
+             const { conversationId } = runtime;
+             const agent = await runtime.agent(context);
+             const settings = runtime.settings;
+@@ -385,15 +392,23 @@ async function failModelError(runtime, text, context) {
+ }
+ /**
+  * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
+- * `settings.retry` (spec §8.3). The committed partial becomes an aborted entry; the next attempt follows the backoff, a
+- * poll's by polling its deferred response again, or, with no retry left, the run ends `interrupted`.
++ * `settings.retry` (spec §8.3), after the `onFailedAttempt` hooks. The committed partial becomes an aborted entry; the
++ * next attempt follows the backoff, a poll's by polling its deferred response again, or, with no retry left, the run
++ * ends `interrupted`.
+  */
+ async function interrupted(runtime, checkpoint, context) {
+     const { attempt, compacted } = checkpoint;
+     const policy = runtime.settings.retry;
+-    const retry = policy.enabled && attempt <= policy.maxRetries;
+-    const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+     const polled = checkpoint.phase === "poll" ? checkpoint : undefined;
++    const partial = (await runtime.snapshot(LiveDoc, runtime.conversationId, context))?.generation?.message;
++    const decided = await failedAttempt(runtime, {
++        attempt,
++        interrupted: true,
++        overflow: false,
++        ...(partial === undefined ? {} : { message: { ...copyJson(partial), stopReason: "aborted" } }),
++    }, context);
++    const retry = decided !== undefined ? decided.retry : policy.enabled && attempt <= policy.maxRetries;
++    const until = retry ? runtime.now() + (decided?.retry === true ? decided.delayMs : retryDelayMs(policy, attempt)) : 0;
+     const text = polled === undefined
+         ? `The host stopped while the model was answering, on attempt ${attempt}`
+         : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
+@@ -406,6 +421,10 @@ async function interrupted(runtime, checkpoint, context) {
+         const live = await tx.doc(LiveDoc, runtime.conversationId);
+         await convertPartial(tx, live, runtime.conversationId);
+         if (failure === undefined) {
++            // A request's next attempt goes on under the hook's input; a poll's polls the same response again.
++            if (decided?.retry === true && decided.input !== undefined && polled === undefined) {
++                await tx.appendEntry(UserEntry, runtime.conversationId, { model: [{ role: "user", content: decided.input, timestamp: runtime.now() }] });
++            }
+             live.generation = { attempt, retry: { at: until, error: text } };
+             const poll = polled === undefined
+                 ? {}
+@@ -541,6 +560,25 @@ async function providerPayload(runtime, model, payload, context) {
+     });
+     return current;
+ }
++/**
++ * The first `onFailedAttempt` decision about a failed attempt; none where no hook gave one. A `delayMs` that is not a
++ * finite number of `0` or more is reported against its extension and taken as no decision.
++ */
++async function failedAttempt(runtime, failure, context) {
++    let decision;
++    await runtime.hooks.each("onFailedAttempt", async (hook) => {
++        if (decision !== undefined)
++            return;
++        const decided = await hook(failure, runtime, context);
++        if (decided !== undefined)
++            decision = decided;
++    });
++    if (decision?.retry === true && !(typeof decision.delayMs === "number" && Number.isFinite(decision.delayMs) && decision.delayMs >= 0)) {
++        runtime.report(new RangeError(`onFailedAttempt delayMs must be a finite number 0 or more, got ${String(decision.delayMs)}`), { kind: "extension" });
++        return undefined;
++    }
++    return decision;
++}
+ /**
+  * Stream one request and return the terminal message. Partials commit as trailing writes at most every
+  * `progress.partialIntervalMs` (default 100 ms) with one commit in flight, deferred (`PROGRESS_COMMIT`); `finally` stops
+@@ -668,19 +706,26 @@ async function classify(runtime, request, message, context) {
+         }
+     }
+     const policy = settings.retry;
+-    // An overflow is never retried: only a compaction can make the next request fit.
+-    const retry = message.stopReason === "error" &&
+-        !overflow &&
+-        isRetryableAssistantError(message) &&
+-        policy.enabled &&
+-        attempt <= policy.maxRetries;
+-    const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
++    const decided = await failedAttempt(runtime, { attempt, message, overflow }, context);
++    // An overflow is never retried by the policy: only a compaction can make the next request fit.
++    const retry = decided !== undefined
++        ? decided.retry
++        : message.stopReason === "error" &&
++            !overflow &&
++            isRetryableAssistantError(message) &&
++            policy.enabled &&
++            attempt <= policy.maxRetries;
++    const until = retry ? runtime.now() + (decided?.retry === true ? decided.delayMs : retryDelayMs(policy, attempt)) : 0;
+     await runtime.commit(async (tx) => {
+         // Read before the first table write; only a failure uses it.
+         const failure = retry ? undefined : await prepareFailure(tx, runtime);
+         const live = await tx.doc(LiveDoc, conversationId);
+         await appendAssistant(tx, conversationId, message);
+         if (failure === undefined) {
++            // The next attempt goes on under the hook's input, which its context ends in.
++            if (decided?.retry === true && decided.input !== undefined) {
++                await tx.appendEntry(UserEntry, conversationId, { model: [{ role: "user", content: decided.input, timestamp: runtime.now() }] });
++            }
+             live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
+             const checkpoint = {
+                 phase: "retry",
+@@ -907,15 +952,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
+ }
+ /**
+  * Whether an answer's `onYield` continuation is taken (spec §8.3), decided from the inbox before the final boundary
+- * places anything: only when it holds no user item, of which the boundary would select one, and no reset, which would
+- * otherwise run first. A continuation starts the turn count over.
++ * places anything: only when it holds no user item that starts a run, of which the boundary would select one, and no
++ * reset, which would otherwise run first. Inputs that start no run of their own (`startsRun: false`) wait for a boundary
++ * that places another. A continuation starts the turn count over.
+  */
+ function takesContinuation(continuation, boundary) {
+     const items = boundary.inbox.items;
+     return (continuation !== undefined &&
+-        !items.some((item) => item.mode === "steer" || item.mode === "followUp") &&
++        !items.some((item) => (item.mode === "steer" || item.mode === "followUp") && item.startsRun !== false) &&
+         !hasQueuedReset(items));
+ }
++/**
++ * Ask the `beforeTurn` hooks whether the run waits before its next request: the first `sleep` ends the chain (spec
++ * suspendable §5.2, as a tool's gates). A throw is reported against the hook's extension and passes.
++ */
++async function turnGate(task, runtime, context) {
++    let sleep;
++    await runtime.hooks.each("beforeTurn", async (hook) => {
++        if (sleep !== undefined)
++            return;
++        sleep = (await hook({ attempt: task.state.checkpoint.attempt }, runtime, context))?.sleep;
++    });
++    return sleep;
++}
++/**
++ * Park the run before its request: it sleeps in `prepare`, the checkpoint marked `gated`, so a registry change and an
++ * open wake it as they wake a tool call's gates, and its wake prepares again from the top. The run stays busy.
++ */
++async function parkBeforeTurn(runtime, checkpoint, { until, signals }, context) {
++    await runtime.commit(async (tx) => {
++        const live = await tx.doc(LiveDoc, runtime.conversationId);
++        live.generation = { attempt: checkpoint.attempt, gate: "sleeping" };
++        return {
++            status: "sleeping",
++            checkpoint: { ...checkpoint, gated: true },
++            ...(until === undefined ? {} : { until }),
++            ...(signals === undefined ? {} : { signals }),
++        };
++    }, context);
++}
++/**
++ * After a wake at the gates: place what is queued for the boundary after a tool round (writes and steers), as that
++ * boundary would have, so that what was steered while the run waited joins the request it now makes. A queued reset is
++ * left for the round's end, where it ends the run.
++ */
++async function placeAfterGate(runtime, context) {
++    await runtime.commit(async (tx) => {
++        const conversationId = runtime.conversationId;
++        const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
++        const live = await tx.doc(LiveDoc, conversationId);
++        if (live.generation?.gate !== undefined)
++            delete live.generation.gate;
++        if (boundary.inbox.items.length === 0 || hasQueuedReset(boundary.inbox.items))
++            return undefined;
++        const { users } = await applyBoundary(tx, boundary, "postTools", runtime.now());
++        if (live.run?.taskId === runtime.taskId)
++            live.run.inputs.push(...users);
++        return undefined;
++    }, context);
++}
++/** Whether a task is a generation parked at its `beforeTurn` gates, which a registry change and an open wake. */
++export function gatedTurn(record) {
++    const checkpoint = record.state.checkpoint;
++    return (record.kind === GenerationTask.definition.name &&
++        record.state.status === "sleeping" &&
++        checkpoint?.phase === "prepare" &&
++        checkpoint.gated === true);
++}
+ /**
+  * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
+  * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
+diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
+index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7cbe01693 100644
+--- a/dist/harness/types.d.ts
++++ b/dist/harness/types.d.ts
+@@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
+ import type { TelemetryContext } from "@earendil-works/pi-telemetry";
+ import type { ExecutionEnv, ShellOutputSkip, ShellOutputWindow } from "../env/index.ts";
+ import type { SignalKey, SignalResult, SignalState, SignalToken } from "../signals.ts";
+-import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
++import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ConversationRemoval, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, Footprint, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
+ import type { TaskGraph, TaskGraphWatch } from "./task-graph.ts";
+ import type { UsageState } from "./usage.ts";
+ import type { ConversationView, ConversationWindow } from "./view.ts";
+@@ -56,6 +56,14 @@ export type SubmissionDraft = {
+     readonly onAbort?: "withdraw" | "keep";
+     /** Place the input as this entry; default `pi.user` without data. The kind must not start with `pi.`. */
+     readonly entry?: InputEntry;
++    /**
++     * `false`: the input never starts a run of its own. It is queued whether the conversation is idle or busy, and is
++     * placed by the next final boundary that places an input that does (a run's answer with a follow-up queued, an idle
++     * input that starts a run), with that input when queued before it, or by a continue. A run that answers with only
++     * such inputs queued ends and starts none. For what the agent's next run should have that must not wake it. Takes
++     * no `whenBusy` but `followUp` and no `whenIdle`.
++     */
++    readonly startsRun?: false;
+ } | {
+     readonly type: "write";
+     readonly entry: EntryDraft;
+@@ -942,6 +950,18 @@ export interface Harness extends Session {
+     inspect(context: Context): Promise<HarnessInspection>;
+     /** Reacquire a submission, for example after reopen. */
+     submission(id: SubmissionId, context: Context): Promise<Submission | undefined>;
++    /**
++     * Remove conversations and everything they own, in one step on the Session line (`Storage.forget()`): `ids`, every
++     * conversation owned beneath them, their tasks, submissions and documents. A conversation another that stays forks
++     * from keeps its history through the newest entry that one sees (`keepThrough`), its record and its documents, so the
++     * fork reads as before and a fork made later at one of its entries is given its documents as of that entry.
++     * Refused (`busy`, nothing removed) while any of them has a task that is not terminal or a submission queued or
++     * placed, or a task that a task which stays waits on, or woke from waiting on and has not moved on from. With `plan`, answers what it would remove and removes nothing. Rejects with `ReadOnlySession` on a
++     * read-only Harness.
++     */
++    forget(ids: readonly ConversationId[], options: {
++        readonly plan?: boolean;
++    } | undefined, context: Context): Promise<ForgetResult>;
+     /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
+     abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
+     /**
+@@ -1002,8 +1022,68 @@ export interface HookApi extends DocumentReader {
+     entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
+ }
+ export type HookResult<T> = T | undefined | Promise<T | undefined>;
++/** What `Harness.forget()` did, or with `plan` would do. */
++export type ForgetResult = {
++    readonly status: "forgotten" | "planned";
++    /** Every conversation removed, `ids` and those owned beneath them, oldest first. */
++    readonly conversations: readonly ConversationId[];
++    /** Those of them kept through an entry, for a conversation that stays and forks from them. */
++    readonly kept: readonly ConversationRemoval[];
++    readonly footprint: Footprint;
++} | {
++    /** Work under way in these conversations: nothing was removed. */
++    readonly status: "busy";
++    readonly conversations: readonly ConversationId[];
++} | {
++    /** No such conversations: nothing was removed. */
++    readonly status: "not_found";
++    readonly conversations: readonly ConversationId[];
++} | {
++    /** The storage cannot remove anything (`Storage.forget` absent). */
++    readonly status: "unsupported";
++};
++/** A failed generation attempt, as `onFailedAttempt` is asked about it. */
++export type FailedAttempt = {
++    /** The attempt that failed, from 1. */
++    readonly attempt: number;
++    /**
++     * Its terminal provider message: `error`, or `aborted` while the run was not. For an attempt the host stopped during
++     * (`interrupted`), the partial answer that was committed, if any, as the `aborted` entry it becomes.
++     */
++    readonly message?: AssistantMessage;
++    /** The host stopped while the request or poll was in flight (spec §8.3). */
++    readonly interrupted?: true;
++    /** `isContextOverflow(message)`, where compaction did not take it: disabled, already tried, or nothing to cut. */
++    readonly overflow: boolean;
++};
++/**
++ * What `onFailedAttempt` decides. `retry: true` sleeps `delayMs` on the Harness clock, as a backoff does, and makes the
++ * next attempt, appending `input` as a user message first where given (a request's attempt only; a poll's next attempt
++ * polls again). `retry: false` ends the run as a failure with no retry left does.
++ */
++export type RetryDecision = {
++    readonly retry: true;
++    readonly delayMs: number;
++    readonly input?: UserInput;
++} | {
++    readonly retry: false;
++};
+ /** Hooks of the built-in generation task. */
+ export interface GenerationHooks {
++    /**
++     * At the top of each request's preparation, before the prompt is rendered: return `{ sleep }` to park the run before
++     * its next model request, as `beforeTool` parks a call (spec suspendable §5.2). The first `sleep` ends the chain;
++     * a throw is reported and passes. Every wake (a listed signal, `until`, a registry change, the Harness opening)
++     * prepares again from the top, every `beforeTurn` hook included, so a gate reads the key it waited on with
++     * `api.readSignal()` and passes or sleeps on a new key. The run stays busy while parked (`pi.live.generation.gate`):
++     * steers and writes submitted meanwhile are placed after the wake, as a tool round's end places them. A sleep that
++     * breaks a rule (no `until` and no signals, a key that served a wait) faults the run (`pi.live.runFailure` `faulted`).
++     */
++    beforeTurn(turn: {
++        readonly attempt: number;
++    }, api: HookApi, context: Context): HookResult<{
++        readonly sleep: GateSleep;
++    }>;
+     /** Before every request attempt, including recovery; the result is used for that request only. */
+     beforeRequest(request: {
+         readonly messages: readonly Message[];
+@@ -1023,6 +1103,11 @@ export interface GenerationHooks {
+     }>;
+     /** Every terminal provider message, before classification. */
+     afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
++    /**
++     * A failed attempt, before `settings.retry` is asked; the first result wins. Without one, `settings.retry` and
++     * `isRetryableAssistantError()` decide as before. An overflow that compaction takes never reaches it.
++     */
++    onFailedAttempt(failure: FailedAttempt, api: HookApi, context: Context): HookResult<RetryDecision>;
+     /**
+      * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
+      * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+index 01315042a755c9225fd17cf5d31442e51c8afe81..fc696966099d934d64dd9907af7df87fbc4f24a2 100644
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -18,6 +18,9 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
+ export { NestedCallDoc, type NestedCallState, ToolTask, type ToolTaskCheckpoint, type ToolTaskInput, type ToolTaskResult, } from "./harness/tool.ts";
+ export { ConversationTranscript, type ConversationTranscriptOptions, type EntryLoader, type TranscriptItem, type TranscriptView, } from "./harness/transcript.ts";
+ export type { AfterFailedRun, AfterToolsDecision, Agent, AgentChange, AgentState, AnyTask, CompactionHooks, CompactionPolicy, CompactionReason, CompactionResult, CompactionSettings, ContextView, Conversation, ConversationAbortOptions, ConversationCreateOptions, ConversationHandle, ConversationInit, ConversationRetryPolicy, ConversationStreamOptions, ConversationWatch, EnvTarget, Extension, GenerationHooks, HarnessInspection, HarnessOptions, HarnessSettings, HookApi, HookRegistration, HookResult, HooksOf, HookTask, InputEntry, InputSubmissionDraft, ModelRef, NestedToolCall, NestedToolExecutionResult, ProgressPolicy, PromptInput, PromptSection, QueueMode, Registry, RegistryReader, RegistrySnapshot, RunSummary, Settings, SettledSubmissionRecord, SettledTask, Submission, SubmissionDraft, TaskInspection, ToolControl, ToolDiagnostic, ToolExecutionApi, ToolExecutionMode, ToolExecutionResult, ToolHookCall, ToolHooks, ToolNamespace, ToolPark, ToolRegistration, UserInput, Wake, Wrap, YieldDecision, } from "./harness/types.ts";
++export type { FailedAttempt, RetryDecision } from "./harness/types.ts";
++export type { ForgetResult } from "./harness/types.ts";
++export type { ConversationRemoval, Footprint } from "./types.ts";
+ export { UsageDoc, type UsageState } from "./harness/usage.ts";
+ export type { ConversationView, ConversationWindow } from "./harness/view.ts";
+ export { createSession } from "./session/session.ts";
+diff --git a/dist/harness/harness.js b/dist/harness/harness.js
+index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d82dff6367 100644
+--- a/dist/harness/harness.js
++++ b/dist/harness/harness.js
+@@ -9,6 +9,7 @@ import { ROOT_CONVERSATION_ID } from "../types.js";
+ import { AgentDoc, configure, createAgent, resolveAgent, resolveSettings } from "./agent.js";
+ import { createCompaction } from "./compaction.js";
+ import { readContext } from "./context.js";
++import { gatedTurn } from "./generation.js";
+ import { InboxDoc, withdrawAbortedInputs } from "./inbox.js";
+ import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.js";
+ import { ProviderDoc } from "./provider.js";
+@@ -136,7 +137,7 @@ class HarnessImpl extends SessionImpl {
+             report: this.#report,
+             limitsRestarts: (kind) => LIMITS_RESTARTS.has(kind),
+             keepsAbandoned: keepsChildren,
+-            gated: gatedCall,
++            gated: (record) => gatedCall(record) || gatedTurn(record),
+             settleOutcome: settleSchedulerOutcome,
+             withdrawInputs: withdrawAbortedInputs,
+             conversation: async (id, binding, callContext) => {
+@@ -206,6 +207,78 @@ class HarnessImpl extends SessionImpl {
+             return { scheduling, tasks, submissions };
+         });
+     }
++    /**
++     * Remove conversations and everything they own, in one step on the Session line (`Storage.forget()`): `ids`, every
++     * conversation owned beneath them, their tasks, submissions and documents. A conversation another that stays forks
++     * from keeps its history through the newest entry that one sees (`keepThrough`), its record and its documents, so the
++     * fork reads as before and a fork made later at one of its entries is given its documents as of that entry.
++     * Refused (`busy`, nothing removed) while any of them has a task that is not terminal or a submission queued or
++     * placed, or a task that a task which stays waits on, or woke from waiting on and has not moved on from. With `plan`, answers what it would remove and removes nothing.
++     */
++    forget(ids, options, context) {
++        return this.forgetOnLine(async (storage, forgets) => {
++            if (!forgets)
++                return { value: { status: "unsupported" } };
++            const all = await scanAll((cursor) => storage.scanConversations({}, SCAN_PAGE_SIZE, cursor, context));
++            const known = new Set(all.map((record) => record.id));
++            const unknown = ids.filter((id) => !known.has(id));
++            if (unknown.length > 0)
++                return { value: { status: "not_found", conversations: unknown } };
++            // Ownership points from a newer conversation to an older one: one pass in creation order closes it.
++            const going = new Set(ids);
++            for (const record of all)
++                if (record.owner !== undefined && going.has(record.owner.conversationId))
++                    going.add(record.id);
++            const keep = new Map();
++            const need = (id, at) => keep.set(id, Math.max(keep.get(id) ?? at, at));
++            for (const record of all)
++                if (!going.has(record.id) && record.parent !== undefined && going.has(record.parent.conversationId))
++                    need(record.parent.conversationId, record.parent.at);
++            // A fork is newer than its parent: newest first, what a kept conversation still sees of its parent is kept too.
++            for (const record of [...all].reverse()) {
++                const through = keep.get(record.id);
++                if (through !== undefined && going.has(record.id) && record.parent !== undefined && going.has(record.parent.conversationId))
++                    need(record.parent.conversationId, Math.min(through, record.parent.at));
++            }
++            const busy = [];
++            for (const id of going) {
++                let live = false;
++                for (const status of ["pending", "running", "waiting", "sleeping", "completing"])
++                    live ||= (await storage.scanTasks({ conversationId: id, status }, 1, undefined, context)).items.length > 0;
++                for (const status of ["queued", "placed"])
++                    live ||= (await storage.scanSubmissions({ conversationId: id, status }, 1, undefined, context)).items.length > 0;
++                if (live)
++                    busy.push(id);
++            }
++            // A task that stays and waits on an ended task of what goes, or woke from such a wait and has not moved on,
++            // still reads that task's outcome: what it waits on is held too.
++            for (const status of ["pending", "running", "waiting", "sleeping", "completing"]) {
++                const live = await scanAll((cursor) => storage.scanTasks({ status }, SCAN_PAGE_SIZE, cursor, context));
++                for (const record of live) {
++                    if (going.has(record.conversationId))
++                        continue;
++                    const state = record.state;
++                    const on = state.status === "waiting" ? state.on : state.wake?.reason === "tasks" ? state.wake.ended : [];
++                    for (const id of on) {
++                        const conversationId = (await storage.task(id, context))?.conversationId;
++                        if (conversationId !== undefined && going.has(conversationId) && !busy.includes(conversationId))
++                            busy.push(conversationId);
++                    }
++                }
++            }
++            if (busy.length > 0)
++                return { value: { status: "busy", conversations: busy } };
++            const removals = [...going].sort((a, b) => a - b).map((id) => (keep.has(id) ? { id, keepThrough: keep.get(id) } : { id }));
++            const footprint = await storage.footprint(removals, context);
++            const value = {
++                status: options?.plan === true ? "planned" : "forgotten",
++                conversations: removals.map((removal) => removal.id),
++                kept: removals.filter((removal) => removal.keepThrough !== undefined),
++                footprint,
++            };
++            return options?.plan === true ? { value } : { removals, value };
++        }, context);
++    }
+     submission(id, context) {
+         return this.#submissions.get(id, context);
+     }
+diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
+index e3b8d2388633e355a1021c031a238fee940d9aa0..81e0b4b066913539e2d94fd4a34814f3753f225b 100644
+--- a/dist/harness/live.d.ts
++++ b/dist/harness/live.d.ts
+@@ -158,6 +158,8 @@ export type LiveState = {
+         deferred?: {
+             pollAt: number;
+         };
++        /** Parked at a `beforeTurn` gate before its request, until a gate's wake. */
++        gate?: "sleeping";
+     };
+     /** The current tool round in call order, from the tool-calling answer until the generation's `tools` phase ends it. */
+     tools?: ToolSlot[];
+diff --git a/dist/harness/inbox.d.ts b/dist/harness/inbox.d.ts
+index b263cfb8f44c686ce0dfa0269cf0a15369c43f42..89fe4a89e58d6300274afe95a722e298653b236b 100644
+--- a/dist/harness/inbox.d.ts
++++ b/dist/harness/inbox.d.ts
+@@ -10,6 +10,8 @@ export type InboxItem = {
+     entry?: JsonRepresentation<InputEntry>;
+     /** Submitted with `onAbort: "keep"`: an abort leaves it queued. */
+     onAbort?: "keep";
++    /** Submitted with `startsRun: false` (a follow-up): placed only by a boundary that places an input that starts a run, or by a continue. */
++    startsRun?: false;
+ }
+ /** `entry` is an `EntryDraft`, stored as plain JSON. */
+  | {
+@@ -52,9 +54,12 @@ export declare function prepareBoundary(tx: Tx, conversationId: ConversationId,
+  * or all follow-ups. A selected reset turns a `postTools` boundary into `final`. Writes are placed first and user
+  * items after them, each in ID order, so user items queued before a reset run in the new context. A write whose head
+  * targets an entry before the active range, including a range started earlier in this commit, is stale. Selected and
+- * stale items are removed positionally.
++ * stale items are removed positionally. A follow-up that starts no run (`startsRun: false`) is never selected for
++ * itself: a `final` boundary places it with the user items it selects, when it was queued before the last of them,
++ * and `start`, a boundary where a run starts for its own reason (a continue), places every one, as `final` places
++ * everything else.
+  */
+-export declare function applyBoundary(tx: Tx, boundary: Boundary, at: "postTools" | "final", now: number): Promise<BoundaryResult>;
++export declare function applyBoundary(tx: Tx, boundary: Boundary, at: "postTools" | "final" | "start", now: number): Promise<BoundaryResult>;
+ /** Append the entry an input is placed as: `entry`'s kind and data, or `pi.user`, with the user message of `content`. */
+ export declare function appendInput(tx: Tx, conversationId: ConversationId, content: UserInput, entry: InputEntry | undefined, now: number): Promise<EntryRecord>;
+ /** The kind and data of an input's entry as strict JSON, without other fields an untyped caller might pass. */
+diff --git a/dist/harness/inbox.js b/dist/harness/inbox.js
+index 35d2c0b8383b5d494a5f432e6fca9197bc36514e..da9f084feedf20a38fd10703c366f04f0f3f5344 100644
+--- a/dist/harness/inbox.js
++++ b/dist/harness/inbox.js
+@@ -30,19 +30,26 @@ export async function prepareBoundary(tx, conversationId, modes) {
+  * or all follow-ups. A selected reset turns a `postTools` boundary into `final`. Writes are placed first and user
+  * items after them, each in ID order, so user items queued before a reset run in the new context. A write whose head
+  * targets an entry before the active range, including a range started earlier in this commit, is stale. Selected and
+- * stale items are removed positionally.
++ * stale items are removed positionally. A follow-up that starts no run (`startsRun: false`) is never selected for
++ * itself: a `final` boundary places it with the user items it selects, when it was queued before the last of them,
++ * and `start`, a boundary where a run starts for its own reason (a continue), places every one, as `final` places
++ * everything else.
+  */
+ export async function applyBoundary(tx, boundary, at, now) {
+     const { conversationId, inbox } = boundary;
+     const items = inbox.items;
+     const reset = hasQueuedReset(items);
+-    const final = at === "final" || reset;
++    const final = at !== "postTools" || reset;
++    const passive = (item) => item.mode === "followUp" && item.startsRun === false;
+     const pick = (mode, queueMode) => {
+-        const indexes = items.flatMap((item, index) => (item.mode === mode ? [index] : []));
++        const indexes = items.flatMap((item, index) => (item.mode === mode && !passive(item) ? [index] : []));
+         return queueMode === "all" ? indexes : indexes.slice(0, 1);
+     };
+     const writes = items.flatMap((item, index) => (item.mode === "write" ? [index] : []));
+-    const users = [...pick("steer", boundary.steeringMode), ...(final ? pick("followUp", boundary.followUpMode) : [])];
++    const selected = [...pick("steer", boundary.steeringMode), ...(final ? pick("followUp", boundary.followUpMode) : [])];
++    const last = at === "start" ? items.length : Math.max(-1, ...selected);
++    const riding = final ? items.flatMap((item, index) => (passive(item) && index < last ? [index] : [])) : [];
++    const users = [...selected, ...riding];
+     users.sort((a, b) => a - b);
+     // `appendEntry()` copies the drafts' values; the items are removed only afterwards.
+     let first;
+diff --git a/dist/harness/submissions.js b/dist/harness/submissions.js
+index 908492f520c857c8198355820ad9de96fc6ff713..8771e5c1a3d0c56a06fd10241a3aa72ae7b435cc 100644
+--- a/dist/harness/submissions.js
++++ b/dist/harness/submissions.js
+@@ -160,14 +160,18 @@ function checkInputEntry(entry) {
+  * queued reset it queues, so it lands after the reset instead of before it in the context the reset ends. A busy
+  * conversation queues anything else in `pi.inbox`, or rejects `whenBusy: "reject"` input and any continue with
+  * `ConversationBusy`; an idle one rejects `whenIdle: "reject"` input with `ConversationIdle`. An idle continue places
+- * queued items and starts a run with them and itself, placing no entry of its own. An idle conversation with queued
+- * items queues it behind them and runs a final boundary. Otherwise idle input places its entry (`pi.user`, or the
+- * input's own) and starts a run, and an idle write appends its entry and settles `done`, or `stale` when its head
+- * reaches before the active range.
++ * queued items and starts a run with them and itself, placing no entry of its own. Input that starts no run
++ * (`startsRun: false`) is queued, idle or busy. An idle conversation with queued items queues anything else behind
++ * them and runs a final boundary. Otherwise idle input places its entry (`pi.user`, or the input's own) and starts a
++ * run, and an idle write appends its entry and settles `done`, or `stale` when its head reaches before the active range.
+  */
+ export async function admitSubmission(tx, conversationId, draft, now, queueModes, span) {
+     if (draft.type === "input" && draft.entry !== undefined)
+         checkInputEntry(draft.entry);
++    const passive = draft.type === "input" && draft.startsRun === false;
++    if (passive && ((draft.whenBusy !== undefined && draft.whenBusy !== "followUp") || draft.whenIdle !== undefined)) {
++        throw new TypeError("An input that starts no run takes no whenBusy but followUp, and no whenIdle");
++    }
+     if (draft.requestId !== undefined) {
+         const existing = await tx.submissionByRequest(conversationId, draft.requestId);
+         if (existing !== undefined) {
+@@ -212,13 +216,13 @@ export async function admitSubmission(tx, conversationId, draft, now, queueModes
+         const { id } = await tx.createSubmission({ ...fields, type: "continue", status: "placed" });
+         // Items an earlier failed run left queued (`afterFailedRun: "keep"`) are placed first and join the run. Its history
+         // starts with the failed run's, so `afterRun` hooks see what that run did.
+-        const { users, first } = await applyBoundary(tx, boundary, "final", now);
++        const { users, first } = await applyBoundary(tx, boundary, "start", now);
+         await startRun(tx, conversationId, live, { inputs: [...users, id], first: live.runFailure?.first ?? first });
+         return { id, status: "placed" };
+     }
+     // A boundary reads the table, so it is prepared before the first table write; a busy one needs none.
+     const boundary = busy ? undefined : await prepareBoundary(tx, conversationId, queueModes);
+-    if (boundary === undefined || boundary.inbox.items.length > 0) {
++    if (boundary === undefined || boundary.inbox.items.length > 0 || passive) {
+         const { id } = await tx.createSubmission({
+             ...fields,
+             type: draft.type,
+@@ -235,9 +239,10 @@ export async function admitSubmission(tx, conversationId, draft, now, queueModes
+             const mode = draft.whenBusy === "steer" ? "steer" : "followUp";
+             const content = value;
+             const entry = draft.entry === undefined ? {} : { entry: pickInputEntry(draft.entry) };
+-            items.push({ id, mode, content, ...entry, ...(draft.onAbort === "keep" ? { onAbort: "keep" } : {}) });
++            items.push({ id, mode, content, ...entry, ...(draft.onAbort === "keep" ? { onAbort: "keep" } : {}), ...(passive ? { startsRun: false } : {}) });
+         }
+-        if (boundary === undefined)
++        // An input that starts no run is placed by a later boundary, never by this one.
++        if (boundary === undefined || passive)
+             return { id, status: "queued" };
+         const { users, first } = await applyBoundary(tx, boundary, "final", now);
+         if (users.length > 0)
+diff --git a/dist/session/cached-storage.d.ts b/dist/session/cached-storage.d.ts
+index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..e56a9146ebc52774a4df80ebdf435d133b49a378 100644
+--- a/dist/session/cached-storage.d.ts
++++ b/dist/session/cached-storage.d.ts
+@@ -1,6 +1,6 @@
+ import type { Context } from "@earendil-works/chord/context";
+ import type { JsonValue } from "@earendil-works/chord/json";
+-import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
++import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, ConversationRemoval, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Footprint, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
+ type AnyTaskRecord = TaskRecord<JsonValue, JsonValue, JsonValue>;
+ type StoredEntry = {
+     readonly entry: EntryRecord;
+@@ -53,6 +53,18 @@ export declare class CachedStorage implements Storage {
+     findDocument(address: DocumentAddress, at: DocumentPoint, context: Context): Promise<DocumentRecord | undefined>;
+     document(id: DocumentId, at: DocumentPoint, context: Context): Promise<StoredDocument | undefined>;
+     scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<DocumentRecord, Cursor>>;
++    /** Whether the backend can remove conversations (`Storage.forget()`). */
++    get forgets(): boolean;
++    /**
++     * Remove conversations in the backend, then the records of them this cache keeps: the conversations removed whole,
++     * and the ended tasks and the submissions of every one of them, in the bounded tables and among the tasks a wait
++     * names (the wait's count stays, so its release still balances). A live task of theirs is never here: the backend
++     * refuses the removal while one is not terminal, and every commit that ended one moved it out of `#liveTasks`. Called
++     * on the Session line once every admitted commit is published, so no read is in flight (reads run on the line too)
++     * and none can bring one back.
++     */
++    forget(removals: readonly ConversationRemoval[], context: Context): Promise<void>;
++    footprint(removals: readonly ConversationRemoval[], context: Context): Promise<Footprint>;
+     close(context: Context): Promise<void>;
+     /** Records kept per table, for tests that bound memory. */
+     get sizes(): {
+diff --git a/dist/session/cached-storage.js b/dist/session/cached-storage.js
+index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b162841c765 100644
+--- a/dist/session/cached-storage.js
++++ b/dist/session/cached-storage.js
+@@ -118,6 +118,33 @@ export class CachedStorage {
+     scanDocuments(query, limit, cursor, context) {
+         return this.#storage.scanDocuments(query, limit, cursor, context);
+     }
++    /** Whether the backend can remove conversations (`Storage.forget()`). */
++    get forgets() {
++        return typeof this.#storage.forget === "function";
++    }
++    /**
++     * Remove conversations in the backend, then the records of them this cache keeps: the conversations removed whole,
++     * and the ended tasks and the submissions of every one of them, in the bounded tables and among the tasks a wait
++     * names (the wait's count stays, so its release still balances). A live task of theirs is never here: the backend
++     * refuses the removal while one is not terminal, and every commit that ended one moved it out of `#liveTasks`. Called
++     * on the Session line once every admitted commit is published, so no read is in flight (reads run on the line too)
++     * and none can bring one back.
++     */
++    async forget(removals, context) {
++        await this.#storage.forget(removals, context);
++        const ids = new Set(removals.map((removal) => removal.id));
++        for (const removal of removals)
++            if (removal.keepThrough === undefined)
++                this.#conversations.delete(removal.id);
++        this.#tasks.deleteWhere((record) => ids.has(record.conversationId));
++        for (const awaited of this.#awaited.values())
++            if (awaited.record !== undefined && ids.has(awaited.record.conversationId))
++                awaited.record = undefined;
++        this.#submissions.deleteWhere((record) => ids.has(record.conversationId));
++    }
++    footprint(removals, context) {
++        return this.#storage.footprint(removals, context);
++    }
+     close(context) {
+         return this.#storage.close(context);
+     }
+@@ -252,6 +279,12 @@ class Lru {
+     delete(key) {
+         this.#map.delete(key);
+     }
++    /** Drop every entry whose value `matches`. */
++    deleteWhere(matches) {
++        for (const [key, value] of [...this.#map])
++            if (matches(value))
++                this.#map.delete(key);
++    }
+     set(key, value) {
+         this.#map.delete(key);
+         this.#map.set(key, value);
+diff --git a/dist/session/conversation-tails.d.ts b/dist/session/conversation-tails.d.ts
+index 98fdba3773774e34416834342f7d0f6beb831352..c934eee2229f1cab2c4f05fdfeb2368d7bb86ee3 100644
+--- a/dist/session/conversation-tails.d.ts
++++ b/dist/session/conversation-tails.d.ts
+@@ -25,6 +25,8 @@ export declare class ConversationTails {
+     peek(conversationId: ConversationId): EntryId | null | undefined;
+     /** At a commit's publication: apply a durable batch. */
+     apply(writes: readonly StorageWrite[]): void;
++    /** Conversations removed or cut back (`Storage.forget()`): what is kept of them is read again at its next use. */
++    forgot(ids: Iterable<ConversationId>): void;
+     /** How many conversations have their newest entry kept, for tests that bound memory. */
+     get size(): number;
+     /** How many conversations have their newest head marker kept, for tests that bound memory. */
+diff --git a/dist/session/conversation-tails.js b/dist/session/conversation-tails.js
+index 152cdc22efa493ab2a449c4ef3400350a780b3e0..8002c36c58ca1e563cc89d7425cfccb6ca6e9edc 100644
+--- a/dist/session/conversation-tails.js
++++ b/dist/session/conversation-tails.js
+@@ -66,6 +66,13 @@ export class ConversationTails {
+             }
+         }
+     }
++    /** Conversations removed or cut back (`Storage.forget()`): what is kept of them is read again at its next use. */
++    forgot(ids) {
++        for (const id of ids) {
++            this.#latest.delete(id);
++            this.#markers.delete(id);
++        }
++    }
+     /** How many conversations have their newest entry kept, for tests that bound memory. */
+     get size() {
+         return this.#latest.size;
+diff --git a/dist/session/session.d.ts b/dist/session/session.d.ts
+index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cdf2f32e31 100644
+--- a/dist/session/session.d.ts
++++ b/dist/session/session.d.ts
+@@ -1,7 +1,7 @@
+ import { type Context } from "@earendil-works/chord/context";
+ import type { JsonValue } from "@earendil-works/chord/json";
+ import { type WatchEnd } from "@earendil-works/chord/watch";
+-import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
++import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, ConversationRemoval, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
+ import { type HeadMarker } from "./conversation-tails.ts";
+ import { Transaction, type TransactionScope } from "./transaction.ts";
+ /**
+@@ -138,6 +138,18 @@ export declare class SessionImpl implements Session {
+      * theirs.
+      */
+     readOnLine<T>(job: (storage: Storage) => Promise<T>): Promise<T>;
++    /**
++     * Internal: remove conversations (`Storage.forget()`), decided on the line. Every commit admitted before it is stored
++     * and published first, and held document changes stored, so `plan` reads (through the Session's Storage) a state no
++     * commit can change before the removal; it answers the removals to make, if any, and the job's value. Then the
++     * Session's caches of what went are dropped, and nothing else: the removed conversations' newest entries and head
++     * markers, the loaded documents of those removed whole, and the loaded documents of the tasks removed. Rejects with `ReadOnlySession` for a read-only Session; a Storage without
++     * `forget` removes nothing (`plan` is told so by `forgets`).
++     */
++    forgetOnLine<T>(plan: (storage: Storage, forgets: boolean) => Promise<{
++        readonly removals?: readonly ConversationRemoval[];
++        readonly value: T;
++    }>, context: Context): Promise<T>;
+     /**
+      * Internal: a conversation document's current incarnation and value, for a job already running on the line (see
+      * `readOnLine()`). Absent documents are `undefined`.
+diff --git a/dist/session/session.js b/dist/session/session.js
+index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320e402345d 100644
+--- a/dist/session/session.js
++++ b/dist/session/session.js
+@@ -398,6 +398,46 @@ export class SessionImpl {
+             return { value: await job(this.#gated) };
+         });
+     }
++    /**
++     * Internal: remove conversations (`Storage.forget()`), decided on the line. Every commit admitted before it is stored
++     * and published first, and held document changes stored, so `plan` reads (through the Session's Storage) a state no
++     * commit can change before the removal; it answers the removals to make, if any, and the job's value. Then the
++     * Session's caches of what went are dropped, and nothing else: the removed conversations' newest entries and head
++     * markers, the loaded documents of those removed whole, and the loaded documents of the tasks removed. Rejects with `ReadOnlySession` for a read-only Session; a Storage without
++     * `forget` removes nothing (`plan` is told so by `forgets`).
++     */
++    forgetOnLine(plan, context) {
++        try {
++            this.assertUsable();
++            if (this.#readOnly)
++                throw new ReadOnlySession("forgetting conversations");
++        }
++        catch (error) {
++            return Promise.reject(error);
++        }
++        return this.#enqueue(async () => {
++            this.#assertHealthy();
++            await this.#drained();
++            if (this.#failure === undefined)
++                await this.#storeHolds(() => [...this.#holds.values()], context);
++            const planned = await plan(this.#storage, this.#storage.forgets);
++            if (planned.removals !== undefined && planned.removals.length > 0) {
++                await this.#storage.forget(planned.removals, context);
++                this.#tails?.forgot(planned.removals.map((removal) => removal.id));
++                // Only what went leaves the cache, and all of it: the documents of the conversations removed whole, and
++                // those of the tasks removed, which the task's record, read again now, no longer names. Every other
++                // conversation's documents stay loaded as they are, with their watches and what a run of theirs holds.
++                // None of what went can be written back: the holds were stored above, and only a commit makes a hold.
++                const whole = new Set(planned.removals.filter((removal) => removal.keepThrough === undefined).map((removal) => removal.id));
++                for (const [addressId, document] of [...this.#documents]) {
++                    const scope = document.record.scope;
++                    if (scope.kind === "conversation" ? whole.has(scope.conversationId) : scope.kind === "task" && (await this.#storage.task(scope.taskId, context)) === undefined)
++                        this.#dropDocument(addressId);
++                }
++            }
++            return { value: planned.value };
++        });
++    }
+     /**
+      * Internal: a conversation document's current incarnation and value, for a job already running on the line (see
+      * `readOnLine()`). Absent documents are `undefined`.
+@@ -1671,6 +1711,17 @@ class GuardedStorage {
+             return this.#storage.scanDocuments(query, limit, cursor, context);
+         });
+     }
++    /** Whether the backend can remove conversations (`Storage.forget()`). */
++    get forgets() {
++        return this.#storage instanceof CachedStorage ? this.#storage.forgets : typeof this.#storage.forget === "function";
++    }
++    /** `Storage.forget()` under the guard: a refusal (`StorageRequestError`) fails that call only, and removed nothing. */
++    forget(removals, context) {
++        return this.#call(context, () => this.#storage.forget(removals, context));
++    }
++    footprint(removals, context) {
++        return this.#call(context, () => this.#storage.footprint(removals, context));
++    }
+     /**
+      * Close the backend once every call underway has settled, so none outlives it or fails after `closed` settles. New
+      * calls are refused from here on: a paged read must not start its next page while the backend closes.
+diff --git a/dist/storage/memory.d.ts b/dist/storage/memory.d.ts
+index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71fd3a70ca1 100644
+--- a/dist/storage/memory.d.ts
++++ b/dist/storage/memory.d.ts
+@@ -1,6 +1,6 @@
+ import type { Context } from "@earendil-works/chord/context";
+ import type { JsonValue } from "@earendil-works/chord/json";
+-import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
++import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
+ type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
+ /** A fully validated, detached state mutation whose application performs no fallible preparation. */
+ export interface PreparedMemoryCommit {
+@@ -53,6 +53,20 @@ export declare class MemoryStorage implements Storage {
+     findDocument(address: DocumentAddress, at: DocumentPoint, _context: Context): Promise<DocumentRecord | undefined>;
+     document(id: DocumentId, at: DocumentPoint, _context: Context): Promise<StoredDocument | undefined>;
+     scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<DocumentRecord, Cursor>>;
++    /**
++     * Remove `removals` (`Storage.forget()`): every one is checked before anything is removed, so a refusal (a task of
++     * one of them not terminal, a submission of one of them queued or placed) removes nothing. One kept through an entry
++     * keeps its record, its entries through it and its documents whole. Record IDs stay in `recordTypes` and `nextId` is
++     * not lowered, so none is minted again.
++     */
++    forget(removals: readonly ConversationRemoval[], _context: Context): Promise<void>;
++    /** What `forget(removals)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
++    footprint(removals: readonly ConversationRemoval[], _context: Context): Promise<Footprint>;
++    /**
++     * The tasks and submissions of conversation `id`, its tasks' documents, and its own documents unless it is kept
++     * through an entry (`keepThrough`): then it keeps them whole.
++     */
++    private ownedBy;
+     close(_context: Context): Promise<void>;
+     private materializeDocument;
+     private visibleEntries;
+diff --git a/dist/storage/memory.js b/dist/storage/memory.js
+index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9abce851cf 100644
+--- a/dist/storage/memory.js
++++ b/dist/storage/memory.js
+@@ -93,6 +93,14 @@ const insertMapId = (index, key, id) => {
+     }
+     insertSorted(ids, id);
+ };
++const removeMapId = (index, key, id) => {
++    const ids = index.get(key);
++    if (ids === undefined)
++        return;
++    removeSorted(ids, id);
++    if (ids.length === 0)
++        index.delete(key);
++};
+ const scopeKey = (scope) => {
+     switch (scope.kind) {
+         case "session":
+@@ -539,6 +547,110 @@ export class MemoryStorage {
+         }
+         return page(values, limit);
+     }
++    /**
++     * Remove `removals` (`Storage.forget()`): every one is checked before anything is removed, so a refusal (a task of
++     * one of them not terminal, a submission of one of them queued or placed) removes nothing. One kept through an entry
++     * keeps its record, its entries through it and its documents whole. Record IDs stay in `recordTypes` and `nextId` is
++     * not lowered, so none is minted again.
++     */
++    async forget(removals, _context) {
++        this.assertOpen();
++        for (const { id } of removals) {
++            if (this.ownedBy(id).tasks.some((task) => task.state.status !== "terminal") ||
++                this.ownedBy(id).submissions.some((submission) => submission.status === "queued" || submission.status === "placed"))
++                throw new StorageRequestError(`Conversation ${id} has work under way and cannot be forgotten`);
++        }
++        for (const { id, keepThrough } of removals) {
++            const { tasks, submissions, documents } = this.ownedBy(id, keepThrough);
++            for (const [documentId, stored] of documents) {
++                this.state.documents.delete(documentId);
++                const key = recordAddressKey(stored.record);
++                const address = this.state.documentAddresses.get(key);
++                if (address !== undefined) {
++                    removeSorted(address.ids, documentId);
++                    if (address.currentId === documentId)
++                        delete address.currentId;
++                    if (address.ids.length === 0)
++                        this.state.documentAddresses.delete(key);
++                }
++                const scopeIds = this.state.documentIdsByScope.get(scopeKey(stored.record.scope));
++                if (scopeIds !== undefined) {
++                    removeSorted(scopeIds, documentId);
++                    if (scopeIds.length === 0)
++                        this.state.documentIdsByScope.delete(scopeKey(stored.record.scope));
++                }
++            }
++            for (const submission of submissions) {
++                this.state.submissions.delete(submission.id);
++                removeSorted(this.state.submissionIds, submission.id);
++                removeSorted(this.state.submissionIdsByStatus[submission.status], submission.id);
++            }
++            this.state.submissionIdsByRequest.delete(id);
++            for (const task of tasks) {
++                this.state.tasks.delete(task.id);
++                removeSorted(this.state.taskIds, task.id);
++                removeSorted(this.state.taskIdsByStatus[task.state.status], task.id);
++            }
++            const entryIds = this.state.entryIds.get(id) ?? [];
++            const going = keepThrough === undefined ? entryIds : entryIds.filter((entryId) => entryId > keepThrough);
++            for (const entryId of going) {
++                this.state.entries.delete(entryId);
++                this.state.entryCommitSeqs.delete(entryId);
++            }
++            const headIds = this.state.headEntryIds.get(id);
++            if (keepThrough === undefined) {
++                this.state.entryIds.delete(id);
++                this.state.headEntryIds.delete(id);
++                const conversation = this.state.conversations.get(id);
++                this.state.conversations.delete(id);
++                removeSorted(this.state.conversationIds, id);
++                if (conversation?.owner !== undefined) {
++                    removeMapId(this.state.conversationIdsByOwnerConversation, conversation.owner.conversationId, id);
++                    removeMapId(this.state.conversationIdsByOwnerTask, conversation.owner.taskId, id);
++                }
++            }
++            else {
++                this.state.entryIds.set(id, entryIds.filter((entryId) => entryId <= keepThrough));
++                if (headIds !== undefined)
++                    this.state.headEntryIds.set(id, headIds.filter((entryId) => entryId <= keepThrough));
++            }
++        }
++    }
++    /** What `forget(removals)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
++    async footprint(removals, _context) {
++        this.assertOpen();
++        const total = { conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 0, bytes: 0 };
++        const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
++        for (const { id, keepThrough } of removals) {
++            const { tasks, submissions, documents } = this.ownedBy(id, keepThrough);
++            const entries = (this.state.entryIds.get(id) ?? []).filter((entryId) => keepThrough === undefined || entryId > keepThrough);
++            const conversation = keepThrough === undefined ? this.state.conversations.get(id) : undefined;
++            total.conversations += conversation === undefined ? 0 : 1;
++            total.entries += entries.length;
++            total.tasks += tasks.length;
++            total.submissions += submissions.length;
++            total.documents += documents.length;
++            total.bytes += (conversation === undefined ? 0 : bytes(conversation)) +
++                entries.reduce((sum, entryId) => sum + bytes(this.state.entries.get(entryId)), 0) +
++                tasks.reduce((sum, task) => sum + bytes(task), 0) +
++                submissions.reduce((sum, submission) => sum + bytes(submission), 0) +
++                documents.reduce((sum, [, stored]) => sum + bytes(stored.record) + bytes(stored.revisions), 0);
++        }
++        return total;
++    }
++    /**
++     * The tasks and submissions of conversation `id`, its tasks' documents, and its own documents unless it is kept
++     * through an entry (`keepThrough`): then it keeps them whole, every revision, since a fork made of it or of a fork of
++     * it at one of its entries copies them as of that entry (`prepareForkDocumentCopies`).
++     */
++    ownedBy(id, keepThrough) {
++        const tasks = [...this.state.tasks.values()].filter((task) => task.conversationId === id);
++        const taskIds = new Set(tasks.map((task) => task.id));
++        const submissions = [...this.state.submissions.values()].filter((submission) => submission.conversationId === id);
++        const documents = [...this.state.documents].filter(([, stored]) => (keepThrough === undefined && stored.record.scope.kind === "conversation" && stored.record.scope.conversationId === id) ||
++            (stored.record.scope.kind === "task" && taskIds.has(stored.record.scope.taskId)));
++        return { tasks, submissions, documents };
++    }
+     async close(_context) {
+         this.closed = true;
+     }
+diff --git a/dist/storage/sqlite/storage.d.ts b/dist/storage/sqlite/storage.d.ts
+index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2e368bb5d 100644
+--- a/dist/storage/sqlite/storage.d.ts
++++ b/dist/storage/sqlite/storage.d.ts
+@@ -1,7 +1,7 @@
+ import type { Context } from "@earendil-works/chord/context";
+ import type { JsonValue } from "@earendil-works/chord/json";
+ import { type SqliteDatabase } from "@earendil-works/chord/sqlite";
+-import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
++import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
+ type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
+ export type SqliteStorageOptions = {
+     /**
+@@ -68,6 +68,15 @@ export declare class SqliteStorage implements Storage {
+     findDocument(address: DocumentAddress, at: DocumentPoint, _context: Context): Promise<DocumentRecord | undefined>;
+     document(id: DocumentId, at: DocumentPoint, _context: Context): Promise<StoredDocument | undefined>;
+     scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<DocumentRecord, Cursor>>;
++    /**
++     * Remove `removals` in one SQL transaction (`Storage.forget()`): refused before anything is deleted where a task of
++     * one of them is not terminal or a submission of one of them is queued or placed. One kept through an entry keeps its
++     * record, its entries through it and its documents whole. Record IDs stay in `record_ids` and `next_id` is not
++     * lowered, so none is minted again.
++     */
++    forget(removals: readonly ConversationRemoval[], _context: Context): Promise<void>;
++    /** What `forget(removals)` would remove, counted and measured as stored (`Storage.footprint()`). */
++    footprint(removals: readonly ConversationRemoval[], _context: Context): Promise<Footprint>;
+     close(_context: Context): Promise<void>;
+     private closeDatabase;
+     /**
+diff --git a/dist/storage/sqlite/storage.js b/dist/storage/sqlite/storage.js
+index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a7cc73573 100644
+--- a/dist/storage/sqlite/storage.js
++++ b/dist/storage/sqlite/storage.js
+@@ -433,6 +433,68 @@ export class SqliteStorage {
+         const rows = await this.db.all(`SELECT record FROM ${this.schema.tables.documents} WHERE ${clauses.join(" AND ")} ORDER BY id ${BOUND_LIMIT}`, ...params);
+         return page(rows.map((row) => parseJson(row.record)), limit);
+     }
++    /**
++     * Remove `removals` in one SQL transaction (`Storage.forget()`): refused before anything is deleted where a task of
++     * one of them is not terminal or a submission of one of them is queued or placed. One kept through an entry keeps its
++     * record, its entries through it and its documents whole. Record IDs stay in `record_ids` and `next_id` is not
++     * lowered, so none is minted again.
++     */
++    async forget(removals, _context) {
++        this.assertOpen();
++        const t = this.schema.tables;
++        await this.db.transaction(async (transaction) => {
++            for (const { id } of removals) {
++                const live = await transaction.get(`SELECT (SELECT COUNT(*) FROM ${t.tasks} WHERE conversation_id = ? AND status <> 'terminal') AS tasks, (SELECT COUNT(*) FROM ${t.submissions} WHERE conversation_id = ? AND status IN ('queued', 'placed')) AS submissions`, id, id);
++                if ((live?.tasks ?? 0) > 0 || (live?.submissions ?? 0) > 0)
++                    throw new StorageRequestError(`Conversation ${id} has work under way and cannot be forgotten`);
++            }
++            for (const { id, keepThrough } of removals) {
++                // Kept through an entry, a conversation keeps its own documents whole, every revision: a fork made of it
++                // or of a fork of it at one of its entries copies them as of that entry (`prepareForkDocumentCopies`).
++                const owned = keepThrough === undefined
++                    ? `(scope_kind = 'conversation' AND owner_id = ?) OR (scope_kind = 'task' AND owner_id IN (SELECT id FROM ${t.tasks} WHERE conversation_id = ?))`
++                    : `scope_kind = 'task' AND owner_id IN (SELECT id FROM ${t.tasks} WHERE conversation_id = ?)`;
++                const params = keepThrough === undefined ? [id, id] : [id];
++                await transaction.run(`DELETE FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${owned})`, ...params);
++                await transaction.run(`DELETE FROM ${t.documents} WHERE ${owned}`, ...params);
++                await transaction.run(`DELETE FROM ${t.submissions} WHERE conversation_id = ?`, id);
++                await transaction.run(`DELETE FROM ${t.tasks} WHERE conversation_id = ?`, id);
++                if (keepThrough === undefined) {
++                    await transaction.run(`DELETE FROM ${t.entries} WHERE conversation_id = ?`, id);
++                    await transaction.run(`DELETE FROM ${t.conversations} WHERE id = ?`, id);
++                }
++                else
++                    await transaction.run(`DELETE FROM ${t.entries} WHERE conversation_id = ? AND id > ?`, id, keepThrough);
++            }
++        });
++    }
++    /** What `forget(removals)` would remove, counted and measured as stored (`Storage.footprint()`). */
++    async footprint(removals, _context) {
++        this.assertOpen();
++        const t = this.schema.tables;
++        const total = { conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 0, bytes: 0 };
++        for (const { id, keepThrough } of removals) {
++            const owned = keepThrough === undefined
++                ? `(scope_kind = 'conversation' AND owner_id = ?) OR (scope_kind = 'task' AND owner_id IN (SELECT id FROM ${t.tasks} WHERE conversation_id = ?))`
++                : `scope_kind = 'task' AND owner_id IN (SELECT id FROM ${t.tasks} WHERE conversation_id = ?)`;
++            const params = keepThrough === undefined ? [id, id] : [id];
++            const entries = keepThrough === undefined
++                ? await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.entries} WHERE conversation_id = ?`, id)
++                : await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.entries} WHERE conversation_id = ? AND id > ?`, id, keepThrough);
++            const tasks = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.tasks} WHERE conversation_id = ?`, id);
++            const submissions = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.submissions} WHERE conversation_id = ?`, id);
++            const documents = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${owned}`, ...params);
++            const revisions = await this.db.get(`SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${owned})`, ...params);
++            const conversation = keepThrough === undefined ? await this.db.get(`SELECT LENGTH(CAST(record AS BLOB)) AS bytes FROM ${t.conversations} WHERE id = ?`, id) : undefined;
++            total.conversations += conversation === undefined ? 0 : 1;
++            total.entries += Number(entries?.n ?? 0);
++            total.tasks += Number(tasks?.n ?? 0);
++            total.submissions += Number(submissions?.n ?? 0);
++            total.documents += Number(documents?.n ?? 0);
++            total.bytes += Number(entries?.bytes ?? 0) + Number(tasks?.bytes ?? 0) + Number(submissions?.bytes ?? 0) + Number(documents?.bytes ?? 0) + Number(revisions?.bytes ?? 0) + Number(conversation?.bytes ?? 0);
++        }
++        return total;
++    }
+     close(_context) {
+         if (this.closing === undefined) {
+             this.closed = true;
+diff --git a/dist/testing/storage-conformance.js b/dist/testing/storage-conformance.js
+index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2714a7ade 100644
+--- a/dist/testing/storage-conformance.js
++++ b/dist/testing/storage-conformance.js
+@@ -73,6 +73,33 @@ function checkReceipts(storage, assertions) {
+         },
+     });
+ }
++/**
++ * A conversation with what `forget` removes: two entries, a terminal task with a task document, a done submission and a
++ * conversation document; `parent` forks it from another. Answers the ids.
++ */
++async function populated(storage, parent) {
++    const id = await storage.mintId();
++    const first = await storage.mintId();
++    const second = await storage.mintId();
++    const taskId = await storage.mintId();
++    const submissionId = await storage.mintId();
++    const conversationDoc = await storage.mintId();
++    const taskDoc = await storage.mintId();
++    await commitWrites(storage, [{ type: "conversation", value: parent === undefined ? { id } : { id, parent } }], context);
++    await commitWrites(storage, [
++        { type: "entry", value: entry(first, id, "user", { data: { text: "first" } }) },
++        { type: "task", value: { ...pendingTask(taskId, id), state: { status: "terminal", outcome: { status: "completed", result: null } } } },
++        { type: "submission", value: { id: submissionId, conversationId: id, type: "input", status: "done", entry: first, answer: first } },
++        { type: "document.create", record: { id: conversationDoc, kind: "test.notes", scope: { kind: "conversation", conversationId: id }, history: "latest", fork: "current" }, content: { kind: "base", version: 1, value: { note: "kept" } } },
++        { type: "document.create", record: { id: taskDoc, kind: "test.slots", scope: { kind: "task", taskId } }, content: { kind: "base", version: 1, value: { slot: 1 } } },
++    ], context);
++    await commitWrites(storage, [{ type: "entry", value: entry(second, id, "assistant", { data: { text: "second" } }) }], context);
++    return { id, first, second, taskId, submissionId, conversationDoc, taskDoc };
++}
++/** Every entry `conversationId` sees, oldest first, by ID. */
++async function seen(storage, conversationId) {
++    return (await storage.scanEntries({ conversationId, order: "ascending" }, 1000, undefined, context)).items.map((item) => item.id);
++}
+ function createCase(options, name, test) {
+     return { name, run: () => options.withStorage((storage) => test(checkReceipts(storage, options.assertions))) };
+ }
+@@ -1468,6 +1495,111 @@ export function createStorageConformance(options) {
+             expect(await storage.conversation(laterId, context)).toBeUndefined();
+             expect((await storage.document(sourceId, "current", context))?.value).toEqual({ count: 2 });
+         }),
++        createCase(options, "forgets a conversation whole: its entries, tasks, submissions and documents, and nothing of another's", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const gone = await populated(storage);
++            const stays = await populated(storage);
++            const before = await seen(storage, stays.id);
++            await storage.forget([{ id: gone.id }], context);
++            expect(await storage.conversation(gone.id, context)).toBeUndefined();
++            expect(await storage.entry(gone.first, context)).toBeUndefined();
++            expect(await storage.entry(gone.second, context)).toBeUndefined();
++            expect(await storage.task(gone.taskId, context)).toBeUndefined();
++            expect(await storage.submission(gone.submissionId, context)).toBeUndefined();
++            expect(await storage.document(gone.conversationDoc, "current", context)).toBeUndefined();
++            expect(await storage.document(gone.taskDoc, "current", context)).toBeUndefined();
++            expect((await storage.scanTasks({ conversationId: gone.id }, 10, undefined, context)).items).toEqual([]);
++            expect((await storage.scanSubmissions({ conversationId: gone.id }, 10, undefined, context)).items).toEqual([]);
++            expect((await storage.scanConversations({}, 10, undefined, context)).items.map((record) => record.id)).toEqual([stays.id]);
++            expect(await seen(storage, stays.id)).toEqual(before);
++            expect(await storage.task(stays.taskId, context)).toBeDefined();
++            expect(await storage.submission(stays.submissionId, context)).toBeDefined();
++            expect((await storage.document(stays.conversationDoc, "current", context))?.value).toEqual({ note: "kept" });
++            expect((await storage.document(stays.taskDoc, "current", context))?.value).toEqual({ slot: 1 });
++        }),
++        createCase(options, "forgets a conversation through the entry a fork of it sees, and the fork reads as before", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const parent = await populated(storage);
++            const fork = await populated(storage, { conversationId: parent.id, at: parent.first });
++            const before = await seen(storage, fork.id);
++            expect(before).toEqual([parent.first, fork.first, fork.second]);
++            await storage.forget([{ id: parent.id, keepThrough: parent.first }], context);
++            expect(await seen(storage, fork.id)).toEqual(before);
++            expect((await storage.entry(fork.id, parent.first, context))?.entry.data).toEqual({ text: "first" });
++            expect(await storage.entry(parent.second, context)).toBeUndefined();
++            expect(await storage.conversation(parent.id, context)).toBeDefined();
++            expect(await storage.task(parent.taskId, context)).toBeUndefined();
++            expect(await storage.document(parent.taskDoc, "current", context)).toBeUndefined();
++            expect((await storage.document(parent.conversationDoc, "current", context))?.value).toEqual({ note: "kept" });
++            expect((await storage.document(fork.conversationDoc, "current", context))?.value).toEqual({ note: "kept" });
++        }),
++        createCase(options, "keeps the documents of a conversation forgotten through an entry, so a fork made after copies them as of that entry", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const parentId = await storage.mintId();
++            const first = await storage.mintId();
++            const second = await storage.mintId();
++            const docId = await storage.mintId();
++            const record = { id: docId, kind: "test.as-of", scope: { kind: "conversation", conversationId: parentId }, history: "rewindable", fork: "asOf" };
++            await commitWrites(storage, [{ type: "conversation", value: { id: parentId } }], context);
++            const firstSeq = await commitWrites(storage, [
++                { type: "document.create", record, content: { kind: "base", version: 1, value: { v: 1 } } },
++                { type: "entry", value: entry(first, parentId) },
++            ], context);
++            await commitWrites(storage, [
++                { type: "document.change", id: docId, content: { kind: "delta", version: 1, ops: [["s", ["v"], 2]] } },
++                { type: "entry", value: entry(second, parentId) },
++            ], context);
++            await storage.forget([{ id: parentId, keepThrough: first }], context);
++            expect((await storage.document(docId, firstSeq, context))?.value).toEqual({ v: 1 });
++            const childId = await storage.mintId();
++            const copyId = await storage.mintId();
++            await commitWrites(storage, [
++                { type: "conversation", value: { id: childId, parent: { conversationId: parentId, at: first } } },
++                { type: "document.copy", record: { ...record, id: copyId, scope: { kind: "conversation", conversationId: childId } }, source: { id: docId, at: firstSeq } },
++            ], context);
++            expect((await storage.document(copyId, "current", context))?.value).toEqual({ v: 1 });
++            expect(await seen(storage, childId)).toEqual([first]);
++        }),
++        createCase(options, "refuses to forget a conversation with a task not terminal or a submission queued, and removes nothing of any", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const idle = await populated(storage);
++            const busy = await populated(storage);
++            const liveTask = await storage.mintId();
++            await commitWrites(storage, [{ type: "task", value: pendingTask(liveTask, busy.id) }], context);
++            await expect(storage.forget([{ id: idle.id }, { id: busy.id }], context)).rejects.toThrow("cannot be forgotten");
++            expect(await seen(storage, idle.id)).toEqual([idle.first, idle.second]);
++            expect(await storage.task(idle.taskId, context)).toBeDefined();
++            expect(await seen(storage, busy.id)).toEqual([busy.first, busy.second]);
++            const queued = await populated(storage);
++            const submissionId = await storage.mintId();
++            await commitWrites(storage, [{ type: "submission", value: { id: submissionId, conversationId: queued.id, type: "input", status: "queued" } }], context);
++            await expect(storage.forget([{ id: queued.id }], context)).rejects.toThrow("cannot be forgotten");
++            expect(await storage.submission(submissionId, context)).toBeDefined();
++        }),
++        createCase(options, "never mints the id of a forgotten record again, nor takes a write that reuses one", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const gone = await populated(storage);
++            await storage.forget([{ id: gone.id }], context);
++            expect(await storage.mintId()).toBeGreaterThan(gone.taskDoc);
++            await expect(commitWrites(storage, [{ type: "conversation", value: { id: gone.second } }], context)).rejects.toThrow("already belongs");
++        }),
++        createCase(options, "counts what forget would remove, and removes nothing", async (storage) => {
++            if (storage.forget === undefined || storage.footprint === undefined)
++                return;
++            const parent = await populated(storage);
++            const fork = await populated(storage, { conversationId: parent.id, at: parent.first });
++            const whole = await storage.footprint([{ id: fork.id }], context);
++            expect(whole).toMatchObject({ conversations: 1, entries: 2, tasks: 1, submissions: 1, documents: 2 });
++            expect(whole.bytes).toBeGreaterThan(0);
++            expect(await storage.footprint([{ id: parent.id, keepThrough: parent.first }], context)).toMatchObject({ conversations: 0, entries: 1, tasks: 1, submissions: 1, documents: 1 });
++            expect(await seen(storage, fork.id)).toEqual([parent.first, fork.first, fork.second]);
++            expect(await storage.task(fork.taskId, context)).toBeDefined();
++        }),
+         createCase(options, "rejects every operation after close", async (storage) => {
+             await createRoot(storage);
+             await storage.close(context);
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb66317e3f9 100644
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -1240,8 +1240,36 @@ export interface Storage {
+     document(id: DocumentId, at: DocumentPoint, context: Context): Promise<StoredDocument | undefined>;
+     /** Scan incarnations alive in one exact scope at the selected point. */
+     scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<DocumentRecord, Cursor>>;
++    /**
++     * Optional. Remove conversations, in one atomic step: each one's entries past `keepThrough` (every one where it is
++     * absent), its tasks and their documents, and its submissions; and, where it is removed whole, its conversation
++     * documents with their revisions and its own record. A conversation removed whole leaves no record a read can find.
++     * One kept through an entry reads as before up to it and keeps its documents whole, every revision, since a fork
++     * made of it, or of a fork of it, at one of its entries copies them as of that entry. Record IDs stay reserved: none of them is minted
++     * again. Refused with a `StorageRequestError`, removing nothing, where a task of one of them is not terminal or a
++     * submission of one of them is queued or placed. The Session calls it on its line, after every admitted commit is
++     * stored, and decides what goes (`Harness.forget()`). A storage without it cannot remove anything.
++     */
++    forget?(removals: readonly ConversationRemoval[], context: Context): Promise<void>;
++    /** Optional, with `forget`: what `forget(removals)` would remove, in records and in stored bytes; removes nothing. */
++    footprint?(removals: readonly ConversationRemoval[], context: Context): Promise<Footprint>;
+     /** Release backend resources; all later operations must reject. */
+     close(context: Context): Promise<void>;
+ }
++/** One conversation `Storage.forget()` removes: whole, or its history through `keepThrough` kept, for a fork of it that stays. */
++export type ConversationRemoval = {
++    readonly id: ConversationId;
++    /** The newest of its entries a conversation that stays still sees through its ancestry; absent, none is kept. */
++    readonly keepThrough?: EntryId;
++};
++/** Records a removal takes, and the bytes they hold as stored (`Storage.footprint()`). */
++export type Footprint = {
++    readonly conversations: number;
++    readonly entries: number;
++    readonly tasks: number;
++    readonly submissions: number;
++    readonly documents: number;
++    readonly bytes: number;
++};
+ export {};
+ //# sourceMappingURL=types.d.ts.map
+\ No newline at end of file

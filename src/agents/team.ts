@@ -33,14 +33,14 @@
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { listOnce } from "../files/template";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
-import type { AgentSettings, RunAt } from "../harness/settings";
+import type { AgentSettings } from "../harness/settings";
 import { type AgentOutcome, AgentRunner, type Budget, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
@@ -53,9 +53,8 @@ import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
-import { lines } from "../harness/means";
+import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
-import { onConnection } from "../harness/means";
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
 import type { KeptWindow, PlacedHome } from "../loop/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
@@ -76,7 +75,7 @@ const GIVEN_PART = "given";
 /** The mark on a result that is a sub-agent's question (§10.5), which a rule's condition can name (`marked question`). */
 const QUESTION_MARK = "question";
 
-/** Where the agents a call starts run, on a seat (`TeamDeps.loops`). Each answers none outside a seat's tool call. */
+/** Where the agents a call starts run, on a seat (`TeamDeps.loops`). `child`, `fork` and `kept` answer none outside a seat's tool call. */
 export interface TeamLoops {
   /** A sub-agent's or an instance's loop, on a conversation of its own that the call owns. */
   child(): Promise<LoopMaker | undefined>;
@@ -84,6 +83,8 @@ export interface TeamLoops {
   fork(callId: string): Promise<LoopMaker | undefined>;
   /** A kept agent's loop (`keep: true`), on a conversation of its own that a background task the call makes owns, which ends with the turn or job that kept it (`KeptLoop.end`). None: it runs as any sub-agent does. */
   kept?(): Promise<KeptLoop | undefined>;
+  /** The loop of a run of `agent` apart from any call (an agent started outside one, a writer, a judge, a compaction's save or summary, a tag check): a conversation of its own, owned by nobody, on the run's seat. */
+  own(agent: AgentRef): Promise<LoopMaker>;
 }
 
 /** A kept agent's loop on a seat, and the end of the task that holds it, once its turn's or job's work is over. */
@@ -123,8 +124,14 @@ export interface TeamDeps {
   ids(): string;
   /** The models agents run on. */
   models: ModelSource;
-  /** The connection a definition names, found as the lead's is: the model layer's choice, and the name the trace gives it. `at` is where the agent runs that a profile of its own may be set for: a standing session's stretch (its key) or a job's first agent (`connectionOf`). */
-  connection(definition: AgentDefinition, at?: RunAt): Promise<{ choice: UserChoice; label: string }>;
+  /**
+   * What an agent of a definition runs on and is held to in `run`, by the one order (`runMeans`): its
+   * connection (the model layer's choice, and the name the trace gives it), its limits, its sampling
+   * and how skills stand before it. The team gives each agent the run it is made for: a standing
+   * session's piece its session's, a job's first agent a job's, the agent the user talks with a
+   * talk's, any other the general run; a run going on on a connection named for it, that one outright.
+   */
+  means(definition: string, run: RunAs): Promise<RunMeans>;
   /** Where an agent of that definition goes on once a call of its was refused under its provider's policy and its retries are spent (`calls.refusalFallback`). None: such a call ends its work. */
   fallback?(definition: AgentDefinition): RunnerOptions["fallback"];
   /** The tools an agent whose definition lists `names` holds: the turn's registry, which holds these three tools too. */
@@ -146,12 +153,8 @@ export interface TeamDeps {
   settings(): AgentSettings;
   /** The most one call takes (the user's `tools.perCall`), which a stretch of the chat an agent is given is held to. */
   perCall(): number;
-  /** What every model call of an agent of that definition is made on: the estimate's ratio, the answer's floor, its own sampling. */
-  terms(definition: string): CallTerms;
-  /** The limits an agent of that definition is held to: its header's, with what the settings set for it standing over them (`agents.<definition>.limits`). */
-  limits(definition: AgentDefinition): DefinitionLimits | undefined;
-  /** How skills stand before an agent of that definition as the user's settings say (`agents.<definition>.skills`), over its header's `skills:`; none where they say nothing. */
-  skills(definition: string): SkillChoices | undefined;
+  /** What every model call of an agent is made on: the estimate's ratio, the answer's floor, and `sampling`, its own (`RunMeans.sampling`). */
+  terms(sampling?: Sampling): CallTerms;
   /** A sub-agent's work began: the turn stops it with the rest, and its time reaches it. The answer forgets the work once it ends. */
   track(entry: { runner: AgentRunner; work: Work }): () => void;
   /** A sub-agent's model's room, for its window gauge. */
@@ -161,6 +164,8 @@ export interface TeamDeps {
    * line is about, which the turn names as a person calls it, never by its handle.
    */
   progress?(name: string, fields: Fields, about?: AgentRef): void;
+  /** An agent's writes were dropped (`agent_drop`): what the run holds of that agent's that follows its writes goes with them, its pictures off the reply's list (`Release.pictures`). Without it, nothing else follows. */
+  dropped?(agent: AgentRef): void;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map. Without it, such a name is not found. */
   slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
   /** Each slice of a kind by itself, from the prompt map, for `at-hand:prompt:kind(<kind>)`. Without it, such a name gives the kind's slices as one text. */
@@ -194,12 +199,12 @@ export interface TeamDeps {
   /** The runner of an agent of the run the team did not make (the lead, a job's first agent), which a fork of it starts from; none: such an agent has no fork. */
   runnerOf?(agent: AgentRef): AgentRunner | undefined;
   /**
-   * The loops of the agents a call starts, where the run is on a seat (build 2, `src/durable/`): a
-   * sub-agent's or an instance's, on a conversation the call owns; a fork's, on a fork of its
-   * caller's conversation at the answer that made the call, which starts from its caller's work as
-   * the fork sees it. None, or an answer of none: each runs in memory, as without a seat.
+   * Where the agents a call starts run, on the run's seat (build 2, `src/durable/`): a sub-agent's or
+   * an instance's, on a conversation the call owns; a fork's, on a fork of its caller's conversation
+   * at the answer that made the call, which starts from its caller's work as the fork sees it; one
+   * started apart from a call, on a conversation of its own.
    */
-  loops?: TeamLoops;
+  loops: TeamLoops;
   /** Where the run is a job on a seat: each batch of its `task` calls kept as it ends, so that a batch that ended before a restart is not run again. None: nothing is kept. */
   batches?: Batches;
   /** How many tokens of a piece's answer its receipt holds (`tools.taskReceiptTokens`); undefined: the whole. */
@@ -614,6 +619,8 @@ export class Team implements TeamWork {
   readonly #members = new Map<string, Member>();
   /** The definition of every agent this team made, by its handle: a job's first agent among them, and those whose work has ended. */
   readonly #definitions = new Map<string, string>();
+  /** The run each agent it made from a start was made for, by its handle. */
+  readonly #runs = new Map<string, RunAs>();
   /** How many of each definition were started, for their handles: the session's count where the turn gives it. */
   readonly #numbers: Map<string, number>;
   /** How many agents the run has started: the count the team shares (`TeamDeps.shared`), or its own. */
@@ -1042,8 +1049,10 @@ export class Team implements TeamWork {
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
     const on = origin.on;
-    // A stretch runs on its session's own profile, a job's first agent on its definition's profile for jobs, where they are set.
-    const connection = await d.connection(on?.connection !== undefined ? onConnection(definition, on.connection) : definition, origin.standing !== undefined ? { key: origin.standing.key } : origin.operation === "job" ? { job: true } : undefined);
+    // The run it is made for: a standing session's piece its session's, a job's first agent a job's, the agent the user talks with a talk's, any other the general run; a run going on on a connection named for it, on that one outright.
+    const run: RunAs = { ...(origin.standing !== undefined ? { session: origin.standing.key, ways: ["session"] as const } : origin.operation === "job" ? { ways: ["job"] as const } : origin.talk === true ? { ways: ["talk"] as const } : {}), ...(on?.connection !== undefined ? { connection: on.connection } : {}) };
+    const means = await d.means(definition.name, run);
+    const { connection } = means;
     let model: AgentModel;
     try {
       model = await d.models.agentModel({ ...connection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });
@@ -1058,6 +1067,7 @@ export class Team implements TeamWork {
     // A stretch's agent is its session (`key`); every agent carries its definition's lane and tier.
     const ref: AgentRef = { id: origin.id ?? `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}), ...(stand !== undefined ? { key: stand.key } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
+    this.#runs.set(ref.id, run);
     // A stretch's body names whom it plays by name; its ref, by the host's id. What a stretch starts that plays the same (a piece of it, a reader for it) is told the same name.
     if (stand?.name !== undefined && call.plays !== undefined) d.shared?.names?.set(call.plays, stand.name);
     const fields = this.#fields(ref, stand?.name);
@@ -1067,10 +1077,10 @@ export class Team implements TeamWork {
     const held = d.hold(definition.tools);
     const tools = await worded(held.tools, d.guidance.as(definition.name));
     const own = await this.#load(definition.name);
-    const limits = d.limits(definition);
+    const { limits } = means;
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
     // Every count of its own is made at the ratio its connection's own reports show (`model/ratio.ts`), else the user's `tokens.charsPerToken`.
-    const terms = d.terms(definition.name);
+    const terms = d.terms(means.sampling);
     // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
@@ -1080,7 +1090,7 @@ export class Team implements TeamWork {
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
@@ -1156,7 +1166,7 @@ export class Team implements TeamWork {
     const openingLaid = laid !== undefined && instructions !== "";
     const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
     const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
-    const options: RunnerOptions = {
+    const options: Omit<RunnerOptions, "loop"> = {
       agent: ref,
       trace: d.trace,
       model: model.model,
@@ -1193,8 +1203,8 @@ export class Team implements TeamWork {
       // longer stands, against its block made again from the files as they stand (R-128).
       changed: async () => {
         const now = loadGuidance(d.env.files, d.trace.scope);
-        const [current, notices] = await Promise.all([now.definition(definition.name), now.as(definition.name).part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
+        const [current, forRun, notices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
+        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
       },
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
@@ -1219,9 +1229,9 @@ export class Team implements TeamWork {
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
     // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
-    const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops?.kept?.() : undefined;
-    const loop = origin.loop ?? anchor?.loop ?? (await d.loops?.child());
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
+    const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
+    const loop = origin.loop ?? anchor?.loop ?? (await d.loops.child()) ?? (await d.loops.own(ref));
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
@@ -1291,7 +1301,7 @@ export class Team implements TeamWork {
   }
 
   /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
-  #compactor(ref: AgentRef, model: AgentModel, connection: string, session: string, options: RunnerOptions): Compactor | undefined {
+  #compactor(ref: AgentRef, model: AgentModel, connection: string, session: string, options: Omit<RunnerOptions, "loop">): Compactor | undefined {
     const d = this.#d;
     const compaction = d.compaction?.();
     if (compaction === undefined) return undefined;
@@ -1314,13 +1324,14 @@ export class Team implements TeamWork {
       log: d.env.log,
       ended: (summary) => d.models.ended?.(d.trace.scope.user, summary),
       keep: (agent) => d.keep?.(agent),
+      loop: (agent) => d.loops.own(agent),
       track: (entry) => d.track(entry),
       stopped: () => false,
       written: (summary, facts) => d.compacted?.(ref, summary, facts),
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
       before: (request) => {
         const saving = d.keep?.(ref, "save");
-        return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
+        return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), loop: (agent) => d.loops.own(agent), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
       },
     });
   }
@@ -1342,7 +1353,8 @@ export class Team implements TeamWork {
     if (source === undefined) return answer(loaded.words("fork_none", { agent: start.agent }), true);
     const definition = await d.guidance.definition(ctx.agent.definition);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: ctx.agent.definition }), true);
-    const connection = await d.connection(definition);
+    const means = await d.means(definition.name, {});
+    const { connection } = means;
     let model: AgentModel;
     try {
       model = await d.models.agentModel(connection.choice);
@@ -1355,7 +1367,7 @@ export class Team implements TeamWork {
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(d.job !== undefined ? { job: d.job } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
     // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
-    const limits = d.limits(definition);
+    const { limits } = means;
     const fields = this.#fields(ref);
     // It holds everything its caller held, and is counted at its caller's connection's ratio, as every agent at its own: its gate is made as every agent's is, for the tools it holds.
     const tools = source.options.tools ?? [];
@@ -1387,8 +1399,9 @@ export class Team implements TeamWork {
     const own = partsOf({ given: found });
     const theirs = source.options.describe;
     const describe: DescribeMessage = (message, made) => (message === briefMessage || message === briefLaid || theirs === undefined ? own(message, made) : (theirs(message, made) ?? own(message, made)));
-    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, ...same } = source.options;
-    const options: RunnerOptions = {
+    // Its caller's loop is its caller's conversation, whose run is the call that starts it: a fork on it would wait on that call for good. It gets its own below.
+    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, loop: _loop, ...same } = source.options;
+    const options: Omit<RunnerOptions, "loop"> = {
       ...same,
       agent: ref,
       session,
@@ -1408,9 +1421,10 @@ export class Team implements TeamWork {
     };
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows.
-    const loop = await d.loops?.fork(ctx.callId);
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
+    // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
+    const forked = await d.loops.fork(ctx.callId);
+    const loop = forked ?? (await d.loops.own(ref));
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
     const reports = this.#lost(given, fields, loaded);
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
     const laidText = await this.#laidTexts(attachments, ratio());
@@ -1428,14 +1442,14 @@ export class Team implements TeamWork {
       door: { gate, ratio },
       session,
       model: model.model,
-      start: { messages: loop !== undefined ? [...answered, briefLaid] : [...source.work, ...answered, briefLaid] },
+      start: { messages: forked !== undefined ? [...answered, briefLaid] : [...source.work, ...answered, briefLaid] },
       ...(limits?.messages !== undefined ? { most: limits.messages } : {}),
     };
   }
 
   /** The characters to a token an agent of the run is counted at, as its runner counts it; one with no runner of the run's, its definition's setting. */
   #ratioOf(agent: AgentRef): number {
-    return this.#d.trace.ratioOf(agent.id) ?? this.#d.terms(agent.definition).charsPerToken;
+    return this.#d.trace.ratioOf(agent.id) ?? this.#d.terms().charsPerToken;
   }
 
   /**
@@ -1598,7 +1612,7 @@ export class Team implements TeamWork {
     const slices = d.slices?.bind(d);
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     // Measured as the agent it would make would be laid them: at the ratio its connection's reports show.
-    const ratio = ratioOn(d.terms(definition.name), (await d.connection(definition, as === "job" ? { job: true } : undefined)).label);
+    const ratio = ratioOn(d.terms(), (await d.means(definition.name, as === "job" ? { ways: ["job"] } : {})).connection.label);
     const laidText = await this.#laidTexts(given.blocks.map((block) => handedText(block, undefined)), ratio);
     // Each name once, as a start hands it: one named twice, under whoever named it first; one that gives each slice of a kind, all of them.
     const seen = new Set<string>();
@@ -2120,6 +2134,11 @@ export class Team implements TeamWork {
     return this.#definitions.get(id);
   }
 
+  /** The run an agent this team made was made for, by its handle: its definition is read for it. The general run for one it did not make, or made as a fork. */
+  runOf(id: string): RunAs {
+    return this.#runs.get(id) ?? {};
+  }
+
   /** Whether a member has ended (its session closed), so a message to it is answered with the `ended` line; false for a handle the team did not make. */
   gone(id: string): boolean {
     return this.#members.get(id)?.over === true;
@@ -2174,6 +2193,7 @@ export class Team implements TeamWork {
     if (member.runner.working) return answer(words("busy", fieldsOf(member.ref)), true);
     try {
       await d.env.events.dropStaged(d.trace.scope, member.ref);
+      d.dropped?.(member.ref);
     } catch (error) {
       d.env.log.error("The host could not drop a sub-agent's writes.", { agent: member.ref.id, error: error instanceof Error ? error.message : String(error) });
       return answer(words("not_dropped", fieldsOf(member.ref)), true);
@@ -2190,7 +2210,10 @@ export class Team implements TeamWork {
     // Only a session the caller said words to this run, as only the agent that started one drops its writes.
     if (handles.length === 0 || this.#spoken.get(ctx.agent.id)?.has(session.key) !== true) return answer(words("no_handle", { agent: addressOf(session.key) }), true);
     try {
-      for (const id of handles) await d.env.events.dropStaged(d.trace.scope, { ...ref, id });
+      for (const id of handles) {
+        await d.env.events.dropStaged(d.trace.scope, { ...ref, id });
+        d.dropped?.({ ...ref, id });
+      }
     } catch (error) {
       d.env.log.error("The host could not drop a standing session's writes.", { agent: session.key, error: error instanceof Error ? error.message : String(error) });
       return answer(words("not_dropped", fields), true);
@@ -2267,6 +2290,8 @@ export class Team implements TeamWork {
     const untrack = this.#d.track({ runner: member.runner, work });
     const stop = (): void => work.stop();
     signal.addEventListener("abort", stop, { once: true });
+    // A call stopped while its member was being made ready: the member is stopped at once, and nothing of it is sent.
+    if (signal.aborted) stop();
     return { work, untrack, stop };
   }
 

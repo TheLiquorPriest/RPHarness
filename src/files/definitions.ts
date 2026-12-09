@@ -13,7 +13,7 @@
 import type { DefinitionKeySource, DefinitionLimitsView, DefinitionPartView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
 import { AT_HAND_MARK, FIRST_MARK } from "../agents/attachments";
 import type { AgentDefinition, DefinitionLimits, DefinitionPart, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
-import { BODY_FIELDS, DEFINITION_FIELDS, NAME, SKILL_MODES } from "./api";
+import { BODY_FIELDS, DEFINITION_FIELDS, DRAW_TOOL, NAME, SKILL_MODES } from "./api";
 import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, normalized, problemAt, splitHeader, unknownFields } from "./header";
@@ -37,34 +37,27 @@ export function limitsWritten(limits: DefinitionLimits): DefinitionLimitsView {
   return { ...rest, ...(time !== undefined ? { time: time / 1000 } : {}), ...(callTime !== undefined ? { callTime: callTime / 1000 } : {}) };
 }
 
-/** How a skill stands before a definition's agents, and what says so: the setting `agents.<definition>.skills` or the header's `skills:`, by the skill's own entry or by `*`; or neither, and it is listed. */
+/** How a skill stands before an agent in its run, and the entry of its files' `skills` that says so (a folder's `skills.yml`, a whole file's header): the skill's own, or `*`; none where neither is there, and it is listed. */
 export interface SkillStanding {
   mode: SkillMode;
-  from: "setting" | "header" | "default";
   /** The entry that says so: the skill's name, or `*`. Absent for the default. */
   entry?: string;
 }
 
-/** `*` in a header's or a setting's `skills:`: every skill it does not name. */
+/** `*` in an agent's `skills`: every skill it does not name. */
 export const EVERY_SKILL = "*";
 
 /**
- * How a skill stands before a definition's agents (series 1.2.1's design of agents, item 5), in
- * this order: the setting's entry for it, the header's, the setting's `*`, the header's `*`, and
- * else `listed`, which is how every skill stood before there were modes.
+ * How a skill stands before an agent in its run (series 1.2.1's design of agents, item 5), by its
+ * files' `skills` as read for that run (`AgentDefinition.skills`, `RunMeans.skills`): the skill's own
+ * entry, then `*`, and else `listed`, which is how every skill stood before there were modes.
  */
-export function skillStanding(skill: string, header: SkillChoices | undefined, setting: SkillChoices | undefined): SkillStanding {
-  const order: [SkillStanding["from"], SkillChoices | undefined, string][] = [
-    ["setting", setting, skill],
-    ["header", header, skill],
-    ["setting", setting, EVERY_SKILL],
-    ["header", header, EVERY_SKILL],
-  ];
-  for (const [from, choices, entry] of order) {
-    const mode = choices !== undefined && Object.hasOwn(choices, entry) ? choices[entry] : undefined;
-    if (mode !== undefined) return { mode, from, entry };
+export function skillStanding(skill: string, skills: SkillChoices | undefined): SkillStanding {
+  for (const entry of [skill, EVERY_SKILL]) {
+    const mode = skills !== undefined && Object.hasOwn(skills, entry) ? skills[entry] : undefined;
+    if (mode !== undefined) return { mode, entry };
   }
-  return { mode: "listed", from: "default" };
+  return { mode: "listed" };
 }
 
 /** A list field's line when its value is a bracketed list, up to and with its `[`. */
@@ -697,7 +690,12 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   const lane = whole !== undefined && !usersSet("agent", "lane") ? whole.lane : text("agent", "lane");
   const standing = whole !== undefined ? whole.standing : value("agent", "standing") === true ? (true as const) : undefined;
   const states = keys.toolStates();
-  const toolStates = whole === undefined || moves.added.tools.size > 0 || moves.added.families.size > 0 || usersSet("tools", "tools") || usersSet("tools", "families") ? states : undefined;
+  const stated = whole === undefined || moves.added.tools.size > 0 || moves.added.families.size > 0 || usersSet("tools", "tools") || usersSet("tools", "families") ? states : undefined;
+  // The right to draw is closed unless a file opens it: without it the tool is not held, and no state of the tools' files reaches it. The families it keeps out stand as they were, in the section that sets it off, where no file gave states.
+  const drawn = value("permissions", "draw");
+  const draw = drawn === "yes" || drawn === "reply" ? drawn : undefined;
+  const closed = { tools: { [DRAW_TOOL]: "off" as const }, families: {} };
+  const toolStates = draw !== undefined ? stated : stated !== undefined && stated.sections.length > 0 ? { sections: [closed, ...stated.sections] } : { sections: [{ ...closed, families: Object.fromEntries(outOfReach.map((family) => [family, "out" as const])) }] };
   const nearest = parts.reduce<DefinitionPart | undefined>((near, part) => (near === undefined || LEVEL_ORDER.indexOf(part.source.level) > LEVEL_ORDER.indexOf(near.source.level) ? part : near), undefined);
   const source = whole?.source ?? (reading.home.hash !== undefined ? { path: reading.home.path, level: reading.home.level, hash: reading.home.hash } : (nearest?.source ?? { path: reading.home.path, level: reading.home.level, hash: "" }));
   const sources = [...keys.sources(), ...keys.held()];
@@ -709,7 +707,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(toolsAs !== undefined ? { toolsAs } : {}),
-      tools: [...tools],
+      tools: draw !== undefined ? [...tools] : tools.filter((tool) => tool !== DRAW_TOOL),
       outOfReach: [...outOfReach],
       reads: [...reads],
       given: [...given],
@@ -732,6 +730,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       sources,
       keys,
       ...(toolStates !== undefined && toolStates.sections.length > 0 ? { toolStates } : {}),
+      ...(draw !== undefined ? { draw } : {}),
     },
     problems,
   };

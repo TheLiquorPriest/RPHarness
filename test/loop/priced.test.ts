@@ -9,7 +9,7 @@ import type { AgentRef } from "../../src/contract";
 import { AgentRunner, RunTrace } from "../../src/loop";
 import type { LayerOptions } from "../../src/model/source";
 import { FakeClock, scriptedModel } from "../../src/testing/rig";
-import { scope, terms, texts, TraceRecorder, user } from "./support";
+import { scope, seated, terms, texts, TraceRecorder, user } from "./support";
 
 const gm: AgentRef = { id: "gm-1", definition: "gm", parent: "lead" };
 
@@ -23,7 +23,7 @@ test("a call broken off with no count, sent to a model priced other than the age
     (options as (SimpleStreamOptions & LayerOptions) | undefined)?.heard?.({ kind: "priced", price });
     return scripted.streamFn(model, context, options);
   };
-  const runner = new AgentRunner({ agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, limits: { calls: 1 } });
+  const runner = new AgentRunner({ loop: await seated(), agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, limits: { calls: 1 } });
   await clock.settle(runner.start({ messages: [user("Rule on the tide.")] }).done);
   const used = recorder.of("call_ended")[0]?.event;
   if (used?.kind !== "call_ended") throw new Error("no call ended");

@@ -60,7 +60,7 @@ interface Live {
   prepared: PreparedJob;
   /** The settings' keys of its connection's own counts, and their counts. */
   connections: { key: string; atOnce?: number }[];
-  /** How many jobs whose first agent is of its definition run at once (`agents.<definition>.jobs.atOnce`), where a level sets it. */
+  /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`, `PreparedJob.atOnce`), where they set it. */
   ofDefinition?: number;
   /** The point at which it asks the owner whether to go on, in tokens as `JobLimits.askAt` counts them; none once he answered that it asks no more. */
   askAt?: number;
@@ -476,7 +476,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (view === undefined) return { refused: "no-job", id };
     if (!AGAIN.includes(view.state)) return { refused: "state", id, state: view.state, applies: [...AGAIN] };
     const { points } = await this.#pointsOf(view);
-    return { points, whole: this.#core.seats !== undefined && this.#core.env.durable !== undefined && view.check === undefined };
+    return { points, whole: this.#core.env.durable !== undefined && view.check === undefined };
   }
 
   /** A job's first agent's work as its session file keeps it, as points to go back to. */
@@ -741,7 +741,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** Puts a job of this process in the queue for a place, kept, traced and told as queued, and gives the places that are free. */
   #enqueue(view: JobView, prepared: PreparedJob, own: readonly ConnectionCounts[]): Live {
     const { promise, resolve } = Promise.withResolvers<JobView>();
-    const ofDefinition = Object.hasOwn(prepared.settings.agents, view.agent) ? prepared.settings.agents[view.agent]?.jobs?.atOnce : undefined;
+    const ofDefinition = prepared.atOnce;
     const live: Live = {
       view,
       prepared,
@@ -977,7 +977,7 @@ export class Jobs implements JobsApi, JobsWork {
   async #resumed(view: JobView): Promise<{ going: true } | { going: false; unkept?: SeatUnkept }> {
     const core = this.#core;
     const { env } = core;
-    if (core.seats === undefined || env.durable === undefined) return { going: false };
+    if (env.durable === undefined) return { going: false };
     const { scope } = view;
     try {
       const guidance = loadGuidance(env.files, scope);
@@ -1024,7 +1024,7 @@ export class Jobs implements JobsApi, JobsWork {
   async #endTask(view: JobView): Promise<void> {
     const core = this.#core;
     const { env } = core;
-    if (core.seats === undefined || env.durable === undefined) return;
+    if (env.durable === undefined) return;
     const { scope } = view;
     try {
       const settings = await readSettings(loadGuidance(env.files, scope), env, scope);

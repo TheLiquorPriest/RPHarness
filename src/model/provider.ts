@@ -12,8 +12,10 @@
 // listed, a named kind's whole catalogue), read when asked, and a compatible server's list is
 // fetched through `refreshModels` as pi-ai refreshes a dynamic provider. Its auth is pi-ai's
 // `ApiKeyAuth`, resolved at each call from the user's documents (book.ts); a call it cannot sign
-// carries what it found to its stream (unmade.ts).
-import type { Api, AssistantMessageEventStream, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+// carries what it found to its stream (unmade.ts). Its models of every type (`getAllModels`) are its
+// chat models and its kind's image models as pi's catalogue lists them, and it draws
+// (`generateImages`) on pi-ai's own provider of its kind, as it streams (draw.ts).
+import type { Api, AssistantMessageEventStream, AuthContext, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
 import type { BareConnection, Connection, Signing } from "./book";
@@ -21,6 +23,8 @@ import type { CallDeps, ConnectionCall, Given } from "./call";
 import { providerIdOf } from "./book";
 import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, shapeOf, termsOf } from "./call";
 import type { ProviderKind } from "./kinds";
+import { drawsOn } from "./draw";
+import { keyWayOf } from "./kinds";
 import { unmadeAuth, unmadeIn } from "./unmade";
 import { errorWords } from "./words";
 
@@ -40,8 +44,11 @@ export interface ConnectionProvider extends Provider {
 /** How a connection's server is asked for its models: its own list, with the key and headers its auth resolved. */
 export type ListModels = (connection: Connection, auth: AuthResult, signal: AbortSignal) => Promise<Listed[]>;
 
+/** pi-ai reads credentials from nowhere but the book: no environment variable, no file of another program's, ever signs a call. */
+export const NOWHERE: AuthContext = { env: async () => undefined, fileExists: async () => false };
+
 /** What a connection's auth answers for a call: its key (none where it signs with none, a sign-in's token where it signs in) and its headers' values, or what it found that keeps the call from being signed. */
-async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
+async function authOf(deps: Pick<CallDeps, "pi" | "book" | "warn" | "dropped">, set: Connection, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
   // The connection as the book holds it at the call: its place and its values may have changed since its provider was set (`set`).
   const connection = await deps.book.connection(set.id);
   if (connection === null) return unmadeAuth({ code: "connection_gone", data: { connection: set.name }, words: "This call's connection is no longer there: pick another on the Connections page." });
@@ -68,7 +75,20 @@ async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind
   if (signin !== undefined) return { ...signin, auth: { ...signin.auth, ...(signing.headers !== undefined ? { headers: { ...signin.auth.headers, ...signing.headers } } : {}) } };
   if (connection.auth === "none") return { auth: { apiKey: NO_KEY, ...(signing.headers !== undefined ? { headers: signing.headers } : {}) } };
   if (signing.key === undefined) return unmadeAuth({ code: "no_key", data: { connection: connection.name }, words: `The connection "${connection.name}" has no key: add one on the Connections page.` });
-  return { auth: { apiKey: signing.key, ...(signing.headers !== undefined ? { headers: signing.headers } : {}) } };
+  // The key, and what the connection gives beside it, go into a request as its provider's own auth says (Cloudflare's gateway sends the key in a header of its own, with its account in the address): its resolve is given them as the credential pi-ai would keep, and reads nothing of the machine's (`NOWHERE`).
+  // Only the settings its key setup asks are handed on, each a part of the key's place (book.ts); one of another name, written into the document by hand, would steer where the key goes with no switch asked: it stays in the document, is never handed on, and is said once by its name.
+  const asked = (await keyWayOf(kind))?.settings.map((s) => s.name) ?? [];
+  const settings = Object.fromEntries(Object.entries(connection.settings ?? {}).filter(([name]) => asked.includes(name)));
+  const unasked = Object.keys(connection.settings ?? {}).filter((name) => !asked.includes(name) && !deps.dropped.has(JSON.stringify([connection.id, "setting", name])));
+  if (unasked.length > 0) {
+    for (const name of unasked) deps.dropped.add(JSON.stringify([connection.id, "setting", name]));
+    deps.warn("A setting of a connection is not one its provider asks; it is not sent.", { connection: connection.name, provider: kind.id, names: unasked });
+  }
+  const resolve = deps.pi.getProvider(kind.id)?.auth.apiKey?.resolve;
+  const resolved = resolve === undefined ? undefined : await resolve({ ctx: NOWHERE, credential: { type: "api_key", key: signing.key, ...(Object.keys(settings).length > 0 ? { env: settings } : {}) }, signal: signal ?? new AbortController().signal });
+  if (resolved === undefined) return unmadeAuth({ code: "no_key", data: { connection: connection.name }, words: `The connection "${connection.name}" has no key: add one on the Connections page.` });
+  const headers = resolved.auth.headers !== undefined || signing.headers !== undefined ? { headers: { ...resolved.auth.headers, ...signing.headers } } : {};
+  return { auth: { ...resolved.auth, ...headers }, ...(resolved.env !== undefined ? { env: resolved.env } : {}) };
 }
 
 /** What pi-ai's `Models` handed a connection's stream beside the call: the resolved key and headers, the `env` without the finding, and the finding (unmade.ts). */
@@ -117,7 +137,7 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
   const modelsOf = (): Model<Api>[] => {
     if (models !== undefined) return models;
     const ids = new Set<string>();
-    if (!kind.needsBaseUrl) for (const m of deps.pi.getModels(kind.id)) ids.add(m.id);
+    if (kind.compatible === undefined) for (const m of deps.pi.getModels(kind.id)) ids.add(m.id);
     if (connection.model !== undefined && connection.model !== "") ids.add(connection.model);
     for (const named of [...Object.keys(connection.limits ?? {}), ...Object.keys(connection.reported ?? {}), ...listed.map((m) => m.id)]) ids.add(named);
     models = [...ids].map((named) => ({ ...modelOn(deps.pi, kind, connection, named).model, provider: id }));
@@ -143,7 +163,10 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     name: connection.name,
     auth: { apiKey: { name: connection.name, resolve: ({ signal }) => resolve(signal) } },
     getModels: modelsOf,
-    ...(kind.needsBaseUrl
+    // Its kind's image models as pi's catalogue lists them, on this connection: at its address where it gives one and its kind takes one (`draw.ts`).
+    getAllModels: () => [...modelsOf(), ...deps.pi.getModelsOfType("image", kind.id).map((m) => ({ ...m, provider: id, baseUrl: kind.takesAddress ? (connection.baseUrl ?? m.baseUrl) : m.baseUrl }))],
+    generateImages: drawsOn(deps, connection, kind, given),
+    ...(kind.compatible !== undefined
       ? {
           refreshModelsAuth: "configured" as const,
           async refreshModels(context: RefreshModelsContext): Promise<void> {

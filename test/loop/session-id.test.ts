@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { AgentRunner, type LoopTool, RunTrace } from "../../src/loop";
 import { sessionKey } from "../../src/model";
 import { anthropicStream, anthropicTurn, bodyOf, eventStream, type Rig, rig } from "../model/support";
-import { replyMissing, rigAgent, said, scope, terms, texts, tool, TraceRecorder, user } from "./support";
+import { replyMissing, rigAgent, said, scope, seated, terms, texts, tool, TraceRecorder, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 
@@ -34,7 +34,7 @@ const LOOKUP: LoopTool = { name: "lookup", description: "Fixture: looks up where
 describe("the session's id on every request", () => {
   test("every call's stream options carry the session's id: the first, the one after a tool, and the one a rule due at the run's end adds", async () => {
     const look = tool("look", async () => said("a quiet room"));
-    const { runner, scripted, clock } = rigAgent(author, [{ pieces: [{ call: "look" }] }, { pieces: [{ text: "Quiet." }] }, { pieces: [{ text: "Quiet, and nothing else." }] }], {
+    const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ call: "look" }] }, { pieces: [{ text: "Quiet." }] }, { pieces: [{ text: "Quiet, and nothing else." }] }], {
       tools: [look],
       runEnd: replyMissing(() => false, "Fixture rule: the reply is still owed."),
     });
@@ -49,7 +49,7 @@ describe("the session's id on every request", () => {
     const saved = await r.layer.api.save(scope.user, { name: "OpenAI", provider: "openai", auth: "key", model: "gpt-4.1" }, "sk-proj-0123456789abcdef");
     const agent = await r.layer.agentModel({ user: scope.user, connectionId: saved.id, model: null, effort: "off" });
     // It holds a tool: an agent that holds none makes one call and asks no cache, so its request names no session to the cache.
-    const runner = new AgentRunner({ agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "OpenAI", session: "scene-7", texts, terms, tools: [LOOKUP] });
+    const runner = new AgentRunner({ loop: await seated(), agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "OpenAI", session: "scene-7", texts, terms, tools: [LOOKUP] });
 
     // The layer's HTTP is a scripted fetch, which answers at once: nothing waits on the clock.
     const outcome = await runner.start({ messages: [user("Where is Ilse?")] }).done;
@@ -63,7 +63,7 @@ describe("the session's id on every request", () => {
     r = rig({ script: (_sent, index) => eventStream(anthropicStream(index === 0 ? anthropicTurn({ tool: { id: "toolu_1", name: "lookup", input: { what: "keys" } } }) : anthropicTurn({ text: "Under the mat." }))) });
     const saved = await r.layer.api.save(scope.user, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", messageThreads: true }, "sk-ant-api03-0123456789abcdef");
     const agent = await r.layer.agentModel({ user: scope.user, connectionId: saved.id, model: null, effort: "off" });
-    const runner = new AgentRunner({ agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "Claude", session: "scene-7", texts, terms, tools: [LOOKUP] });
+    const runner = new AgentRunner({ loop: await seated(), agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "Claude", session: "scene-7", texts, terms, tools: [LOOKUP] });
 
     expect((await runner.start({ messages: [user("Where are the keys?")] }).done).status).toBe("done");
     expect(r.sent.map((sent) => bodyOf(sent)["thread"])).toEqual([{ type: "create" }, { type: "continue", previous_message_id: "msg_1" }]);

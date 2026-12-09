@@ -36,21 +36,22 @@
 //
 // A record that cannot be read fails with what it holds and why (`StandingRecordUnreadable`): it is
 // never passed over or made again empty. An older seat holds none of these documents, and opens as it is.
+//
+// Every read and write of these records runs under the seat's own context (`Seat.own`): a record of
+// the session (an item given, a stretch begun, taken or ended) is written whole, and none of its
+// callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
-import type { DurablePort, JsonValue, Log, Scope } from "../contract";
+import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
 import type { HeldSeat, SeatOwner, SeatSettings, Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
-
-const context: Context = BACKGROUND_CONTEXT;
 
 /** A session's index, by its key: its stretches as they began, its inbox as given, and the items of it no stretch took. */
 type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
@@ -208,18 +209,20 @@ function stateOf(seat: Seat): SeatState {
 /** The copies of an ancestor's database under way, by the file they make: a second open of the same key waits for the first. */
 const COPYING = new Map<string, Promise<void>>();
 
-/** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port. */
+/** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
   readonly #port: DurablePort;
   readonly #settings: () => SeatSettings;
   readonly #log: Log;
+  readonly #clock: Clock;
 
-  constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log) {
+  constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.#seats = seats;
     this.#port = port;
     this.#settings = settings;
     this.#log = log;
+    this.#clock = clock;
   }
 
   sessionOf(key: SessionKey): string {
@@ -247,7 +250,7 @@ export class StandingRecords implements SessionRecords {
         if (COPYING.get(file) === copy) COPYING.delete(file);
       }
     }
-    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log);
+    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log, this.#clock);
     // Its database made where there is none, and a stretch an earlier process left at work settled.
     await record.ready();
     return record;
@@ -286,18 +289,20 @@ class StandingRecord implements SessionRecord {
   readonly #seats: Seats;
   readonly #settings: () => SeatSettings;
   readonly #log: Log;
+  readonly #clock: Clock;
   /** The seat each stretch begun here holds until it ends. */
   readonly #held = new Map<string, HeldSeat>();
   /** Each stretch's window to keep, the newest only, and its writes one after another. */
   readonly #windows = new Map<string, { pending?: JsonObject; chain: Promise<void> }>();
 
-  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log) {
+  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.key = key;
     this.session = owner.session;
     this.#owner = owner;
     this.#seats = seats;
     this.#settings = settings;
     this.#log = log;
+    this.#clock = clock;
   }
 
   /** Opens the seat (its database made where there is none), settled as its open settles it. */
@@ -306,7 +311,7 @@ class StandingRecord implements SessionRecord {
   }
 
   async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
-    const stored: InboxItem = { ...item, id: crypto.randomUUID(), at: Date.now() };
+    const stored: InboxItem = { ...item, id: crypto.randomUUID(), at: this.#clock.now() };
     await this.#use((seat) =>
       seat.harness.commit(async (tx) => {
         await tx.doc(ITEM, stored.id, plain(stored));
@@ -314,15 +319,15 @@ class StandingRecord implements SessionRecord {
         const read = this.#index(index);
         index.inbox = [...read.inbox, stored.id];
         index.open = [...read.open, stored.id];
-      }, context),
+      }, seat.own),
     );
     return stored;
   }
 
   async waiting(line: LineOf): Promise<InboxItem[]> {
     const items = await this.#use(async (seat) => {
-      const index = this.#index(await seat.harness.snapshot(INDEX, this.key, context));
-      return Promise.all(index.open.map(async (id) => this.#item(id, await seat.harness.snapshot(ITEM, id, context))));
+      const index = this.#index(await seat.harness.snapshot(INDEX, this.key, seat.own));
+      return Promise.all(index.open.map(async (id) => this.#item(id, await seat.harness.snapshot(ITEM, id, seat.own))));
     });
     const open = items.filter((item) => item.taken === undefined);
     if (open.length === 0) return [];
@@ -339,7 +344,7 @@ class StandingRecord implements SessionRecord {
 
   async take(ids: readonly string[], stretch: string): Promise<void> {
     if (ids.length === 0) return;
-    await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), context));
+    await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
   async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch> {
@@ -351,7 +356,7 @@ class StandingRecord implements SessionRecord {
     let recorded = false;
     try {
       const seat = held.seat;
-      const conversation = await seat.conversation(this.#conversationKey());
+      const conversation = await seat.conversation(this.#conversationKey(), seat.own);
       const all = await this.#stretches(seat);
       const ended = all.filter((one) => one.status !== "working");
       const turns = [...new Set(ended.map((one) => one.turn))];
@@ -363,12 +368,12 @@ class StandingRecord implements SessionRecord {
       });
       const byId = new Map(all.map((one) => [one.id, one]));
       const { base, replayed } = lineRule(ended, places, byId);
-      const entries = await entriesOf(await this.#conversation(seat, conversation), context);
+      const entries = await entriesOf(await this.#conversation(seat, conversation), seat.own);
       // The items each stretch on the line took at work, for the words its own work is laid with.
       const takenAtWork = new Map<string, StoredItem>();
       for (const one of ended) {
         if (!places.has(one.turn)) continue;
-        for (const item of one.took.slice(one.opening ?? one.took.length)) takenAtWork.set(item, this.#item(item, await seat.harness.snapshot(ITEM, item, context)));
+        for (const item of one.took.slice(one.opening ?? one.took.length)) takenAtWork.set(item, this.#item(item, await seat.harness.snapshot(ITEM, item, seat.own)));
       }
       const work = new Work(this.session, entries, byId, takenAtWork);
       const items = [...(base !== undefined ? work.of(base) : []), ...replayed.flatMap((one) => work.own(one))];
@@ -384,7 +389,7 @@ class StandingRecord implements SessionRecord {
         replayed: replayed.map((one) => one.id),
         took: [],
         status: "working",
-        began: Date.now(),
+        began: this.#clock.now(),
         from: entries.at(-1)?.id ?? 0,
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
@@ -396,14 +401,15 @@ class StandingRecord implements SessionRecord {
         const took = await this.#taking(tx, start.took, id);
         (await tx.doc(STRETCH, id, {})).opening = took.length;
         return took;
-      }, context);
+      }, seat.own);
       record.opening = record.took.length;
       recorded = true;
-      const loop = await seat.loop(conversation, { fresh: true, view });
+      const loop = await seat.loop(conversation, { fresh: true, view }, seat.own);
       this.#held.set(id, held);
       return {
         record: stretchRecord(record),
         loop,
+        loops: seat.teamLoops(),
         ...(window !== undefined ? { window } : {}),
         ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
         first: base === undefined && replayed.length === 0,
@@ -440,7 +446,7 @@ class StandingRecord implements SessionRecord {
             const stored = await storedWindow(tx, value);
             const doc = await tx.doc(WINDOW, stretch, null);
             doc.kept = stored;
-          }, context),
+          }, seat.own),
         );
       } catch (error) {
         // Kept for the stretch's end, which writes it with its record.
@@ -460,7 +466,7 @@ class StandingRecord implements SessionRecord {
       seat.harness.commit(async (tx) => {
         const doc = await tx.doc(STRETCH, stretch, {});
         doc.fired = [...new Set([...(this.#stretch(stretch, doc).fired ?? []), ...keys])];
-      }, context),
+      }, seat.own),
     );
   }
 
@@ -470,7 +476,7 @@ class StandingRecord implements SessionRecord {
       seat.harness.commit(async (tx) => {
         const doc = await tx.doc(STRETCH, stretch, {});
         doc.handed = { ...(this.#stretch(stretch, doc).handed ?? {}), ...items };
-      }, context),
+      }, seat.own),
     );
   }
 
@@ -552,23 +558,23 @@ class StandingRecord implements SessionRecord {
         const kept = laid.get(one.id) === true ? stored : await this.#givingBack(tx, one.id, doc, stored);
         settled.push(stretchRecord({ ...kept, status: "cut" }));
       }
-    }, context);
+    }, seat.own);
     if (settled.length > 0) this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work stands, with the words each took once its input was laid, and each whose input was not gave its words back to the inbox.", { session: this.session, stretches: settled.map((one) => one.id) });
     return settled;
   }
 
   /** Writes a stretch's end: its status, the time, what it ended with, its last entry, and the window it kept where that was not yet written. One whose input is not in its work gives back what it took. */
   async #ended(seat: Seat, stretch: string, status: StretchStatus, end: StretchEnd | undefined, kept?: JsonObject): Promise<void> {
-    const conversation = await seat.conversation(this.#conversationKey());
+    const conversation = await seat.conversation(this.#conversationKey(), seat.own);
     // What was given to it while it worked is stored before its last entry is read.
-    await seat.queued(conversation);
+    await seat.queued(conversation, seat.own);
     const last = await this.#lastEntry(seat);
-    const laid = await this.#laid(seat, this.#stretch(stretch, await seat.harness.snapshot(STRETCH, stretch, context)).from, last);
+    const laid = await this.#laid(seat, this.#stretch(stretch, await seat.harness.snapshot(STRETCH, stretch, seat.own)).from, last);
     await seat.harness.commit(async (tx) => {
       const existing = await tx.doc(STRETCH, stretch, {});
       const stored = this.#stretch(stretch, existing);
       existing.status = status;
-      existing.ended = Date.now();
+      existing.ended = this.#clock.now();
       existing.last = Math.max(last, stored.from);
       if (end !== undefined) {
         existing.usage = plain(end.usage);
@@ -582,12 +588,12 @@ class StandingRecord implements SessionRecord {
         window.kept = stored;
       }
       if (!laid) await this.#givingBack(tx, stretch, existing, stored);
-    }, context);
+    }, seat.own);
   }
 
   /** Whether a stretch's input is in its work: the conversation holds an input written after `from`, its start, up to `last`. */
   async #laid(seat: Seat, from: number, last: number): Promise<boolean> {
-    const entries = await entriesOf(await this.#conversation(seat, await seat.conversation(this.#conversationKey())), context, from);
+    const entries = await entriesOf(await this.#conversation(seat, await seat.conversation(this.#conversationKey(), seat.own)), seat.own, from);
     return entries.some((entry) => entry.kind === INPUT && entry.id <= last);
   }
 
@@ -626,7 +632,7 @@ class StandingRecord implements SessionRecord {
     const index = await tx.doc(INDEX, this.key, null);
     const read = this.#index(index);
     const taken = new Set<string>();
-    const at = Date.now();
+    const at = this.#clock.now();
     for (const id of ids) {
       if (!read.inbox.includes(id)) throw new Error(`Standing session ${this.session} was given no item ${id} to take.`);
       const item = await tx.doc(ITEM, id, {});
@@ -643,12 +649,12 @@ class StandingRecord implements SessionRecord {
 
   /** Every stretch of the session, as they began. */
   async #stretches(seat: Seat): Promise<StoredStretch[]> {
-    const index = this.#index(await seat.harness.snapshot(INDEX, this.key, context));
-    return Promise.all(index.stretches.map(async (id) => this.#stretch(id, await seat.harness.snapshot(STRETCH, id, context))));
+    const index = this.#index(await seat.harness.snapshot(INDEX, this.key, seat.own));
+    return Promise.all(index.stretches.map(async (id) => this.#stretch(id, await seat.harness.snapshot(STRETCH, id, seat.own))));
   }
 
   async #kept(seat: Seat, stretch: string): Promise<KeptWindow | undefined> {
-    const doc = await seat.harness.snapshot(WINDOW, stretch, context);
+    const doc = await seat.harness.snapshot(WINDOW, stretch, seat.own);
     if (doc === undefined || doc["kept"] === undefined) return undefined;
     const kept = doc["kept"];
     if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch, "is not an object", doc);
@@ -658,7 +664,7 @@ class StandingRecord implements SessionRecord {
       for (const thing of read.things) {
         if (!isObject(thing) || typeof thing["textHash"] !== "string") continue;
         const hash = thing["textHash"];
-        const text = await seat.harness.snapshot(TEXT, hash, context).catch(() => undefined);
+        const text = await seat.harness.snapshot(TEXT, hash, seat.own).catch(() => undefined);
         if (typeof text?.["text"] === "string") {
           delete thing["textHash"];
           thing["text"] = text["text"];
@@ -673,13 +679,13 @@ class StandingRecord implements SessionRecord {
   }
 
   async #lastEntry(seat: Seat): Promise<number> {
-    const conversation = await this.#conversation(seat, await seat.conversation(this.#conversationKey()));
-    const page = await conversation.entries({ order: "descending" }, 1, undefined, context);
+    const conversation = await this.#conversation(seat, await seat.conversation(this.#conversationKey(), seat.own));
+    const page = await conversation.entries({ order: "descending" }, 1, undefined, seat.own);
     return (page.items[0]?.id as number | undefined) ?? 0;
   }
 
   async #conversation(seat: Seat, id: ConversationId): Promise<Conversation> {
-    const handle = await seat.harness.conversation(id, context);
+    const handle = await seat.harness.conversation(id, seat.own);
     if (handle === undefined) throw new Error(`The seat of standing session ${this.session} holds no conversation ${id}.`);
     return handle;
   }

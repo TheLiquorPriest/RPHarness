@@ -32,6 +32,8 @@ export interface KitGives {
   played?: true;
   /** `Places.windows`, the folder of the chat's own shared windows. */
   windows?: true;
+  /** `FilesPort.carried`, which gives the seed's carried keys (`KitSeed.carried`). */
+  carried?: true;
 }
 
 /** The kit's cast: the characters the play seed's chat keeps, which `NamesPort.played` finds by id or by name. */
@@ -241,6 +243,7 @@ const PORT_NAMES: Record<keyof KitGives, string> = {
   source: "`ChatPort.source`",
   played: "`NamesPort.played`",
   windows: "`Places.windows`",
+  carried: "`FilesPort.carried`",
 };
 
 /**
@@ -272,8 +275,9 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
         source: env.chat.source !== undefined,
         played: env.names?.played !== undefined,
         windows: places.windows !== undefined,
+        carried: env.files.carried !== undefined,
       };
-      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true };
+      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true, carried: gives.carried === true };
       expect(given).toEqual(declared);
       if (gives.line === true) expect(host.plays).toBeDefined();
     } finally {

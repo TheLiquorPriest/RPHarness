@@ -16,6 +16,8 @@
 //   connections             the user's connections, each with its newest tag check; connect <name> --provider <p> [--model m] [--base-url u] [--api a] [--auth key|none] [--default], the key on stdin
 //   tagcheck <connection>   whether a connection keeps the reply's tags: a job that plays `.prompts/tag-check.md`'s turns on it and sets its form
 //   secret <name>            a secret his tools and servers send, its value on stdin (nothing: taken away)
+//   signin <server>          signs in to one of his MCP servers reached at an address that asks for it: the address to open,
+//                            then the browser comes back to a listener on this machine, or the address it ended at is pasted
 //
 // The chat is `--chat`, or the one chat under `host/chats/`. The user is `--user`, or the one its
 // `chat.json` names, or the one the host keeps records for. The lead is `--lead`, or the `lead`
@@ -26,22 +28,24 @@
 
 import { access, appendFile, cp, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { ChatRole, Harness, JobLimits, JobView, JobRefusal, PromptMessage, ReplySink, Scope, SwitchableKind, SwitchState } from "../../contract/index";
+import { createInterface } from "node:readline";
+import type { ChatRole, ConnectionView, Harness, JobLimits, JobView, JobRefusal, PromptMessage, ReplySink, Scope, SwitchableKind, SwitchState } from "../../contract/index";
 import { isRecord } from "../../contract/json";
 import { loadGuidance } from "../../files/index";
 import { createHarness } from "../../harness/index";
 import { readSettings } from "../../harness/settings/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
-import { placeOf } from "../../model/place";
+import { placeOfConnection } from "../../model/book";
 import { readJson, readLines, readText, writeJson, writeWhole } from "./disk";
 import { createFolderHost, type FolderHost } from "./index";
 import type { GivenMessage } from "./shape";
 import { chatRecord, storedMessage } from "./shape";
 import { Site } from "./site";
+import { signInPage } from "./signin-page";
 import { setSwitch } from "./switches";
 
 const USAGE = `rph-folder <dir> [--manifest <file>] [--chat <id>] [--user <name>] [--lead <definition>] [--carry continuing|records|nothing] <command>
-commands: say "<message>" | swipe | jobs [list|start|hold|letgo|again|resume|cancel|carry|answer] | sessions [list|close|reopen|compact] | waiting | allow <name> | deny <name> | answer [<call> yes|no [reason]] | connections | connect <name> --provider <p> | tagcheck <connection> | secret <name>`;
+commands: say "<message>" | swipe | jobs [list|start|hold|letgo|again|resume|cancel|carry|answer] | sessions [list|close|reopen|compact] | waiting | allow <name> | deny <name> | answer [<call> yes|no [reason]] | connections | connect <name> --provider <p> | tagcheck <connection> | secret <name> | signin <server>`;
 
 /** How often the jobs left running are looked at while the command waits for them. */
 const JOB_LOOK_MS = 500;
@@ -328,8 +332,13 @@ async function switchables(p: Played): Promise<{ kind: SwitchableKind; name: str
   const tools = await Promise.all(
     (await p.host.tools.all(scope)).flatMap((t) => (t.switchable !== undefined ? [t.switchable] : [])).map(async (s) => ({ kind: s.kind, name: s.name, runs: s.target, state: p.host.switches === undefined ? ("off" as const) : await p.host.switches.state(p.user, s), where: "the tools manifest" })),
   );
-  const connections = (await p.harness.models.list(p.user)).connections.flatMap((c) => (c.key?.waiting === true ? [{ kind: "connection" as const, name: c.name, runs: placeOf(c.provider, c.baseUrl), state: "waiting" as const, where: "connections" }] : []));
+  const connections = waitingConnections((await p.harness.models.list(p.user)).connections);
   return [...files, ...tools, ...connections];
+}
+
+/** The connections whose key waits, each at its place as the model layer keeps it (`placeOfConnection`): the target its switch is set on. */
+export function waitingConnections(connections: readonly ConnectionView[]): { kind: "connection"; name: string; runs: string; state: "waiting"; where: string }[] {
+  return connections.flatMap((c) => (c.key?.waiting === true ? [{ kind: "connection" as const, name: c.name, runs: placeOfConnection(c), state: "waiting" as const, where: "connections" }] : []));
 }
 
 /** The numbers `jobs carry` gives a job more of. */
@@ -558,6 +567,44 @@ async function run(argv: readonly string[]): Promise<number> {
         const value = await stdinText();
         await p.harness.models.setToolSecret(user, name, value === "" ? null : value);
         out(value === "" ? `Secret ${name} taken away.` : `Secret ${name} set.`);
+        break;
+      }
+      case "signin": {
+        const name = args[0];
+        if (name === undefined) throw new Usage("signin <server>");
+        const signIn = p.harness.external.signIn(user);
+        // On the folder host the browser is on this machine as a rule, so it asks for the listener; a pasted address finishes it as well.
+        const started = await signIn.start(name, { listen: true, page: (page) => signInPage(name, page) });
+        if ("signedIn" in started) {
+          out(`Signed in to ${name}.`);
+          break;
+        }
+        if ("waits" in started) {
+          for (const origin of started.waits) out(`Signing in to ${name} calls ${origin}, which waits to be switched on: allow ${name}, then run this again.`);
+          break;
+        }
+        out(`Open this address to sign in to ${name}: ${started.url}`);
+        out("It finishes by itself when the browser comes back. Or paste the address the browser ended at, and press Enter.");
+        const lines = createInterface({ input: process.stdin });
+        const { promise: pasted, resolve } = Promise.withResolvers<string>();
+        lines.on("line", (line) => {
+          if (line.trim() !== "") resolve(line.trim());
+        });
+        try {
+          for (;;) {
+            const line = await Promise.race([pasted, Bun.sleep(500).then(() => undefined)]);
+            if (line !== undefined) {
+              await signIn.finish(started.flow, { url: line });
+              break;
+            }
+            const now = await signIn.state(name);
+            if (now.signedIn && now.flow === null) break;
+            if (now.flow === null && now.ended !== null) throw new Error(now.ended);
+          }
+        } finally {
+          lines.close();
+        }
+        out(`Signed in to ${name}.`);
         break;
       }
       default:

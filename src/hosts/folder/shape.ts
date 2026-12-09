@@ -4,6 +4,7 @@
 import type {
   ActivatedLore,
   AgentRef,
+  CarriedKey,
   ChatRole,
   FactDef,
   FactValue,
@@ -379,6 +380,23 @@ export function movedDoc(where: string, value: unknown): Moved {
   return out;
 }
 
+/** The levels a carried key may be of. */
+const LEVELS = ["shipped", "global", "character", "chat"] as const;
+
+/** `host/carried.json`: the keys of the config files that were carried into the agents' files (`FilesPort.carried`), `{ "carried": [{ "level", "key": [...], "value" }] }`. */
+export function carriedDoc(where: string, value: unknown): CarriedKey[] {
+  const v = object(where, value, "carried");
+  if (!Array.isArray(v.carried)) throw new ShapeError(where, `"carried" must be a list`);
+  return v.carried.map((one: unknown, i): CarriedKey => {
+    const record = object(where, one, `carried[${i}]`);
+    const level = record.level;
+    if (typeof level !== "string" || !(LEVELS as readonly string[]).includes(level)) throw new ShapeError(where, `"carried[${i}].level" must be one of ${LEVELS.join(", ")}`);
+    const key = texts(where, record.key, `carried[${i}].key`);
+    if (!isJson(record.value)) throw new ShapeError(where, `"carried[${i}].value" must be JSON`);
+    return { level: level as CarriedKey["level"], key, value: record.value };
+  });
+}
+
 // ---------------------------------------------------------------- tools
 
 /** A tool as the manifest lists it. Its description is given in the manifest, or as a file of the agents' tree (`descriptionFile`, a path in their view). */
@@ -435,8 +453,10 @@ export interface JournalLine {
   agent: AgentRef;
   /** The path in the agents' view. */
   path: string;
-  /** The file's text before this write; null when it was not there. */
+  /** The file's text before this write; null when it was not there. With `base64`, its bytes in base64: they were not UTF-8 text. */
   before: string | null;
+  /** `before` holds bytes in base64. */
+  base64?: true;
   /** The file's hash after this write; null when the write deleted it. */
   after: string | null;
 }
@@ -449,6 +469,7 @@ export function journalLine(where: string, value: unknown): JournalLine {
   const plays = optionalText(where, agent.plays, "agent.plays");
   if (v.before !== null && typeof v.before !== "string") throw new ShapeError(where, `"before" must be text or null`);
   if (v.after !== null && typeof v.after !== "string") throw new ShapeError(where, `"after" must be text or null`);
+  if (v.base64 !== undefined && v.base64 !== true) throw new ShapeError(where, `"base64" must be true where it is given`);
   return {
     agent: {
       id: text(where, agent.id, "agent.id"),
@@ -459,6 +480,7 @@ export function journalLine(where: string, value: unknown): JournalLine {
     },
     path: text(where, v.path, "path"),
     before: v.before,
+    ...(v.base64 === true ? { base64: true as const } : {}),
     after: v.after,
   };
 }

@@ -25,15 +25,17 @@ describe("eight agents at once", () => {
       calls.push({ agent: ctx.agent?.id, run: ctx.run, note: typeof args === "object" && args !== null && !Array.isArray(args) ? (args["note"] ?? null) : null });
       return said(`echo for ${ctx.agent?.id}`);
     });
-    const rigs = RUNS.flatMap((run, r) => {
-      const recorder = new TraceRecorder();
-      const scope: Scope = { user: "user-a", chat: `chat-${r}`, session: `session-${r}`, turn: run };
-      const trace = new RunTrace(recorder, scope, run, clock);
-      return Array.from({ length: PER_RUN }, (_, a) => {
-        const id = `${run}-agent-${a}`;
-        return { id, run, ...rigAgent({ id, definition: `def-${a}` }, script(id, 1 + ((a * 3 + r) % 5)), { clock, recorder, trace, tools: [echo] }) };
-      });
-    });
+    const rigs = await Promise.all(
+      RUNS.flatMap((run, r) => {
+        const recorder = new TraceRecorder();
+        const scope: Scope = { user: "user-a", chat: `chat-${r}`, session: `session-${r}`, turn: run };
+        const trace = new RunTrace(recorder, scope, run, clock);
+        return Array.from({ length: PER_RUN }, async (_, a) => {
+          const id = `${run}-agent-${a}`;
+          return { id, run, ...(await rigAgent({ id, definition: `def-${a}` }, script(id, 1 + ((a * 3 + r) % 5)), { clock, recorder, trace, tools: [echo] })) };
+        });
+      }),
+    );
 
     const outcomes = await clock.settle(Promise.all(rigs.map((rig) => rig.runner.start({ messages: [user(`Go, ${rig.id}.`)] }).done)));
 

@@ -54,7 +54,8 @@ export const JOBS_FOLDER = "jobs";
 export function folderLayers(): Layer[] {
   return [
     { level: "shipped", mount: MOUNTS.shipped, folders: { ...GLOBAL_FOLDERS } },
-    { level: "global", mount: MOUNTS.global, folders: { ...GLOBAL_FOLDERS }, config: CONFIG_FILE },
+    // The user's profiles are his own level's alone (`4.01-definitions.md`, section 3.2).
+    { level: "global", mount: MOUNTS.global, folders: { ...GLOBAL_FOLDERS, profiles: ".profiles" }, config: CONFIG_FILE },
     { level: "character", mount: MOUNTS.character, folders: { ...CHARACTER_FOLDERS } },
     { level: "chat", mount: "", folders: { ...CHAT_FOLDERS }, config: CONFIG_FILE },
   ];

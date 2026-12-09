@@ -8,7 +8,9 @@ import type { AgentRef, FileOp, LayerLevel, Scope, UserScope, Writer } from "../
 import type { KitContext } from "./context";
 import { foundOf, hitsOf, KIT_OTHER_USER, landed, mountOf, sha256, unlessRefused, viewPicture } from "./context";
 import { definitionSkills } from "../../harness/skills";
+import { unreadProblems } from "../../harness/settings/carried";
 import { loadGuidance } from "../../files";
+import { caseNeeding } from "./play";
 
 const ORDER: LayerLevel[] = ["shipped", "global", "character", "chat"];
 
@@ -259,6 +261,46 @@ export function fileCases(ctx: KitContext<"files">): void {
     expect(await ctx.env.files.write(ctx.scope, `${places.session}${ctx.scope.session}.jsonl`, { op: "append", text: "{}\n" }, "harness")).toMatchObject({ status: "written", kind: "generated" });
   });
 
+  test("bytes are written whole and read back exactly as they are, whole or by a span, with the whole file's size, hash and time", async () => {
+    const places = await ctx.env.files.places(ctx.scope);
+    if (places.turn === undefined) throw new Error("The kit's scope names a turn, and its places give it no folder.");
+    // An invented picture's first bytes, with bytes no UTF-8 text holds.
+    const picture = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80, 0xc3, 0x28, 0x7f, 0x01]);
+    const path = `${places.turn}output/kit/picture.png`;
+    expect(await ctx.env.files.write(ctx.scope, path, { op: "bytes", data: picture }, "harness")).toEqual({ status: "written", path, kind: "generated", op: "bytes", bytes: picture.byteLength, hash: sha256(picture), before: null });
+    const whole = await ctx.env.files.readBytes(ctx.scope, path);
+    expect(whole).toMatchObject({ status: "bytes", path, kind: "generated", level: "chat", size: picture.byteLength, hash: sha256(picture) });
+    expect(whole.status === "bytes" ? [...whole.data] : whole).toEqual([...picture]);
+    expect(whole.status === "bytes" && whole.modified > 0).toBe(true);
+    const span = await ctx.env.files.readBytes(ctx.scope, path, { offset: 8, length: 4 });
+    expect(span).toMatchObject({ status: "bytes", size: picture.byteLength, hash: sha256(picture) });
+    expect(span.status === "bytes" ? [...span.data] : span).toEqual([...picture.subarray(8, 12)]);
+    const past = await ctx.env.files.readBytes(ctx.scope, path, { offset: 12, length: 100 });
+    expect(past.status === "bytes" ? [...past.data] : past).toEqual([...picture.subarray(12)]);
+    const beyond = await ctx.env.files.readBytes(ctx.scope, path, { offset: 100, length: 4 });
+    expect(beyond.status === "bytes" ? beyond.data.byteLength : beyond).toBe(0);
+    expect(hitsOf(await ctx.env.files.find(ctx.scope, { by: "list", path: `${places.turn}output/kit/` }))).toEqual([{ path, type: "file", level: "chat", kind: "generated", bytes: picture.byteLength }]);
+
+    // An agent's bytes where agents may write; bytes over a text, and a text over bytes, each the file's whole.
+    const note = `${places.notes}kit/sketch.png`;
+    expect(await ctx.env.files.write(ctx.scope, note, { op: "write", text: "a text first\n" }, KIT_AGENT)).toMatchObject({ status: "written", op: "write" });
+    expect(await ctx.env.files.write(ctx.scope, note, { op: "bytes", data: picture }, KIT_AGENT)).toEqual({ status: "written", path: note, kind: "notes", op: "bytes", bytes: picture.byteLength, hash: sha256(picture), before: sha256("a text first\n") });
+    const kept = await ctx.env.files.readBytes(ctx.scope, note);
+    expect(kept.status === "bytes" ? [...kept.data] : kept).toEqual([...picture]);
+    expect(await ctx.env.files.write(ctx.scope, note, { op: "write", text: "a text again\n" }, KIT_AGENT)).toMatchObject({ status: "written", before: sha256(picture), hash: sha256("a text again\n") });
+    expect(await ctx.env.files.write(ctx.scope, note, { op: "delete" }, KIT_AGENT)).toMatchObject({ status: "written", op: "delete" });
+
+    // A text file's bytes are its UTF-8; nothing there and a folder are missing; a path that leaves the view is refused.
+    const world = ctx.seed.files.find((f) => f.level === "chat" && f.path === "WORLD.md");
+    if (world === undefined) throw new Error("The seed has no WORLD.md.");
+    const text = await ctx.env.files.readBytes(ctx.scope, "WORLD.md");
+    expect(text).toMatchObject({ status: "bytes", size: Buffer.byteLength(world.text), hash: sha256(world.text), kind: "yours" });
+    expect(text.status === "bytes" ? Buffer.from(text.data).toString("utf8") : text).toBe(world.text);
+    expect(await ctx.env.files.readBytes(ctx.scope, `${places.notes}kit/none.png`)).toEqual({ status: "missing", path: `${places.notes}kit/none.png` });
+    expect(await ctx.env.files.readBytes(ctx.scope, `${places.turn}output/kit`)).toMatchObject({ status: "missing", folder: true });
+    expect(await ctx.env.files.readBytes(ctx.scope, `../kit-escape-${randomUUID()}`)).toMatchObject({ status: "refused", reason: "outside" });
+  });
+
   test("a write outside where agents may write is refused, and changes nothing", async () => {
     const layers = await ctx.env.files.layers(ctx.scope);
     const places = await ctx.env.files.places(ctx.scope);
@@ -280,7 +322,7 @@ export function fileCases(ctx: KitContext<"files">): void {
       { path: `${mountOf(layers, "global")}ALL-AGENTS.md`, reason: "mounted", by: "harness" },
       { path: "AGENTS.md", reason: "yours", by: "harness" },
     ];
-    const ops: FileOp[] = [{ op: "write", text: "overwritten\n" }, { op: "append", text: "added\n" }, { op: "edit", old: "e", new: "E", all: true }, { op: "delete" }];
+    const ops: FileOp[] = [{ op: "write", text: "overwritten\n" }, { op: "bytes", data: new Uint8Array([0xff, 0x00, 0xfe]) }, { op: "append", text: "added\n" }, { op: "edit", old: "e", new: "E", all: true }, { op: "delete" }];
     for (const c of cases) {
       for (const op of ops) {
         const result = await ctx.env.files.write(ctx.scope, c.path, op, c.by ?? KIT_AGENT);
@@ -359,8 +401,14 @@ export function fileCases(ctx: KitContext<"files">): void {
     for (const f of ctx.seed.files) {
       const path = mountOf(chatLayers, f.level) + f.path;
       const read = await ctx.env.files.read(user, path);
-      if (f.level === "shipped" || f.level === "global") expect({ path, read }).toMatchObject({ path, read: { status: "read", text: f.text, level: f.level } });
-      else expect({ path, read }).toEqual({ path, read: { status: "refused", path, reason: "outside", writable: [] } });
+      const bytes = await ctx.env.files.readBytes(user, path);
+      if (f.level === "shipped" || f.level === "global") {
+        expect({ path, read }).toMatchObject({ path, read: { status: "read", text: f.text, level: f.level } });
+        expect({ path, bytes: bytes.status === "bytes" ? Buffer.from(bytes.data).toString("utf8") : bytes }).toEqual({ path, bytes: f.text });
+      } else {
+        expect({ path, read }).toEqual({ path, read: { status: "refused", path, reason: "outside", writable: [] } });
+        expect({ path, bytes }).toEqual({ path, bytes: { status: "refused", path, reason: "outside", writable: [] } });
+      }
     }
     // A find under a shared level's mount finds that level's files alone; the root and a character's mount are outside the view.
     const line = chatOnlyLine(ctx);
@@ -379,8 +427,10 @@ export function fileCases(ctx: KitContext<"files">): void {
     const paths = [`${places.notes}kit-shared.md`, `${places.session}kit-shared.md`, `${mountOf(layers, "global")}kit-shared.md`, `${mountOf(layers, "global")}ALL-AGENTS.md`, `${mountOf(layers, "shipped")}TURN.md`];
     for (const path of paths) {
       for (const by of writers) {
-        const result = await ctx.env.files.write(user, path, { op: "write", text: "overwritten\n" }, by);
-        expect({ path, by, result }).toMatchObject({ path, by, result: { status: "refused", writable: [] } });
+        for (const op of [{ op: "write", text: "overwritten\n" }, { op: "bytes", data: new Uint8Array([0xff, 0x00]) }] as const) {
+          const result = await ctx.env.files.write(user, path, op, by);
+          expect({ path, by, op: op.op, result }).toMatchObject({ path, by, op: op.op, result: { status: "refused", writable: [] } });
+        }
       }
     }
     expect(await viewPicture(ctx.env.files, ctx.scope)).toEqual(before);
@@ -394,13 +444,12 @@ export function fileCases(ctx: KitContext<"files">): void {
   });
 
   test("the read of how skills stand before each definition finds, over this host's files, a header's mode for a skill and the rule that names it", async () => {
-    const quiet = (): void => {};
-    const read = await definitionSkills({ files: ctx.env.files, log: { debug: quiet, info: quiet, warn: quiet, error: quiet } }, ctx.scope);
+    const read = await definitionSkills({ files: ctx.env.files }, ctx.scope);
     expect(read.find((one) => one.definition === "kit-keeper" && one.skill === "kit-tides")).toEqual({
       definition: "kit-keeper",
       skill: "kit-tides",
       mode: "when",
-      from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md" },
+      from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md", line: 4 },
       rules: [{ name: "kit-tides-start", path: "@global/.rules/kit-tides-start.md", level: "global", trigger: "moment" }],
       phases: [],
     });
@@ -426,6 +475,27 @@ export function fileCases(ctx: KitContext<"files">): void {
     ]);
     expect((await guidance.definitions()).find((one) => one.name === "kit-pilot")).toMatchObject({ name: "kit-pilot", description: "Brings the boats of Vell in past the rocks." });
     expect((await guidance.problems()).filter((problem) => problem.path.includes("kit-pilot"))).toEqual([]);
+  });
+
+  caseNeeding(ctx.gives, ["carried"], "a per-agent key of a config file is reported where it is no longer read unless the host carried it: one the record holds with its value is not, one it holds with another value is, and one it does not hold is", async () => {
+    const layers = await ctx.env.files.layers(ctx.scope);
+    const global = layers.find((layer) => layer.level === "global");
+    if (global?.config === undefined) throw new Error("The host's global level has no config file.");
+    const path = `${global.mount}${global.config}`;
+    const before = await ctx.env.files.read(ctx.scope, path);
+    // The seed's record holds `limits.calls` with 3 and `effort` with "low"; nothing holds `model`.
+    await ctx.env.files.write(ctx.scope, path, { op: "write", text: 'agents:\n  kit-nobody:\n    limits:\n      calls: 3\n    effort: "high"\n    model: "kit-model"\n' }, "owner");
+    try {
+      const quiet = (): void => {};
+      const host = { files: ctx.env.files, log: { debug: quiet, info: quiet, warn: quiet, error: quiet } };
+      const problems = await unreadProblems(loadGuidance(ctx.env.files, ctx.scope), host, ctx.scope);
+      expect(problems.map((one) => [one.path, one.line, one.message])).toEqual([
+        [path, 5, "`agents.kit-nobody.effort` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `effort` in `kit-nobody/config.yml`, at this level."],
+        [path, 6, "`agents.kit-nobody.model` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `model` in `kit-nobody/config.yml`, at this level."],
+      ]);
+    } finally {
+      await ctx.env.files.write(ctx.scope, path, before.status === "read" ? { op: "write", text: before.text } : { op: "delete" }, "owner");
+    }
   });
 
   test("a workflow written at a level whose layer gives the folder is found by RPH, with what its header says and its body", async () => {

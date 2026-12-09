@@ -100,6 +100,22 @@ export const MODELS = worded(
     embeddingBatch: { key: "embedding.batch", takes: { type: "whole", least: 1 }, default: 64, perConnection: false, levels: SHARED, at: "model.embedding.batch" },
     // The size of one text as it is sent for its vectors, counted at `tokens.charsPerToken`; a longer text is embedded from its start, and itself kept whole. Just under the 8,191 tokens OpenAI's text-embedding-3 models take and the 8,192 of Mistral's; Google's take 2,048 and cut a longer text themselves; a local model that takes less is set here. None: each text is sent whole.
     embeddingInputTokens: { key: "embedding.inputTokens", takes: { type: "whole", least: 1 }, default: 8000, orNone: true, none: "each text sent whole", perConnection: false, levels: SHARED, at: "model.embedding.inputTokens" },
+    // 4.106: nothing draws, and nothing is spent, until he names a connection and a model for pictures; the Connections page names them.
+    picturesConnection: { key: "pictures.connection", takes: { type: "text" }, default: null, orNone: true, none: "no pictures", perConnection: false, levels: SHARED, at: "model.pictures.connection" },
+    picturesModel: { key: "pictures.model", takes: { type: "text" }, default: null, orNone: true, none: "no pictures", perConnection: false, levels: SHARED, at: "model.pictures.model" },
+    // For a model newer than pi's catalogue: one of the image APIs its connection's provider declares in pi-ai. A listed model is spoken to as the catalogue says, whatever this holds.
+    picturesApi: { key: "pictures.api", takes: { type: "text" }, default: null, orNone: true, none: "as the list of models says", perConnection: false, levels: SHARED, at: "model.pictures.api" },
+    // The price of each picture is his: none asks for the model's own size.
+    picturesSize: { key: "pictures.size", takes: { type: "text" }, default: null, orNone: true, none: "the model's own", perConnection: false, at: "model.pictures.size" },
+    picturesAspectRatio: { key: "pictures.aspectRatio", takes: { type: "text" }, default: null, orNone: true, none: "the model's own", perConnection: false, at: "model.pictures.aspectRatio" },
+    // A picture to draw from is made smaller before it is sent where it is past these: its longer side, and its bytes as sent (the picture's own, not its base64). The defaults are Pi's numbers for fitting a picture to a model. Its file is never changed.
+    picturesFromMaxSide: { key: "pictures.fromMaxSide", takes: { type: "whole", least: 1 }, default: 2000, orNone: true, none: "sent as large as it is", perConnection: false, at: "model.pictures.fromMaxSide" },
+    picturesFromMaxBytes: { key: "pictures.fromMaxBytes", takes: { type: "whole", least: 1 }, default: 4718592, orNone: true, none: "sent at the size it is", perConnection: false, at: "model.pictures.fromMaxBytes" },
+    picturesFolder: { key: "pictures.folder", takes: { type: "text" }, default: "pictures", perConnection: false, at: "model.pictures.folder" },
+    // An agent that sees what it drew writes of it truly and can draw again; it holds the picture until it lets it go.
+    picturesSeen: { key: "pictures.seen", takes: { type: "yesNo" }, default: true, perConnection: false, at: "model.pictures.seen" },
+    // A picture is no stream: a try of a minute or two is ordinary, five minutes with nothing is a dead call. Its own, so that a shorter silence for chat calls never ends a picture.
+    picturesWait: { key: "pictures.waitSeconds", takes: { type: "whole", least: 1 }, default: 300, perConnection: false, at: "model.pictures.wait", ms: true },
   },
   MODELS_WORDS,
 );

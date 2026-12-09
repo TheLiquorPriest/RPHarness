@@ -22,7 +22,7 @@ describe("a rule at a run's end", () => {
   test("with no calls left and the rule due, its text goes in as a follow-up and the run goes on once", async () => {
     const { sink, reply } = writer();
     const rules = replyMissing(() => reply.released, RULE);
-    const { runner, scripted, clock } = rigAgent(author, [{ pieces: [{ text: "<intent>Answer later.</intent>" }] }, { pieces: [{ text: "<reply>Later is now.</reply>" }] }], { channel: reply, runEnd: rules });
+    const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ text: "<intent>Answer later.</intent>" }] }, { pieces: [{ text: "<reply>Later is now.</reply>" }] }], { channel: reply, runEnd: rules });
 
     const outcome = await clock.settle(runner.start({ messages: [user("Answer me.")] }).done);
 
@@ -35,7 +35,7 @@ describe("a rule at a run's end", () => {
   test("a rule that fires once per turn adds one call, however the agent answers it", async () => {
     const { sink, reply } = writer();
     const rules = replyMissing(() => reply.released, RULE);
-    const { runner, scripted, clock } = rigAgent(author, [{ pieces: [{ text: "Thinking aloud." }] }, { pieces: [{ text: "Still no reply." }] }, { pieces: [{ text: "<reply>unused</reply>" }] }], { channel: reply, runEnd: rules });
+    const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ text: "Thinking aloud." }] }, { pieces: [{ text: "Still no reply." }] }, { pieces: [{ text: "<reply>unused</reply>" }] }], { channel: reply, runEnd: rules });
 
     const outcome = await clock.settle(runner.start({ messages: [user("Answer me.")] }).done);
 
@@ -74,7 +74,7 @@ describe("after the reply went out", () => {
       const reply = form === "tags" ? new TagReply({ tags, sink, heldSentences: 0, tailSentences: DEFAULT_SETTINGS.tailSentences, second: SECOND }) : twoStep(sink, form !== "two-step");
       const rules = onceAtEnd();
       const first = form === "tags" ? "<reply>The lamp flares.</reply>" : "The lamp flares.";
-      const { runner, scripted, clock } = rigAgent(author, [{ pieces: [{ text: first }] }, { pieces: [{ text: "The oil runs low; nothing else changed." }] }, { pieces: [{ text: "Understood." }] }], { channel: reply, runEnd: rules });
+      const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ text: first }] }, { pieces: [{ text: "The oil runs low; nothing else changed." }] }, { pieces: [{ text: "Understood." }] }], { channel: reply, runEnd: rules });
 
       const outcome = await clock.settle(runner.start({ messages: [user("Light the lamp.")] }).done);
 
@@ -95,7 +95,7 @@ describe("after the reply went out", () => {
       desk.out();
       const sink = new SinkRecorder();
       const reply = twoStep(sink, stream, () => desk.claim("message"));
-      const { runner, scripted, clock } = rigAgent(author, [{ pieces: [{ text: "Turn settled." }] }, { pieces: [{ text: "Understood." }] }], { channel: reply });
+      const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ text: "Turn settled." }] }, { pieces: [{ text: "Understood." }] }], { channel: reply });
 
       const outcome = await clock.settle(runner.start({ messages: [user("Light the lamp.")] }).done);
 
@@ -111,7 +111,7 @@ describe("after the reply went out", () => {
     const reply = new TagReply({ tags, sink, heldSentences: 0, tailSentences: DEFAULT_SETTINGS.tailSentences, second: SECOND });
     // More answers than the work may take, every one of them a reply tag.
     const texts = ["<reply>The lamp flares.</reply>", "<reply>It flares again.</reply>", "<reply>And again.</reply>", "<reply>Once more.</reply>", "<reply>More.</reply>", "<reply>Done.</reply>"];
-    const { runner, scripted, clock } = rigAgent(author, texts.map((text) => ({ pieces: [{ text }] })), { channel: reply, runEnd: onceAtEnd(), limits: { calls: texts.length } });
+    const { runner, scripted, clock } = await rigAgent(author, texts.map((text) => ({ pieces: [{ text }] })), { channel: reply, runEnd: onceAtEnd(), limits: { calls: texts.length } });
 
     const outcome = await clock.settle(runner.start({ messages: [user("Light the lamp.")] }).done);
 

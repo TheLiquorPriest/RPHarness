@@ -1,0 +1,41 @@
+[
+  {
+    "url": "https://openrouter.ai/api/v1/chat/completions",
+    "method": "POST",
+    "headers": {
+      "accept": "application/json",
+      "authorization": "Bearer sk-wire-0123456789abcdefghij",
+      "content-type": "application/json",
+      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "x-session-id": "73f2de15268e2b93315c5dbb3542e30ce801a9ac593ded4b44f77e89e7541ddf",
+      "x-stainless-arch": "<arch>",
+      "x-stainless-lang": "js",
+      "x-stainless-os": "<os>",
+      "x-stainless-package-version": "7.59.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "<node-version>",
+      "x-stainless-timeout": "2147483"
+    },
+    "body": "{\"model\":\"~deepseek/deepseek-flash-latest\",\"messages\":[{\"role\":\"system\",\"content\":\"Fixture chief: you run the turn and answer between <reply> and </reply>.\\n\\n# The reply contract\\n\\n- **An intent record,** when your instructions ask for one: between `<intent>` and `</intent>`, at the head of your first message.\\n- **The reply:** whatever the player should see goes between `<reply>` and `</reply>`. Nothing else you write reaches the chat. The replies among this conversation's assistant turns are shown unmarked, as the chat saved them; the reply you write is marked.\\n- One reply per turn. Within one message the text comes first and its calls after it. Calls may come before the reply, after it, or both.\\n\\nWhatever language you write in, a name these instructions give you is written exactly as given: a tag, a file's path, the label of a line of the intent record, a field of a record, a tool and its arguments, an id.\\n\\nA message of yours that makes no call ends your run.\\n\\nWhat follows is the prompt the chat application assembled for this reply, exactly as it was sent and in its own order. Its instructions are the contract for whatever is shown to the player. Its user and assistant messages, this conversation's turns, are the chat's latest messages: the player's and the replies, as the chat saved them.\\n\\nFixture preset: write in the second person, present tense, two paragraphs at most.\\n\\nFixture card: Wren Hale keeps the lighthouse on Gannet Rock.\"},{\"role\":\"assistant\",\"content\":\"The lamp turns above you; the sea is loud tonight.\"},{\"role\":\"user\",\"content\":\"I climb the stairs to the lamp room.\"},{\"role\":\"assistant\",\"content\":\"Wren is already up there, polishing the brass.\"},{\"role\":\"system\",\"content\":\"Fixture note at depth: the storm breaks within the hour.\"},{\"role\":\"user\",\"content\":\"I ask Wren whether the supply boat came.\"},{\"role\":\"system\",\"content\":\"# Briefing for this turn\\n\\n- This turn: new.\\n- The chat's latest messages are this conversation's user and assistant turns, oldest first: each user turn a message of the player's, each assistant turn a reply.\\n\\n## The prompt\\n\\nThis preset's prompt has not been mapped yet. The whole prompt is given to you in full, and its parts are named by place until it is mapped.\\n\\nThis turn's files are in sessions/s1/turns/t1/\\n\\n## How the reply is marked\\n\\n# The reply contract\\n\\n- **An intent record,** when your instructions ask for one: between `<intent>` and `</intent>`, at the head of your first message.\\n- **The reply:** whatever the player should see goes between `<reply>` and `</reply>`. Nothing else you write reaches the chat. The replies among this conversation's assistant turns are shown unmarked, as the chat saved them; the reply you write is marked.\\n- One reply per turn. Within one message the text comes first and its calls after it. Calls may come before the reply, after it, or both.\\n\\nWhatever language you write in, a name these instructions give you is written exactly as given: a tag, a file's path, the label of a line of the intent record, a field of a record, a tool and its arguments, an id.\\n\\nA message of yours that makes no call ends your run.\\n\\nThis turn's folder: `sessions/s1/turns/t1/`\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"store\":false,\"max_completion_tokens\":384000,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"todo\",\"description\":\"Keeps your own list of steps for this turn. Each call gives the whole list as it stands now; the answer says how many items are open and how many are done.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"done\":{\"type\":\"boolean\"}},\"required\":[\"text\"]},\"description\":\"The whole list as it stands now, in order - each item's text, and whether it is done.\"}},\"required\":[\"items\"]},\"strict\":false}}]}"
+  },
+  {
+    "url": "https://openrouter.ai/api/v1/chat/completions",
+    "method": "POST",
+    "headers": {
+      "accept": "application/json",
+      "authorization": "Bearer sk-wire-0123456789abcdefghij",
+      "content-type": "application/json",
+      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "x-stainless-arch": "<arch>",
+      "x-stainless-lang": "js",
+      "x-stainless-os": "<os>",
+      "x-stainless-package-version": "7.59.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "<node-version>",
+      "x-stainless-timeout": "2147483"
+    },
+    "body": "{\"model\":\"~deepseek/deepseek-flash-latest\",\"messages\":[{\"role\":\"user\",\"content\":\"Answer with one word: yes or no.\\n\\nDoes it promise a reward?\\n\\nWhat was written:\\n\\n<reply>A reward awaits whoever climbs.</reply>\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"store\":false,\"max_completion_tokens\":384000}"
+  }
+]

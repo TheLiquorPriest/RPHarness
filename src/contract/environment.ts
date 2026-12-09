@@ -59,8 +59,8 @@ export interface Environment {
   names?: NamesPort;
   /**
    * Where each root session's database is kept (build 2): with it, RPH runs its agents on pi durable,
-   * each run stored as it goes and going on after RPH starts again. Without it, every agent runs in
-   * memory and each session is kept in its file alone, as before.
+   * each run stored as it goes and going on after RPH starts again. Without it, every agent runs on a
+   * seat in memory, and each session is kept in its file alone.
    */
   durable?: DurablePort;
   /**

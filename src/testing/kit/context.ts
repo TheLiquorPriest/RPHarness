@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { access, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Environment, FileHit, FilesPort, Found, Layer, LayerLevel, PromptMessage, Refused, Scope } from "../../contract/index";
+import type { KitGives } from "./play";
 import type { KitSeed } from "./seed";
 
 /** A host made for the kit. */
@@ -57,6 +58,8 @@ export interface KitContext<A extends KitArea> {
   env: Pick<Environment, A>;
   /** Makes the ports again, over another place: for the cases that open a second instance. */
   make: KitPartFactory<A>;
+  /** What the host gives of the optional ports the kit asks of it (`KitGives`); a case that needs one it does not declare is not asked. */
+  gives: KitGives;
 }
 
 /** A user the kit's host does not serve, for the cases that put another user against it. */
@@ -74,9 +77,9 @@ export async function unlessRefused<T>(call: Promise<T>): Promise<T | undefined>
   }
 }
 
-/** SHA-256 of a text's UTF-8, lower-case hex. */
-export function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+/** SHA-256 of a text's UTF-8, or of bytes as they are, lower-case hex. */
+export function sha256(data: string | Uint8Array): string {
+  return typeof data === "string" ? createHash("sha256").update(data, "utf8").digest("hex") : createHash("sha256").update(data).digest("hex");
 }
 
 /** The layout's hash of a text: the first 32 hex digits of its SHA-256. */

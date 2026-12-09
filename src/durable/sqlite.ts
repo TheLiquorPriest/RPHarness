@@ -38,6 +38,40 @@ export class SeatHeld extends Error {
   }
 }
 
+/**
+ * A database below the schema of the pi durable this build runs on, which could not be copied
+ * before pi durable moved it on (`code` `seat_copy_failed`): `path` is the database, `to` the copy
+ * that was being made, `cause` what stopped it. Nothing of the database was changed, and the next
+ * open tries the copy again.
+ */
+export class SeatCopyFailed extends Error {
+  readonly code = "seat_copy_failed";
+  constructor(
+    readonly path: string,
+    readonly to: string,
+    cause: unknown,
+  ) {
+    super("seat_copy_failed", { cause });
+  }
+}
+
+/**
+ * A database below the schema of the pi durable this build runs on, opened to read alone (`code`
+ * `seat_behind`): pi durable would move it on at its open, which a reader never does. `version` is
+ * its schema, `current` pi durable's. Nothing of it was changed; it is read once a writer has
+ * opened it.
+ */
+export class SeatBehind extends Error {
+  readonly code = "seat_behind";
+  constructor(
+    readonly path: string,
+    readonly version: number,
+    readonly current: number,
+  ) {
+    super("seat_behind");
+  }
+}
+
 function isBusy(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || (error instanceof Error && /database is locked|SQLITE_BUSY/i.test(error.message));

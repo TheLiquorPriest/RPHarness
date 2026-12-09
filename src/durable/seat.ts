@@ -22,6 +22,7 @@ import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite } from "./sqlite";
+import { keepBeforeMigration } from "./schema";
 import { keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
@@ -156,7 +157,9 @@ export class Seat {
 
   /**
    * Opens the root session's database, made where there is none, held alone while it is open
-   * (`SeatHeld` where another process has it). Before anything runs, every run a restart cut off
+   * (`SeatHeld` where another process has it). One an earlier build wrote, below pi durable's
+   * schema, is first kept beside itself as it stood (`schema.ts`; `SeatCopyFailed` where it
+   * cannot be, `SeatBehind` for a reader). Before anything runs, every run a restart cut off
    * that nothing will take up is ended (`SeatOptions.takenUp`, `ended`). Nothing else runs until
    * an agent's work asks for it (`run`).
    */
@@ -168,6 +171,12 @@ export class Seat {
       ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
       ...(options.readOnly === true ? { readOnly: true } : {}),
     });
+    try {
+      await keepBeforeMigration(db, options.file, options.readOnly === true);
+    } catch (error) {
+      await db.close();
+      throw error;
+    }
     const storage = await SqliteStorage.open(db);
     // A reader changes nothing past the storage's own check of its schema.
     if (options.readOnly === true) db.queryOnly();

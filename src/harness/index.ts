@@ -43,7 +43,7 @@ import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSett
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
-import { type LeftStops, type OpenTurn, Turn, type TurnCore } from "./turn";
+import { LeftStops, type OpenTurn, Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
@@ -233,7 +233,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, ratios });
   const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, jobs, ratios };
   // The owner's stops of the turns a close leaves: waited for before the session files are kept, and none counts after.
-  const leftStops: LeftStops = { open: true, pending: new Set() };
+  const leftStops = new LeftStops();
   const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, standing, windows: inProcess, ratios, leftStops };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
@@ -640,14 +640,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       owners.abort();
       // What the turns' and jobs' ends gave the standing sessions (a lead's words kept for its next run, an answer given back) is written too, and the runs of the owner's words ended.
       await standing.close();
-      // The owner's stops of the turns it left, each kept, or made in its database, before the session files are kept: one after counts no more, its run left parked.
-      leftStops.open = false;
-      while (leftStops.pending.size > 0) await Promise.allSettled([...leftStops.pending]);
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();
       await external.close();
       await usage.settled();
       await book.settled();
+      // The owner's stops of the turns it left that the store would not keep are made in their databases before those close; one after is kept alone.
+      leftStops.seats = false;
+      await leftStops.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.
       await seats.close();
       // The owner's pauses and lettings go, kept as he pressed them.
@@ -656,7 +656,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await listing.settled();
       await env.trace.flush();
       await layer.close();
-      // An owner's stop that landed while the close went on is kept before it is done; one after it keeps nothing.
+      // An owner's stop that landed while the close went on is kept before it is done, and a turn it won marked stopped in its session's file; one after it keeps nothing.
+      leftStops.open = false;
+      await leftStops.settled();
+      await book.settled();
       await seats.records?.close();
     },
   };

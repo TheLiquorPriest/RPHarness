@@ -248,10 +248,26 @@ function changesText(layout: TemplatePart | undefined, changed: readonly { part:
 }
 
 /** What every turn of a harness shares. */
-/** The owner's stops of the turns a close left (`Turn.stop` while the close goes on): each is waited for before the session files are kept, and none after that counts (`open` false), so the close writes nothing after. */
-export interface LeftStops {
-  open: boolean;
-  pending: Set<Promise<unknown>>;
+/**
+ * The owner's stops of the turns a close left (`Turn.stop` while the close goes on), which the close
+ * waits for: one may stop its run in its database while the databases are still open (`seats`), and
+ * any counts until the close is done (`open`), so the close writes nothing after.
+ */
+export class LeftStops {
+  open = true;
+  seats = true;
+  readonly #pending = new Set<Promise<unknown>>();
+
+  /** Follows a stop's work to its end. */
+  add(work: Promise<unknown>): void {
+    this.#pending.add(work);
+    void work.finally(() => this.#pending.delete(work));
+  }
+
+  /** Settles once every stop begun so far has ended. */
+  async settled(): Promise<void> {
+    while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
+  }
 }
 
 export interface TurnCore {
@@ -756,9 +772,9 @@ export class Turn {
    * The owner's stop of a run the close is leaving, or has left, parked: kept with the session's list
    * of runs, so that its database's next open ends it before anything can take it up (the database is
    * shut, or shutting, under the close); where the store would not keep it, the run is stopped in its
-   * database, opened for it. Begun at once, and waited for by the close; once. One the close no longer
-   * takes (its session files kept) wins nothing: the run stays parked, as the close left it. A turn
-   * whose end was already kept as left parked is marked stopped once it won.
+   * database, opened for it, while the close has not closed the databases. Begun at once, and waited
+   * for by the close; once. One once the close is done wins nothing: the run stays parked, as the
+   * close left it. A turn whose end was already kept as left parked is marked stopped once it won.
    */
   #stopLeft(): Promise<boolean> {
     if (this.#stopKept !== undefined) return this.#stopKept;
@@ -766,10 +782,7 @@ export class Turn {
     if (left !== undefined && !left.open) return (this.#stopKept = Promise.resolve(false));
     const work = this.#stopWins();
     this.#stopKept = work;
-    if (left !== undefined) {
-      left.pending.add(work);
-      void work.finally(() => left.pending.delete(work));
-    }
+    left?.add(work);
     return work;
   }
 
@@ -779,7 +792,8 @@ export class Turn {
     if (conversation === undefined) return false;
     const owner = { user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session };
     let won = (await records?.stopAtOpen(owner, conversation, this.run)) === true;
-    if (!won) {
+    // Where the store would not keep it, the run is stopped in its database, while the close has not yet closed the databases.
+    if (!won && this.#c.leftStops?.seats !== false) {
       try {
         const held = await this.#c.seats.hold(owner, this.#settings.durable);
         try {

@@ -161,12 +161,13 @@ test("a write, a read of another path and a read of the same path in one answer:
         if (by !== "harness" && path === PATH) await written.opened;
         return inner.write(scope, path, op, by);
       },
-      read: async (scope, path, range) => {
-        if (path === "persistent-workspace/oil.md") {
+      // A file is read by its bytes, whole: that read is the call's.
+      readBytes: async (scope, path, span) => {
+        if (path === "persistent-workspace/oil.md" && span === undefined) {
           read.push(path);
           written.open();
         }
-        return inner.read(scope, path, range);
+        return inner.readBytes(scope, path, span);
       },
     }),
     answers: [

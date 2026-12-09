@@ -8,6 +8,7 @@
 // is shown with its words. The hooks of one moment run one after another, the farthest level's
 // first; the first block ends the rest. Every run of a hook is traced (`hook`), with its reason or
 // what it added. With no hooks nothing runs and nothing waits (§17.5).
+import type { Shell } from "@earendil-works/pi-durable/env";
 import type { AgentRef, HookEvent, JsonObject, JsonValue, LayerLevel, Log, RunScope, SwitchesPort, TraceEvent } from "../contract";
 import type { Settings } from "../harness/settings";
 import type { ParentCall } from "../loop/trace";
@@ -49,6 +50,8 @@ export interface HooksDeps {
   /** The hooks in force for the run's scope, the farthest level's first (`Guidance.hooks`). */
   hooks(): Promise<readonly HookEntry[]>;
   switches: SwitchesPort | undefined;
+  /** The environment of this machine, which runs them. */
+  shell: Shell;
   user: string;
   settings: HookSettings;
   trace: HookTrace;
@@ -112,7 +115,7 @@ export class Hooks {
     for (const hook of (await this.#read()).filter((entry) => entry.on === on)) {
       if (signal?.aborted === true) break;
       const sent: JsonObject = answer.input !== undefined ? { ...input, args: answer.input } : input;
-      const result = await runCommand({ command: hook.command, kind: "hook", name: hook.name, user: d.user, input: { hook: hook.name, event: on, ...sent }, timeoutMs: hook.timeout !== undefined ? hook.timeout * 1000 : d.settings.timeoutMs, readMost: d.settings.answerMax, ...(signal !== undefined ? { signal } : {}) }, d.switches);
+      const result = await runCommand({ command: hook.command, kind: "hook", name: hook.name, user: d.user, input: { hook: hook.name, event: on, ...sent }, timeoutMs: hook.timeout !== undefined ? hook.timeout * 1000 : d.settings.timeoutMs, readMost: d.settings.answerMax, ...(signal !== undefined ? { signal } : {}) }, { switches: d.switches, shell: d.shell });
       const traced = (outcome: "ok" | "added" | "changed" | "blocked" | "failed" | "timed-out", ms: number, text?: string): void => {
         d.trace.event(who.agent, who.parent, { kind: "hook", hook: hook.name, on, outcome, ms, ...(who.callId !== undefined ? { callId: who.callId } : {}), ...(text !== undefined && text !== "" ? { text } : {}) });
       };

@@ -153,6 +153,13 @@ test("a tool of the player's own that ran out of time, answered too much or not 
   expect(part.line("server_stopped", { tool: "tides_now", server: "tides" })).toBe("tides_now did not finish: its server tides stopped during the call. It is started again at the next call.");
 });
 
+test("a resource an answer only names is said with the tool that reads it where its server offers resources, and with its address and no way to read it where it offers none", async () => {
+  const part = await lines();
+  const named = { name: "tide", uri: "fixture://tide", server: "harbor", mime: "text/plain", description: "The tide table." };
+  expect(part.line("mcp_resource_link", { ...named, read: "read_mcp_resource" })).toBe("[tide: a resource of harbor that this answer names and does not give (The tide table.), text/plain. read_mcp_resource reads it, with server harbor and uri fixture://tide.]");
+  expect(part.line("mcp_resource_link", named)).toBe("[tide: a resource of harbor that this answer names and does not give (The tide table.), text/plain, at fixture://tide. Its server offers no way to read it.]");
+});
+
 test("a tool that needs a chat, called in a job that belongs to none, says it did nothing and why", async () => {
   const part = await lines();
   expect(part.line("no_chat", { tool: "chat_read" })).toBe("chat_read did nothing: this job belongs to no chat, so there is no chat for it to read or write.");

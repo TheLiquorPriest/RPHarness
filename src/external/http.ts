@@ -9,7 +9,24 @@ import type { JsonValue, SwitchesPort, ToolCtx, ToolResult } from "../contract";
 import { redact, type SecretTerms } from "../model/words";
 import { answer, type Words } from "../tools/kit";
 import { dataAnswer, SAID_MOST } from "./command";
-import { readUpTo } from "./run";
+
+/** Reads a stream to its end or to `most` bytes, whichever comes first: the bytes, and whether it stopped at the limit. */
+export async function readUpTo(stream: ReadableStream<Uint8Array>, most: number): Promise<{ bytes: Uint8Array; cut: boolean }> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return { bytes: Buffer.concat(chunks), cut: false };
+    if (size + value.byteLength > most) {
+      chunks.push(value.subarray(0, most - size));
+      await reader.cancel().catch(() => undefined);
+      return { bytes: Buffer.concat(chunks), cut: true };
+    }
+    chunks.push(value);
+    size += value.byteLength;
+  }
+}
 
 /** An HTTP tool's call: the tool, what its manifest writes, the arguments, and its terms. */
 export interface HttpToolCall {

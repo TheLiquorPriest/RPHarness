@@ -19,15 +19,32 @@
 // database through its seat where one is open, and by opening the file for the copy alone where none
 // is, a seat asked for meanwhile waiting for that copy as for a close; an earlier build's database
 // of a root session is copied by its earlier place alone, never opened by a seat.
+//
+// Each seat opens Pi with telemetry: the host's context where it gives one; else, kept for
+// `telemetry.keepDays`, chord's recorder of a file beside its database (`<database>.telemetry`), or for
+// a seat in memory one in memory that goes with it. A file that cannot be opened or written leaves the
+// work going on with none kept there, and is logged; records dropped are logged at the seat's close.
+// A chat's database has one beside it, for the chat; the carry's copies of earlier databases have none.
+import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
+import { openTelemetryStore } from "@earendil-works/chord/telemetry-sqlite/node";
+import { InMemoryTelemetryContext, type TelemetryContext, type TelemetryStore } from "@earendil-works/pi-telemetry";
+import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
 import { compactChat, finishForgets, forgetSession, type Owners } from "./forget";
-import { Seat, type SeatOptions } from "./seat";
+import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
-import { copyDatabase, copyEarlier, SeatHeld } from "./sqlite";
+import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
 import { errorWords } from "../model/words";
+
+const DAY = 24 * 60 * 60 * 1000;
+
+/** The file of Pi's telemetry the harness keeps beside a database: in its folder, named for it, so it goes where the database goes. */
+export function telemetryFile(database: string): string {
+  return `${database}.telemetry`;
+}
 
 /** What the seats are opened and kept by, as the latest holder read the settings (`durable.*`). */
 export interface SeatSettings {
@@ -51,6 +68,8 @@ export interface SeatSettings {
   busyTimeout?: number;
   /** The WAL's pages before SQLite folds it into the file; absent: only at close. */
   checkpointPages?: number;
+  /** Pi's telemetry kept beside each database where the host keeps none (`telemetry.*`): days kept (0: none, and no file), and finished records that may wait to be stored. Absent: none kept. */
+  telemetry?: { keepDays: number; queuedSpans: number };
 }
 
 /** A root session that works: whose, in which chat, and which. Its seat is its chat's; a root session of no chat has one of its own. */
@@ -170,10 +189,14 @@ export class Seats {
 
   /** The pi-ai models of each user, which his seats' conversations find their models in (`SeatOptions.models`); none: each as its agent's loop holds it. */
   readonly #models: ((user: string) => Models) | undefined;
+  /** The host's own telemetry (`Environment.telemetry`), which every seat opens Pi with; none: the harness keeps its own. */
+  readonly #telemetry: TelemetryContext | undefined;
 
   /** `port`: the host's place for each chat's database and each root session's of no chat; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext) {
     this.#port = port;
+    // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`).
+    this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields)) : undefined;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
@@ -200,6 +223,69 @@ export class Seats {
           }
         : {}),
     };
+  }
+
+  /** Whether the host keeps its own telemetry, so the harness keeps none. */
+  get hostTelemetry(): boolean {
+    return this.#telemetry !== undefined;
+  }
+
+  /**
+   * The telemetry a seat opens Pi with, made once its store is open: the host's; else, where
+   * `telemetry.keepDays` keeps any, one in memory for a seat in memory, or chord's recorder of the file
+   * beside its database for a seat that writes it; none for one that only reads.
+   */
+  #telemetryOf(settings: SeatSettings, file: string | undefined, readOnly: boolean): () => Promise<SeatTelemetry | undefined> {
+    return async () => {
+      if (this.#telemetry !== undefined) return { context: this.#telemetry };
+      const kept = settings.telemetry;
+      if (kept === undefined || kept.keepDays === 0 || readOnly) return undefined;
+      if (file === undefined) {
+        const memory = new InMemoryTelemetryContext();
+        return { context: guardedLive(memory, (text, fields) => this.#log.warn(text, fields)), store: memory };
+      }
+      const path = telemetryFile(file);
+      const log = this.#log;
+      let db: ReturnType<typeof openBunSqlite> | undefined;
+      try {
+        // Paced as its database is (`durable.*`), and never held alone, so that a host that only looks reads it while it is written.
+        db = openBunSqlite(path, { synchronous: settings.synchronous, shared: true, ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}), ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}) });
+        const recorder = await createSqliteTelemetry(db, { retentionMs: kept.keepDays * DAY, maxQueuedSpans: kept.queuedSpans });
+        const opened = db;
+        // Said once, when it fails: nothing more is stored in the file until the harness starts again.
+        const sink = new FileSink(recorder, kept.queuedSpans, (error) => log.warn("Telemetry could not be stored in the file beside a database; none is kept there until the harness starts again.", { file: path, error: error instanceof Error ? error.message : String(error) }));
+        // A read sees what was recorded: what waits is stored first.
+        const read = async <T>(reading: () => Promise<T>): Promise<T> => {
+          await sink.flush();
+          return reading();
+        };
+        const store: TelemetryStore = { getTrace: (traceId) => read(() => recorder.getTrace(traceId)), findTraces: (query) => read(() => recorder.findTraces(query)), findMetrics: (query) => read(() => recorder.findMetrics(query)) };
+        return {
+          context: guardedFile(sink),
+          store,
+          close: async () => {
+            await sink.close();
+            // What the queue's bound dropped, and what a failed store lost.
+            const dropped = sink.dropped;
+            if (dropped.spans > 0 || dropped.measurements > 0) log.info("Telemetry records were dropped before they could be stored.", { file: path, spans: dropped.spans, measurements: dropped.measurements });
+            // Left as one file, which a reader that may not write opens (SQLite opens a WAL file read-only only while its `-shm` is there); its next writer takes WAL up again.
+            await opened.exec("PRAGMA journal_mode = DELETE").catch(() => undefined);
+            await opened.close().catch(() => undefined);
+          },
+        };
+      } catch (error) {
+        await db?.close().catch(() => undefined);
+        log.warn("The telemetry file beside a database could not be opened; the work goes on, and none of it is kept in telemetry until the harness starts again.", { file: path, error: error instanceof Error ? error.message : String(error) });
+        return undefined;
+      }
+    };
+  }
+
+  /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */
+  #unkept(conversation: number, of: "warm" | "picture", error: unknown): void {
+    const fields = { conversation, error: error instanceof Error ? error.message : String(error) };
+    if (of === "warm") this.#log.error("A warm read's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+    else this.#log.error("A picture's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
   }
 
   /** The user's models, for a seat of his. */
@@ -466,11 +552,13 @@ export class Seats {
       opening.seat = this.#open({
         memory: true,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
+        telemetry: this.#telemetryOf(settings, undefined, false),
         ...this.#questionsOf(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...this.#modelsOf(owner.user),
+        unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           if (owner.chat !== undefined) this.#log.warn("pi durable reported a failure in a chat's seat in memory.", { chat: owner.chat, session: owner.session, kind: report.kind, error });
@@ -537,6 +625,7 @@ export class Seats {
       opening.seat = begun.then(() => this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
+        telemetry: this.#telemetryOf(settings, file, readOnly),
         ...this.#questionsOf(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
@@ -548,6 +637,7 @@ export class Seats {
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
+        unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
         ended: (conversation, kind, earlier) =>
           this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
@@ -715,6 +805,34 @@ export class Seats {
     return size;
   }
 
+  /**
+   * The telemetry the harness keeps of a root session (`Harness.telemetry`), which is its chat's where
+   * it has one (one file beside the chat's database): its seat's own reader
+   * where one is open in this process; else, where the file beside its database is there, a reader
+   * that opens it read-only (chord's) for each read and lets it go; none where the host keeps its own,
+   * or nothing of the session is kept.
+   */
+  async telemetry(owner: SeatOwner): Promise<TelemetryStore | undefined> {
+    if (this.#telemetry !== undefined) return undefined;
+    const memory = this.#memory.get(seatKey(owner));
+    if (this.#port === undefined || memory !== undefined) return (await memory?.seat.catch(() => undefined))?.telemetry?.store;
+    const file = realFile(await placeOf(this.#port, owner), false);
+    const open = OPEN.get(file);
+    const seat = open !== undefined ? await open.seat.catch(() => undefined) : undefined;
+    if (seat?.telemetry?.store !== undefined) return seat.telemetry.store;
+    const path = telemetryFile(file);
+    if (!existsSync(path)) return undefined;
+    const read = async <T>(reading: (store: TelemetryStore) => Promise<T>): Promise<T> => {
+      const store = await openTelemetryStore(path);
+      try {
+        return await reading(store);
+      } finally {
+        await store.close();
+      }
+    };
+    return { getTrace: (traceId) => read((store) => store.getTrace(traceId)), findTraces: (query) => read((store) => store.findTraces(query)), findMetrics: (query) => read((store) => store.findMetrics(query)) };
+  }
+
   /** How many seats in memory this harness has open now. */
   get inMemory(): number {
     return this.#memory.size;
@@ -725,7 +843,8 @@ export class Seats {
    * root session's of no chat, through its seat where one is open in this process, between two of
    * its commits, else by opening the file for the copy alone; an earlier build's of a root session by
    * its earlier place, opened for the copy alone and never by a seat. None where there is no
-   * database, and none is made, and none where the host gives no port.
+   * database, and none is made, and none where the host gives no port. The telemetry kept beside a
+   * chat's or a session's goes with it, beside the copy.
    */
   async copy(owner: CopyOwner, to: string): Promise<StoreCopy> {
     if (this.#port === undefined) return { copied: false, reason: "none" };
@@ -736,6 +855,7 @@ export class Seats {
         const held = await this.#holding(this.#port, seated, this.latest);
         try {
           await held.seat.copyInto(to);
+          copyShared(telemetryFile(file), telemetryFile(to));
         } finally {
           held.release();
         }
@@ -746,8 +866,15 @@ export class Seats {
       await closing;
     }
     if (!existsSync(file)) return { copied: false, reason: "none" };
-    // Nothing holds it: opened for the copy alone, a seat asked for meanwhile waiting for it; an earlier build's never opened, its files copied as they stand and the copy alone folded. SQLite's work is the process's own, so the copy is made after this turn of the event loop and everything waits for it, as for any read of the store.
-    const copying = Promise.resolve().then(() => (seated === undefined ? void copyEarlier(file, to) : copyDatabase(file, to)));
+    // Nothing holds it: opened for the copy alone, a seat asked for meanwhile waiting for it; an earlier build's never opened, its files copied as they stand and the copy alone folded, and it has no telemetry. SQLite's work is the process's own, so the copy is made after this turn of the event loop and everything waits for it, as for any read of the store.
+    const copying = Promise.resolve().then(() => {
+      if (seated === undefined) {
+        copyEarlier(file, to);
+        return;
+      }
+      copyDatabase(file, to);
+      copyShared(telemetryFile(file), telemetryFile(to));
+    });
     const done = copying.then(
       () => undefined,
       () => undefined,

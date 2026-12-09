@@ -34,6 +34,10 @@ export const DURABLE = worded(
     carryCommit: { key: "durable.carryCommitBytes", takes: { type: "whole", least: 0 }, default: 1048576, perConnection: false, levels: PROCESS, at: "durable.carryCommitBytes" },
     // A database of no chat (a job's or a talk's own) mostly holds little: empty, it measured about 35 KB at 1 KB a page and 464 KB at 16 KB.
     ownPageBytes: { key: "durable.ownPageBytes", takes: { type: "whole", least: 512, most: 65536 }, default: 1024, perConnection: false, levels: PROCESS, at: "durable.ownPageBytes" },
+    // Pi's telemetry kept beside each database where the host keeps none (chord's recorder): a week, chord's own, is about 15 MB at a hundred turns a day.
+    telemetryDays: { key: "telemetry.keepDays", takes: { type: "whole", least: 0 }, advise: { above: 30 }, default: 7, perConnection: false, levels: PROCESS, at: "durable.telemetry.keepDays" },
+    // chord's own bound on what waits to be stored: an ordinary turn makes about 34 records, stored once a second.
+    telemetryQueue: { key: "telemetry.queuedSpans", takes: { type: "whole", least: 1 }, advise: { below: 100 }, default: 10_000, perConnection: false, levels: PROCESS, at: "durable.telemetry.queuedSpans" },
   },
   DURABLE_WORDS,
 );

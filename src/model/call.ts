@@ -91,7 +91,7 @@ import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
-import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPlace } from "./transcript";
+import { addressed, answered, compatSays, holdsAddress, inPlace, inTurns, keepsSystemInPlace } from "./transcript";
 import { declaredFor } from "./tool-changes";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
 import type { Warmer } from "./warm";
@@ -225,6 +225,8 @@ export interface CallAsk {
   cacheRetention: CacheRetention;
   /** How the marks pi-ai places are fitted as the request goes out (cache.ts): a mark at the shared front, and under `auto` the short lifetime for the mark that moves. Absent: they stand as placed. */
   marks?: MarkFit;
+  /** The agent's opening, as its requests lay it at the head of the system prompt (`CacheShape.opening`): what Bedrock's turns keep in the system where the first message's line is deleted. */
+  opening?: string;
   /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds. Absent: none is made. */
   warm?: { working(): boolean; margin?: number; by?: string };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
@@ -423,6 +425,8 @@ interface PayloadChanges {
   prefix: boolean;
   /** The transcript holds a picture given by its web address (`PICTURE_ADDRESS`): each is sent by that address. */
   addresses: boolean;
+  /** On Bedrock's Converse, how its conversation is laid in turns (transcript.ts `inTurns`): the user's first message where it would begin with the assistant's words, and the agent's opening. */
+  turns?: { first: string | undefined; opening: string | undefined };
 }
 
 /**
@@ -501,7 +505,7 @@ function fitBudget(payload: unknown, room: number, answerLeast: number, least: n
 
 function changePayload(api: string, payload: unknown, changes: PayloadChanges): unknown {
   if (!isRecord(payload)) return undefined;
-  const { sampling, serial, providerDefault, thinking, uncapped, signin, prefix, addresses } = changes;
+  const { sampling, serial, providerDefault, thinking, uncapped, signin, prefix, addresses, turns } = changes;
   if (addresses) addressed(payload);
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
   switch (api) {
@@ -547,6 +551,7 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       setAll(inference, sampling, { top_p: "topP", stop: "stopSequences" });
       if (uncapped) delete inference.maxTokens;
       payload.inferenceConfig = inference;
+      if (turns !== undefined) inTurns(payload, turns.first, turns.opening);
       break;
     }
     case "pi-messages":
@@ -900,6 +905,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(connection.auth === "signin" && kind.id === "anthropic" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine } } : {}),
       prefix,
       addresses: holdsAddress(context.messages),
+      ...(model.api === "bedrock-converse-stream" ? { turns: { first: texts.firstMessage, opening: ask.opening } } : {}),
     };
     const watching = silenceWatch(deps, settings.silentAfter, settings.unansweredAfter, (found, waited) =>
       quiet.abort(
@@ -1282,6 +1288,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
     serialTools: shape.connection.serialTools === true,
     ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings),
+    ...(options.cache?.opening !== undefined ? { opening: options.cache.opening } : {}),
     ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),

@@ -11,6 +11,7 @@ import { normalizeContext } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { LoopTool } from "../../src/loop";
+import { inTurns } from "../../src/model/transcript";
 import type { Rig } from "./support";
 import { anthropicStream, anthropicTurn, bodyOf, chatStream, chunk, eventStream, rig, scriptedFetch, seatedAgent, textOf, USER } from "./support";
 
@@ -157,5 +158,56 @@ describe("pi-ai on its own, with the same prompt", () => {
     const body = await plain("claude-opus-5");
     const order = spoken(body.messages).map(([, text]) => text);
     expect(order.indexOf(NOTE)).toBeGreaterThan(order.indexOf("And now?"));
+  });
+});
+
+// Bedrock's Converse takes a conversation that begins with the user's message and alternates
+// (`inTurns`): neighbours of one role joined, their blocks in order; a conversation that would begin
+// with the assistant's words given the user's first message, the notices' line where it stands, else
+// the prompt's own leading system text, else the system's text whole, its point with it.
+describe("a Bedrock conversation laid in turns", () => {
+  const LINE = "[The chat begins here.]";
+  const opened = (): Record<string, unknown> => ({
+    system: [{ text: `${OPENING}\n\n${PRESET}` }, { cachePoint: { type: "default" } }],
+    messages: [
+      { role: "assistant", content: [{ text: "The tide turns." }] },
+      { role: "user", content: [{ text: "I walk to the quay." }] },
+      { role: "user", content: [{ text: `System note: ${NOTE}` }] },
+      { role: "user", content: [{ text: "Where is Okoro?" }, { cachePoint: { type: "default" } }] },
+    ],
+  });
+
+  test("with the line: it stands first, the system as it was, and the user's neighbours joined in order", () => {
+    const payload = opened();
+    inTurns(payload, LINE, OPENING);
+    expect(payload).toEqual({
+      system: [{ text: `${OPENING}\n\n${PRESET}` }, { cachePoint: { type: "default" } }],
+      messages: [
+        { role: "user", content: [{ text: LINE }] },
+        { role: "assistant", content: [{ text: "The tide turns." }] },
+        { role: "user", content: [{ text: "I walk to the quay." }, { text: `System note: ${NOTE}` }, { text: "Where is Okoro?" }, { cachePoint: { type: "default" } }] },
+      ],
+    });
+  });
+
+  test("with the line deleted: the prompt's own leading system text is the user's first message, the opening alone the system", () => {
+    const payload = opened();
+    inTurns(payload, undefined, OPENING);
+    expect(payload["system"]).toEqual([{ text: OPENING }, { cachePoint: { type: "default" } }]);
+    expect((payload["messages"] as unknown[])[0]).toEqual({ role: "user", content: [{ text: PRESET }] });
+  });
+
+  test("with the line deleted and no prompt's text in the system (or no opening known): the system's text whole, its point with it", () => {
+    const payload: Record<string, unknown> = { ...opened(), system: [{ text: OPENING }, { cachePoint: { type: "default" } }] };
+    inTurns(payload, undefined, OPENING);
+    expect(payload["system"]).toBeUndefined();
+    expect((payload["messages"] as unknown[])[0]).toEqual({ role: "user", content: [{ text: OPENING }, { cachePoint: { type: "default" } }] });
+  });
+
+  test("a conversation that begins with the user's message gets no line, and one of turns already is left as it is", () => {
+    const payload = { system: [{ text: OPENING }], messages: [{ role: "user", content: [{ text: "Where is Okoro?" }] }, { role: "assistant", content: [{ text: "At the quay." }] }] };
+    const before = JSON.stringify(payload);
+    inTurns(payload, LINE, OPENING);
+    expect(JSON.stringify(payload)).toBe(before);
   });
 });

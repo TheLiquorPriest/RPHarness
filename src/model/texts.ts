@@ -4,7 +4,9 @@
 // its place (`.prompts/system-note.md`), the text of a connection's test (`.prompts/connection-test.md`),
 // what a tool's answer with no text says (`.prompts/tool-notices.md`: `empty_answer`, and
 // `pictures_answer` for one of pictures alone), and how tools offered as text, the calls to them
-// and their answers read (`.prompts/tools-as-text.md`, tools-text.ts). They are read as each is
+// and their answers read (`.prompts/tools-as-text.md`, tools-text.ts), and the user's first message
+// on an API that takes no conversation beginning with the assistant's words (`.prompts/notices.md`
+// `notice_first_message`, transcript.ts `inTurns`). They are read as each is
 // used, at a scope's levels: an agent's chat's, or, with no chat in view, the levels every chat
 // shares; a nearer file replaces a farther one. A file switched off, empty, or one that does not
 // parse (listed with the files' problems) sends nothing in its place.
@@ -27,6 +29,8 @@ export interface ModelTexts {
   picturesAnswer: ((tool: string) => string) | undefined;
   /** The tools-as-text file filled in with one use's fields (tools-text.ts); undefined: tools offered as text go with no words. */
   toolsText: ((fields: Fields) => string) | undefined;
+  /** What stands as the user's first message on an API that takes no conversation beginning with the assistant's words (`notices.md` `notice_first_message`); undefined: the line is deleted. */
+  firstMessage: string | undefined;
 }
 
 /** A template part's text, its fields filled in; undefined for a part that is not there, is not a template, or says nothing. */
@@ -45,7 +49,7 @@ function lineOf(part: PromptPart | undefined, name: string): ((tool: string) => 
 /** The model layer's texts as the scope's levels give them now. */
 export async function modelTexts(files: FilesPort, scope: Scope | UserScope): Promise<ModelTexts> {
   const guidance = loadGuidance(files, scope);
-  const [signin, note, test, notices, tools] = await Promise.all([guidance.part("signin-line"), guidance.part("system-note"), guidance.part("connection-test"), guidance.part("tool-notices"), guidance.part("tools-as-text")]);
+  const [signin, note, test, notices, tools, turnNotices] = await Promise.all([guidance.part("signin-line"), guidance.part("system-note"), guidance.part("connection-test"), guidance.part("tool-notices"), guidance.part("tools-as-text"), guidance.part("notices")]);
   return {
     signinLine: rendered(signin),
     markNote: note?.format === "template" ? (text) => note.render({ text }).text.trimEnd() : undefined,
@@ -53,5 +57,6 @@ export async function modelTexts(files: FilesPort, scope: Scope | UserScope): Pr
     emptyAnswer: lineOf(notices, "empty_answer"),
     picturesAnswer: lineOf(notices, "pictures_answer"),
     toolsText: tools?.format === "template" ? (fields) => tools.render(fields).text.trim() : undefined,
+    firstMessage: turnNotices?.format === "lines" && turnNotices.names.includes("notice_first_message") ? turnNotices.line("notice_first_message", {}) : undefined,
   };
 }

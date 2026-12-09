@@ -117,3 +117,30 @@ export function bedrockStreamed(step: Step, n: number): Uint8Array {
   }
   return out;
 }
+
+/** The cache points Bedrock takes in one request, for Claude. */
+const BEDROCK_POINTS = 4;
+
+/**
+ * What Bedrock's Converse refuses of a request's body, by its documented rules, in its own words; undefined where it takes it: a
+ * conversation that does not begin with the user's message, two neighbours of one role, a message with no content or a text
+ * block that holds nothing, and more cache points than it takes.
+ */
+export function bedrockRefused(body: string): string | undefined {
+  const parsed = JSON.parse(body) as { system?: unknown[]; toolConfig?: { tools?: unknown[] }; messages?: { role: string; content: unknown[] }[] };
+  const messages = parsed.messages ?? [];
+  if (messages[0]?.role !== "user") return "A conversation must start with a user message. Try again with a conversation that starts with a user message.";
+  for (const [at, message] of messages.entries()) {
+    if (at > 0 && messages[at - 1]!.role === message.role) return "A conversation must alternate between user and assistant roles. Make sure the conversation alternates between user and assistant roles and try again.";
+    if (message.content.length === 0) return `The content field in the Message object at messages.${at} is empty. Add a ContentBlock object to the content field and try again.`;
+    if (message.content.some((block) => typeof block === "object" && block !== null && "text" in block && String((block as { text: unknown }).text).trim() === "")) return `The text field in the ContentBlock object at messages.${at} is blank. Add text to the text field, and try again.`;
+  }
+  const points = JSON.stringify([parsed.system ?? [], parsed.toolConfig?.tools ?? [], messages]).split('"cachePoint"').length - 1;
+  if (points > BEDROCK_POINTS) return `A maximum of ${BEDROCK_POINTS} blocks with cachePoint are allowed, but ${points} were passed.`;
+  return undefined;
+}
+
+/** Bedrock's answer to a request it refuses: a validation error, as its service sends one. */
+export function bedrockRefusal(message: string): { status: number; headers: Record<string, string>; body: string } {
+  return { status: 400, headers: { "content-type": "application/json", "x-amzn-errortype": "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/" }, body: JSON.stringify({ message }) };
+}

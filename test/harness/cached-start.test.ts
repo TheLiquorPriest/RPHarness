@@ -30,7 +30,7 @@ import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-be
 import type { ConnectionInput, JsonValue, PromptMessage, TurnRequest } from "../../src/contract";
 import { type Call, cachedStart, callsOf, type Finding } from "./cached-start";
 import { CHARACTER, CHAT, png, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
-import { type Api, apiOf, bedrockStreamed, idOf, type Step, streamed } from "./wire-answers";
+import { type Api, apiOf, bedrockRefusal, bedrockRefused, bedrockStreamed, idOf, type Step, streamed } from "./wire-answers";
 import { type Wired, wired as kept } from "./wire-record";
 
 const REPLY = "<reply>The sea is grey and high.</reply>";
@@ -120,6 +120,14 @@ async function bedrockServer(steps: Step[]): Promise<{ requests: Wired[]; provid
     stream.on("end", () => {
       const named = Object.fromEntries(Object.entries(headers).flatMap(([name, value]) => (name.startsWith(":") ? [] : [[name, String(value)]])));
       requests.push({ url: `${address}${String(headers[":path"])}`, method: String(headers[":method"]), headers: named, body });
+      // A request Bedrock's Converse refuses by its rules is refused here as it would be.
+      const refused = bedrockRefused(body);
+      if (refused !== undefined) {
+        const refusal = bedrockRefusal(refused);
+        stream.respond({ ":status": refusal.status, ...refusal.headers });
+        stream.end(refusal.body);
+        return;
+      }
       stream.respond({ ":status": 200, "content-type": "application/vnd.amazon.eventstream" });
       stream.end(Buffer.from(bedrockStreamed(steps.shift() ?? { text: REPLY }, requests.length)));
     });

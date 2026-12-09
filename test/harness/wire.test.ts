@@ -79,7 +79,7 @@ import type { ApprovalsPort, ConnectionInput, JsonObject, SwitchesPort } from ".
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
 import { LEAD_FILE } from "../lead-file";
 import { CHAT, type HostToolFixture, png, PROMPT, request, type Stage, stage, USER } from "./support";
-import { bedrockStreamed, type Step as Answer } from "./wire-answers";
+import { bedrockRefusal, bedrockRefused, bedrockStreamed, type Step as Answer } from "./wire-answers";
 import { holdsNoPiWords } from "./wire-record";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire");
@@ -491,6 +491,14 @@ async function bedrockServer(steps: readonly Step[]): Promise<{ wired: Wired[]; 
     stream.on("end", () => {
       const named = Object.entries(headers).flatMap(([name, value]) => (name.startsWith(":") ? [] : [[name, String(value)] as const]));
       wired.push({ url: `<server>${String(headers[":path"])}`, method: String(headers[":method"]), headers: Object.fromEntries(named.sort(([a], [b]) => a.localeCompare(b))), body });
+      // A request Bedrock's Converse refuses by its rules is refused here as it would be.
+      const refused = bedrockRefused(body);
+      if (refused !== undefined) {
+        const refusal = bedrockRefusal(refused);
+        stream.respond({ ":status": refusal.status, ...refusal.headers });
+        stream.end(refusal.body);
+        return;
+      }
       stream.respond({ ":status": 200, "content-type": "application/vnd.amazon.eventstream" });
       // Its turns are a call and a reply: no step of a raw answer or an id of its own.
       stream.end(Buffer.from(bedrockStreamed((steps[wired.length - 1] ?? { text: REPLY }) as Answer, wired.length)));

@@ -10,11 +10,20 @@
 // such a mark. The run judges a lapse of the cache by it (`loop/runner.ts`).
 //
 // And where the marks go (the plan's section 5.1), on Anthropic's API, whose marks pi-ai places on
-// the system prompt, the last tool and the last message: one more at the end of what the request
-// shares with the one the session's previous turn sent (`fitMarks`), so that the next turn reads
-// that front and writes only what was added to it; the marks kept to the four the API takes, by
-// letting go of those another mark stands for; and, under `auto` while the chat is in play, the
-// long lifetime asked of every mark but the request's last, which moves with every call.
+// the system prompt, the last tool and the last message where it is the user's or a system message:
+// one more at the end of what the request shares with the one the session's previous turn sent
+// (`fitMarks`), so that the next turn reads that front and writes only what was added to it; the
+// agent's opening a system block of its own, marked, apart from the prompt's system text pi-ai lays
+// in the same block, so that a request whose prompt is let go (a handoff) still reads the opening
+// from the cache; the last message before a prefilled start marked, where the request ends on the
+// assistant's prefill and pi-ai marks nothing of its history; the marks kept to the four the API
+// takes, by letting go of those another mark stands for; and, under `auto` while the chat is in
+// play, the long lifetime asked of every mark but the request's last, which moves with every call.
+// pi-ai gives no option for a mark on a block of its own choosing: the payload hook, through which
+// every request passes on its way out, is its means for a host to fit a body, and the marks are
+// fitted there. Only Anthropic's Messages is fitted: pi-ai's marks on Bedrock's `cachePoint` and on
+// a chat-completions server that takes Anthropic's (OpenRouter's for Anthropic's models) stand as
+// placed, the front's mark among them, so the three are fitted together there or not at all.
 import type { Api, CacheRetention, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { getPromptCacheTtlMs } from "@earendil-works/pi-ai";
 import type { CacheMark } from "../contract";
@@ -52,6 +61,8 @@ export interface MarkFit {
   front?: readonly string[];
   /** `auto` while the chat is in play: every mark but the request's last asks the long lifetime pi-ai gave it, and the last one the short. */
   tailShort?: boolean;
+  /** The agent's opening as pi-ai lays it at the head of the system prompt: a system block that starts with it and holds more is parted after it, the opening's block marked. None: the system stands as pi-ai laid it. */
+  opening?: string;
 }
 
 /** A message's content as blocks: a text given bare is made the one block it is, so that it can carry a mark. */
@@ -89,6 +100,25 @@ export function fitMarks(api: string, payload: unknown, fit: MarkFit): void {
   const inMessages = (): Record<string, unknown>[] => messages.flatMap((message) => blocksOf(message, false)).filter(marked);
   const placed = [...system, ...tools, ...inMessages()].find(marked)?.["cache_control"];
   if (!isRecord(placed)) return;
+  // The opening apart from what follows it in the same block (the prompt's own system text): its block ends where the opening does, and the rest, with what pi-ai put between them, begins the next, so the texts joined are the block's text as it was.
+  const opening = fit.opening;
+  if (opening !== undefined && opening !== "" && Array.isArray(payload["system"])) {
+    const at = system.findIndex((block) => block["type"] === "text" && typeof block["text"] === "string" && block["text"].startsWith(opening) && block["text"].length > opening.length);
+    const block = system[at];
+    if (block !== undefined) {
+      const text = block["text"] as string;
+      const head = { ...block, text: opening, cache_control: { ...placed } };
+      const rest = { ...block, text: text.slice(opening.length) };
+      system.splice(at, 1, head, rest);
+      payload["system"] = system;
+    }
+  }
+  // A request that ends on the assistant's prefilled start: pi-ai marks only a last message that is the user's or a system message, so its history would never be read from the cache. The last block of the message before the prefill is marked instead.
+  const lastMessage = messages.at(-1);
+  if (isRecord(lastMessage) && lastMessage["role"] === "assistant" && messages.length > 1) {
+    const before = blocksOf(messages.at(-2), true).at(-1);
+    if (before !== undefined && !marked(before)) before["cache_control"] = { ...placed };
+  }
   let front: Record<string, unknown> | undefined;
   for (const text of fit.front ?? []) {
     if (text === "") continue;
@@ -105,8 +135,11 @@ export function fitMarks(api: string, payload: unknown, fit: MarkFit): void {
     last["cache_control"] = short;
   }
   const count = (): number => [...system, ...tools].filter(marked).length + inMessages().length;
+  // Past the four, what an earlier mark's prefix holds is read through a later one: the API reads the tools, then the system blocks, then the messages. The tools' mark goes first (the opening's block, or the system's, stands for it), then each system block's but the last two, then the opening's block's (the system's last stands for it), never the messages'.
   const systemMarks = system.filter(marked);
-  const standIns = [...(systemMarks.length > 0 ? tools.filter(marked) : []), ...systemMarks.slice(0, -1)];
+  const head = opening === undefined ? undefined : system.find((block) => block["text"] === opening && marked(block));
+  const others = systemMarks.slice(0, -1).filter((block) => block !== head);
+  const standIns = [...(systemMarks.length > 0 ? tools.filter(marked) : []), ...others, ...(head !== undefined && head !== systemMarks.at(-1) ? [head] : [])];
   for (const item of standIns) {
     if (count() <= MOST_MARKS) break;
     delete item["cache_control"];

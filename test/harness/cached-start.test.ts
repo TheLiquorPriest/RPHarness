@@ -13,10 +13,10 @@
 // every change a provider's cache would miss on is refused and every change that is meant passes.
 // And every record the requests' tests keep (`fixtures/wire*/`) carries its marks where they must sit.
 //
-// Three cases are marked as failing today, each turned plain by the task that lays an agent's context
-// (4.88): a turn with no turn before (a chat's first, a branch's first) places no mark at the end of
-// its history, so the turn after it reads only what earlier marks hold; and a handoff, which lets go
-// of the prompt's own system messages, changes the one system block the opening shares with them.
+// A turn with no turn before marks the end of its own history, and a branched chat's first turn finds
+// the turn it follows in the chat it was branched from, so the turn after either reads all of it from
+// the cache; and the opening is a system block of its own, apart from the prompt's own system text,
+// so a handoff, which lets that text go, keeps the opening's cached start.
 // Every name, key and text is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -123,9 +123,6 @@ function findings(play: Play): Finding[] {
   return cachedStart(play.requests, { calls: play.calls, fronts: FRONTS, reads: READS });
 }
 
-/** Whether a finding is the history the turn after a turn with none before does not read, which that turn's own case holds. */
-const afterFirst = (turns: readonly number[]) => (finding: Finding): boolean => finding.rule === "history" && turns.includes(finding.turn);
-
 /** Three turns on a family, played once for the cases that read them. */
 const plays = new Map<Kind, Promise<Play>>();
 function threeTurns(family: Family): Promise<Play> {
@@ -150,13 +147,13 @@ function threeTurns(family: Family): Promise<Play> {
 describe("three turns' requests keep their cached start", () => {
   for (const family of [...FAMILIES, TWO_STEP]) {
     test(`on a connection of ${family.name}`, async () => {
-      expect(findings(await threeTurns(family)).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+      expect(findings(await threeTurns(family))).toEqual([]);
     });
   }
 });
 
 describe("on Anthropic's API, where the provider keeps only what ends at a mark", () => {
-  test.failing("the second turn of a session reads the first turn's history from the cache (fails today: a turn with no turn before marks no front, so the turn after it reads only the tools and the system; 4.88 turns it plain)", async () => {
+  test("the second turn of a session reads the first turn's history from the cache: a turn with no turn before marks the end of its own history", async () => {
     expect(findings(await threeTurns(ANTHROPIC))).toEqual([]);
   });
 
@@ -175,7 +172,7 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
     await play(led("t3", 2, "t2", { lead: "chief" }));
     const sent = played();
     expect(sent.calls.map((call) => call.moment?.kind)).toEqual([undefined, undefined, "let-go", "bring-back", undefined, undefined, undefined, undefined, undefined, undefined]);
-    expect(findings(sent).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+    expect(findings(sent)).toEqual([]);
   });
 
   test("a fork's first call is the call that asked for it, whole", async () => {
@@ -193,7 +190,7 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
     await play(led("t2", 1, "t1"));
     await s.restart(true);
     await play(led("t3", 2, "t2"));
-    expect(findings(played()).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+    expect(findings(played())).toEqual([]);
   });
 
   test("after a compaction, the turn's calls keep the opening and the history through the front, and the next turn reads it from the cache", async () => {
@@ -208,7 +205,7 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
     await play(led("t5", 4, "t4"));
     const sent = played();
     expect(sent.calls.filter((call) => call.moment?.kind === "compaction")).toHaveLength(1);
-    expect(findings(sent).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+    expect(findings(sent)).toEqual([]);
   });
 
   /** A turn whose lead notes a line, hands off, then replies, and a turn after it. */
@@ -227,10 +224,10 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
   const handoffsSystem = (finding: Finding): boolean => finding.request === AFTER_HANDOFF || (finding.request === AFTER_HANDOFF + 1 && finding.rule === "opening");
 
   test("after a handoff, the lead's calls extend the call that follows it, and the next turn shares the opening and the history through the front with the turn's calls before it", async () => {
-    expect(findings(await handedOff()).filter((finding) => !afterFirst([1])(finding) && !handoffsSystem(finding))).toEqual([]);
+    expect(findings(await handedOff())).toEqual([]);
   });
 
-  test.failing("a handoff keeps the system's cached start (fails today: the opening block shares one system block with the prompt's own system messages, which the handoff lets go, so the call after it reads only the tools; 4.88 turns it plain)", async () => {
+  test("a handoff keeps the system's cached start: the opening is a system block of its own, apart from the prompt's own system text, which the handoff lets go", async () => {
     expect(findings(await handedOff()).filter(handoffsSystem)).toEqual([]);
   });
 
@@ -256,10 +253,10 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
   const branchesFront = (finding: Finding): boolean => (finding.rule === "marks" && finding.turn === 2) || (finding.rule === "history" && finding.turn === 3);
 
   test("a branched chat's first turn reads from the cache the history the turn it was branched from marked", async () => {
-    expect(findings(await branched()).filter((finding) => !afterFirst([1])(finding) && !branchesFront(finding))).toEqual([]);
+    expect(findings(await branched())).toEqual([]);
   });
 
-  test.failing("the second turn of a branched chat reads its first turn's history from the cache (fails today: a branch's first turn finds no turn before in its own chat and marks no front, so the turn after it reads only what the chat it was branched from marked; 4.88 turns it plain)", async () => {
+  test("the second turn of a branched chat reads its first turn's history from the cache: a branch's first turn finds the turn it follows in the chat it was branched from, and marks its front", async () => {
     expect(findings(await branched()).filter(branchesFront)).toEqual([]);
   });
 });
@@ -532,7 +529,22 @@ const CHANGES: Record<string, { is: "miss" | "meant"; change: Change }> = {
   },
   "the tools' mark dropped": {
     is: "miss",
-    change: (kind, body) => onlyAnthropic(kind) ?? void delete (body["tools"] as Body[]).at(-1)!["cache_control"],
+    change: (kind, body) => {
+      if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
+      const last = (body["tools"] as Body[]).at(-1)!;
+      // Past the four marks the API takes, the tools' mark gives way to the opening's block, which stands for it.
+      if (last["cache_control"] === undefined) return "no mark on its tools: the opening's block stands for it";
+      delete last["cache_control"];
+    },
+  },
+  "the opening's block's mark dropped, where the opening is a block of its own": {
+    is: "miss",
+    change: (kind, body) => {
+      if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
+      const system = body["system"] as Body[];
+      if (system.length < 2) return "the opening is no block of its own";
+      delete system.at(-2)!["cache_control"];
+    },
   },
   "the front's mark dropped": {
     is: "miss",

@@ -1112,10 +1112,14 @@ export class Turn {
     this.#hooked = joined(started.added);
     // A request that carries no prompt (a run asked for to settle a turn's records, say) leaves the prompt's record as it was: nothing of it is compared, kept or saved, no view of it is written over the turn's, and its prompt tools find none.
     if (req.prompt.length > 0) {
-      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, by: this.#lead, sceneMap: this.#sceneMap() });
+      // The turn it follows may have been played in the chat this one was branched from: its prompt is compared with that turn's there.
+      const parentChat = req.parent === undefined || req.parent === null ? undefined : file.log.turn(req.parent)?.played?.chat;
+      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, ...(parentChat !== undefined && parentChat !== scope.chat ? { parentChat } : {}), by: this.#lead, sceneMap: this.#sceneMap() });
       this.#prompt = prompt;
       this.#notices = located.notices.length;
-      this.#front = frontTexts(prompt, located.front);
+      // Where nothing of it is shared with a turn before (a session's first turn, a prompt changed from its start), the mark at the front goes at the end of its own prompt, so that the turn after it reads all of it from the cache.
+      const front = frontTexts(prompt, located.front);
+      this.#front = front.length > 0 ? front : frontTexts(prompt, { length: prompt.texts.reduce((chars, text) => chars + text.length, 0) });
       if (located.notices.length > 0) this.#trace.event(this.#lead, undefined, { kind: "prompt_notices", notices: located.notices });
       // The views are written alongside the lead's run, not before its first call; a read of one waits for its write, and the turn's end for them all.
       if (places.turn !== undefined) {

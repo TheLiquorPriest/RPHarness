@@ -2,7 +2,8 @@
 // on Anthropic's API: a mark at the end of what the request shares with the one the session's
 // previous turn sent, made as pi-ai made its own; under `auto` the long lifetime of every mark but
 // the request's last while the chat is in play, and the short one of all of them otherwise; never
-// more than the four marks the API takes; a setting for a connection and for a definition over
+// more than the four marks the API takes; the agent's opening a block of its own, apart from the
+// prompt's system text pi-ai lays with it; a request that ends on a prefill marked before it; a setting for a connection and for a definition over
 // `calls.cacheRetention`; an agent that makes one call asks none unless its definition's own setting
 // names a lifetime; and with one lifetime asked and the front's mark switched off, the request as it
 // always was. Every text is invented.
@@ -173,6 +174,31 @@ describe("the four marks the API takes", () => {
       { at: "system", text: "The sign-in's line.", ttl: "1h" },
       { at: "system", text: "You narrate a harbour town.", ttl: "1h" },
       { at: "messages", text: LORE, ttl: "1h" },
+      { at: "messages", text: NEWEST, ttl: null },
+    ]);
+  });
+
+  test("the opening parted from the prompt's system text in the same block: the texts joined are the block's as it was, and past the four the opening's mark stands where the sign-in's line and the tools' give way", () => {
+    const opening = "You narrate a harbour town.";
+    const payload = signedIn();
+    const system = payload["system"] as Block[];
+    system[1]!.text = `${opening}\n\nThe preset: second person, present tense.`;
+    const joined = system.map((block) => block.text).join("");
+    fitMarks("anthropic-messages", payload, { front: [LORE], tailShort: true, opening });
+    expect((payload["system"] as Block[]).map((block) => block.text).join("")).toBe(joined);
+    expect(marksOf(payload)).toEqual([
+      { at: "system", text: opening, ttl: "1h" },
+      { at: "system", text: "\n\nThe preset: second person, present tense.", ttl: "1h" },
+      { at: "messages", text: LORE, ttl: "1h" },
+      { at: "messages", text: NEWEST, ttl: null },
+    ]);
+  });
+
+  test("a request that ends on the assistant's prefilled start has its history marked on the last block before the prefill", () => {
+    const payload = { system: [{ type: "text", text: "You narrate a harbour town.", cache_control: { type: "ephemeral" } }], messages: [{ role: "user", content: LORE }, { role: "user", content: NEWEST }, { role: "assistant", content: "Ilse" }] };
+    fitMarks("anthropic-messages", payload, {});
+    expect(marksOf(payload)).toEqual([
+      { at: "system", text: "You narrate a harbour town.", ttl: null },
       { at: "messages", text: NEWEST, ttl: null },
     ]);
   });

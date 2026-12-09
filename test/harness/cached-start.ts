@@ -12,7 +12,10 @@
 // agent's key, or its id), in a turn, with a moment meant to change its start where the trace names
 // one before it (`callsOf`). The rules, for each request:
 // - `opening`: it carries its agent's opening as the agent's call before it did: the tools and the
-//   system (with OpenAI's and a chat server's system messages at the head of the list).
+//   system (with OpenAI's and a chat server's system messages at the head of the list). On
+//   Anthropic's API, where the agent's opening is a system block of its own (the stage names its
+//   size, from the call's start), the system blocks after it are the prompt's own system text, the
+//   host's, and its opening ends with the opening's block.
 // - `fields`: every field besides its parts and its room (the most it may write, wherever a body
 //   says it), with the headers that key a provider's cache, is as in that call before.
 // - `extends`: within a turn, it is the agent's call before it whole, with what came after; at a
@@ -27,9 +30,12 @@
 //   that each turn writes again only what the turn before added; or, after a turn with none before,
 //   the history that turn was given.
 // - `marks`: on Anthropic's API, a call that asks a cache has its marks on the last tool it is given
-//   (not a deferred placeholder after it), on the system, at the front where its turn has one, and on
-//   its last block; a mark more is no miss. Where the four the API takes are spent, the tools' mark
-//   goes, as the layer lets it go.
+//   (not a deferred placeholder after it), on the opening's block where it is one of its own and on
+//   the system's last, at the front where its turn has one (where its turn has none, at the end of
+//   its own history, which the turn after it shares as its front), and on its last block; a mark
+//   more is no miss. A request that ends on the assistant's prefilled start has that last mark on the
+//   last block before the prefill. Where the four the API takes are spent, the tools' mark goes, as
+//   the layer lets it go: the opening's block, or the system's, stands for it.
 import type { JsonValue, TraceRecord } from "../../src/contract";
 import { type Api, apiOf } from "./wire-answers";
 import type { Wired } from "./wire-record";
@@ -47,6 +53,8 @@ export interface Read {
   /** How many of `parts` are tools, and how many the opening: the tools and the system. */
   tools: number;
   opening: number;
+  /** On Anthropic's API, where the request ends on the assistant's prefilled start: the first of its parts. */
+  prefill?: number;
   /** Every field besides the parts and the room, and the headers that key a provider's cache, as one text. */
   fields: string;
 }
@@ -86,21 +94,28 @@ function listOf(value: Json): JsonValue[] {
   return Array.isArray(value) ? value : [];
 }
 
-/** A request read as its provider reads its start. */
-export function readRequest(request: Wired): Read {
+/** A request read as its provider reads its start; `openingChars`, the size of its agent's opening where the stage names it: on Anthropic's API a system block of that size ends the opening. */
+export function readRequest(request: Wired, openingChars?: number): Read {
   const body = JSON.parse(request.body) as Record<string, JsonValue>;
   const api = apiOf(request.url);
   const parts: Part[] = [];
   let tools = 0;
   let opening = 0;
+  let prefill: number | undefined;
   if (api === "anthropic") {
     for (const tool of listOf(body["tools"])) parts.push(partOf(tool, "tool"));
     tools = parts.length;
-    for (const block of typeof body["system"] === "string" ? [{ type: "text", text: body["system"] }] : listOf(body["system"])) parts.push(partOf(block, "system"));
+    const system = typeof body["system"] === "string" ? [{ type: "text", text: body["system"] }] : listOf(body["system"]);
+    for (const block of system) parts.push(partOf(block, "system"));
     opening = parts.length;
-    for (const message of listOf(body["messages"])) {
+    // The agent's opening as a block of its own: what follows it of the system is the prompt's.
+    const own = openingChars === undefined ? -1 : system.findIndex((block) => isObject(block) && typeof block["text"] === "string" && block["text"].length === openingChars);
+    if (own >= 0 && own < system.length - 1) opening = tools + own + 1;
+    const messages = listOf(body["messages"]);
+    for (const [at, message] of messages.entries()) {
       if (!isObject(message)) continue;
       const content = typeof message["content"] === "string" ? [{ type: "text", text: message["content"] }] : listOf(message["content"]);
+      if (at === messages.length - 1 && message["role"] === "assistant" && at > 0) prefill = parts.length;
       for (const block of content) parts.push(partOf(block, String(message["role"])));
     }
   } else if (api === "gemini") {
@@ -127,7 +142,7 @@ export function readRequest(request: Wired): Read {
   }
   const fields = without(Object.fromEntries(Object.entries(body).filter(([key]) => !Object.hasOwn(PART_KEYS, key))), ROOM_KEYS);
   const keyed = Object.fromEntries(KEY_HEADERS.flatMap((name) => (request.headers[name] !== undefined ? [[name, request.headers[name]]] : [])));
-  return { api, parts, tools, opening, fields: JSON.stringify({ url: request.url, fields, keyed }) };
+  return { api, parts, tools, opening, ...(prefill !== undefined ? { prefill } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
 }
 
 /** How many parts two lists of parts share from their start. */
@@ -160,6 +175,8 @@ export interface Call {
   turn: number;
   cached: boolean;
   moment?: Moment;
+  /** The size of its agent's opening in characters, as the call's start names it. */
+  opening?: number;
 }
 
 /** What the reading of a play is given: each request's call, and for each turn its front (the last message of the host's history it shares with the turn before) and what it reads from the cache (the front the turn before shared with its own, or after a turn with none before, the history it was given); none for a turn with no turn before. */
@@ -201,7 +218,8 @@ export function callsOf(records: readonly TraceRecord[], turns: readonly string[
       pending.delete(agent);
       seen.add(agent);
       at.set(`${record.run}|${record.agent?.id ?? ""}|${event.call}`, calls.length);
-      calls.push({ agent, turn: turns.indexOf(record.scope.turn ?? ""), cached: false, ...(moment !== undefined ? { moment } : {}) });
+      const opening = event.parts?.find((part) => part.part === "opening")?.chars;
+      calls.push({ agent, turn: turns.indexOf(record.scope.turn ?? ""), cached: false, ...(moment !== undefined ? { moment } : {}), ...(opening !== undefined ? { opening } : {}) });
     } else if (event.kind === "call_ended") {
       const call = calls[at.get(`${record.run}|${record.agent?.id ?? ""}|${event.call}`) ?? -1];
       if (call !== undefined) call.cached = event.cache !== undefined && event.cache.asked !== "none";
@@ -226,7 +244,7 @@ export interface Finding {
  * request is and what came before it are the stage's to say.
  */
 export function cachedStart(requests: readonly Wired[], played?: Played): Finding[] {
-  const read = requests.map(readRequest);
+  const read = requests.map((request, at) => readRequest(request, played?.calls[at]?.opening));
   const findings: Finding[] = [];
   const byAgent = new Map<string, number[]>();
   if (played !== undefined && played.calls.length !== requests.length) return [{ rule: "opening", request: 0, turn: 0, detail: `the stage names ${played.calls.length} calls for ${requests.length} requests` }];
@@ -239,9 +257,15 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
     const frontText = played?.fronts?.[turn];
     const front = frontText === undefined ? -1 : holding(r.parts, frontText);
     if (r.api === "anthropic" && (call?.cached ?? r.parts.some((part) => part.marked))) {
-      // The last tool the model is given (a deferred placeholder after it is not), the system, the front, the last part. Past the API's four, the tools' mark goes first: the system's stands for it.
+      // The last tool the model is given (a deferred placeholder after it is not), the opening's block and the system's last, the front, the last part. Past the API's four, the tools' mark goes first: the opening's block, or the system's, stands for it.
       const tool = r.parts.slice(0, r.tools).findLastIndex((part) => !part.text.includes('"defer_loading":true'));
-      const due = [...(tool >= 0 ? [tool] : []), ...(r.opening > r.tools ? [r.opening - 1] : []), ...(front >= 0 ? [front] : []), r.parts.length - 1];
+      const system = r.parts.findLastIndex((part, at) => at >= r.tools && part.text.startsWith("system:"));
+      // A turn with no front marks the end of its own history, which the turn after it shares as its front.
+      const ownText = frontText === undefined && played !== undefined && played.calls.some((other) => other.turn === turn + 1) ? played.fronts?.[turn + 1] : undefined;
+      const own = ownText === undefined ? -1 : holding(r.parts, ownText);
+      // A request that ends on the assistant's prefilled start has its last mark on the last block before the prefill: the history the next turn shares.
+      const last = (r.prefill ?? r.parts.length) - 1;
+      const due = [...new Set([...(tool >= 0 ? [tool] : []), ...(r.opening > r.tools ? [r.opening - 1] : []), ...(system >= r.tools ? [system] : []), ...(front >= 0 ? [front] : []), ...(own >= 0 ? [own] : []), last])];
       const full = due.length > MOST_MARKS || r.parts.filter((part) => part.marked).length >= MOST_MARKS;
       const missing = due.filter((index) => r.parts[index]?.marked !== true && !(full && index === tool));
       if (missing.length > 0) found("marks", `no mark on its parts ${missing.join(", ")}, where its marks must sit (${due.join(", ")})`);

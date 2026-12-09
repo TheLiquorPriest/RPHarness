@@ -1248,10 +1248,11 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
   if (cacheRetention === "none") return { cacheRetention };
   const front = settings.cacheFront ? cache?.front : undefined;
-  const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}) };
+  const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}), ...(cache?.opening !== undefined && cache.opening !== "" ? { opening: cache.opening } : {}) };
   const working = settings.cacheWarm ? cache?.working : undefined;
   const margin = settings.cacheWarmMargin;
-  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}) } } : {}) };
+  // The marks are fitted on every request that asks a cache: a request that ends on a prefill is marked before it whatever else is asked.
+  return { cacheRetention, marks, ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}) } } : {}) };
 }
 
 /**

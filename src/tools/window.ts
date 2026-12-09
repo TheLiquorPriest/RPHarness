@@ -18,7 +18,7 @@ import type { LoadedTools } from "../loop/types";
 import type { Asked, LedgerRow, Window, WindowAsk } from "../loop/window";
 import type { SharedWindows, WindowAnswer, WindowLife, WindowMember } from "../windows/api";
 import { listOnce } from "../files/template";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
+import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
 
 /** The tool's name, and its family's. */
 export const WINDOW = "window";
@@ -271,6 +271,24 @@ function summary(spared: number, following: number, words: Words, weights: { cac
   return spared >= 0 ? words("spared", { ...fields, spared, saved: Math.round(spared * weights.cached), cached_weight: weights.cached }) : words("added", { ...fields, added: -spared });
 }
 
+/**
+ * What the window tool gives a program, the same thing its words say: an answer that gives its list,
+ * the list (each item with the fields its line names, and the tokens they hold); any other, each line
+ * it said, by the line's name in its file and the fields it was said with.
+ */
+const LIST_DATA = {
+  oneOf: [
+    DATA.object({ tokens: DATA.count, items: DATA.list(DATA.object({ name: DATA.string, tokens: DATA.count }, ["name", "tokens"])) }, ["tokens", "items"]),
+    DATA.object({ lines: DATA.list(DATA.object({ line: DATA.string, fields: { type: "object" } }, ["line", "fields"])) }, ["lines"]),
+  ],
+};
+
+/** The window's list as a value: its items' fields as their lines name them, loaded tools last. */
+function listOf(window: Window | undefined, loads: LoadedTools | undefined): JsonValue {
+  const { rows, tokens } = window?.ledger() ?? { rows: [], tokens: 0 };
+  return { tokens, items: [...rows.map(rowFields), ...(loads?.list() ?? []).map(toolRow)] };
+}
+
 export function windowTool(deps: WindowToolDeps): OwnTool {
   const member = { type: "object", properties: { who: { type: "string" }, as: { type: "string", enum: ["writer", "reader"] } }, required: ["who"] };
   return {
@@ -299,8 +317,15 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       [],
       deps.text,
     ),
+    dataSchema: LIST_DATA,
     async run(args, ctx) {
-      const words = await deps.words();
+      const lines = await deps.words();
+      // Each line said, by its name and its fields: what an answer that gives no list gives a program.
+      const told: JsonValue[] = [];
+      const words: Words = (name, fields) => {
+        told.push({ line: name, fields: Object.fromEntries(Object.entries(fields ?? {}).filter((entry): entry is [string, JsonValue] => entry[1] !== undefined)) });
+        return lines(name, fields);
+      };
       const window = deps.of(ctx.agent);
       const given = fieldsOf(args);
       const shared = await sharedAsked(given, ctx.agent, window, deps.shared, deps.member, words);
@@ -315,20 +340,20 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
         ...(handoff !== undefined ? { handoff: { note: text(handoff, "note") ?? "", keep: names(handoff["keep"]).map((item) => item.name) } } : {}),
       };
       const own = asked.letGo.length > 0 || asked.bringBack.length > 0 || asked.handoff !== undefined;
-      if (shared.asked && !own && toolAsks.length === 0) return answer(shared.lines.join("\n"), shared.refused);
+      if (shared.asked && !own && toolAsks.length === 0) return { ...answer(shared.lines.join("\n"), shared.refused), data: { lines: told } };
       if (window === undefined) return answer([...shared.lines, words("no_window")].filter((line) => line !== undefined && line !== "").join("\n"), true);
       if (!own && toolAsks.length === 0) {
         const { rows, tokens } = window.ledger();
         const tools = ctx.loads?.list() ?? [];
-        if (rows.length === 0 && tools.length === 0) return answer(words("nothing"));
-        const lines = [words("ledger", { count: rows.length + tools.length, tokens }), ...rows.map((row) => words("item", rowFields(row))), ...tools.map((tool) => words("item", toolRow(tool)))];
-        return answer(lines.filter((line): line is string => line !== undefined && line !== "").join("\n"));
+        if (rows.length === 0 && tools.length === 0) return { ...answer(lines("nothing")), data: listOf(window, ctx.loads) };
+        const listed = [lines("ledger", { count: rows.length + tools.length, tokens }), ...rows.map((row) => lines("item", rowFields(row))), ...tools.map((tool) => lines("item", toolRow(tool)))];
+        return { ...answer(listed.filter((line): line is string => line !== undefined && line !== "").join("\n")), data: listOf(window, ctx.loads) };
       }
       const outcome = own ? await window.ask(asked, ctx.callId) : undefined;
       const tools = await toolsChanged(toolAsks, ctx.loads, words);
       // A handoff keeps the tools loaded and offered, and names them.
       const loaded = (ctx.loads?.list() ?? []).flatMap((tool) => (tool.offered ? [`${TOOL}${tool.name}`] : []));
-      return answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made));
+      return { ...answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made)), data: { lines: told } };
     },
   };
 }

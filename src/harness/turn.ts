@@ -44,7 +44,7 @@ import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, t
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
-import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
+import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
@@ -52,7 +52,7 @@ import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadO
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
-import { type WorkflowEvent, WorkflowRuns } from "../tools/base/workflow";
+import type { WorkflowEvent } from "../tools/base/workflow";
 import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
@@ -381,9 +381,8 @@ export class Turn {
   readonly #desk = new ReplyDesk();
   /** The families whose guide a tool search gave each agent of the turn but the lead (the lead's are the session's, in its cache). */
   readonly #guides = new Map<string, Set<string>>();
-  readonly #todos = new TodoLists();
-  /** What the workflow tool keeps of each agent's run in this turn: the workflow it chose, and the skills its phases gave. */
-  readonly #workflowRuns = new WorkflowRuns();
+  /** The last runner of each agent of the turn, by its id, kept after its work ended: what its documents hold for the turn's run is read through it (`AgentRunner.todo`). */
+  readonly #runners = new Map<string, AgentRunner>();
   /** The workflows the lead's briefing was handed whole for a situation of the turn, by name. */
   #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
@@ -1681,6 +1680,7 @@ export class Turn {
    */
   #track(entry: { runner: AgentRunner; work: Work }): () => void {
     this.#working.add(entry);
+    this.#runners.set(entry.runner.agent.id, entry.runner);
     if (this.#stopped) entry.work.stop();
     else if (this.#timeUp !== undefined) entry.runner.limit(this.#timeUp);
     return () => this.#working.delete(entry);
@@ -1747,7 +1747,6 @@ export class Turn {
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
       words: (name, fields) => this.#words(name, fields),
-      todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
       reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
@@ -1767,7 +1766,6 @@ export class Turn {
       // The lead's run is the general one; each agent the team made, the one it was made for.
       runOf: (agent) => this.#team?.runOf(agent.id) ?? {},
       workflows: {
-        runs: this.#workflowRuns,
         traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
         handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
       },
@@ -1916,7 +1914,7 @@ export class Turn {
 
   /** RPH's own facts for an agent, now (§5.4 "Facts"). */
   #ownFacts(agent: AgentRef): OwnFactValues {
-    const open = this.#todos.get(agent.id).filter((item) => !item.done);
+    const open = (this.#runners.get(agent.id)?.todo() ?? []).filter((item) => !item.done);
     // What is left to the agent at work under its own limits and the turn's.
     const runner = [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
     const left = leftFact(runner?.left() ?? {}, this.#limits.left());

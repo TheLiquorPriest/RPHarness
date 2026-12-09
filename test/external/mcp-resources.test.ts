@@ -7,6 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { HostTool, SwitchesPort, SwitchState } from "../../src/contract";
 import { resourceTools } from "../../src/external/mcp/resources";
+import { dataMisfit } from "../../src/loop/check";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
 import type { McpServer } from "../../src/files/mcp";
@@ -87,6 +88,21 @@ test("one server's resources are listed a page at a time, the next page by its c
   const second = JSON.parse(textOf(await list.run({ server: "harbor", cursor: first.nextCursor }, ctx())));
   expect(second).toEqual({ server: "harbor", resources: [{ server: "harbor", uri: "fixture://chart", name: "chart", mimeType: "application/octet-stream" }] });
   expect(JSON.parse(textOf(await list.run({}, ctx()))).resources.map((one: { name: string }) => one.name)).toEqual(["tide", "chart"]);
+});
+
+test("each list gives a program the list its words hold, as data that fits the tool's schema: one server's page, every server's, and one with a server's failure", async () => {
+  const fits = async (tool: HostTool, args: Record<string, string>) => {
+    const result = await tool.run(args, ctx());
+    return [tool.name, result.data !== undefined && dataMisfit(tool.dataSchema!, result.data) === undefined, result.data === undefined ? undefined : JSON.stringify(result.data) === textOf(result)];
+  };
+  const { resources } = await offered(flagged("--paged"));
+  for (const name of ["list_mcp_resources", "list_mcp_resource_templates"]) {
+    expect(await fits(toolNamed(resources, name), { server: "harbor" })).toEqual([name, true, true]);
+    expect(await fits(toolNamed(resources, name), {})).toEqual([name, true, true]);
+  }
+  await servers?.close();
+  const refusing = await offered(flagged("--refuse-resources"));
+  expect(await fits(toolNamed(refusing.resources, "list_mcp_resources"), {})).toEqual(["list_mcp_resources", true, true]);
 });
 
 test("in a list of every server's resources, a server's failure is said as a call's is: silence by its line, its own error by its own words cleaned", async () => {

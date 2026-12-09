@@ -33,6 +33,14 @@ export interface ToolResult {
   /** Data for the live view and the Turn page, never sent to the model. */
   details?: JsonValue;
   /**
+   * For a tool that gives a `dataSchema`: what its words say, as a value, for a program that calls the
+   * tool (a script of code mode), which reads it in place of the words. Never sent to the model, and
+   * nothing the harness does to the words (the door, a cut, a rule's note, `into`) touches it. One that
+   * does not fit the schema is dropped: a model's call loses only the value (the log says so once for the
+   * tool), a program's call fails. An answer marked `error` may leave it out.
+   */
+  data?: JsonValue;
+  /**
    * The path, as agents see the files, of the file that holds this answer whole (plan 3.2 §5.3). RPH
    * sets it for the answers it keeps itself: a read's, saved in the turn's `queries/`, and one cut to
    * fit, kept in `cache/results/`. A host's tool may set it for an answer it kept in a file of its
@@ -141,6 +149,13 @@ export interface HostTool {
   description: string;
   /** Its arguments, as an object schema. */
   parameters: JsonSchema;
+  /** The schema of the `data` every answer of it not marked `error` gives (`ToolResult.data`). None: it gives none, and a program that calls it reads its words. */
+  dataSchema?: JsonSchema;
+  /**
+   * It only reads: a call of it a restart cut off may simply run again, and a second run changes
+   * nothing anyone keeps. None: such a call is answered as cut off, and never runs again.
+   */
+  replay?: "safe";
   /**
    * For a tool that runs a command or calls out (an MCP server's tool, a command tool, an HTTP
    * tool): what it runs or calls. It is found, and run, only while the host's switches say that

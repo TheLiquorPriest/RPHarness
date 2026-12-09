@@ -76,7 +76,7 @@ export interface HostDisk {
   list(folder: string): Promise<FileInfo[] | undefined>;
   /** Makes a folder and the folders above it; `mode` for each it makes. */
   folder(path: string, mode?: number): Promise<void>;
-  /** Replaces a file whole (making it, and the folders above it): a reader meets the old file or the new one, never half of either. `mode` is a new file's. In the file's turn (`one`, `Place`). */
+  /** Replaces a file whole (making it, and the folders above it): a reader meets the old file or the new one, never half of either. It is made with `mode`, `0o644` where none is given (less the process's mask), whatever mode the file it replaces had. In the file's turn (`one`, `Place`). */
   replace(path: string, data: string | Uint8Array, mode?: number): Promise<void>;
   /** Adds to a file's end, making it and the folders above it. In the file's turn (`one`, `Place`). */
   append(path: string, data: string | Uint8Array): Promise<void>;
@@ -216,7 +216,7 @@ export function hostDisk(env: ExecutionEnv, options: HostDiskOptions): HostDisk 
       const folder = dirname(path);
       const temp = join(folder, `.${randomUUID()}.tmp`);
       try {
-        getOrThrow(await env.writeFile(temp, data, context, mode !== undefined ? { mode } : undefined));
+        getOrThrow(await env.writeFile(temp, data, context, { mode: mode ?? 0o644 }));
         getOrThrow(await env.flushFile(temp, context));
         getOrThrow(await env.renameFile(temp, path, context));
       } catch (error) {

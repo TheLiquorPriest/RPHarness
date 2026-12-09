@@ -108,3 +108,20 @@ describe("changes asked in order", () => {
     expect(await disk.one(file, async () => "after")).toBe("after");
   });
 });
+
+describe("the modes of what is made", () => {
+  test("a file written whole is made readable by all and writable by its owner alone, whatever the process's mask lets through", async () => {
+    const disk = hostDisk(machineEnv({ cwd: dir }), { flushFolders: false });
+    const mask = process.umask(0);
+    try {
+      await disk.replace(join(dir, "note.md"), "a note\n");
+      await writeFile(join(dir, "over.md"), "before\n", { mode: 0o666 });
+      await disk.replace(join(dir, "over.md"), "after\n");
+      await disk.replace(join(dir, "secret.json"), "{}\n", 0o600);
+    } finally {
+      process.umask(mask);
+    }
+    const modes = await Promise.all(["note.md", "over.md", "secret.json"].map(async (name) => ((await stat(join(dir, name))).mode & 0o777).toString(8)));
+    expect(modes).toEqual(["644", "644", "600"]);
+  });
+});

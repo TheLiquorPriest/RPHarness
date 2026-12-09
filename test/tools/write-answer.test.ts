@@ -187,4 +187,38 @@ describe("file_write", () => {
     await failed({ edits: [{ old: "", new: "Twine" }] }, worded("needs", { op: "edit", fields: ["edits"] }));
     await failed({ old: "", new: "Twine" }, worded("needs", { op: "edit", fields: ["old"] }));
   });
+
+  describe("an edit is exact: no byte outside the text asked changes, and an old text not in the file as it is changes nothing", () => {
+    /** A paragraph of one line with curly quotes, an em dash, an ellipsis, a no-break space and two trailing spaces, beside another such. */
+    const PROSE = "\u201CThe lamp\u2019s lit,\u201D she said \u2014 and waited\u2026 the\u00A0tide turned.  \nHe said \u201Cno\u201D \u2014 twice\u2026  \n";
+    const bytesOf = async (path: string): Promise<Buffer> => {
+      const read = await b.host.files.readBytes(SCOPE, path);
+      return Buffer.from(read.status === "bytes" ? read.data : new Uint8Array());
+    };
+
+    test("an exact old text changes only the stretch asked; every other byte of the file is as it was", async () => {
+      const path = `${notes}prose-exact.md`;
+      await call({ path, op: "write", text: PROSE });
+      const answer = await call({ path, op: "edit", edits: [{ old: "and waited", new: "and wept" }] });
+      expect(answer.error).toBeUndefined();
+      expect((await bytesOf(path)).equals(Buffer.from(PROSE.replace("and waited", "and wept"), "utf8"))).toBe(true);
+    });
+
+    test("an old text typed with a straight quote where the file has a curly one is no match, the file byte for byte as it was", async () => {
+      const path = `${notes}prose-straight.md`;
+      await call({ path, op: "write", text: PROSE });
+      const answer = await call({ path, op: "edit", edits: [{ old: "The lamp's lit", new: "The lamp's out" }] });
+      expect(textOf(answer)).toBe(worded("no_match", { path, edit: 1 }));
+      expect(answer.error).toBe(true);
+      expect((await bytesOf(path)).equals(Buffer.from(PROSE, "utf8"))).toBe(true);
+    });
+
+    test("of several edits in one call, one not exact: none is made", async () => {
+      const path = `${notes}prose-several.md`;
+      await call({ path, op: "write", text: PROSE });
+      const answer = await call({ path, op: "edit", edits: [{ old: "and waited", new: "and wept" }, { old: "He said \"no\"", new: "He said yes" }] });
+      expect(textOf(answer)).toBe(worded("no_match", { path, edit: 2 }));
+      expect((await bytesOf(path)).equals(Buffer.from(PROSE, "utf8"))).toBe(true);
+    });
+  });
 });

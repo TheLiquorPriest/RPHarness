@@ -444,7 +444,8 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
       // The lines Pi's edit changed are read from its patch of the file (`EditToolDetails.patch`).
       let patch: string | undefined;
       if (edits !== undefined) {
-        const edited = await ranPi(createEditTool(), { path: rooted(path), edits: edits.map((edit) => ({ oldText: edit.old, newText: edit.new })) }, call);
+        // Found only as the file holds it: a near match would rewrite every line it touched from a normalized copy (its quotes, dashes and spaces made plain), outside the text asked to change.
+        const edited = await ranPi(createEditTool({ fuzzyMatch: false }), { path: rooted(path), edits: edits.map((edit) => ({ oldText: edit.old, newText: edit.new })) }, call);
         patch = edited.result?.details?.patch;
         ran = edited;
       } else ran = await ranPi(createWriteTool(), { path: rooted(path), content: body ?? "" }, call);

@@ -657,6 +657,12 @@ export class Seats {
    */
   async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }): Promise<void> {
     const { user, chat } = owner;
+    // What a kill during a copy, or before its move into place, left of it (the copy, whole or not, and its journal) is never read: taken out, whether or not a copy is made now.
+    const making = `${file}.copying`;
+    const unmake = (): void => {
+      for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`${making}${suffix}`, { force: true });
+    };
+    unmake();
     if (this.ancestors === undefined || ((await this.roots?.(user, chat)) ?? []).length > 0) return;
     for (const from of await this.ancestors(owner)) {
       // An ancestor this build never opened: opened first, which carries its earlier databases, so the branch begins from it as carried.
@@ -665,9 +671,13 @@ export class Seats {
         ancestor.release();
       }
       if (!isFile(await placeOf(port, { user, chat: from, session: "" }))) continue;
-      const making = `${file}.copying`;
-      rmSync(making, { force: true });
-      const copied = await this.copy({ user, chat: from }, making);
+      let copied: StoreCopy | undefined;
+      try {
+        copied = await this.copy({ user, chat: from }, making);
+      } finally {
+        // A copy that failed, or was not made, leaves nothing; one made is moved into place whole, at once.
+        if (copied?.copied !== true) unmake();
+      }
       if (!copied.copied) continue;
       renameSync(making, file);
       this.#log.info("A chat's database was copied from the chat it was branched from.", { user, chat, from });

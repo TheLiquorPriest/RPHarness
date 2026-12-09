@@ -8,8 +8,8 @@
 // own to carry. The other process is this file run again. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -135,6 +135,59 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
       const own = await seats.hold({ user: USER, chat: "c-own", session: "s3" }, settings);
       expect(await own.seat.find("session:s1", BACKGROUND_CONTEXT)).toBeUndefined();
       own.release();
+    } finally {
+      await seats.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** What a process killed while it copies a database leaves at `making`: the copy as far as it went, and its hot journal. The killed process is a script run for it. */
+  async function killedCopying(making: string): Promise<void> {
+    const script = `const { Database } = require("bun:sqlite"); const db = new Database(${JSON.stringify(making)}); db.exec("PRAGMA journal_mode = DELETE"); db.exec("PRAGMA cache_size = 1"); db.exec("CREATE TABLE t (x BLOB)"); db.exec("BEGIN"); for (let n = 0; n < 200; n += 1) db.run("INSERT INTO t VALUES (randomblob(4096))"); console.log("cut"); setInterval(() => undefined, 60000);`;
+    await mkdir(dirname(making), { recursive: true });
+    const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+    const reader = child.stdout.getReader();
+    let heard = "";
+    while (!heard.includes("cut")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      heard += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    child.kill(9);
+    await child.exited;
+    expect([existsSync(making), existsSync(`${making}-journal`)]).toEqual([true, true]);
+  }
+
+  test("a kill during a branch's copy, or before its move into place, leaves nothing of the copy: the next open finds the branch's database whole, copied again, or makes it afresh where there is nothing to copy", async () => {
+    const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "rph-branch-"));
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
+    const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const fileOf = (chat: string): string => join(dir, chat, "rph.sqlite");
+    const port: DurablePort = { file: async (owner) => ("chat" in owner ? fileOf(owner.chat) : join(dir, `_${owner.session}`, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };
+    const seats = new Seats(port, quiet, settings);
+    seats.roots = async () => [];
+    // c-2 and c-4 were branched from c-1; c-3's source is gone, so there is nothing to copy.
+    seats.ancestors = async ({ chat }) => (chat === "c-2" || chat === "c-4" ? ["c-1"] : []);
+    const left = async (chat: string): Promise<string[]> => (await readdir(join(dir, chat))).filter((name) => name.includes(".copying"));
+    try {
+      const source = await seats.hold({ user: USER, chat: "c-1", session: "s1" }, settings);
+      await (await source.seat.harness.conversation(await source.seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "Fixture: before the branch.\n" } } }, BACKGROUND_CONTEXT);
+      source.release();
+      // Killed in the copy: the copy as far as it went, and its journal.
+      for (const chat of ["c-2", "c-3"]) await killedCopying(`${fileOf(chat)}.copying`);
+      // Killed after the copy, before its move into place: the copy whole.
+      await mkdir(join(dir, "c-4"), { recursive: true });
+      expect(await seats.copy({ user: USER, chat: "c-1" }, `${fileOf("c-4")}.copying`)).toMatchObject({ copied: true });
+      for (const [chat, copied] of [["c-2", true], ["c-3", false], ["c-4", true]] as const) {
+        const branch = await seats.hold({ user: USER, chat, session: "s2" }, settings);
+        try {
+          expect((await branch.seat.find("session:s1", BACKGROUND_CONTEXT)) !== undefined).toBe(copied);
+        } finally {
+          branch.release();
+        }
+        expect(await left(chat)).toEqual([]);
+      }
     } finally {
       await seats.close();
       await rm(dir, { recursive: true, force: true });

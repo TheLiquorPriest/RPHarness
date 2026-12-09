@@ -39,8 +39,10 @@ export interface ReplyWork {
   edit(call: EditCall, ctx: ToolCtx): Promise<LoopToolResult>;
   /** Sends the draft's parts as one reply, or a file's text (`path`), whole. */
   release(path: string | undefined, ctx: ToolCtx): Promise<LoopToolResult>;
-  /** A picture drawn to go with the reply (`Release.pictures`), by its path: whether it goes, which it does while the reply is not out. None: no reply takes one. */
-  picture?(path: string): boolean;
+  /** A picture drawn to go with the reply (`Release.pictures`), by its path and the agent that drew it: whether it goes, which it does while the reply is not out. None: no reply takes one. */
+  picture?(path: string, agent: string): boolean;
+  /** An agent's writes were dropped (by its handle): its pictures no longer go with the reply. */
+  dropped?(agent: string): void;
 }
 
 export function writeReply(work: ReplyWork, own: ToolText | undefined): OwnTool {

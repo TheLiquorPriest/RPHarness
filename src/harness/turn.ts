@@ -476,8 +476,8 @@ export class Turn {
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
   #owed: string | undefined;
   #released: { text: string; form: ReleaseForm; parts?: string[] } | undefined;
-  /** The pictures drawn in this turn to go with the reply (`Release.pictures`), in the order they were drawn. */
-  readonly #pictures: string[] = [];
+  /** The pictures drawn in this turn to go with the reply (`Release.pictures`), in the order they were drawn, each with the agent that drew it. */
+  #pictures: { path: string; agent: string }[] = [];
   /** The judging model of the `question:` rules, once the turn's rules are loaded. */
   #judges: Judges | undefined;
   /** The facts the turn's rules test, which the briefing names too. */
@@ -604,7 +604,7 @@ export class Turn {
         await this.#views?.written(path);
       },
       team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names },
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), picture: (path) => this.#withReply(path) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
       prompt: async () => this.#prompt,
@@ -968,6 +968,8 @@ export class Turn {
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
     const teamDeps: TeamDeps = {
       env: this.#env,
+      // A dropped agent's pictures do not go with the reply; their files stay.
+      dropped: (agent) => this.#unsend(agent.id),
       trace: this.#trace,
       guidance,
       ids: () => this.#c.ids(),
@@ -1706,7 +1708,7 @@ export class Turn {
       todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), picture: (path) => this.#withReply(path) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       team,
       jobs: this.#c.jobs,
       ids: () => this.#c.ids(),
@@ -2122,10 +2124,15 @@ export class Turn {
   }
 
   /** A picture drawn to go with the reply: it goes, where the reply is not out yet. */
-  #withReply(path: string): boolean {
+  #withReply(path: string, agent: string): boolean {
     if (this.#released !== undefined) return false;
-    this.#pictures.push(path);
+    this.#pictures.push({ path, agent });
     return true;
+  }
+
+  /** An agent's writes were dropped: its pictures no longer go with the reply. Their files are the harness's, and stay. */
+  #unsend(agent: string): void {
+    this.#pictures = this.#pictures.filter((picture) => picture.agent !== agent);
   }
 
   /**
@@ -2138,7 +2145,7 @@ export class Turn {
     this.#draft?.out();
     this.#released = { text, form, ...(parts !== undefined ? { parts } : {}) };
     this.#keep?.sink.finish({ ...this.#budget.used });
-    const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length, ...(this.#pictures.length > 0 ? { pictures: [...this.#pictures] } : {}) };
+    const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length, ...(this.#pictures.length > 0 ? { pictures: this.#pictures.map((picture) => picture.path) } : {}) };
     this.#trace.event(by, this.#parents.get(by.id), { kind: "released", release });
     this.#tell(env.events.released(this.scope, release));
     const turn = this.#places?.turn;

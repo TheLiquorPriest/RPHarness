@@ -58,7 +58,7 @@ export interface PictureToolDeps {
   pictures: { folder: string; seen: boolean };
   means: PictureMeans;
   /** A picture to go with the reply, by its path: true, it goes; false, the reply had already gone out; none (or no such means), the run has no reply. */
-  withReply?(path: string): boolean | undefined;
+  withReply?(path: string, agent: string): boolean | undefined;
   /** The host's `TurnEvents.picture`. */
   kept?(scope: RunScope, picture: PictureKept): Promise<void>;
   log: Log;
@@ -262,7 +262,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       // The pictures asked to go with the reply that do not: the caller may not send one, or the reply had already gone out.
       const unsent: { line: "not_with_reply" | "reply_out"; path: string }[] = [];
       for (const [at, picture] of kept.entries()) {
-        const goes = askedReply && right === "reply" ? deps.withReply?.(picture.path) : undefined;
+        const goes = askedReply && right === "reply" ? deps.withReply?.(picture.path, ctx.agent.id) : undefined;
         const withReply = goes === true;
         if (askedReply && right !== "reply") unsent.push({ line: "not_with_reply", path: picture.path });
         else if (goes === false) unsent.push({ line: "reply_out", path: picture.path });

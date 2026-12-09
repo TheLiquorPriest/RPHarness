@@ -481,6 +481,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   const teamDeps: TeamDeps = {
     env,
+    // A dropped agent's pictures do not go with the reply of the turn this run is tagged with, where it is open.
+    dropped: (agent) => turn()?.reply.dropped?.(agent.id),
     trace,
     guidance,
     ids: () => core.ids(),
@@ -686,7 +688,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             notices: words,
             pictures: settings.model.pictures,
             means: core.pictures,
-            withReply: (path) => turn()?.reply.picture?.(path),
+            withReply: (path, agent) => turn()?.reply.picture?.(path, agent),
             ...(env.events.picture !== undefined ? { kept: (at, picture) => env.events.picture?.(at, picture) ?? Promise.resolve() } : {}),
             log: env.log,
             now: () => env.clock.now(),

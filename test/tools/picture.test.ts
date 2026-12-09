@@ -232,6 +232,36 @@ test("a picture asked to go with a reply that had already gone out is kept and s
   expect((s.told.find((one) => one.kind === "picture")?.payload as PictureKept | undefined)?.reply).toBe(false);
 }, 30_000);
 
+const WARDEN = "---\nname: warden\ndescription: Fixture lead that can drop what its sub-agents wrote.\nmodel: default\ntools: [delegate, agent_drop]\ngiven: [prompt:*]\n---\nFixture warden: you run the turn.\n";
+
+/** How many tools' results a request to Anthropic carries: how far its agent's work has gone. */
+function results(body: Record<string, unknown>): number {
+  return JSON.stringify(body["messages"] ?? []).split('"tool_result"').length - 1;
+}
+
+test("a sub-agent's picture to go with the reply does not go once its lead drops its writes, and its file stays", async () => {
+  const { fetch, images } = server((_n, body) => {
+    if (JSON.stringify(body["system"] ?? "").includes("Fixture painter")) return results(body) === 0 ? anthropicTurn({ tool: { id: "toolu_p", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } }) : anthropicTurn({ text: "Drawn." });
+    const step = results(body);
+    if (step === 0) return anthropicTurn({ tool: { id: "toolu_d", name: "delegate", input: { agent: "painter", brief: "Draw the harbour at dusk." } } });
+    if (step === 1) return anthropicTurn({ tool: { id: "toolu_x", name: "agent_drop", input: { agent: "painter-1" } } });
+    return anthropicTurn({ text: "<reply>The harbour stays undrawn.</reply>" });
+  });
+  const s = await staged(fetch, { config: NAMED, files: { ".agents/warden.md": WARDEN, ...painter("reply") } });
+  const req = request("t1", { lead: "warden" });
+  const { outcome } = await s.turn(req);
+  expect(outcome.status).toBe("released");
+  expect(images).toHaveLength(1);
+  // It went with the reply as it was drawn, until its lead dropped what it wrote.
+  expect((s.told.find((one) => one.kind === "picture")?.payload as PictureKept | undefined)?.reply).toBe(true);
+  expect(s.told.filter((one) => one.kind === "dropStaged").map((one) => (one.payload as { id: string }).id)).toEqual(["painter-1"]);
+  expect((s.told.find((one) => one.kind === "released")?.payload as Release | undefined)?.pictures).toBeUndefined();
+  // Its file is paid for and the harness's: it stays.
+  const path = (s.trace.of("picture_drawn") as Of<"picture_drawn">[])[0]?.event.kept[0]?.path ?? "";
+  const read = await s.env.files.readBytes(req.scope, path);
+  expect(read.status === "bytes" ? [...read.data] : read).toEqual([...PICTURE]);
+}, 30_000);
+
 test("a picture asked for once a limit on calls is spent is not drawn, and the agent is told so", async () => {
   const { fetch, images } = server(() => anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk" } }, usage: { input: 1_000, output: 100 } }));
   const s = await staged(fetch, { config: `${NAMED}limits:\n  turn:\n    calls: 1\n`, files: painter("yes") });

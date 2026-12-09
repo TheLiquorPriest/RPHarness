@@ -27,8 +27,8 @@ const compiled = new WeakMap<object, CoercingValidator>();
 
 /**
  * pi's check of `args` against `schema`. Each argument that did not fit is named once, by its
- * dotted path, in the order pi-schema found them; one left out is `missing` (pi-schema's `required`,
- * found at the argument's own place). What fails the arguments as a whole (not an object, say) names
+ * dotted path, in the order pi-schema found them; one the call as sent holds nothing at (or null) is
+ * `missing`. What fails the arguments as a whole (not an object, say) names
  * no argument: the line says that much in its own words.
  */
 export function check(schema: JsonSchema, args: JsonValue): Checked {
@@ -44,14 +44,17 @@ export function check(schema: JsonSchema, args: JsonValue): Checked {
   const misfits: Misfit[] = [];
   for (const error of result.errors) {
     if (error.path === "") continue;
-    const argument = error.path
+    const steps = error.path
       .slice(1)
       .split("/")
-      .map((step) => step.replaceAll("~1", "/").replaceAll("~0", "~"))
-      .join(".");
+      .map((step) => step.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const argument = steps.join(".");
     if (seen.has(argument)) continue;
     seen.add(argument);
-    misfits.push({ argument, missing: error.keyword === "required" });
+    // Left out where the call as the model sent it holds nothing there (or null), whatever the keyword: an item of a list sent as text is missing, as the line has always said.
+    let value: JsonValue | undefined = args;
+    for (const step of steps) value = typeof value === "object" && value !== null && Object.hasOwn(value, step) ? (value as Record<string, JsonValue>)[step] : undefined;
+    misfits.push({ argument, missing: value === undefined || value === null });
   }
   return { misfits };
 }

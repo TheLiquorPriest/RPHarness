@@ -26,6 +26,8 @@ export const CALLS = worded(
     charsPerToken: { key: "tokens.charsPerToken", takes: { type: "number", least: 0.01 }, advise: { below: 2 }, default: 3.2, perConnection: false, at: "tokens.charsPerToken" },
     // A connection's ratio follows its last calls: enough that one odd call does not move it far.
     ratioCalls: { key: "tokens.ratioCalls", takes: { type: "whole", least: 1 }, default: 20, perConnection: false, at: "tokens.ratioCalls" },
+    // Pi's own count of a picture (4,800 characters at its 3.5), rounded up: a picture costs the same whatever a connection's text ratio, so it is counted in tokens and given to pi-ai's estimate as the characters that come to at the count's own ratio.
+    pictureTokens: { key: "tokens.pictureTokens", takes: { type: "whole", least: 0 }, default: 1372, perConnection: false, at: "tokens.pictureTokens" },
     // Each unset by default: the provider's own. `~` lifts in a chat what the global file sets. A bound a provider keeps is advice: another provider may take more.
     temperature: { key: `${SAMPLED}.temperature`, takes: { type: "number", least: 0 }, advise: { above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.temperature`, file: { file: "config.yml", key: "sampling.temperature" } },
     topP: { key: `${SAMPLED}.topP`, takes: { type: "number", least: 0, most: 1 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.top_p`, file: { file: "config.yml", key: "sampling.topP" } },

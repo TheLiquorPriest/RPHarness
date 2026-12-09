@@ -49,6 +49,9 @@ export interface PicturePlaces {
   worker?: string;
 }
 
+/** The types of picture a model takes: of those pi-images decodes, all but BMP. */
+const TAKEN: Readonly<Record<string, true>> = { "image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true };
+
 /** The picture processor, loaded at its first use. */
 export class Images {
   readonly #log: Log;
@@ -147,6 +150,23 @@ export class Images {
     if (mimeType === undefined) return undefined;
     const size = await this.size(bytes);
     return size === undefined ? undefined : { ...size, mimeType };
+  }
+
+  /** The type a picture's bytes are by their first bytes (`head` enough of them), of the five pi-images decodes; none for any other. */
+  type(head: Uint8Array): string | undefined {
+    return typeOf(head);
+  }
+
+  /**
+   * The type of picture `bytes` are, of those a model takes (PNG, JPEG, GIF, WebP), where pi-images
+   * decodes them; where the processor was not found, by their first bytes alone. None for any other
+   * bytes: a file named like a picture that holds none is no picture.
+   */
+  async taken(bytes: Uint8Array): Promise<string | undefined> {
+    const mimeType = typeOf(bytes);
+    if (mimeType === undefined || TAKEN[mimeType] !== true) return undefined;
+    if ((await this.#compiled()) === undefined) return mimeType;
+    return (await this.size(bytes)) === undefined ? undefined : mimeType;
   }
 
   /** A picture's size in pixels, as stored, read by decoding it; none where it does not decode or the processor was not found. */

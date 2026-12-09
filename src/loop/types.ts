@@ -1,6 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { Api, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
@@ -78,16 +79,21 @@ export interface AgentLoop {
   spent?(usage: PiUsage, aside: SpentAside): void;
 }
 
+/** What the runner makes its loop with: pi-agent-core's `AgentOptions`, and the count its agent's requests are made at, as it stands each time it is asked (`estimate`: its connection's characters to a token, a picture at `tokens.pictureTokens`), which a seat gives Pi Durable with its model. */
+export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions };
+
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentLoop.spent`). */
 export type SpentAside = { of: "warm" } | { of: "picture"; model: string };
 
 /**
- * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
- * `AgentOptions`: its request hook, its stream, its end of a round), the tools it holds, and the
- * runner's steps around each call (`LoopCalls`), which the loop's engine runs each call through; and
- * how each run of its work is made in its agent's span (`AgentSpan`), where its seat keeps telemetry.
+ * Makes the loop an agent runs on, from the options the runner makes for its work (`LoopOptions`:
+ * pi-agent-core's `AgentOptions`, its request hook, its stream, its end of a round, and its count),
+ * the tools it holds, and the runner's steps around each call (`LoopCalls`), which the loop's engine
+ * runs each call through; and how each run of its work is made in its agent's span (`AgentSpan`),
+ * where its seat keeps telemetry. `held`: the work the loop starts holding, where it goes on with a
+ * conversation's earlier work (its next request carries it), which its start is checked with.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop;
+export type LoopMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop) & { readonly held?: readonly AgentMessage[] };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -476,10 +482,12 @@ export interface ToolGate {
   /**
    * The line an answer of this call is turned into where the rescue lets it go (release 3.2.2's
    * means, section 2.3): the door's line and outline, naming the file its whole stands in, with the
-   * size and outline of what that file holds; and that file. Absent, or undefined: no line would be
-   * true of it, and it stays as it is.
+   * size and outline of what that file holds, and the file each of its pictures is kept in beside it;
+   * and that file. `size`: the answer as the request counts it, its pictures among it (`AnswerSize`),
+   * which is what the door weighs. Absent, or undefined: no line would be true of it (among them an
+   * answer whose pictures could not all be kept), and it stays as it is.
    */
-  door?(call: GateCall, text: string, scale?: number): Promise<{ text: string; path: string } | undefined>;
+  door?(call: GateCall, text: string, size: AnswerSize, scale?: number): Promise<{ text: string; path: string } | undefined>;
   /** What the agent is told when the rescue turned answers into their lines, each by its name and the file its line names. Absent, or undefined: nothing is told. */
   rescued?(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
   /**
@@ -489,6 +497,12 @@ export interface ToolGate {
    * is laid again of a thing that has not changed is the same bytes. Absent, or undefined: it is given whole.
    */
   attached?(name: string, text: string, atHand: boolean, ratio?: number): Promise<string | undefined>;
+}
+
+/** An answer's size as the request counts it: its tokens, its pictures among them at `tokens.pictureTokens` each, and the pictures it holds. */
+export interface AnswerSize {
+  tokens: number;
+  pictures: readonly ImageContent[];
 }
 
 /** What one model call is sent with besides its messages, decided in pi's request hook before that request alone. */
@@ -506,6 +520,8 @@ export interface CallSettings {
 export interface CallTerms {
   /** Characters per token on a connection that has reported no call (`tokens.charsPerToken`). */
   charsPerToken: number;
+  /** The tokens a picture counts as in every count of the harness's, whatever the characters to a token (`tokens.pictureTokens`). */
+  pictureTokens: number;
   /** The ratio each connection's own reports show (`model/ratio.ts`): asked before `charsPerToken`, and told each call its provider reported. Absent: every count is at `charsPerToken`. */
   ratios?: ConnectionRatios;
   /** The least room an answer is given (`limits.minAnswerTokens`): with less left under a limit, no call is made. */
@@ -699,6 +715,8 @@ export interface AgentOutcome {
    * provider gave where one reached RPH and the connection the last try was made on.
    */
   broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
+  /** For `failed`: a start that goes on from earlier work whose first request was past its room once its point had done its work (`WorkOptions.room`), not sent; its size and the room. `error` says so in the words of a start refused for its size. */
+  tooLarge?: { start: number; room: number };
   /** The text of its last message: a sub-agent's answer. Empty when it stopped first, or when its last call broke off. */
   text: string;
   /** For `limit` and `stopped`: what it had done by then: how many of its tool calls had finished, and the text of its last whole message (empty where it wrote none). */

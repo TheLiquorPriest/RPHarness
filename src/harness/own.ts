@@ -108,7 +108,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, d.ratioOf?.(agent) ?? settings.tokens.charsPerToken);
   // How the prompt tools read a name: the lore as the lead keeps it, each size at the reader's ratio.
   const reading = { sizes, ...(d.loreKept !== undefined ? { kept: d.loreKept } : {}) };
-  const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written };
+  const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written, pictures: d.pictures.images };
   return [
     fileRead(fileDeps),
     fileFind(fileDeps),

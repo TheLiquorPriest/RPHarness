@@ -77,8 +77,8 @@ export interface SessionsDeps {
   pageSize(scope: Scope): Promise<number>;
   /** The carried part (§10.2 block 3's layout), as the files for the session's chat stand. */
   carriedPart(scope: Scope): Promise<TemplatePart | undefined>;
-  /** How much of each call's answer a session carries into later turns, as the user's settings for its chat say (`sessions.carriedResultTokens`). */
-  carriedResults(scope: Scope): Promise<CarriedResults>;
+  /** How much of each call's answer a session carries into later turns, as the user's settings for its chat say (`sessions.carriedResultTokens`), counted at the ratio the lead `lead` counts at (its connection's), as its turn would; without a lead, at `tokens.charsPerToken`. */
+  carriedResults(scope: Scope, lead: string | undefined): Promise<CarriedResults>;
   /** Each chat's index of its sessions, which a listing reads. */
   listing: SessionListing;
   /** The session closed: what the harness and the model layer keep of it beside its file is let go. */
@@ -259,8 +259,9 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
 
     carried: (scope, carry) =>
       book.with(scope, async (file) => {
-        // Block 3 as the session's next turn would have it, after its newest turn on the path.
-        const [layout, results] = await Promise.all([d.carriedPart(scope), d.carriedResults(scope)]);
+        // Block 3 as the session's next turn would have it, after its newest turn on the path, counted at that turn's lead's ratio.
+        const lead = file.log.path(file.log.leaf).flatMap((entry) => (entry.type === "turn" ? [entry.lead] : [])).at(-1);
+        const [layout, results] = await Promise.all([d.carriedPart(scope), d.carriedResults(scope, lead)]);
         if (layout === undefined) return "";
         const record = layout.header["record"];
         const fields = await carriedFields({ carry, tree: file.log, from: file.log.leaf, scope, files: d.files, log: d.log, results, ...(typeof record === "string" ? { record } : {}) });

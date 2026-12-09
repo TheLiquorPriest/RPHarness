@@ -88,6 +88,7 @@ export async function turnGate(b: Bench, options: { clipChars?: number; approval
   return new TurnGate({
     scope: SCOPE,
     agent: LEAD,
+    pictureTokens: DEFAULT_SETTINGS.tokens.pictureTokens,
     trace: new RunTrace(b.host.trace, SCOPE, "kit-run", b.host.clock),
     clock: b.host.clock,
     files: b.host.files,

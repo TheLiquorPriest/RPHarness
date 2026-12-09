@@ -45,7 +45,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { AgentMessage, AgentOptions } from "@earendil-works/pi-agent-core";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
 import { MemoryStorage, recordUsage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
@@ -58,7 +58,7 @@ import { handedOnly } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
-import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type LoopCalls, type LoopHeldTool, type LoopMaker, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type LoopCalls, type LoopHeldTool, type LoopMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
 import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_READ } from "./loop";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
@@ -66,7 +66,7 @@ import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./s
 import { keepBeforeMigration } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
-import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
+import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
@@ -494,7 +494,9 @@ export class Seat {
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
     const initial = [...view];
-    return (options: AgentOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => {
+    // What its next request carries before what it is started with: the work it goes on from, then what was given to it and went into no request.
+    const held = [...view, ...queued];
+    const make = (options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
       for (const message of view) {
         if (message.role !== "toolResult" || !CUT_RESULTS.has(message)) continue;
@@ -514,6 +516,7 @@ export class Seat {
       this.#ready.set(loop, ready);
       return loop;
     };
+    return Object.assign(make, { held });
   }
 
   /**
@@ -614,6 +617,24 @@ export class Seat {
       conversation,
       stored.catch(() => undefined),
     );
+    await awaitWithContext(stored, context);
+  }
+
+  /**
+   * Passes over every message given to the conversation's agent that no run took (a talk's message
+   * whose start was refused for its size: `tooLarge`, what its request came to and its model's room):
+   * each stays in the conversation as it was given, no later run takes it, and it goes into no
+   * request (`PASSED`). Settles once that is stored; `context` bounds the wait.
+   */
+  async passOver(conversation: ConversationId, tooLarge: { size: number; room: number }, context: Context): Promise<void> {
+    await this.queued(conversation, context);
+    const stored = (async () => {
+      const handle = await this.#conversation(conversation, this.own);
+      const ids = unplaced(await entriesOf(handle, this.own)).map(({ id }) => id);
+      if (ids.length === 0) return;
+      const entry = await handle.submit({ type: "write", entry: { kind: PASSED, data: { ids, size: tooLarge.size, room: tooLarge.room } } }, this.own);
+      await entry.status(this.own);
+    })();
     await awaitWithContext(stored, context);
   }
 
@@ -1268,8 +1289,10 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
  * request handed to `stream`, which gives it to the loop of the conversation that makes it. A loop's
  * model is the one its conversation was last configured to (`DurableLoop.configuredModel`): a request
  * of its own may go on another (a setting's model for one call), which pi durable never asks for.
+ * A model a loop is configured to carries that loop's count (`Model.estimate`) as it stands when pi
+ * durable asks for it, so that its threshold and its cut count as the harness does.
  */
-function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
+export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<DurableLoop, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {
@@ -1279,10 +1302,20 @@ function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Dura
     }
     return undefined;
   };
+  const counted = (model: Model<Api> | undefined): Model<Api> | undefined => {
+    if (model === undefined) return undefined;
+    for (const loop of loops()) {
+      const on = loop.configuredModel;
+      if (on.provider !== model.provider || on.id !== model.id) continue;
+      const estimate = loop.estimate();
+      if (estimate !== undefined) return { ...model, estimate };
+    }
+    return model;
+  };
   // Of a request's options, the loop reads its provider session, its signal and the span Pi makes it in (its phase's, for pi-ai's span of the call) alone: everything else of the call is its runner's.
   const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry">): AssistantMessageEventStream => stream(model, options);
   const own: Partial<Models> = {
-    getModel: (provider, id) => inner().getModel(provider, id) ?? held(provider, id),
+    getModel: (provider, id) => counted(inner().getModel(provider, id) ?? held(provider, id)),
     stream: handed,
     streamSimple: handed,
     complete: (model, context, options) => handed(model, context, options).result(),

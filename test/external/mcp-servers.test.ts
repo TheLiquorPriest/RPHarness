@@ -213,3 +213,11 @@ test("each part of an answer as the model can take it: text, a picture and an em
   ]);
   await pidsOf(tools);
 });
+
+test("a resource a server names while it offers no resources is said with its address and no tool to read it, not given as data", async () => {
+  const server: McpServer = { ...started(), runs: { command: `${FIXTURE_SERVER} --no-resources` } };
+  const tools = await keep().tools(USER, [server], guidance, terms(), words);
+  const parts = await toolNamed(tools, "parts").run({}, ctx());
+  expect(parts.content[3]).toEqual({ type: "text", text: words("mcp_resource_link", { name: "tide", uri: "fixture://tide", server: "harbor", mime: "text/plain", description: "The tide table." }) ?? "" });
+  await pidsOf(tools);
+});

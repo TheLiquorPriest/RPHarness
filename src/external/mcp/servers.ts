@@ -341,7 +341,7 @@ export class McpServers {
       if (error instanceof McpConnectionClosedError) return answer(words("server_stopped", { tool, server: server.name }), true);
       throw new Error(clean(`The MCP server ${server.name} failed the call: ${errorText(error)}`));
     }
-    // Each part as the model can take it: text and pictures as they are, an embedded text or picture as itself; what is neither is said in the file's lines, the resource a server only names with the tool that reads it, where its server offers resources.
+    // Each part as the model can take it: text and pictures as they are, an embedded text or picture as itself; what is neither is said in the file's lines, the resource a server only names with the tool that reads it where its server offers resources.
     const reads = running.running.client.serverCapabilities?.resources !== undefined;
     const content: ToolContent[] = [];
     const said = (line: string | undefined): void => {
@@ -351,7 +351,7 @@ export class McpServers {
       if (part.type === "text") content.push({ type: "text", text: clean(part.text) });
       else if (part.type === "image") content.push({ type: "image", data: part.data, mimeType: part.mimeType });
       else if (part.type === "audio") said(words("mcp_audio", { tool, mime: part.mimeType }));
-      else if (part.type === "resource_link" && reads) said(words("mcp_resource_link", { name: part.title ?? part.name, uri: part.uri, server: server.name, read: "read_mcp_resource", ...(part.mimeType !== undefined ? { mime: part.mimeType } : {}), ...(part.size !== undefined ? { size: part.size } : {}), ...(part.description !== undefined ? { description: part.description } : {}) }));
+      else if (part.type === "resource_link") said(words("mcp_resource_link", { name: part.title ?? part.name, uri: part.uri, server: server.name, ...(reads ? { read: "read_mcp_resource" } : {}), ...(part.mimeType !== undefined ? { mime: part.mimeType } : {}), ...(part.size !== undefined ? { size: part.size } : {}), ...(part.description !== undefined ? { description: part.description } : {}) }));
       else if (part.type === "resource") {
         const resource = part.resource;
         if ("text" in resource) content.push({ type: "text", text: clean(resource.text) });

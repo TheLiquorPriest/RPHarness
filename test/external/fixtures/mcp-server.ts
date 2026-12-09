@@ -1,7 +1,8 @@
 // An MCP server for the tests of his servers, started by a command: JSON-RPC lines on stdin and stdout,
 // as the protocol's stdio transport has them. Invented, as everything it answers is. At start it leaves
 // one child in its process group (a `sleep`), so a test can see whether the group ends with it; the
-// `pids` tool names both. It ends when its input ends, as a server should.
+// `pids` tool names both. It ends when its input ends, as a server should. Given `--no-resources`, it
+// offers no resources, though its answers still name them.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -23,7 +24,7 @@ lines.on("line", async (line) => {
   const params = m.params ?? {};
   switch (m.method) {
     case "initialize":
-      return result(m.id, { protocolVersion: params["protocolVersion"], capabilities: { tools: {}, resources: {} }, serverInfo: { name: "fixture-harbor", version: "1" } });
+      return result(m.id, { protocolVersion: params["protocolVersion"], capabilities: { tools: {}, ...(process.argv.includes("--no-resources") ? {} : { resources: {} }) }, serverInfo: { name: "fixture-harbor", version: "1" } });
     case "ping":
       return result(m.id, {});
     case "tools/list":

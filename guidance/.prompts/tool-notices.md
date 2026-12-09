@@ -86,7 +86,7 @@ server_stopped: {{tool}} did not finish: its server {{server}} stopped during th
 server_silent: {{tool}} was given up: its server sent nothing for {{seconds}} seconds, neither an answer nor word of its progress. It may have done its work, or not.
 server_sign_in: {{tool}} was not run: its server {{server}} waits for the player to sign in to it{{#origin}}, and the sign-in waits for the player to switch on {{origin}}, which it calls{{/origin}}.
 mcp_audio: [A part of {{tool}}'s answer is sound ({{mime}}), which is not laid before you.]
-mcp_resource_link: [{{name}}: a resource of {{server}} that this answer names and does not give{{#description}} ({{description}}){{/description}}{{#mime}}, {{mime}}{{/mime}}{{#size}}, {{size}} bytes{{/size}}. {{read}} reads it, with server {{server}} and uri {{uri}}.]
+mcp_resource_link: [{{name}}: a resource of {{server}} that this answer names and does not give{{#description}} ({{description}}){{/description}}{{#mime}}, {{mime}}{{/mime}}{{#size}}, {{size}} bytes{{/size}}{{#read}}. {{read}} reads it, with server {{server}} and uri {{uri}}{{/read}}{{^read}}, at {{uri}}. Its server offers no way to read it{{/read}}.]
 mcp_binary: [{{uri}} is {{bytes}} bytes of data that is neither text nor a picture{{#mime}} ({{mime}}){{/mime}}, so it is not laid before you, and nothing of it is kept.]
 no_server: {{tool}} was not run: {{server}} is no server of the player's that offers resources.{{#servers}} Those that do: {{servers}}.{{/servers}}
 no_resource: {{tool}} found nothing: {{server}} has no resource at {{uri}}.

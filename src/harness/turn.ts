@@ -807,7 +807,7 @@ export class Turn {
     );
     this.#shared = sharedWindows;
     this.#draft = sharedWindows.reply();
-    const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
+    const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: this.#c.external.shell, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
     const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
     this.#windows = windows;
     this.#hooks = hooks;
@@ -922,6 +922,8 @@ export class Turn {
       facts,
       ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
       patternTime: settings.patternTime,
+      // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
+      toolFormerly: (tool) => this.#registry?.formerly(tool) ?? [],
       // A pattern that ran out of time on a text counted as no match: the trace and the log say so.
       ranOut: (agent, rule, length) => {
         this.#trace.event(agent, this.#parents.get(agent.id), { kind: "rule_failed", rule: rule.rule, path: rule.path, why: "time", length });
@@ -1021,7 +1023,9 @@ export class Turn {
     this.#team = team;
     // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
     this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true, lay: (key, input) => this.#lay(key, input) });
-    const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
+    // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.
+    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance), await env.tools.all(scope)];
+    const registry = new Registry(ownTools, hostTools, await this.#c.external.tools(guidance, settings, this.#words, [...ownTools, ...hostTools].map((tool) => tool.name)));
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
 

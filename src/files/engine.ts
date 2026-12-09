@@ -19,7 +19,7 @@ import { firedRule, type Rule, type RuleScope } from "./rules";
 import { runPattern } from "./pattern";
 import { withSkills } from "./skills";
 
-export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting" | "instance"> {
+export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting" | "instance" | "toolFormerly"> {
   /** The run's scope: a chat's, or a job of no chat's, whose run is given no rules. */
   scope: RunScope;
   /** The triggered rules in force when the run begins, each loaded whole. */
@@ -211,6 +211,7 @@ class Run implements RuleRun {
   readonly #commandFailed: RuleRunInput["commandFailed"];
   readonly #commandWaiting: RuleRunInput["commandWaiting"];
   readonly #instance: RuleRunInput["instance"];
+  readonly #toolFormerly: (tool: string) => readonly string[];
   /** The rules whose command was found waiting or off in this run: each is told once. */
   readonly #waitingTold = new Set<string>();
   /** Each agent's connection's word, as last asked at a model call's start: may a stream rule stop its call. */
@@ -242,6 +243,7 @@ class Run implements RuleRun {
     this.#commandFailed = input.commandFailed;
     this.#commandWaiting = input.commandWaiting;
     this.#instance = input.instance;
+    this.#toolFormerly = input.toolFormerly ?? (() => []);
     this.#defs = new Map(input.facts.defs().map((d) => [d.name, d] as const));
     this.#factNames = new Set(this.#defs.keys());
     // A run that shares another's memory (a piece of a standing session's work, while the turn it is tagged with is open) counts what fires in it in that memory, which the other keeps; in another session than that memory notes, it begins its own from it.
@@ -514,7 +516,7 @@ class Run implements RuleRun {
     const out: { rule: Rule; matched: string; hold: boolean }[] = [];
     for (const rule of this.#for(agent)) {
       if (rule.when.trigger !== "pattern" || !this.#may(rule, agent)) continue;
-      if (!rule.when.scope.some((s) => s.watch === watch && "tool" in s && s.tool.match(tool))) continue;
+      if (!rule.when.scope.some((s) => s.watch === watch && "tool" in s && (s.tool.match(tool) || this.#toolFormerly(tool).some((was) => s.tool.match(was))))) continue;
       const matched = this.#match(agent, rule, rule.when.pattern, seen, this.#window);
       if (matched !== undefined) out.push({ rule, matched, hold: rule.when.hold });
     }

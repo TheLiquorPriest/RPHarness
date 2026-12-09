@@ -48,6 +48,8 @@ import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/
 import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
+import { codemodeAllowed } from "../tools/codemode";
+import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
@@ -259,6 +261,8 @@ export interface TurnCore {
   models: ModelSource;
   /** What `picture_draw` draws and reads pictures with: the model layer's draw and the harness's one picture processor. */
   pictures: PictureMeans;
+  /** The harness's sandbox for scripts in code mode, which an agent holds where the owner has switched code mode on; none: code mode is held by none. */
+  scripts?: Scripts;
   /** The connections, to find the one a definition names. */
   connections: ModelsApi;
   hub: LiveHub;
@@ -520,6 +524,8 @@ export class Turn {
   #leadOn: { connection: string; model: string; effort?: Effort } | undefined;
   /** The characters to a token the lead is counted at, once its connection is known: what the sizes of its briefing are told at. */
   #leadRatio: (() => number) | undefined;
+  /** The characters to a token the lead's opening block is counted at: its connection's own reports' ratio as the turn starts, else `tokens.charsPerToken`. */
+  #opensAt = 0;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
   /** The turn's `task` batches on its seat, written as they end. */
@@ -1045,7 +1051,9 @@ export class Turn {
     // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
     this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true, lay: (key, input) => this.#lay(key, input) });
     // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.
-    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance), await env.tools.all(scope)];
+    // Code mode runs code: held only where the owner has switched it on for this user, as the turn starts.
+    const scripts = this.#c.scripts !== undefined && (await codemodeAllowed(env.switches, scope.user)) ? this.#c.scripts : undefined;
+    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance, scripts), await env.tools.all(scope)];
     const registry = new Registry(ownTools, hostTools, await this.#c.external.tools(guidance, settings, this.#words, [...ownTools, ...hostTools].map((tool) => tool.name)));
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
@@ -1077,9 +1085,10 @@ export class Turn {
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
     // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    this.#opensAt = ratioOn(callTerms(settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), connection.label);
     const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
     if (opening === undefined || change !== undefined) {
-      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, contract: template(contract), slice });
+      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
@@ -1543,6 +1552,7 @@ export class Turn {
       agent: this.#req.lead,
       definition,
       tools,
+      ratio: this.#opensAt,
       isTool: (name) => registry?.has(name) ?? false,
       ...(situations !== undefined ? { situations } : {}),
       skills: definition.skills,
@@ -1759,7 +1769,7 @@ export class Turn {
     return texts;
   }
 
-  #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance): OwnTool[] {
+  #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance, scripts?: Scripts): OwnTool[] {
     return ownTools({
       // The agents' tools read through the turn's files, so a view still being written is waited for.
       env: this.#env,
@@ -1767,6 +1777,8 @@ export class Turn {
       texts,
       settings: this.#settings,
       pictures: this.#c.pictures,
+      ...(scripts !== undefined ? { scripts } : {}),
+      ...(this.#c.models.classifyWhole !== undefined ? { classifyWhole: this.#c.models.classifyWhole } : {}),
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
@@ -2527,7 +2539,7 @@ export class Turn {
     const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
     // The writer runs in the general run, with no sampling of its own: the preset's comes by its settings.
     const means = await this.#means(guidance, name);
-    const block = await openingOf({ guidance, agent: name, definition, tools, isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
+    const block = await openingOf({ guidance, agent: name, definition, tools, ratio: ratioOn(callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), means.connection.label), isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
     const { connection } = means;
     const model = await this.#c.models.agentModel(connection.choice);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);

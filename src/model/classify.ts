@@ -111,6 +111,19 @@ export type Classified =
   | { status: "answered"; connection: string; model: string; probability: number; usage: Usage; tries: number }
   | { status: "failed"; failure: ClassifyFailure; usage?: Usage; tries: number };
 
+/** Questions put to a classifier whole, as pi-ai takes them (a script's in code mode): on the connection and model named, every question of every type, pictures and all. */
+export interface ClassifyWholeAsk {
+  connection: string;
+  model: string;
+  api?: string;
+  context: ClassifierContext;
+}
+
+/** Questions classified whole: pi-ai's result, on the connection and model that answered, with what its tries spent; or why not, as for one question (`Classified`). */
+export type ClassifiedWhole =
+  | { status: "answered"; connection: string; model: string; result: ClassifierResult; usage: Usage; tries: number }
+  | { status: "failed"; failure: ClassifyFailure; usage?: Usage; tries: number };
+
 /** A classifier call's record, riding the request's options to the connection's provider: what it is made under, who hears of it, and what it came to. */
 interface ClassifierCall {
   settings: ModelSettings;
@@ -324,13 +337,26 @@ export async function classifierCannot(deps: CallDeps, ask: Pick<ClassifyAsk, "c
 
 /** A question classified on the connection and model the ask names (`ModelSource.classify`): see the head of this file. */
 export async function classify(deps: CallDeps, ask: ClassifyAsk, call: ClassifyCall, signal?: AbortSignal): Promise<Classified> {
+  const context: ClassifierContext = { state: ask.state, questions: { [ask.name]: { type: "bool", instructions: ask.instructions, criteria: { true: ask.meansYes, false: ask.meansNo } } } };
+  const whole = await classifyWhole(deps, { connection: ask.connection, model: ask.model, ...(ask.api !== undefined ? { api: ask.api } : {}), context }, call, signal);
+  if (whole.status === "failed") return whole;
+  const { connection, model, usage, tries } = whole;
+  const answered = whole.result.answers[ask.name];
+  if (answered?.type !== "bool") return { status: "failed", failure: { code: "no_answer", connection, model, tries }, usage, tries };
+  // How likely yes is, past 0 to 1, is no answer: some APIs check only that it is a number.
+  if (!(answered.probability >= 0 && answered.probability <= 1)) return { status: "failed", failure: { code: "no_answer", connection, model, tries, probability: answered.probability }, usage, tries };
+  return { status: "answered", connection, model, probability: answered.probability, usage, tries };
+}
+
+/** Questions classified whole on the connection and model the ask names (`ModelSource.classifyWhole`), as one question is (`classify`): see the head of this file. */
+export async function classifyWhole(deps: CallDeps, ask: ClassifyWholeAsk, call: ClassifyCall, signal?: AbortSignal): Promise<ClassifiedWhole> {
   const settings = await deps.settings(call.scope);
   const found = await classifierConnection(deps, ask.connection);
   if ("code" in found) return { status: "failed", failure: found, tries: 0 };
   const { connection } = found;
   const model = classifierModel(deps, connection, found.kind, ask.model, ask.api);
   if ("code" in model) return { status: "failed", failure: model, tries: 0 };
-  const context: ClassifierContext = { state: ask.state, questions: { [ask.name]: { type: "bool", instructions: ask.instructions, criteria: { true: ask.meansYes, false: ask.meansNo } } } };
+  const { context } = ask;
   // Past the classifier's window by the one count, it is not sent: the provider would refuse it.
   const tokens = charsTokens(charsOf(context), deps.ratioOf(connection.name) ?? settings.charsPerToken);
   if (model.contextWindow > 0 && tokens > model.contextWindow) return { status: "failed", failure: { code: "too_long", connection: connection.name, model: model.id, window: model.contextWindow, tokens }, tries: 0 };
@@ -347,9 +373,5 @@ export async function classify(deps: CallDeps, ask: ClassifyAsk, call: ClassifyC
   if (record.failure !== undefined) return { status: "failed", failure: record.failure, ...usage, tries: record.tries };
   // pi-ai answered before the connection's provider was reached (it holds no provider for the connection): nothing was sent.
   if (answer.stopReason !== "stop") return { status: "failed", failure: signal?.aborted === true ? { code: "stopped" } : { code: "connection_gone", connection: connection.name }, ...usage, tries: record.tries };
-  const answered = answer.answers[ask.name];
-  if (answered?.type !== "bool") return { status: "failed", failure: { code: "no_answer", connection: connection.name, model: model.id, tries: record.tries }, ...usage, tries: record.tries };
-  // How likely yes is, past 0 to 1, is no answer: some APIs check only that it is a number.
-  if (!(answered.probability >= 0 && answered.probability <= 1)) return { status: "failed", failure: { code: "no_answer", connection: connection.name, model: model.id, tries: record.tries, probability: answered.probability }, ...usage, tries: record.tries };
-  return { status: "answered", connection: connection.name, model: model.id, probability: answered.probability, usage: record.spent, tries: record.tries };
+  return { status: "answered", connection: connection.name, model: model.id, result: answer, usage: record.spent, tries: record.tries };
 }

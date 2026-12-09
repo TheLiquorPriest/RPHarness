@@ -509,7 +509,7 @@ describe("its parts", () => {
     });
     const opening = async () => {
       const g = loadGuidance((b as Bench).host.files, scope);
-      return openingOf({ guidance: g, agent: "keeper", definition: await g.definition("keeper"), tools: [], isTool: () => false, skills: undefined });
+      return openingOf({ guidance: g, agent: "keeper", definition: await g.definition("keeper"), tools: [], ratio: 4, isTool: () => false, skills: undefined });
     };
     const opened = await opening();
     expect(opened.parts.filter((part) => part.kind === "definition").map((part) => [part.part, part.path, part.text])).toEqual([

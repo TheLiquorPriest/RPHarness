@@ -64,7 +64,7 @@ export interface PictureToolDeps {
 }
 
 /** A name held to letters, digits and hyphens; empty where nothing of it is. */
-function cleanName(name: string): string {
+export function cleanName(name: string): string {
   return name
     .replace(/[^A-Za-z0-9-]+/g, "-")
     .replace(/-+/g, "-")
@@ -184,134 +184,19 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       const noReplyNow = noReply();
       if (noReplyNow !== undefined) return noReplyNow;
 
-      // The agent's words laid into the user's request, or alone where he has none.
-      const request = await deps.guidance.part(PICTURE_REQUEST);
-      const sent = request?.format === "template" ? request.render({ prompt }).text.trimEnd() : prompt;
-
-      const told: Usage = emptyUsage();
-      let failedTries = 0;
-      const record = (event: TraceEvent): void => ctx.record?.(event);
-      const tell = (event: DrawEvent): void => {
-        if (event.kind === "wait") {
-          record({ kind: "connection_wait", connection: event.connection, for: event.for, ...(event.ms !== undefined ? { ms: event.ms } : {}) });
-          if (event.ms === undefined) {
-            const line = words("waiting", { is: { [event.for]: true } });
-            if (line !== undefined) ctx.onUpdate({ content: [{ type: "text", text: line }] });
-          }
-          return;
-        }
-        failedTries += 1;
-        if (event.usage !== undefined) addUsage(told, event.usage);
-        const { kind: _kind, ...facts } = event;
-        record({ kind: "picture_failed", callId: ctx.callId, ...facts });
-        if (event.retried) {
-          const line = words("trying_again", { is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
-          if (line !== undefined) ctx.onUpdate({ content: [{ type: "text", text: line }] });
-        }
-      };
-
-      const started = deps.now();
-      const end = ctx.spend?.begin();
-      let drawn: Drawn | undefined;
-      try {
-        drawn = await deps.means.draw(
-          { prompt: sent, ...(from.length > 0 ? { from } : {}), ...(aspect !== undefined ? { aspectRatio: aspect } : {}) },
-          {
-            scope: ctx.scope,
-            ...(ctx.scope.session !== undefined ? { sessionId: sessionKey(ctx.scope.user, ctx.scope.session) } : {}),
-            ...(ctx.telemetry !== undefined ? { telemetry: ctx.telemetry } : {}),
-            told: tell,
-            // Kept with the agent's conversation's spend under the connection and model that drew it, never as the tool's.
-            spent: (usage, model) => ctx.pictured?.(usage, model),
-          },
-          ctx.signal,
-        );
-      } finally {
-        // Counted as the agent's calls are, one for each try made; none made gives its count back. A draw that threw is given what its told tries spent.
-        end?.(drawn === undefined ? told : drawn.status === "drawn" ? drawn.usage : drawn.status === "failed" ? (drawn.usage ?? emptyUsage()) : emptyUsage());
-      }
-      const ms = deps.now() - started;
+      const kept = await drawKept(deps, ctx, { prompt, from, ...(aspect !== undefined ? { aspect } : {}), stem: cleanName(text(given, "name") ?? "") || cleanName(ctx.callId), reply: askedReply }, words);
       // Each picture to draw from that was sent smaller, said once the request went.
       const fittedLines = (): (string | undefined)[] => fitted.map((one) => words("from_fitted", one));
+      if (kept.status === "none") return answer(words("off"), true);
+      if (kept.status === "failed") return { ...joinedAnswer([words(kept.failure.code, failureFields(kept.failure)), ...(kept.sentAny ? fittedLines() : [])]), error: true };
+      if (kept.status === "unkept") return { ...joinedAnswer([words("not_kept"), ...fittedLines()]), error: true };
+      const { drawn, placed, out } = kept;
 
-      if (drawn.status === "none") return answer(words("off"), true);
-      if (drawn.status === "failed") {
-        const { failure } = drawn;
-        // A provider's failure, and a request sent elsewhere, were told by their last try; any other end is recorded here, with what its tries spent that no try told.
-        if (failure.code !== "failed" && failure.code !== "redirected") {
-          const left = drawn.usage !== undefined ? usageSince(drawn.usage, told) : undefined;
-          const where = "connection" in failure ? { connection: failure.connection, ...("model" in failure ? { model: failure.model } : {}) } : {};
-          record({ kind: "picture_failed", callId: ctx.callId, ...where, failure: failure.code, tries: "tries" in failure ? failure.tries : failedTries, retries: 0, retried: false, ...("said" in failure && failure.said !== undefined ? { said: failure.said } : {}), ...(left !== undefined && left.calls > 0 ? { usage: left } : {}) });
-        }
-        const sentAny = (drawn.usage?.calls ?? 0) > 0;
-        return { ...joinedAnswer([words(failure.code, failureFields(failure)), ...(sentAny ? fittedLines() : [])]), error: true };
-      }
-
-      // The paid call is on record the moment it is known, before anything is written, so that a process that ends while its files are written has its cost in the trace and the day's book.
-      record({ kind: "picture_drawn", callId: ctx.callId, connection: drawn.connection, model: drawn.model, pictures: drawn.pictures.length, usage: usageSince(drawn.usage, told), ms, ...(drawn.said !== undefined ? { said: drawn.said } : {}), tries: failedTries + 1 });
-
-      // Each picture kept by the harness: in the turn's folder for pictures, else in the session's.
-      const places = await deps.files.places(ctx.scope, ctx.agent);
-      const folder = folderOf(deps.pictures.folder);
-      const stem = cleanName(text(given, "name") ?? "") || cleanName(ctx.callId);
-      const tail = randomBytes(3).toString("hex");
-      const homes = [...(places.turn !== undefined ? [`${places.turn}output/${folder}`] : []), `${places.session}${folder}`];
-      const kept: { path: string; data: Uint8Array; mimeType: string; elsewhere: boolean; width?: number; height?: number }[] = [];
-      let unkept: { pictures: number; reason: string } | undefined;
-      for (const [at, picture] of drawn.pictures.entries()) {
-        const name = `${stem === "" ? "" : `${stem}-`}${tail}${at > 0 ? `-${at + 1}` : ""}.${endingOf(picture.mimeType)}`;
-        let reason = "failed";
-        let path: string | undefined;
-        for (const home of homes) {
-          const written = await deps.files.write(ctx.scope, `${home}${name}`, { op: "bytes", data: picture.data }, "harness").catch((error: unknown) => {
-            deps.log.error("A picture drawn could not be written.", { path: `${home}${name}`, error: error instanceof Error ? error.message : String(error) });
-            return undefined;
-          });
-          if (written?.status === "written") {
-            path = written.path;
-            break;
-          }
-          reason = written === undefined ? "failed" : written.reason;
-        }
-        if (path === undefined) {
-          unkept = { pictures: (unkept?.pictures ?? 0) + 1, reason };
-          continue;
-        }
-        const size = await deps.means.images.size(picture.data);
-        kept.push({ path, data: picture.data, mimeType: picture.mimeType, elsewhere: places.turn !== undefined && !path.startsWith(places.turn), ...(size !== undefined ? size : {}) });
-      }
-      // Each to go with the reply where it was asked to and the reply is still open; one whose reply went out while it was being drawn is said.
-      const out: string[] = [];
-      const placed = kept.map((picture) => {
-        const goes = askedReply ? deps.withReply?.(picture.path, ctx.agent.id) : undefined;
-        if (goes === false) out.push(picture.path);
-        return { ...picture, reply: goes === true };
-      });
-      record({ kind: "picture_kept", callId: ctx.callId, kept: placed.map(({ path, data, mimeType, width, height, reply }) => ({ path, mimeType, bytes: data.byteLength, ...(width !== undefined && height !== undefined ? { width, height } : {}), reply })), ...(unkept !== undefined ? { unkept } : {}) });
-      if (placed.length === 0) {
-        deps.log.error("Pictures drawn and paid for could be kept nowhere: nothing of them is left.", { pictures: unkept?.pictures ?? 0, reason: unkept?.reason ?? "failed", connection: drawn.connection, model: drawn.model });
-        return { ...joinedAnswer([words("not_kept"), ...fittedLines()]), error: true };
-      }
-
-      // Each told to the host, said to the agent, and where it may see it and its model takes pictures, handed to it made ready for that model.
+      // Each said to the agent, and where it may see it and its model takes pictures, handed to it made ready for that model.
       const takes = ctx.model?.input.includes("image") === true;
       const said: Record<string, JsonValue>[] = [];
       const shown: ToolContent[] = [];
-      for (const [at, picture] of placed.entries()) {
-        const event: PictureKept = {
-          by: ctx.agent,
-          callId: ctx.callId,
-          path: picture.path,
-          mimeType: picture.mimeType,
-          bytes: picture.data.byteLength,
-          ...(picture.width !== undefined && picture.height !== undefined ? { width: picture.width, height: picture.height } : {}),
-          connection: drawn.connection,
-          model: drawn.model,
-          prompt: sent,
-          reply: picture.reply,
-          ...(at === 0 ? { usage: drawn.usage } : {}),
-        };
-        await deps.kept?.(ctx.scope, event).catch((error: unknown) => deps.log.error("The host was not told of a picture kept.", { path: picture.path, error: error instanceof Error ? error.message : String(error) }));
+      for (const picture of placed) {
         const fields: Record<string, JsonValue> = { path: picture.path, ...(picture.width !== undefined && picture.height !== undefined ? { width: picture.width, height: picture.height } : {}), ...(picture.reply ? { with_reply: true } : {}), ...(picture.elsewhere ? { elsewhere: true } : {}) };
         if (look && !takes) fields["unseen_model"] = true;
         else if (look) {
@@ -332,4 +217,155 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       return { content: [...lines.content, ...shown] };
     },
   };
+}
+
+/** A picture drawn and kept by the harness, as `drawKept` gives it. */
+export interface PlacedPicture {
+  path: string;
+  data: Uint8Array;
+  mimeType: string;
+  elsewhere: boolean;
+  width?: number;
+  height?: number;
+  reply: boolean;
+}
+
+/** What a draw came to (`drawKept`): drawn nothing (pictures off), failed, drawn and kept nowhere, or drawn and kept. */
+export type DrawnKept =
+  | { status: "none" }
+  | { status: "failed"; failure: DrawFailure; sentAny: boolean }
+  | { status: "unkept" }
+  | { status: "kept"; drawn: Extract<Drawn, { status: "drawn" }>; placed: PlacedPicture[]; out: string[] };
+
+/**
+ * Draws for a call, and keeps what it drew (`picture_draw`'s, and a script's in code mode): the call's
+ * words laid into the user's request, drawn through the model layer's `draw` on the connection and
+ * model he named, counted as the call's agent's calls are (`ctx.spend`), each try and the draw on its
+ * trace under the call's id, kept in Pi's ledger under the model that drew it (`ctx.pictured`), each
+ * picture written as a file of the harness's, in the turn's folder for pictures, else the session's,
+ * and told to the host. `reply`: each goes with the reply where it is still open.
+ */
+export async function drawKept(deps: PictureToolDeps, ctx: LoopToolCtx, ask: { prompt: string; from: { data: Uint8Array; mimeType: string }[]; aspect?: string; stem: string; reply: boolean }, words: Words): Promise<DrawnKept> {
+  // The agent's words laid into the user's request, or alone where he has none.
+  const request = await deps.guidance.part(PICTURE_REQUEST);
+  const sent = request?.format === "template" ? request.render({ prompt: ask.prompt }).text.trimEnd() : ask.prompt;
+
+  const told: Usage = emptyUsage();
+  let failedTries = 0;
+  const record = (event: TraceEvent): void => ctx.record?.(event);
+  const tell = (event: DrawEvent): void => {
+    if (event.kind === "wait") {
+      record({ kind: "connection_wait", connection: event.connection, for: event.for, ...(event.ms !== undefined ? { ms: event.ms } : {}) });
+      if (event.ms === undefined) {
+        const line = words("waiting", { is: { [event.for]: true } });
+        if (line !== undefined) ctx.onUpdate({ content: [{ type: "text", text: line }] });
+      }
+      return;
+    }
+    failedTries += 1;
+    if (event.usage !== undefined) addUsage(told, event.usage);
+    const { kind: _kind, ...facts } = event;
+    record({ kind: "picture_failed", callId: ctx.callId, ...facts });
+    if (event.retried) {
+      const line = words("trying_again", { is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
+      if (line !== undefined) ctx.onUpdate({ content: [{ type: "text", text: line }] });
+    }
+  };
+
+  const started = deps.now();
+  const end = ctx.spend?.begin();
+  let drawn: Drawn | undefined;
+  try {
+    drawn = await deps.means.draw(
+      { prompt: sent, ...(ask.from.length > 0 ? { from: ask.from } : {}), ...(ask.aspect !== undefined ? { aspectRatio: ask.aspect } : {}) },
+      {
+        scope: ctx.scope,
+        ...(ctx.scope.session !== undefined ? { sessionId: sessionKey(ctx.scope.user, ctx.scope.session) } : {}),
+        ...(ctx.telemetry !== undefined ? { telemetry: ctx.telemetry } : {}),
+        told: tell,
+        // Kept with the agent's conversation's spend under the connection and model that drew it, never as the tool's.
+        spent: (usage, model) => ctx.pictured?.(usage, model),
+      },
+      ctx.signal,
+    );
+  } finally {
+    // Counted as the agent's calls are, one for each try made; none made gives its count back. A draw that threw is given what its told tries spent.
+    end?.(drawn === undefined ? told : drawn.status === "drawn" ? drawn.usage : drawn.status === "failed" ? (drawn.usage ?? emptyUsage()) : emptyUsage());
+  }
+  const ms = deps.now() - started;
+
+  if (drawn.status === "none") return { status: "none" };
+  if (drawn.status === "failed") {
+    const { failure } = drawn;
+    // A provider's failure, and a request sent elsewhere, were told by their last try; any other end is recorded here, with what its tries spent that no try told.
+    if (failure.code !== "failed" && failure.code !== "redirected") {
+      const left = drawn.usage !== undefined ? usageSince(drawn.usage, told) : undefined;
+      const where = "connection" in failure ? { connection: failure.connection, ...("model" in failure ? { model: failure.model } : {}) } : {};
+      record({ kind: "picture_failed", callId: ctx.callId, ...where, failure: failure.code, tries: "tries" in failure ? failure.tries : failedTries, retries: 0, retried: false, ...("said" in failure && failure.said !== undefined ? { said: failure.said } : {}), ...(left !== undefined && left.calls > 0 ? { usage: left } : {}) });
+    }
+    return { status: "failed", failure, sentAny: (drawn.usage?.calls ?? 0) > 0 };
+  }
+
+  // The paid call is on record the moment it is known, before anything is written, so that a process that ends while its files are written has its cost in the trace and the day's book.
+  record({ kind: "picture_drawn", callId: ctx.callId, connection: drawn.connection, model: drawn.model, pictures: drawn.pictures.length, usage: usageSince(drawn.usage, told), ms, ...(drawn.said !== undefined ? { said: drawn.said } : {}), tries: failedTries + 1 });
+
+  // Each picture kept by the harness: in the turn's folder for pictures, else in the session's.
+  const places = await deps.files.places(ctx.scope, ctx.agent);
+  const folder = folderOf(deps.pictures.folder);
+  const tail = randomBytes(3).toString("hex");
+  const homes = [...(places.turn !== undefined ? [`${places.turn}output/${folder}`] : []), `${places.session}${folder}`];
+  const kept: Omit<PlacedPicture, "reply">[] = [];
+  let unkept: { pictures: number; reason: string } | undefined;
+  for (const [at, picture] of drawn.pictures.entries()) {
+    const name = `${ask.stem === "" ? "" : `${ask.stem}-`}${tail}${at > 0 ? `-${at + 1}` : ""}.${endingOf(picture.mimeType)}`;
+    let reason = "failed";
+    let path: string | undefined;
+    for (const home of homes) {
+      const written = await deps.files.write(ctx.scope, `${home}${name}`, { op: "bytes", data: picture.data }, "harness").catch((error: unknown) => {
+        deps.log.error("A picture drawn could not be written.", { path: `${home}${name}`, error: error instanceof Error ? error.message : String(error) });
+        return undefined;
+      });
+      if (written?.status === "written") {
+        path = written.path;
+        break;
+      }
+      reason = written === undefined ? "failed" : written.reason;
+    }
+    if (path === undefined) {
+      unkept = { pictures: (unkept?.pictures ?? 0) + 1, reason };
+      continue;
+    }
+    const size = await deps.means.images.size(picture.data);
+    kept.push({ path, data: picture.data, mimeType: picture.mimeType, elsewhere: places.turn !== undefined && !path.startsWith(places.turn), ...(size !== undefined ? size : {}) });
+  }
+  // Each to go with the reply where it was asked to and the reply is still open; one whose reply went out while it was being drawn is said.
+  const out: string[] = [];
+  const placed: PlacedPicture[] = kept.map((picture) => {
+    const goes = ask.reply ? deps.withReply?.(picture.path, ctx.agent.id) : undefined;
+    if (goes === false) out.push(picture.path);
+    return { ...picture, reply: goes === true };
+  });
+  record({ kind: "picture_kept", callId: ctx.callId, kept: placed.map(({ path, data, mimeType, width, height, reply }) => ({ path, mimeType, bytes: data.byteLength, ...(width !== undefined && height !== undefined ? { width, height } : {}), reply })), ...(unkept !== undefined ? { unkept } : {}) });
+  if (placed.length === 0) {
+    deps.log.error("Pictures drawn and paid for could be kept nowhere: nothing of them is left.", { pictures: unkept?.pictures ?? 0, reason: unkept?.reason ?? "failed", connection: drawn.connection, model: drawn.model });
+    return { status: "unkept" };
+  }
+  // Each told to the host.
+  for (const [at, picture] of placed.entries()) {
+    const event: PictureKept = {
+      by: ctx.agent,
+      callId: ctx.callId,
+      path: picture.path,
+      mimeType: picture.mimeType,
+      bytes: picture.data.byteLength,
+      ...(picture.width !== undefined && picture.height !== undefined ? { width: picture.width, height: picture.height } : {}),
+      connection: drawn.connection,
+      model: drawn.model,
+      prompt: sent,
+      reply: picture.reply,
+      ...(at === 0 ? { usage: drawn.usage } : {}),
+    };
+    await deps.kept?.(ctx.scope, event).catch((error: unknown) => deps.log.error("The host was not told of a picture kept.", { path: picture.path, error: error instanceof Error ? error.message : String(error) }));
+  }
+  return { status: "kept", drawn, placed, out };
 }

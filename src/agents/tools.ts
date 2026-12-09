@@ -260,6 +260,8 @@ export function task(work: TeamWork, own: ToolText | undefined): OwnTool {
 export function askAuthor(work: TeamWork, own: ToolText | undefined): OwnTool {
   return {
     name: "ask_author",
+    // The model's alone: it ends its agent's work with a question, which a script's call cannot end.
+    callers: ["model"],
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

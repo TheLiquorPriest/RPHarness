@@ -1,6 +1,7 @@
 // What may run a command or call out (§16): a hook, a rule's command, a command tool, an MCP
-// server, the address an HTTP tool calls, and a connection's key at the place its connection now
-// goes to. None of them acts until it is switched on from the host's own command line; one written
+// server, the address an HTTP tool calls, a connection's key at the place its connection now
+// goes to, and code mode, which runs a model's own scripts (4.96).
+// None of them acts until it is switched on from the host's own command line; one written
 // in a file, or added in the UI, waits. The host keeps that registry, and only its own command line
 // changes it. RPH only reads it, and lists what waits.
 
@@ -13,8 +14,11 @@ import type { LayerLevel } from "./files";
  * its `name` is the connection's, its `target` its place as the model layer writes it (`placeOf`).
  * An `mcp-sign-in` is an origin the sign-in to an MCP server reached at an address calls besides the
  * server's own: its `name` is the server's, its `target` the origin (`URL.origin`).
+ * `code-mode` is code mode (4.96), one for each user: its `name` is `codemode`, the tool's, and its
+ * `target` `scripts`, which an update of the product leaves as it is, so that what the owner allowed
+ * stays on.
  */
-export type SwitchableKind = "hook" | "rule-command" | "command-tool" | "mcp-server" | "http-tool" | "mcp-sign-in" | "connection";
+export type SwitchableKind = "hook" | "rule-command" | "command-tool" | "mcp-server" | "http-tool" | "mcp-sign-in" | "connection" | "code-mode";
 
 /** A thing that runs a command or calls out, as its file or the UI names it. */
 export interface Switchable {

@@ -62,7 +62,8 @@ export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfin
       const message = assistantMessage(entry.text, model, entry.at);
       const thought = thinking?.get(entry.id) ?? [];
       open = { message: { ...message, content: [...thought, ...(entry.text === "" ? [] : message.content)] }, results: new Map() };
-    } else if (entry.type === "call" && open !== undefined) {
+    } else if (entry.type === "call" && open !== undefined && entry.via !== "codemode") {
+      // A call a script made is no call of the message: its answer reached the agent only as the script printed it.
       open.message.content.push({ type: "toolCall", id: entry.callId, name: entry.tool, arguments: argumentsOf(entry) });
       open.message.stopReason = "toolUse";
     } else if (entry.type === "result" && open !== undefined) open.results.set(entry.callId, resultOf(entry));
@@ -87,7 +88,7 @@ export function workPoints(log: SessionLog, turn: string, after?: string): { poi
       if (entry.stop === "error" || entry.stop === "aborted" || entry.stop === "cut" || entry.cutToFit === true) continue;
       open = { call: points.length + 1, at: entry.at, tools: [] };
       points.push(open);
-    } else if (entry.type === "call" && open !== undefined) open.tools.push(entry.tool);
+    } else if (entry.type === "call" && open !== undefined && entry.via !== "codemode") open.tools.push(entry.tool);
   }
   return { points, calls };
 }

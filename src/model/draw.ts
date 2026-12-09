@@ -32,6 +32,7 @@
 
 import type { AssistantImages, ImageApi, ImageContent, ImageModel, ImagesContext, ImagesOptions, Usage as PiUsage } from "@earendil-works/pi-ai";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
+import { addUsage as addPiUsage } from "@earendil-works/pi-durable";
 import type { CallFailureKind, DrawAsk, DrawFailure, Drawn, DrawnPicture, Scope, UnmadeCode, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { addUsage, emptyUsage, usageOf } from "../loop/budget";
@@ -78,35 +79,6 @@ export function kindDraws(deps: Pick<CallDeps, "pi">, kind: ProviderKind): boole
   return deps.pi.getProvider(kind.id)?.generateImages !== undefined && deps.pi.getModelsOfType("image", kind.id).length > 0;
 }
 
-/**
- * Adds pi-ai's report of a try's spend into `into`, every counter of it, optional ones once either side reports them: the call's spend in pi's own
- * form, for Pi's ledger of a tool's spend (`ToolExecutionResult.usage`). pi durable sums so (`addUsage` of its `harness/usage`) and does not export it.
- */
-function addPiUsage(into: PiUsage | undefined, usage: PiUsage): PiUsage {
-  if (into === undefined) return { ...usage, cost: { ...usage.cost } };
-  const optional = (a: number | undefined, b: number | undefined): number | undefined => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
-  const reasoning = optional(into.reasoning, usage.reasoning);
-  const imageOutput = optional(into.imageOutput, usage.imageOutput);
-  const cacheWrite1h = optional(into.cacheWrite1h, usage.cacheWrite1h);
-  return {
-    input: into.input + usage.input,
-    output: into.output + usage.output,
-    cacheRead: into.cacheRead + usage.cacheRead,
-    cacheWrite: into.cacheWrite + usage.cacheWrite,
-    totalTokens: into.totalTokens + usage.totalTokens,
-    ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(imageOutput !== undefined ? { imageOutput } : {}),
-    ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
-    cost: {
-      input: into.cost.input + usage.cost.input,
-      output: into.cost.output + usage.cost.output,
-      cacheRead: into.cost.cacheRead + usage.cost.cacheRead,
-      cacheWrite: into.cost.cacheWrite + usage.cost.cacheWrite,
-      total: into.cost.total + usage.cost.total,
-      ...(into.cost.totalFromProvider === true && usage.cost.totalFromProvider === true ? { totalFromProvider: true } : {}),
-    },
-  };
-}
 
 /** What a try's fetch saw: the status, a server not reached, a redirect refused, the wait a failed response asked for, and that response's own body. */
 interface Seen {
@@ -242,7 +214,12 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
       const used = answer.usage === undefined ? undefined : { ...usageOf(answer.usage, isPriced), calls: 1 };
       // A try whose answer reported no spend (a refusal before any picture) counts its call and no tokens, and on a priced model nothing spent, as a chat call broken before its answer does.
       const spent = used ?? { ...emptyUsage(), calls: 1, ...(isPriced ? { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } : {}) };
-      if (answer.usage !== undefined) record.piSpent = addPiUsage(record.piSpent, answer.usage);
+      if (answer.usage !== undefined) {
+        // In pi's own form, for Pi's ledger of the tool's spend (`ToolExecutionResult.usage`), summed by Pi's own sum: a try on a model no price is known for, and no bill, is marked unpriced.
+        const report = { ...answer.usage, cost: { ...answer.usage.cost, ...(!isPriced && answer.usage.cost.totalFromProvider !== true ? { unpriced: 1 } : {}) } };
+        if (record.piSpent === undefined) record.piSpent = report;
+        else addPiUsage(record.piSpent, report);
+      }
       addUsage(record.spent, spent);
       if (answer.usage !== undefined) spentTokens = (spentTokens ?? 0) + answer.usage.totalTokens;
       // A picture that came back whole was drawn and paid for: it is given back, whatever stopped after. Nothing more is sent after a stop.

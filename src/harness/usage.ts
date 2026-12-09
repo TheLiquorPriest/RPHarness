@@ -99,7 +99,7 @@ function isObject(value: JsonValue | undefined): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** A usage as the store keeps it: its counts, each 0 where it holds none. */
+/** A usage as the store keeps it: its counts, each 0 where it holds none; a bill of a record kept before the calls billed were counted is all its calls'. */
 function storedUsage(value: JsonValue | undefined): Usage {
   const fields = isObject(value) ? value : {};
   const number = (name: string): number => {
@@ -107,8 +107,11 @@ function storedUsage(value: JsonValue | undefined): Usage {
     return typeof n === "number" ? n : 0;
   };
   const reasoning = fields["reasoning"];
+  const imageOutput = fields["imageOutput"];
   const cost = storedCost(fields["cost"]);
-  return { calls: number("calls"), input: number("input"), cacheRead: number("cacheRead"), cacheWrite: number("cacheWrite"), output: number("output"), ...(typeof reasoning === "number" ? { reasoning } : {}), ...(cost !== undefined ? { cost } : {}) };
+  const calls = number("calls");
+  const billed = cost?.totalFromProvider === true && cost.billed === undefined ? { ...cost, billed: calls } : cost;
+  return { calls, input: number("input"), cacheRead: number("cacheRead"), cacheWrite: number("cacheWrite"), output: number("output"), ...(typeof reasoning === "number" ? { reasoning } : {}), ...(typeof imageOutput === "number" ? { imageOutput } : {}), ...(billed !== undefined ? { cost: billed } : {}) };
 }
 
 /** What a stored usage says its calls cost; none where it says nothing that reads as a cost (a record written before costs were kept). */
@@ -117,8 +120,8 @@ function storedCost(value: JsonValue | undefined): UsageCost | undefined {
   const parts = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
   if (!parts.every((part) => typeof value[part] === "number")) return undefined;
   const [input, output, cacheRead, cacheWrite, total] = parts.map((part) => value[part] as number) as [number, number, number, number, number];
-  const unpriced = value["unpriced"];
-  return { input, output, cacheRead, cacheWrite, total, ...(value["totalFromProvider"] === true ? { totalFromProvider: true as const } : {}), ...(typeof unpriced === "number" && unpriced > 0 ? { unpriced } : {}) };
+  const { unpriced, billed } = value;
+  return { input, output, cacheRead, cacheWrite, total, ...(value["totalFromProvider"] === true ? { totalFromProvider: true as const } : {}), ...(typeof billed === "number" && billed > 0 ? { billed } : {}), ...(typeof unpriced === "number" && unpriced > 0 ? { unpriced } : {}) };
 }
 
 /**

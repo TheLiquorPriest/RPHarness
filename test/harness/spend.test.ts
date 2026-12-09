@@ -195,7 +195,7 @@ test("every conversation's ledger is the sum of its own calls, tokens, cost and 
   for (const [at, sum] of kept.sort(order).entries()) close(sum, calls.sort(order)[at]!);
 });
 
-test.failing("a call its provider gave no count for, broken off in its answer, is counted alike in its record, its run and its conversation's ledger (fails today: its estimate is made in the runner after Pi has recorded the answer's zeros; turns plain at 4.87's third commit, which puts the estimate on the answer)", async () => {
+test("a call its provider gave no count for, broken off in its answer, is counted alike in its record, its run and its conversation's ledger", async () => {
   const begun = new TextEncoder().encode(
     anthropicStream([
       { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-6", content: [], stop_reason: null, usage: { input_tokens: 0, output_tokens: 0 } } },
@@ -227,7 +227,7 @@ test.failing("a call its provider gave no count for, broken off in its answer, i
   close(ledgerSum(conversations[0]?.usage), asLedger(used));
 });
 
-test.failing("a call the turn stopped while its answer streamed is counted alike in its agent's record and its conversation's ledger (fails today: Pi records the last piece it stored, or nothing; turns plain at 4.87's third commit with P3 committed into patches/)", async () => {
+test("a call the turn stopped while its answer streamed is on the trace, and counted alike in its record, its agent's and its conversation's ledger", async () => {
   const sent = Promise.withResolvers<void>();
   const begun = new TextEncoder().encode(
     anthropicStream([
@@ -264,15 +264,18 @@ test.failing("a call the turn stopped while its answer streamed is counted alike
   while (s.trace.deltas.length === 0) await new Promise((resolve) => setImmediate(resolve));
   stop.abort();
   await turn;
-  // A call the stop cut off has no record of its own end: its agent's end counts it.
+  // The stopped call's own record holds what it spent, as its agent's does.
+  const [ended] = s.trace.of("call_ended") as Of<"call_ended">[];
+  expect(ended?.event.stop).toBe("aborted");
   const used = (s.trace.of("agent_ended") as Of<"agent_ended">[])[0]!.event.usage;
   expect([used.calls, used.input]).toEqual([1, 1_000]);
   expect(used.output).toBeGreaterThan(0);
+  expect(asLedger(ended!.event.usage)).toEqual(asLedger(used));
   const { conversations } = await ledgers(s);
   close(ledgerSum(conversations[0]?.usage), asLedger(used));
 });
 
-test.failing("a call on a model nobody priced is unpriced in its record, its run, the day and its conversation's ledger, never free (fails today: Pi adds it at a cost of nothing with no mark; turns plain at 4.87's third commit with P2 committed into patches/)", async () => {
+test("a call on a model nobody priced is unpriced in its record, its run, the day and its conversation's ledger, never free", async () => {
   const s = await staged((_who, n) =>
     streamed(
       chatStream(
@@ -292,7 +295,7 @@ test.failing("a call on a model nobody priced is unpriced in its record, its run
   expect(ledgerSum(conversations[0]?.usage).unpriced).toBe(2);
 });
 
-test.failing("one call its provider billed and one reckoned on its price leave no count saying billed, in the run or the ledger (fails today: Pi's ledger keeps the first answer's mark; turns plain at 4.87's third commit with P2 committed into patches/)", async () => {
+test("one call its provider billed and one reckoned on its price leave no count saying billed, in the run or the ledger", async () => {
   const s = await staged((_who, n) =>
     streamed(
       chatStream(
@@ -317,7 +320,7 @@ test.failing("one call its provider billed and one reckoned on its price leave n
 const billedCall = (total: number): Usage => ({ ...emptyUsage(), calls: 1, input: 10, output: 5, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total, totalFromProvider: true } });
 const reckonedCall = (total: number): Usage => ({ ...emptyUsage(), calls: 1, input: 10, output: 5, cost: { input: total / 2, output: total / 2, cacheRead: 0, cacheWrite: 0, total } });
 
-test.failing("a sum counts the calls its providers billed, so a part of it billed throughout says so though the whole was not (fails today: a bill is kept only where the whole was billed; turns plain at 4.87's third commit, which gives `UsageCost` its count `billed`)", () => {
+test("a sum counts the calls its providers billed, so a part of it billed throughout says so though the whole was not", () => {
   const before = emptyUsage();
   addUsage(before, reckonedCall(0.2));
   const used = { ...before, ...(before.cost !== undefined ? { cost: { ...before.cost } } : {}) };
@@ -331,11 +334,11 @@ test.failing("a sum counts the calls its providers billed, so a part of it bille
   expect(since.cost?.totalFromProvider).toBe(true);
 });
 
-test.failing("a warm read on a model with no price, counted beside a priced call, leaves the count marked unpriced and holds no call against a limit on calls (fails today: it is counted with no call, so its lack of a price is lost; turns plain at 4.87's third commit)", () => {
+test("a warm read on a model with no price, counted beside a priced call, leaves the count marked unpriced and holds no call against a limit on calls", () => {
   const budget = new Budget("agent", { calls: 1 });
   budget.end(reckonedCall(0.2), budget.begin());
   // The read's own call, which no limit on calls counts.
-  budget.count({ ...emptyUsage(), calls: 1, input: 4_000, cacheRead: 4_000, output: 1 });
+  budget.aside({ ...emptyUsage(), calls: 1, input: 4_000, cacheRead: 4_000, output: 1 });
   expect(budget.used.calls).toBe(1);
   expect(budget.used.input).toBe(4_010);
   expect(budget.used.cost?.unpriced).toBe(1);
@@ -367,7 +370,7 @@ function memoryStore(): StorePort {
 const LOG = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 const START = Date.parse("2026-05-01T12:30:00Z");
 
-test.failing("a kept run keeps its pictures' output tokens (fails today: the stored form of a usage drops `imageOutput`; turns plain at 4.87's third commit)", async () => {
+test("a kept run keeps its pictures' output tokens", async () => {
   const clock = new FakeClock(START);
   const store = memoryStore();
   const book = new UsageBook({ store, clock, log: LOG, files: configFiles({ global: "", chats: {} }) });

@@ -33,7 +33,7 @@
 import { runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -386,6 +386,8 @@ interface Stint {
   unmade: boolean;
   /** The price of the model the call under way was sent to, where the model layer said it is priced (`priced`): the cost pi-ai reckoned of it is its cost, and an estimated one is reckoned on it. */
   price: Model<Api>["cost"] | undefined;
+  /** What the call under way spent was estimated, in whole or in part, where its provider counted nothing (`#complete`): no count of its provider's for the next estimate or the ratio to hear. */
+  estimated: boolean;
   /** The budgets the call under way was counted into as it began (`Budget.begin`): where its end makes that count its own, or gives it back if it was no call. */
   countedIn: readonly Budget[];
   /** Its hooks at the work's end were asked this stretch. */
@@ -613,6 +615,7 @@ export class AgentRunner {
       price: undefined,
       countedIn: [],
       hooked: false,
+      estimated: false,
     };
     this.#stint = stint;
     const effort = this.#on.thinkingLevel ?? this.#pi.state.thinkingLevel;
@@ -753,32 +756,49 @@ export class AgentRunner {
   }
 
   /**
-   * What a call spent, as its provider counted it. A call stopped part-way (a rule's cut, a stop, a
-   * limit) or broken off by its provider most often has no count from its provider, which sends one at the answer's end: where
-   * something of its answer came back, what it was sent and what it wrote are estimated as every
-   * request's tokens are, so the run, its limits and the user's day book what it spent; and where
-   * its model is priced, what those tokens cost, by pi-ai's own reckoning on that price.
+   * Completes a call's answer with what it spent, in pi-ai's own report, before anything reads it: Pi
+   * records that report in the conversation's ledger (`pi.usage`) and every count of the harness reads
+   * the same (`#spent`), so each call's spend is made once. A call stopped part-way (a rule's cut, a
+   * stop, a limit) or broken off by its provider most often has no count from its provider, which
+   * sends one at the answer's end: where something of its answer came back, what it was sent and what
+   * it wrote are estimated as every request's tokens are, and where its model is priced and its
+   * provider billed nothing, what those tokens cost is reckoned by pi-ai on the price of the model it
+   * was sent to (a stand-in connection's, where one carried it). Where nothing of the answer came
+   * back, nothing is estimated. A call no price is known for, and no bill, is marked unpriced. A call
+   * whose request never went out spent nothing and is marked nothing.
    */
+  #complete(stint: Stint, model: Model<Api>, message: AssistantMessage): void {
+    // A copy of its own: a provider may share its live report and go on writing into it.
+    const usage = { ...message.usage, cost: { ...message.usage.cost } };
+    message.usage = usage;
+    if (stint.unmade) return;
+    const billed = usage.cost.totalFromProvider === true;
+    if ((message.stopReason === "aborted" || message.stopReason === "error") && message.content.length > 0) {
+      const ratio = this.#ratio();
+      let estimated = false;
+      if (usage.input + usage.cacheRead + usage.cacheWrite === 0) {
+        usage.input = requestTokens(stint.callSent, ratio, this.#counted);
+        estimated = true;
+      }
+      if (usage.output === 0) {
+        const written = estimateOf([], message, ratio);
+        usage.output = written.out + written.reasoningOut;
+        if (written.reasoningOut > 0) usage.reasoning = written.reasoningOut;
+        estimated = true;
+      }
+      stint.estimated = estimated;
+      if (estimated) {
+        usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+        // A cost its provider billed stands as it is.
+        if (stint.price !== undefined && !billed) calculateCost({ ...model, cost: stint.price }, usage);
+      }
+    }
+    if (stint.price === undefined && !billed) usage.cost.unpriced = 1;
+  }
+
+  /** What a call spent, as the contract counts it: its answer's own report (`#complete`), with its cost where it was priced or billed. */
   #spent(stint: Stint, message: AssistantMessage): Usage {
-    const priced = stint.price !== undefined && !stint.unmade;
-    const used = usageOf(message.usage, priced);
-    if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
-    const ratio = this.#ratio();
-    let estimated = false;
-    if (used.input === 0) {
-      used.input = requestTokens(stint.callSent, ratio, this.#counted);
-      estimated = true;
-    }
-    if (used.output === 0) {
-      const written = estimateOf([], message, ratio);
-      used.output = written.out + written.reasoningOut;
-      if (written.reasoningOut > 0) used.reasoning = written.reasoningOut;
-      estimated = true;
-    }
-    // A cost its provider billed stands as it is.
-    // On the price of the model the call was sent to (a stand-in connection's, where one carried it).
-    if (estimated && stint.price !== undefined && !stint.unmade && used.cost?.totalFromProvider !== true) used.cost = reckoned(stint.price, used);
-    return used;
+    return usageOf(message.usage, stint.price !== undefined && !stint.unmade);
   }
 
   /**
@@ -1156,7 +1176,8 @@ export class AgentRunner {
     }
     const now = (): number => this.#clock.now();
     if (stint === undefined || stint.halt !== undefined || signal?.aborted === true) {
-      endAborted(out, emptyAnswer(model, now()));
+      // No call was made: it spent nothing, and is marked nothing.
+      endAborted(out, emptyAnswer(model, now()), () => {});
       return out;
     }
     this.#calls += 1;
@@ -1173,6 +1194,7 @@ export class AgentRunner {
     stint.shownAt = this.#o.channel?.shown.length ?? 0;
     stint.unmade = false;
     stint.price = undefined;
+    stint.estimated = false;
     stint.callCache = undefined;
     // The front this request sends: its model, and the run's fixed context as it stands (its opening block and its tools never change).
     stint.callFront = `${model.id}\n${this.#fixed}`;
@@ -1239,7 +1261,7 @@ export class AgentRunner {
     } catch (error) {
       source = Promise.reject(error);
     }
-    void pump(source, out, signal, model, now);
+    void pump(source, out, signal, model, now, (message) => this.#complete(stint, model, message));
     return out;
   }
 
@@ -1357,7 +1379,7 @@ export class AgentRunner {
         // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`DurableLoop`).
         if (cutToFit) this.#pi.state.messages = this.#pi.state.messages.filter((one) => one !== message);
         // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
-        if (!cutToFit && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
+        if (!cutToFit && !stint.estimated && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
           if (message.usage.input + message.usage.cacheRead + message.usage.cacheWrite > 0) {
@@ -1371,8 +1393,8 @@ export class AgentRunner {
         // What it asked of the provider's cache and what came of it, against the request this agent sent before it; then it is the last one sent.
         const cache = this.#cacheOf(stint, message);
         this.#wentOut(stint);
-        if (stint.halt !== undefined) return;
-        if (stint.cut === undefined) {
+        // A call the run stopped (a stop, a limit, the time) was sent, and what it spent is on its record as on Pi's: it is traced, and nothing else of the work follows from it.
+        if (stint.halt === undefined && stint.cut === undefined) {
           stint.last = message;
           stint.overflow = overflow;
           // Only refusals one after another are counted against the run's setting, and only failures one after another against the retries: an answer ends the row.
@@ -1407,7 +1429,7 @@ export class AgentRunner {
           ...(overflow && message.stopReason === "stop" ? { pastWindow: true as const } : {}),
           ...(cutToFit ? { cutToFit: true as const } : {}),
         });
-        if (stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && !cutToFit) this.#judge(stint, message);
+        if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && !cutToFit) this.#judge(stint, message);
         return;
       }
       case "tool_execution_start": {
@@ -2060,7 +2082,8 @@ export class AgentRunner {
     // The provider's own counts, kept as a call's are (`usageOf`): what was sent holds what the cache answered and kept of it.
     const { input, cacheRead, cacheWrite, output } = event.usage;
     const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(event.cost !== undefined ? { cost: event.cost } : {}) };
-    this.#budget.count({ ...usage, calls: 0 });
+    // Its own call is counted beside the agent's work's, in no limit on calls.
+    this.#budget.aside(usage);
     this.#budget.callEnded();
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
     tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#on.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
@@ -2152,13 +2175,6 @@ function ownSizes(message: Message, as: MadePart | undefined): PartSize[] {
   }
 }
 
-/** What a call's tokens (the contract's count: what was sent holds what the cache read and wrote) cost at `price`, by pi-ai's own reckoning (which reads a model's price alone). */
-function reckoned(price: Model<Api>["cost"], used: Usage): UsageCost {
-  const usage = { input: used.input - used.cacheRead - used.cacheWrite, output: used.output, cacheRead: used.cacheRead, cacheWrite: used.cacheWrite, totalTokens: used.input + used.output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-  const { input, output, cacheRead, cacheWrite, total } = calculateCost({ cost: price } as Model<Api>, usage);
-  return { input, output, cacheRead, cacheWrite, total };
-}
-
 /** The call's settings in pi-ai's terms: temperature by name, the other sampling parameters as given, the longest answer as `maxTokens`. */
 function streamSettings(settings: CallSettings): Partial<SimpleStreamOptions> {
   const { temperature, ...rest } = settings.sampling ?? {};
@@ -2183,9 +2199,10 @@ function emptyAnswer(model: Model<Api>, at: number): AssistantMessage {
   };
 }
 
-function endAborted(out: AssistantMessageEventStream, partial: AssistantMessage): void {
+function endAborted(out: AssistantMessageEventStream, partial: AssistantMessage, complete: (message: AssistantMessage) => void): void {
   // A provider may share its live blocks and go on writing into them: the aborted message keeps them as they stood.
   const message: AssistantMessage = { ...partial, content: partial.content.map((part) => ({ ...part })), stopReason: "aborted" };
+  complete(message);
   out.push({ type: "error", reason: "aborted", error: message });
   out.end(message);
 }
@@ -2193,15 +2210,16 @@ function endAborted(out: AssistantMessageEventStream, partial: AssistantMessage)
 /**
  * Passes a model's stream on to pi's loop, and ends it the moment the work's signal fires, whatever
  * the provider does: a provider slow to notice can neither keep the run open nor add to it. An answer
- * it has to make up itself carries the host's clock's time (`now`).
+ * it has to make up itself carries the host's clock's time (`now`). Every answer it ends with is
+ * first given what its call spent (`complete`), so that pi records what the harness counts.
  */
-async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number): Promise<void> {
+async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void): Promise<void> {
   let partial: AssistantMessage | undefined;
   let open = true;
   const abort = (): void => {
     if (!open) return;
     open = false;
-    endAborted(out, partial ?? emptyAnswer(model, now()));
+    endAborted(out, partial ?? emptyAnswer(model, now()), complete);
   };
   signal?.addEventListener("abort", abort, { once: true });
   try {
@@ -2211,8 +2229,10 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
       if (!open) return;
       if (event.type === "done" || event.type === "error") {
         open = false;
+        const message = event.type === "done" ? event.message : event.error;
+        complete(message);
         out.push(event);
-        out.end(event.type === "done" ? event.message : event.error);
+        out.end(message);
         return;
       }
       partial = event.partial;
@@ -2221,6 +2241,7 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
     if (!open) return;
     const message = await inner.result();
     open = false;
+    complete(message);
     if (message.stopReason === "error" || message.stopReason === "aborted") out.push({ type: "error", reason: message.stopReason, error: message });
     else out.push({ type: "done", reason: message.stopReason === "pending" ? "stop" : message.stopReason, message });
     out.end(message);
@@ -2228,6 +2249,7 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
     if (!open) return;
     open = false;
     const failed: AssistantMessage = { ...(partial ?? emptyAnswer(model, now())), stopReason: "error", errorMessage: error instanceof Error ? error.message : String(error) };
+    complete(failed);
     out.push({ type: "error", reason: "error", error: failed });
     out.end(failed);
   } finally {

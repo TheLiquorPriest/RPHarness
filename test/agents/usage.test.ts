@@ -247,7 +247,8 @@ describe("pictures", () => {
     record({ kind: "picture_drawn", callId: "p-1", connection: "Harbour", model: "painter", pictures: 1, usage: drew, ms: 9_000, tries: 2 });
     record({ kind: "picture_kept", callId: "p-1", kept: [{ path: "turns/t1/output/pictures/quay-a1b2c3.png", mimeType: "image/png", bytes: 12, reply: false }] });
     await usage.settled();
-    expect(await usage.day(USER)).toEqual({ calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03 } });
+    // The busy try's cost was reckoned, at nothing; the drawn one's billed: one of the two calls billed.
+    expect(await usage.day(USER)).toEqual({ calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03, billed: 1 } });
     // The agent's own count held both tries; its end adds nothing to the day.
     record({ kind: "agent_ended", status: "done", usage: { calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03 } } });
     await usage.settled();

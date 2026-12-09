@@ -40,7 +40,10 @@ describe("stop", () => {
 
     expect(outcome.status).toBe("stopped");
     expect(sink.text).toBe("The first line arrives. Then another");
-    expect(recorder.records.slice(records).map((record) => record.event.kind)).toEqual(["agent_ended"]);
+    // The stopped call's own record, with what it had written and spent, then the work's end; nothing of what the provider sent after.
+    const after = recorder.records.slice(records);
+    expect(after.map((record) => record.event.kind)).toEqual(["call_ended", "agent_ended"]);
+    expect(after[0]?.event).toMatchObject({ kind: "call_ended", stop: "aborted", text: "<reply>The first line arrives. Then another" });
     expect(recorder.deltas).toHaveLength(deltas);
     expect(runner.idle).toBe(true);
     // The cut-short message left the transcript; the agent can be continued from where it stands.

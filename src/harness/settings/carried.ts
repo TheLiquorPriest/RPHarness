@@ -25,9 +25,9 @@ import type { Guidance } from "../../files/api";
 import { ALL_FOLDER, KeyLines, LANE_FOLDER, TIER_FOLDER } from "../../files/folder";
 import type { Moves } from "../../files/moved";
 import { AGENTS } from "./agents";
-import { valueWords } from "./check";
+import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
-import { DEFINITION, isNamed, KEY, PROFILE, SELECTOR, type SettingEntry } from "./entry";
+import { DEFINITION, isNamed, KEY, PROFILE, SELECTOR, type SettingEntry, type SettingWords } from "./entry";
 import { type LevelConfig, settingLevels, settingsFrom, type SettingsHost } from "./index";
 import { JOBS } from "./jobs";
 import { PROFILES } from "./profiles";
@@ -36,9 +36,10 @@ import { STANDING } from "./standing";
 /** The sections of a config file whose keys are no longer read. */
 const ROOTS = ["agents", "profiles", "standing"] as const;
 
-/** A setting that now lives in an agent's files or a profile's folder: its key and the parts of it, where it lives, the levels it was read from (none: every level), whether a config file was ever read for it, and whether its `~` stands over the definition's own (`noneKept`: a model, an effort, a limit), so that it takes nothing back. */
+/** A setting that now lives in an agent's files or a profile's folder: its declaration and the parts of its key, where it lives, the levels it was read from (none: every level), whether a config file was ever read for it, and whether its `~` stands over the definition's own (`noneKept`: a model, an effort, a limit), so that it takes nothing back. */
 interface Declared {
   readonly key: string;
+  readonly def: SettingEntry & SettingWords;
   readonly parts: readonly string[];
   readonly file: NonNullable<SettingDef["file"]>;
   readonly levels?: readonly LayerLevel[];
@@ -46,8 +47,8 @@ interface Declared {
   readonly noneKept?: true;
 }
 
-const DECLARED: readonly Declared[] = ([...Object.values(AGENTS), ...Object.values(CALLS), ...Object.values(PROFILES), ...Object.values(STANDING)] as readonly SettingEntry[]).flatMap((def) =>
-  def.file === undefined ? [] : [{ key: def.key, parts: def.key.split("."), file: def.file, ...(def.levels !== undefined ? { levels: def.levels } : {}), ...(def.filesOnly === true ? { filesOnly: true as const } : {}), ...(def.noneKept === true ? { noneKept: true as const } : {}) }],
+const DECLARED: readonly Declared[] = ([...Object.values(AGENTS), ...Object.values(CALLS), ...Object.values(PROFILES), ...Object.values(STANDING)] as readonly (SettingEntry & SettingWords)[]).flatMap((def) =>
+  def.file === undefined ? [] : [{ key: def.key, def, parts: def.key.split("."), file: def.file, ...(def.levels !== undefined ? { levels: def.levels } : {}), ...(def.filesOnly === true ? { filesOnly: true as const } : {}), ...(def.noneKept === true ? { noneKept: true as const } : {}) }],
 );
 
 /** Each declared setting under `path`, whole or as its start. */
@@ -60,12 +61,18 @@ const WORDS = {
   profile: (key: string, field: string, folder: string) => `\`${key}\` is set here, where it is no longer read. A profile is a folder now, under \`.profiles/\` at your own level: this is \`${field}\` in its \`${folder}/config.yml\`.`,
   entry: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it names no one setting, so it has no place in the agents' own files or in a profile's folder.`,
   never: (key: string) => `\`${key}\` is set here, where it is no longer read, and it never was a setting.`,
-  taken: (key: string, value: string, places: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back what your farther levels set there. In the agents' own files that is ${places}, each set to \`~\` at this level.`,
+  taken: (key: string, value: string, places: string, each: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back what your farther levels set there. In the agents' own files that is ${places}, ${each} to \`~\` at this level.`,
   noForm: "Its model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
   noFormAll: "An agent's model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
-  takenAll: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back everything your farther levels set under it. In the agents' own files each key they set is taken back by setting it to \`~\` at this level.`,
+  takenAll: (key: string, value: string, places: string, each: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back everything your farther levels set under it. In the agents' own files that is ${places}, ${each} to \`~\` at this level.`,
+  takenAllBare: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back everything your farther levels set under it.`,
+  takenNothing: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back everything your farther levels set under it, and they set nothing there: there is nothing to carry.`,
+  set: "set",
+  eachSet: "each set",
+  refused: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. ${value} is not a value it takes, so it is carried nowhere.`,
+  fartherInForce: "What a farther level sets for it is in force.",
   level: (key: string, levels: string) => `\`${key}\` is set here, at a level where it was never read: it was read from ${levels} alone.`,
-  lead: (key: string) => `\`${key}\` is set here, where it was never read: the lead of a turn ran on no session's profile.`,
+  lead: (key: string, lead: string) => `\`${key}\` is set here, where it was never read: the lead of a turn ran on no session's profile, and \`${lead}\` is no standing agent, so nothing else ran in that session.`,
   ownLevel: "your own level's file",
   ownLevelAndChat: "your own level's file and a chat's",
   log: "A config file sets a key where it is no longer read.",
@@ -153,7 +160,7 @@ interface Walked {
   readonly exact?: Declared;
 }
 
-/** Each per-agent key `levels[at]` writes, walked: `levels` farthest first, `lead` the definition the settings name the turn's lead, as it is now. */
+/** Each per-agent key `levels[at]` writes, walked: `levels` farthest first, `lead` the definition the settings name the turn's lead, as it is now, where it is no standing agent (none where they name none, or it stands). */
 function walkLevel(levels: readonly LevelConfig[], at: number, moves: Moves, lead: string | undefined): Walked[] {
   const level = levels[at]!;
   const out: Walked[] = [];
@@ -165,7 +172,16 @@ function walkLevel(levels: readonly LevelConfig[], at: number, moves: Moves, lea
     const read = all.filter((one) => one.levels === undefined || one.levels.includes(level.level));
     if (read.length === 0) return void out.push({ path, value, none: "level", levels: all[0]?.levels ?? [] });
     if (isLeads(path)) return void out.push({ path, value, none: "lead" });
-    if (exact !== undefined) return void out.push({ path, value, places: [placeOf(exact, exact.file.key.split("."), path, value, moves)], exact });
+    if (exact !== undefined) {
+      // A value the setting does not take, by today's reader's own check, is carried nowhere; a mapping it reads entry by entry (`skills`) carries the entries it takes, and each it does not is its own key.
+      const check = checkSettingValue(exact.def, value, exact.parts.flatMap((part, i) => (isNamed(part) ? [path[i] ?? ""] : [])));
+      if (check.ok) return void out.push({ path, value, places: [placeOf(exact, exact.file.key.split("."), path, value, moves)], exact });
+      if (check.kept === undefined || !isMapping(value) || !isMapping(check.kept)) return void out.push({ path, value, none: "refused" });
+      const kept = check.kept;
+      if (Object.keys(kept).length > 0) out.push({ path, value: kept, places: [placeOf(exact, exact.file.key.split("."), path, kept, moves)], exact });
+      for (const [name, entry] of Object.entries(value)) if (!Object.hasOwn(kept, name)) out.push({ path: [...path, name], value: entry, none: "refused" });
+      return;
+    }
     if (isMapping(value)) {
       for (const [key, inner] of Object.entries(value)) walk([...path, key], inner);
       return;
@@ -182,14 +198,13 @@ function walkLevel(levels: readonly LevelConfig[], at: number, moves: Moves, lea
     const { places, noForm } = takenBack(path, backs, moves);
     out.push({ path, value, ...(places.length > 0 ? { places } : {}), ...(noForm ? { none: "agent" as const } : {}) });
   };
-  /** What `agents` or `standing` written as no mapping took back: each key the farther levels set under it, by its own place, `~`. */
+  /** What `agents` or `standing` written as no mapping took back: each key the farther levels set under it, by its own place, `~`; and whether a farther level set a model or an effort, which has no such form (a farther whole agent written as `~` set neither). */
   const takenAll = (root: string): { places?: Place[]; none?: "agent" } => {
     const places: Place[] = [];
     let noForm = false;
     for (let farther = 0; farther < at; farther += 1) {
       for (const one of walkLevel(levels, farther, moves, lead)) {
         if (one.path[0] !== root) continue;
-        if (one.none === "agent") noForm = true;
         // A setting whose `~` takes nothing back is taken back by the mapping of one file it is in (a limit by `limits`); a model or an effort, by nothing.
         const kept = one.exact?.noneKept === true ? wholeOf(one.path.slice(0, -1), under(one.path.slice(0, -1)).filter((each) => each.filesOnly !== true)) : undefined;
         if (one.exact?.noneKept === true && kept === undefined) {
@@ -223,7 +238,7 @@ function carriedAt(records: readonly CarriedKey[], level: LayerLevel, path: read
   return isMapping(value) && Object.keys(value).length > 0 && Object.entries(value).every(([key, inner]) => carriedAt(records, level, [...path, key], inner));
 }
 
-/** Each per-agent key the levels' config files set that no record holds at its level with the value it has now, by level, in the order the files write them; `lead` the definition the settings name the turn's lead, as it is now. */
+/** Each per-agent key the levels' config files set that no record holds at its level with the value it has now, by level, in the order the files write them; `lead` the definition the settings name the turn's lead, as it is now, where it is no standing agent (`leadAlone`). */
 export function unreadKeys(levels: readonly LevelConfig[], carried: readonly CarriedKey[], moves: Moves, lead: string | undefined): UnreadKey[] {
   return levels.flatMap((level, at) => {
     const lines = new KeyLines(level.lines);
@@ -247,32 +262,49 @@ function placesWords(places: readonly Place[]): string {
     .join("; ");
 }
 
-/** An unread key as the Files page shows it: at its file and line, saying where it lives now, or why it has no place. None at the shipped level, whose file is the host's to mend. */
-export function unreadProblem(one: UnreadKey): FileProblem | undefined {
+/** The setting a key is, or, for an entry of a mapping read entry by entry, the setting it is an entry of. */
+function declaredFor(key: readonly string[]): Declared | undefined {
+  return DECLARED.find((one) => one.parts.length === key.length && matches(one.parts, key)) ?? DECLARED.find((one) => one.parts.length === key.length - 1 && matches(one.parts, key.slice(0, -1)));
+}
+
+/** An unread key as the Files page shows it: at its file and line, saying where it lives now, or why it has no place; `lead` as `unreadKeys` was given it. None at the shipped level, whose file is the host's to mend. */
+export function unreadProblem(one: UnreadKey, lead: string | undefined): FileProblem | undefined {
   if (one.level === "shipped") return undefined;
   const key = one.key.join(".");
   const value = one.value === null ? "~" : valueWords(one.value);
   const places = one.places ?? [];
+  const listed = placesWords(places);
+  const each = places.length === 1 ? WORDS.set : WORDS.eachSet;
   const noForm = one.none === "agent" ? ` ${WORDS.noForm}` : "";
+  const noFormAll = one.none === "agent" ? ` ${WORDS.noFormAll}` : "";
   // A mapping written as no mapping took back what its settings the config files were read for held; a setting, or a mapping of settings no config file was read for, is carried as it is.
   const setting = DECLARED.some((declared) => declared.parts.length === one.key.length && matches(declared.parts, one.key)) || !DECLARED.some((declared) => declared.parts.length > one.key.length && matches(declared.parts, one.key) && declared.filesOnly !== true);
+  // A refused value hid what a farther level set for its key, where the key is read from more than one level.
+  const levels = declaredFor(one.key)?.levels;
+  const farther = levels === undefined || levels.length > 1 ? ` ${WORDS.fartherInForce}` : "";
   const single = places[0];
   const message =
     one.none === "never"
       ? WORDS.never(key)
       : one.none === "entry"
         ? WORDS.entry(key, value)
-        : one.none === "level"
-          ? WORDS.level(key, one.levels?.includes("chat") === true ? WORDS.ownLevelAndChat : WORDS.ownLevel)
-          : one.none === "lead"
-            ? WORDS.lead(key)
-            : one.key.length === 1
-              ? `${WORDS.takenAll(key, value)}${one.none === "agent" ? ` ${WORDS.noFormAll}` : ""}`
-              : !setting
-                ? `${WORDS.taken(key, value, placesWords(places))}${noForm}`
-                : single?.profile !== undefined
-                  ? WORDS.profile(key, single.key, single.file.slice(0, -"/config.yml".length))
-                  : WORDS.agent(key, single?.key ?? "", single?.file ?? "");
+        : one.none === "refused"
+          ? `${WORDS.refused(key, value)}${farther}`
+          : one.none === "level"
+            ? WORDS.level(key, one.levels?.includes("chat") === true ? WORDS.ownLevelAndChat : WORDS.ownLevel)
+            : one.none === "lead"
+              ? WORDS.lead(key, lead ?? "")
+              : one.key.length === 1
+                ? places.length > 0
+                  ? `${WORDS.takenAll(key, value, listed, each)}${noFormAll}`
+                  : one.none === "agent"
+                    ? `${WORDS.takenAllBare(key, value)}${noFormAll}`
+                    : WORDS.takenNothing(key, value)
+                : !setting
+                  ? `${WORDS.taken(key, value, listed, each)}${noForm}`
+                  : single?.profile !== undefined
+                    ? WORDS.profile(key, single.key, single.file.slice(0, -"/config.yml".length))
+                    : WORDS.agent(key, single?.key ?? "", single?.file ?? "");
   return { path: one.path, level: one.level, ...(one.line !== undefined ? { line: one.line } : {}), message };
 }
 
@@ -297,13 +329,31 @@ export function leadOf(levels: readonly LevelConfig[], moves: Pick<Moves, "defin
   return typeof lead === "string" ? moves.definition(lead) : undefined;
 }
 
+/**
+ * The turn's lead the levels' settings name, as it is now, where it is no standing agent: nothing
+ * ran on its session's profile. None where they name none, or it stands: the pieces of its own
+ * session ran on that profile, whoever led.
+ */
+export async function leadAlone(guidance: Pick<Guidance, "definition">, levels: readonly LevelConfig[], moves: Pick<Moves, "definition">): Promise<string | undefined> {
+  const lead = leadOf(levels, moves);
+  if (lead === undefined) return undefined;
+  return (await guidance.definition(lead))?.standing === true ? undefined : lead;
+}
+
+/** The unread keys of a scope's config files, by what its host carried, with the lead that stands not (`leadAlone`). */
+async function unreadWith(guidance: Guidance, host: Pick<SettingsHost, "files" | "log">, scope: Scope | UserScope): Promise<{ unread: UnreadKey[]; lead: string | undefined }> {
+  const [levels, carried, moves] = await Promise.all([settingLevels(guidance, host, scope), host.files.carried?.(scope) ?? [], guidance.moved()]);
+  const lead = await leadAlone(guidance, levels, moves);
+  return { unread: unreadKeys(levels, carried, moves, lead), lead };
+}
+
 /** The unread keys of a scope's config files, by what its host carried. */
 export async function unreadOf(guidance: Guidance, host: Pick<SettingsHost, "files" | "log">, scope: Scope | UserScope): Promise<UnreadKey[]> {
-  const [levels, carried, moves] = await Promise.all([settingLevels(guidance, host, scope), host.files.carried?.(scope) ?? [], guidance.moved()]);
-  return unreadKeys(levels, carried, moves, leadOf(levels, moves));
+  return (await unreadWith(guidance, host, scope)).unread;
 }
 
 /** The problems of a scope's config files: each key a level sets where it is no longer read, and no record holds. */
 export async function unreadProblems(guidance: Guidance, host: Pick<SettingsHost, "files" | "log">, scope: Scope | UserScope): Promise<FileProblem[]> {
-  return (await unreadOf(guidance, host, scope)).flatMap((one) => unreadProblem(one) ?? []);
+  const { unread, lead } = await unreadWith(guidance, host, scope);
+  return unread.flatMap((one) => unreadProblem(one, lead) ?? []);
 }

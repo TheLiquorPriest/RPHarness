@@ -441,10 +441,12 @@ test("an agent's skills in a config file are no setting the harness reads: each 
   const { log, said } = recorder();
   const settings = await readSettings(loadGuidance(files, SCOPE), { files, log }, SCOPE);
   expect(Object.hasOwn(settings, "agents")).toBe(false);
-  // Carried by no record, each level's is logged as set where it is no longer read (`carried.ts`); its values are not read, so none is passed over.
+  // Carried by no record, each level's is logged as set where it is no longer read (`carried.ts`), and each entry the check refuses by its own key; its values are not read, so none is passed over.
   const once = [
     { message: "A config file sets a key where it is no longer read.", setting: "agents.lantern.skills", file: GLOBAL_FILE, why: null },
     { message: "A config file sets a key where it is no longer read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: null },
+    { message: "A config file sets a key where it is no longer read.", setting: "agents.lantern.skills.tides", file: CHAT_FILE, why: null },
+    { message: "A config file sets a key where it is no longer read.", setting: "agents.lantern.skills. ", file: CHAT_FILE, why: null },
   ];
   expect(said).toEqual(once);
   // Read again by the same harness, nothing more is said of them.

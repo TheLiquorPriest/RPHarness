@@ -31,7 +31,7 @@ import type { Ratios } from "../../model/ratio";
 import { AGENTS } from "./agents";
 import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
-import { logUnread, unreadKeys } from "./carried";
+import { leadAlone, logUnread, unreadKeys } from "./carried";
 import { COMPACTION } from "./compaction";
 import { DURABLE } from "./durable";
 import { CONNECTION, DEFINITION, frozen, type Group, isNamed, KEY, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry, TOOL } from "./entry";
@@ -488,7 +488,7 @@ export type SettingsHost = Pick<Environment, "files" | "log" | "settingKeys">;
 export async function readSettings(guidance: Guidance, host: SettingsHost, scope: Scope | UserScope): Promise<Settings> {
   const [levels, moves, carried] = await Promise.all([levelConfigs(guidance, host.files, scope, host.log), guidance.moved(), host.files.carried?.(scope) ?? []]);
   const settings = settingsFrom(GROUPS, levels, host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
-  logUnread(host.log, unreadKeys(levels, carried, moves, typeof settings.lead === "string" ? moves.definition(settings.lead) : undefined));
+  logUnread(host.log, unreadKeys(levels, carried, moves, await leadAlone(guidance, levels, moves)));
   if (moves.none) return settings;
   return { ...settings, ...(typeof settings.lead === "string" ? { lead: moves.definition(settings.lead) } : {}), ...(typeof settings.reader === "string" ? { reader: moves.definition(settings.reader) } : {}) };
 }

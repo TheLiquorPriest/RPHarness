@@ -2,11 +2,12 @@
 // config files as a user kept them, and the files a carry makes of them by the harness's own list of
 // where each key lives now (`DefinitionsApi.unread`: each place, written as it says, and nothing
 // else), side by side as an install leaves them; and what the agent runs on by the order of today and
-// by the one order agree, one configuration for every source and every meaning of `~`. Two do not,
+// by the one order agree, one configuration for every source and every meaning of `~`. Three do not,
 // and each is named exactly: an agent's whole entry set to `~` over a farther level's model and
-// effort, which no key of a file can take back; and a session's profile that a run of the lead given
-// a session would read, which today it never does. The agents, profiles, connections and values here
-// are invented.
+// effort, which no key of a file can take back; a session's profile that a run of the lead given a
+// session would read, which today it never does; and a value its setting does not take, over a
+// farther level's, which hid that one today and, carried nowhere, leaves it in force. The agents,
+// profiles, connections and values here are invented.
 
 import { afterEach, expect, test } from "bun:test";
 import type { ConnectionList, ConnectionView, FilesPort, JsonObject, JsonValue, LayerLevel, Moved, RunAs } from "../../src/contract/index";
@@ -45,10 +46,11 @@ const OURS: Files["shipped"] = {
   ".skills/table/SKILL.md": "---\nname: table\ndescription: The table.\n---\nThe table.\n",
 };
 
-/** A configuration as a user kept it: his global and chat config files, and the names that moved. */
+/** A configuration as a user kept it: his global and chat config files, files of his own that no carry writes, and the names that moved. */
 interface Configuration {
   global?: string;
   chat?: string;
+  files?: Files;
   moved?: Moved;
 }
 
@@ -93,7 +95,7 @@ async function carry(bench: Bench, files: FilesPort): Promise<void> {
 }
 
 /** The bench over a configuration, carried as an install carries it; `more`, files of the user's that no carry writes. */
-async function staged(config: Configuration, more: Files = {}): Promise<{ bench: Bench; files: FilesPort }> {
+async function staged(config: Configuration, more: Files = config.files ?? {}): Promise<{ bench: Bench; files: FilesPort }> {
   const made = await bench({
     shipped: OURS,
     global: { ...(config.global !== undefined ? { "config.yml": config.global } : {}), ...more.global },
@@ -166,6 +168,13 @@ const CASES: [string, Configuration, string, readonly RunAs[]][] = [
   ["a whole skills' ~ in a chat gives ours back", { global: "agents:\n  scribe:\n    skills: { tides: off }\n", chat: "agents:\n  scribe:\n    skills: ~\n" }, "scribe", EVERY],
   ["agents written as ~ in a chat, over his connection, limits and skills", { global: 'agents:\n  scribe:\n    connection: "Tide"\n    limits: { calls: 4 }\n    skills: { tides: off }\n', chat: "agents: ~\n" }, "scribe", EVERY],
   ["a chat's profile table, never read, moves nothing", { chat: 'profile: chatty\nprofiles:\n  chatty:\n    "*": { connection: "Tide", effort: "max" }\n' }, "scribe", EVERY],
+  ["values their settings do not take, set at one level alone: carried nowhere, as today's reader passed them over", { chat: 'agents:\n  scribe:\n    effort: "loud"\n    skills: "off"\n' }, "scribe", EVERY],
+  [
+    "a session's profile where the lead is a standing agent: carried, and the pieces of its session agree",
+    { global: `turn:\n  lead: warden\n${QUIET_TABLE}standing:\n  warden:\n    profile: night\n`, files: { global: { ".agents/warden/agent.yml": 'description: "Keeps the tower."\nstanding: true\n' } } },
+    "warden",
+    [{ session: "warden", ways: ["session"] }, { session: "warden", ways: ["session", "job"] }],
+  ],
   ["a whole file of ours: his keys over it, the profile in force and the connection's effort setting over its header", { global: `profile: quiet\n${QUIET_TABLE}connections:\n  Tide:\n    effort: "low"\nagents:\n  ferryman:\n    limits: { calls: 2 }\n    skills: { tides: always }\n` }, "ferryman", EVERY],
   ["a whole file of ours with no profile in force: the connection's effort setting over its effort", { global: 'connections:\n  Tide:\n    effort: "low"\n' }, "ferryman", EVERY],
   [
@@ -191,6 +200,15 @@ test("an agent's whole entry set to ~ in a chat over his global keys: what has a
   const model = { key: "model", today: "deck-model", now: "own-model" };
   const effort = { key: "effort", today: "high", now: "max" };
   expect(await differences(config, "scribe", EVERY)).toEqual(EVERY.map((run) => ({ run, differ: run.connection !== undefined ? [effort] : [model, effort] })));
+});
+
+test("a value its setting does not take, at a chat over a farther level's, for a scalar and for skills written as a word: today it hid the farther value and the default held; carried nowhere, the farther value is in force, and the comparison names the difference", async () => {
+  const config: Configuration = { global: 'agents:\n  scribe:\n    effort: "high"\n    skills: { tides: off }\n', chat: 'agents:\n  scribe:\n    effort: "loud"\n    skills: "off"\n' };
+  const differ = [
+    { key: "effort", today: "low", now: "high" },
+    { key: "skills.tides", today: "always", now: "off" },
+  ];
+  expect(await differences(config, "scribe", EVERY)).toEqual(EVERY.map((run) => ({ run, differ })));
 });
 
 test("the lead given a session reads its session's profile, which today it never does: the comparison names the difference; as a piece of that session the two agree", async () => {

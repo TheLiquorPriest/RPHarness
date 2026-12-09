@@ -21,13 +21,15 @@ export type ConnectionAuth = "key" | "signin" | "none";
  */
 export type ToolsAs = "auto" | "native" | "text";
 
-/** A model's figures as entered or reported: its context window and its longest answer, in tokens, and whether it takes pictures, audio and video. */
+/** A model's figures as entered or reported: its context window and its longest answer, in tokens, whether it takes pictures, audio and video, and its price. */
 export interface ModelLimitsEntry {
   contextWindow?: number;
   maxTokens?: number;
   pictures?: boolean;
   audio?: boolean;
   video?: boolean;
+  /** Its price, in US dollars per million tokens (pi-ai's `Model["cost"]`): tokens sent, tokens written, and, where given, tokens the cache read and wrote (none given: nothing). */
+  cost?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
 }
 
 /** A connection as the layer keeps it. */
@@ -237,6 +239,15 @@ export interface ModelMedia {
   from: "user" | "connection";
 }
 
+/** A model's price, in US dollars per million tokens of each kind (pi-ai's `Model["cost"]`), and where it came from. */
+export interface ModelCost {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  from: ModelFigureSource;
+}
+
 /** A figure of a model the Connections page asks for where nobody has given it. */
 export type ModelFigure = "contextWindow" | "maxTokens" | "pictures";
 
@@ -256,6 +267,8 @@ export interface ModelLimits {
   pictures: ModelPictures | null;
   audio: ModelMedia | null;
   video: ModelMedia | null;
+  /** Its price, found as the figures above are; null where nobody gives one, and its calls are not priced. */
+  cost: ModelCost | null;
   /** The figures nobody has given, in this order: the ones the page asks for. */
   asked: ModelFigure[];
 }

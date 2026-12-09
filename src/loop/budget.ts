@@ -17,8 +17,27 @@ export function emptyUsage(): Usage {
   return { calls: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
 }
 
-/** Adds `usage` into `into`. */
+/**
+ * Adds `usage` into `into`. What the calls cost is summed where they were priced; a usage with calls
+ * and no cost is of calls no price was known for, so where the other side has a cost they are its
+ * `unpriced` (and where neither has one, nothing is known of either's cost).
+ */
 export function addUsage(into: Usage, usage: Usage): void {
+  const { cost } = usage;
+  if (cost !== undefined) {
+    const was = into.cost;
+    const unpriced = (was === undefined ? into.calls : (was.unpriced ?? 0)) + (cost.unpriced ?? 0);
+    const billed = cost.totalFromProvider === true && (was === undefined ? into.calls === 0 : was.totalFromProvider === true);
+    into.cost = {
+      input: (was?.input ?? 0) + cost.input,
+      output: (was?.output ?? 0) + cost.output,
+      cacheRead: (was?.cacheRead ?? 0) + cost.cacheRead,
+      cacheWrite: (was?.cacheWrite ?? 0) + cost.cacheWrite,
+      total: (was?.total ?? 0) + cost.total,
+      ...(billed ? { totalFromProvider: true as const } : {}),
+      ...(unpriced > 0 ? { unpriced } : {}),
+    };
+  } else if (into.cost !== undefined && usage.calls > 0) into.cost = { ...into.cost, unpriced: (into.cost.unpriced ?? 0) + usage.calls };
   into.calls += usage.calls;
   into.input += usage.input;
   into.cacheRead += usage.cacheRead;
@@ -148,10 +167,11 @@ export class Budget {
     return { room: bounds.length > 0 ? Math.min(...bounds) : undefined };
   }
 
-  /** Counts a call's usage here, where this budget keeps its own count, and in every budget above. */
+  /** Counts a call's usage here, where this budget keeps its own count, and in every budget above: its calls and tokens, which the limits are on; not its cost. */
   count(usage: Usage): void {
-    if (this.#spent === undefined) addUsage(this.used, usage);
-    this.#over?.count(usage);
+    const { cost: _cost, ...counted } = usage;
+    if (this.#spent === undefined) addUsage(this.used, counted);
+    this.#over?.count(counted);
   }
 
   /** Counts an answer that called tools, here and in every budget above. */

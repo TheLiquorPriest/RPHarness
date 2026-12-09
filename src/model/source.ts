@@ -75,6 +75,8 @@ export type LayerEvent =
   | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
   | { kind: "call_facts"; facts: FailureFacts }
   | { kind: "call_unmade" }
+  /** The call is priced: its model's price is known (`ModelLimits.cost`), so the cost pi-ai reckons of its answer is what it cost. */
+  | { kind: "priced" }
   | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
   | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; ms: number; after: number; error?: string }
   | { kind: "warm_unmade"; why: "unreplayable" };

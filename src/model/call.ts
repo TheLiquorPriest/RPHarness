@@ -260,7 +260,9 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   const { model: found, listed, carried } = modelFor(deps.pi, kind, connection, id);
   const limits = limitsOf(listed, own(connection.reported, id), own(connection.limits, id), carried);
   // pi-ai fits a call's room to the window, and an Anthropic call's to the longest reply, by these two: they are the limits as resolved, 0 where nobody knows one. It takes pictures where someone said it does.
-  let model: Model<Api> = { ...found, contextWindow: limits.contextWindow?.tokens ?? 0, maxTokens: limits.maxTokens?.tokens ?? 0, input: limits.pictures?.takes === true ? ["text", "image"] : ["text"] };
+  // It prices the call by the model's price: a catalogue's whole (its tiers with it), else the one the user entered or the server listed.
+  const priced = limits.cost === null || limits.cost.from === "pi" || limits.cost.from === "earlier" ? found.cost : { input: limits.cost.input, output: limits.cost.output, cacheRead: limits.cost.cacheRead, cacheWrite: limits.cost.cacheWrite };
+  let model: Model<Api> = { ...found, contextWindow: limits.contextWindow?.tokens ?? 0, maxTokens: limits.maxTokens?.tokens ?? 0, input: limits.pictures?.takes === true ? ["text", "image"] : ["text"], cost: priced };
   // On OpenAI's two APIs a system message may stand anywhere, as a chat application's custom connection sends it, and a compatible server is sent the `system` role every server knows, not OpenAI's newer `developer`. Both APIs' flags have these fields.
   if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.needsBaseUrl ? { supportsDeveloperRole: false } : {}) } };
   // Every request carries everything (see the head of this file); a connection that turns threads on gets pi-ai's own default, which is Anthropic's own endpoint alone.
@@ -606,6 +608,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   };
   try {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
+    // Its run is told the call is priced, where anybody knows the model's price: the cost pi-ai reckons of it is then a cost, not a nothing.
+    if (limits.cost !== null) ask.heard?.({ kind: "priced" });
     const { apiKey, headers } = await signingOf(deps.book, connection, kind);
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
     const most = limits.maxTokens?.tokens;

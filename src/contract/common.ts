@@ -106,6 +106,28 @@ export interface Usage {
   output: number;
   /** Of `output`, the model's reasoning, where the provider reported it. */
   reasoning?: number;
+  /** What the calls cost, in US dollars; absent where no call of them was priced. */
+  cost?: UsageCost;
+}
+
+/**
+ * What model calls cost, in US dollars, as pi-ai reckons it: from the model's price (its dollars per
+ * million tokens: the user's, pi's catalog, an earlier catalog of pi's, or what the connection's
+ * server listed), or from the provider's own bill where it gives one (pi-ai's `Usage["cost"]`). Each
+ * part is what that part of the calls' tokens cost: `input`, the tokens sent that the cache neither
+ * read nor wrote; `output`, the tokens written; `cacheRead` and `cacheWrite`, what the cache read and
+ * wrote.
+ */
+export interface UsageCost {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+  /** Every call summed here was billed by its provider (pi-ai's `totalFromProvider`); absent, `total` is reckoned from prices. */
+  totalFromProvider?: true;
+  /** Of `Usage.calls`, those no price was known for: their tokens are counted, nothing of them is in this cost. */
+  unpriced?: number;
 }
 
 /** How hard a model reasons on a call: pi's levels (`ThinkingLevel`), from off to the most the model offers. */

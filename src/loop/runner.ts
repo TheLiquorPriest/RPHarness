@@ -381,6 +381,8 @@ interface Stint {
   before: number;
   /** The call under way ended before its request went out (the model layer's `call_unmade`): it was no call. */
   unmade: boolean;
+  /** The model layer said the call under way is priced (`priced`): the cost pi-ai reckoned of it is its cost. */
+  priced: boolean;
   /** Its hooks at the work's end were asked this stretch. */
   hooked: boolean;
   /**
@@ -603,6 +605,7 @@ export class AgentRunner {
       before: 0,
       shownAt: 0,
       unmade: false,
+      priced: false,
       hooked: false,
     };
     this.#stint = stint;
@@ -749,7 +752,7 @@ export class AgentRunner {
    * request's tokens are, so the run, its limits and the user's day book what it spent.
    */
   #spent(stint: Stint, message: AssistantMessage): Usage {
-    const used = usageOf(message);
+    const used = usageOf(message, stint.priced && !stint.unmade);
     if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
     const ratio = this.#ratio();
     if (used.input === 0) used.input = requestTokens(stint.callSent, ratio, this.#counted);
@@ -1101,9 +1104,9 @@ export class AgentRunner {
       return out;
     }
     this.#calls += 1;
-    const counted: Usage = { ...emptyUsage(), calls: 1 };
-    addUsage(stint.usage, counted);
-    this.#budget.count(counted);
+    // Counted as it begins, its cost not yet known: its end makes this count the call's own (`message_end`).
+    stint.usage.calls += 1;
+    this.#budget.count({ ...emptyUsage(), calls: 1 });
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1113,6 +1116,7 @@ export class AgentRunner {
     stint.facts = undefined;
     stint.shownAt = this.#o.channel?.shown.length ?? 0;
     stint.unmade = false;
+    stint.priced = false;
     stint.callCache = undefined;
     // The front this request sends: its model, and the run's fixed context as it stands (its opening block and its tools never change).
     stint.callFront = `${model.id}\n${this.#fixed}`;
@@ -1150,6 +1154,7 @@ export class AgentRunner {
         heard: (event) => {
           if (event.kind === "call_facts") stint.facts = event.facts;
           else if (event.kind === "call_unmade") stint.unmade = true;
+          else if (event.kind === "priced") stint.priced = true;
           // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
           else if (event.kind === "connection_stand_in") {
             this.#count.connection = event.used;
@@ -1271,9 +1276,11 @@ export class AgentRunner {
           stint.callTimer = undefined;
         }
         // A call whose request never went out (stopped while it waited for its connection, refused before it was sent) was no call: the one counted as it began is given back.
-        const used = { ...this.#spent(stint, message), ...(stint.unmade ? { calls: -1 } : {}) };
+        const used = { ...this.#spent(stint, message), calls: stint.unmade ? 0 : 1 };
+        // The count made as the call began becomes the call's own, with its tokens and its cost.
+        stint.usage.calls -= 1;
         addUsage(stint.usage, used);
-        this.#budget.count(used);
+        this.#budget.count({ ...used, calls: used.calls - 1 });
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
@@ -1328,7 +1335,7 @@ export class AgentRunner {
             return [{ id: part.id, name: part.name, args: part.arguments as JsonValue, ...(began !== undefined ? { began } : {}) }];
           }),
           stop: stint.cut !== undefined ? "cut" : message.stopReason,
-          usage: { ...used, calls: stint.unmade ? 0 : 1 },
+          usage: used,
           ms: this.#clock.now() - stint.callStartedAt,
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
@@ -2056,10 +2063,12 @@ function ownSizes(message: Message, as: MadePart | undefined): PartSize[] {
   }
 }
 
-/** A call's tokens as the contract counts them: what was sent includes what the cache read and wrote. */
-function usageOf(message: AssistantMessage): Usage {
-  const { input, output, cacheRead, cacheWrite, reasoning } = message.usage;
-  return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}) };
+/** A call's tokens as the contract counts them, what was sent including what the cache read and wrote; and where it is priced, or its provider billed it, what it cost as pi-ai reckoned it. */
+function usageOf(message: AssistantMessage, priced: boolean): Usage {
+  const { input, output, cacheRead, cacheWrite, reasoning, cost } = message.usage;
+  const billed = cost.totalFromProvider === true;
+  const costs = priced || billed ? { cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } } : {};
+  return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}), ...costs };
 }
 
 /** The call's settings in pi-ai's terms: temperature by name, the other sampling parameters as given, the longest answer as `maxTokens`. */

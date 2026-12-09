@@ -160,7 +160,20 @@ function isHeaderNames(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
 
-/** Limits by model id, as kept: each a window and a longest reply in tokens and whether it takes pictures, audio and video, any of them there; null when it isn't that. */
+/** A price per million tokens: a number, none at least. */
+function isPrice(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** A model's price as kept (`ModelLimitsEntry.cost`); null when it isn't that. */
+function priceOf(value: unknown): ModelLimitsEntry["cost"] | null {
+  if (!isRecord(value)) return null;
+  const { input, output, cacheRead, cacheWrite } = value;
+  if (!isPrice(input) || !isPrice(output) || (cacheRead !== undefined && !isPrice(cacheRead)) || (cacheWrite !== undefined && !isPrice(cacheWrite))) return null;
+  return { input, output, ...(cacheRead !== undefined ? { cacheRead } : {}), ...(cacheWrite !== undefined ? { cacheWrite } : {}) };
+}
+
+/** Limits by model id, as kept: each a window and a longest reply in tokens, whether it takes pictures, audio and video, and its price, any of them there; null when it isn't that. */
 function limitRecord(value: unknown): Record<string, ModelLimitsEntry> | null {
   if (!isRecord(value)) return null;
   const out: Record<string, ModelLimitsEntry> = {};
@@ -169,12 +182,15 @@ function limitRecord(value: unknown): Record<string, ModelLimitsEntry> | null {
     const { contextWindow, maxTokens, pictures, audio, video } = entry;
     if ((contextWindow !== undefined && !isTokenCount(contextWindow)) || (maxTokens !== undefined && !isTokenCount(maxTokens))) return null;
     if ((pictures !== undefined && typeof pictures !== "boolean") || (audio !== undefined && typeof audio !== "boolean") || (video !== undefined && typeof video !== "boolean")) return null;
+    const cost = entry.cost === undefined ? undefined : priceOf(entry.cost);
+    if (cost === null) return null;
     const kept: ModelLimitsEntry = {
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(pictures !== undefined ? { pictures } : {}),
       ...(audio !== undefined ? { audio } : {}),
       ...(video !== undefined ? { video } : {}),
+      ...(cost !== undefined ? { cost } : {}),
     };
     if (Object.keys(kept).length > 0) out[model] = kept;
   }

@@ -47,8 +47,9 @@
 //   name with neither mark, as RPH finds it.
 // - `machineEnv` and `hostDisk`: the environment of this machine (Pi Durable's `NodeExecutionEnv`) and what
 //   a host's ports do on the disk through any environment of Pi's (a path walked with no link followed, a
-//   file read, a whole file replaced so that no reader meets half of it, a file's changes one at a time, a
-//   watch), with Pi's file types, so that every host's file port stands on Pi's environment as the folder
+//   file read, and read only where it is the file a look found (`opened`, `sameFile`), a whole file
+//   replaced so that no reader meets half of it, a file's changes made in the order they were asked
+//   (`one`, `inOrder`, `Place`, `Turn`), a mode set, a watch), with Pi's file types, so that every host's file port stands on Pi's environment as the folder
 //   host's does, and moves to another machine with the environment it is given.
 // - `movesOf`: the one reader of a table of names that moved (`FilesPort.moved`), each name followed
 //   to its end and a circle moving none of its names, so a host that keeps what is kept under an old
@@ -68,4 +69,4 @@ export { keptLoreFile } from "./sessions/cache";
 export { mergedLineSet, ownName, wordingOf, type LinesOf, type Wording, type WordedPart } from "./files/worded";
 export { AT_HAND_MARK, FIRST_MARK, firstOff, marksOff } from "./agents/attachments";
 export { type Moves, movesOf } from "./files/moved";
-export { type ExecutionEnv, type FileChange, FileError, type FileInfo, type FileSystem, type FileWatcher, hostDisk, type HostDisk, type HostDiskOptions, type Looked, machineEnv, type NodeWatchOptions, type WatchTarget } from "./hosts/disk";
+export { type ExecutionEnv, type FileChange, FileError, type FileInfo, type FileSystem, type FileWatcher, hostDisk, type HostDisk, type HostDiskOptions, type Looked, machineEnv, type NodeWatchOptions, type Place, sameFile, type Turn, type WatchTarget } from "./hosts/disk";

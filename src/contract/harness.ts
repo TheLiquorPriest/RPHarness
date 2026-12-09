@@ -458,17 +458,22 @@ export interface SessionsApi {
    */
   earlier(user: string, chat: string): Promise<EarlierStore[]>;
   /**
-   * Takes the session out of its chat's database (task 4.112), and the sessions whose root it is: every
-   * conversation the harness made for their work and everything those own, and every record kept for
-   * them or a turn of theirs, through pi durable; what a branch made from it stands on stays. What is
-   * taken is overwritten, the room given back and the database's log folded, so neither the file nor
-   * its log holds it; an earlier build's database of it is recorded forgotten and never carried again
-   * (`EarlierStore.state`). Its folder is the host's to remove after; the answer names, by path, each
-   * earlier build's database that still holds records of what was forgotten (`earlier`), which the
-   * host removes or tells the user of. Refused while anything of the chat is at work (`working`, with the
-   * chat's sessions at work); a prune tries again later. With `plan`, what it would take, and nothing
-   * taken. Where an earlier build's database of it stands uncarried, the answer says so (`uncarried`),
-   * whatever else it says. Owner's presses only, and his retention settings.
+   * Takes the session out of its chat's database (task 4.112), with the sessions whose root it is and
+   * every job any of them started (`JobView.startedIn`), with each job's own session, however deep:
+   * every conversation the harness made for their work and everything those own, and every record
+   * kept for them or a turn of theirs, through pi durable; what a branch made from it stands on stays.
+   * What is taken is overwritten, and the database is rewritten whole and its log folded, so neither
+   * the file nor its log holds it (`rewrite`). An earlier build's database of any of them, carried or
+   * not, is recorded forgotten and never carried again (`EarlierStore.state`); the answer names each
+   * by path (`earlier`), which the host removes or tells the user of. What the harness kept for them
+   * through the host's store goes too (their jobs' records, a talk's record, their place in the chat's
+   * index, their roots, the turns they played, the rules' memory no other session stands on), and the
+   * host is told (`TurnEvents.forgotten`); spend stays. The files of the tree are the host's to
+   * remove: the answer names each folder of them that holds what was taken (`folders`). Refused while
+   * anything of the chat is at work (`working`, with the chat's sessions at work); a prune tries again
+   * later. With `plan`, what it would take, and nothing taken. Where an earlier build's database of it
+   * stands uncarried, the answer says so (`uncarried`), whatever else it says. Owner's presses only,
+   * and his retention settings.
    */
   forget(scope: Scope, how?: { plan: true }): Promise<ForgetView>;
   /**
@@ -499,13 +504,21 @@ export interface ForgetTaken {
   entries: number;
   bytes: number;
   done: boolean;
+  /** WORDS: every session the forget takes: the one asked, the sessions whose root it is, and the own sessions of every job they started, however deep. */
+  sessions: string[];
+  /** WORDS: every job the forget takes, by its id: each job those sessions started, a job's job among them; their records go from the host's store. */
+  jobs: string[];
+  /** WORDS: every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these. */
+  folders: string[];
   earlier: string[];
-  /** WORDS: the chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan. */
+  /** WORDS: the chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
   rewrite?: { ms: number; before: number; after: number };
+  /** WORDS: what was taken is out of the chat's database, and its file and log are not yet rewritten and folded (another connection reads it); tried again when the chat's database next closes, at the next forget or press of the chat, and at its next open, until it is made. */
+  unfolded?: true;
   uncarried?: SeatUnkept;
 }
 
-/** What `SessionsApi.compactStore` did: the chat's database's size before and after; or refused, the chat at work, or no database. */
+/** What `SessionsApi.compactStore` did: the chat's database's size before and after, each its file with its log (`-wal`) beside it, so that a log folded by the press counts in what it gave back; or refused, the chat at work, or no database. */
 export type CompactView = { bytes: { before: number; after: number } } | { refused: "working"; sessions: string[] } | { refused: "none" };
 
 /** An earlier build's database of one of the chat's root sessions (`SessionsApi.earlier`). */

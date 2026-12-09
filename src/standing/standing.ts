@@ -38,6 +38,7 @@ import { chatSegment, keySegment } from "../keys";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
 import { SeatCarryPending } from "../durable/carry";
+import { standingSession } from "../durable/standing";
 import type { Guidance } from "../files/api";
 import type { Moves } from "../files/moved";
 import type { Holds } from "../jobs/hold";
@@ -1698,6 +1699,29 @@ function chatKeys(chat: string): string {
 
 function leadInbox(chat: string, key: SessionKey): string {
   return `standing/${chatSegment(chat)}/${keySegment(key)}/inbox`;
+}
+
+/**
+ * Takes the standing sessions of `keys` out of what the host's store keeps for the chat (a forget of
+ * them): their place in the chat's list of standing keys and their lead's inbox. With `plan`, only
+ * counts what it would take. Answers how many records it takes or would take.
+ */
+export async function forgetStanding(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  const known = keysOf(await store.get({ user }, chatKeys(chat)));
+  const gone = Object.keys(known).filter((key) => sessions.has(standingSession(key)));
+  let count = 0;
+  for (const key of gone) {
+    count += 1 + ((await store.get({ user }, leadInbox(chat, key))) !== undefined ? 1 : 0);
+    if (!plan) await store.delete({ user }, leadInbox(chat, key));
+  }
+  if (!plan && gone.length > 0) {
+    await store.update({ user }, chatKeys(chat), (current) => {
+      const left = { ...keysOf(current) };
+      for (const key of gone) delete left[key];
+      return left as unknown as JsonValue;
+    });
+  }
+  return count;
 }
 
 function keysOf(value: JsonValue | undefined): Record<string, { definition: string; plays?: string }> {

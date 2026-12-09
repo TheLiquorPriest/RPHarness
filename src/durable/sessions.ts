@@ -57,6 +57,18 @@ export async function sessionRoots(store: StorePort, user: string, chat: string)
   return out;
 }
 
+/** Takes the roots of `sessions` out of the host's store (a forget of them). With `plan`, only counts them. Answers how many it takes or would take. */
+export async function forgetRoots(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  let count = 0;
+  for (const session of sessions) {
+    const key = rootKey(chat, session);
+    if ((await store.get({ user }, key)) === undefined) continue;
+    count += 1;
+    if (!plan) await store.delete({ user }, key);
+  }
+  return count;
+}
+
 /** The root session `root` of a session of `user`'s chat, as the seats name it. */
 function ownerOf(user: string, chat: string | undefined, root: string): SeatOwner {
   return { user, ...(chat !== undefined ? { chat } : {}), session: root };

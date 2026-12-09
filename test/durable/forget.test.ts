@@ -7,7 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { copyFileSync, rmSync } from "node:fs";
-import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CHARACTER, CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
@@ -117,13 +117,26 @@ function rowsOf(path: string): Record<string, number> {
   }
 }
 
-test("a forget of a session whose earlier database its chat's could not carry says so beside its answer", async () => {
+test("a forget of a session that stands only in an earlier database its chat could not carry records that database forgotten, answers it uncarried and names it, and it is never carried after", async () => {
   dir = await mkdtemp(join(tmpdir(), "rph-forget-"));
   await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
   const standing = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "st-gm", "rph.sqlite");
+  const whole = await readFile(standing);
   await writeFile(standing, "Fixture: not a database.");
   const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
-  expect(await s.harness.sessions.forget({ user: USER, chat: CHAT, session: "st-gm" }, { plan: true })).toEqual({ session: "st-gm", refused: "none", earlier: [standing], uncarried: { code: "seat_uncarried", path: standing, cause: expect.any(String) } });
+  await s.harness.jobs.cancel(USER, "id-54");
+  const scope = { user: USER, chat: CHAT, session: "st-gm" };
+  const uncarried = { code: "seat_uncarried", path: standing };
+  expect(await s.harness.sessions.forget(scope, { plan: true })).toMatchObject({ session: "st-gm", done: false, earlier: [standing], uncarried });
+  expect(await s.harness.sessions.forget(scope)).toMatchObject({ session: "st-gm", done: true, earlier: [standing], uncarried });
+  const stateOf = async () => (await s.harness.sessions.earlier(USER, CHAT)).find((one) => one.session === "st-gm")?.state;
+  expect(await stateOf()).toEqual({ forgotten: expect.any(Number) });
+  // Made whole again, the earlier database is still never carried: what was forgotten stays forgotten.
+  await writeFile(standing, whole);
+  await s.restart(true);
+  expect(await stateOf()).toEqual({ forgotten: expect.any(Number) });
+  expect((await s.harness.sessions.standing(USER, CHAT)).map((view) => view.key)).not.toContain("gm");
+  expect(await s.harness.sessions.forget(scope)).toEqual({ session: "st-gm", refused: "none", earlier: [standing] });
 });
 
 test("a forget of a session whose earlier build's database stands names that database, which still holds the session's records, and once its file is gone names none", async () => {

@@ -20,7 +20,7 @@
 // opening any thread's database. A thread is read from the work its database keeps, not from its
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
-import type { CarryProgress, AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
+import type { CarryProgress, AgentRef, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import type { Seat } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
@@ -87,6 +87,18 @@ const RECORDS = "talks";
 /** A thread's record's key: its chat (`_` for none) and its session, each a key segment (`keySegment`), so a host's ids of any shape make a key its store takes. */
 function recordKey(scope: RunScope): string {
   return `${RECORDS}/${chatSegment(scope.chat)}/${keySegment(scope.session)}`;
+}
+
+/** Takes the records of the chat's threads of `sessions` out of the host's store (a forget of them): their words go with them. With `plan`, only counts them. Answers how many it takes or would take. */
+export async function forgetTalks(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  let count = 0;
+  for (const session of sessions) {
+    const key = recordKey({ user, chat, session });
+    if ((await store.get({ user }, key)) === undefined) continue;
+    count += 1;
+    if (!plan) await store.delete({ user }, key);
+  }
+  return count;
 }
 
 /** Where a thread is: its user, its chat (none for a thread of no chat) and its session. */

@@ -31,16 +31,21 @@
 // a run or a read) or in its database (a task not ended, a submission queued): the answer names the
 // chat's sessions at work, and a prune tries again later.
 //
-// A forget is steps a kill may cut, each finished at the chat's next open from a note
-// (`rph.forgetting`, by the session) that holds ids and keys alone: first, in one commit, the keys of
-// the session's conversations are retired (no read finds it again) and the note written, `taking`;
-// then pi durable takes everything out in one transaction of its own; then, in one commit, the note
-// is `folding` and the record that the session was forgotten written; then the database is rewritten
-// whole and the log folded; then the note is taken out.
+// A forget is steps a kill may cut, each finished from a note (`rph.forgetting`, by the session) that
+// holds ids and keys alone: first, in one commit, the keys of the session's conversations are retired
+// (no read finds it again) and the note written, `taking`; then pi durable takes everything out in
+// one transaction of its own; then, in one commit, the note is `folding` and the record that each
+// earlier database of what it took was forgotten written (one its chat could not carry among them,
+// so that it is never carried); then what the harness kept for them outside the database is taken
+// out (`ForgetHooks.outside`); then the database is rewritten whole and the log folded; then the note
+// is taken out. A rewrite and a fold another connection refuses leave the note: the forget answers
+// `unfolded` and does not throw, and they are made at the first of the chat's database closing, the
+// next forget or press of the chat, and its next open (`finishForgets`), as a kill's are.
 //
 // The press that compacts the chat's database (`VACUUM`, its vacuum mode set incremental first, which
 // converts a database made before) holds every agent of the chat while it runs, and is refused while
 // any of them works, as a forget is.
+import { statSync } from "node:fs";
 import { defineDocFamily, type ConversationId, type Cursor, type JsonObject, type SessionDocumentAddress } from "@earendil-works/pi-durable";
 import type { CompactView, ForgetView, Log, SeatUnkept } from "../contract";
 import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
@@ -59,12 +64,21 @@ const FORGETTING = defineDocFamily<JsonObject, null>({
   checkpointWhen: () => true,
 });
 
-/** A forget's note (`rph.forgetting`): ids and keys alone. `earlier`: the records of the earlier databases' carries of the sessions it takes, as the records that they were forgotten keep them. */
+/** A forget's note (`rph.forgetting`): ids and keys alone. `earlier`: the records of the earlier databases of the sessions it takes, carried or not, as the records that they were forgotten keep them. `sessions` and `jobs`: what it takes, whose records outside the database go too. */
 interface Note {
   step: "taking" | "folding";
   conversations: number[];
   documents: SessionDocumentAddress[];
   earlier?: { session: string; path: string; bytes: number; mtime: number }[];
+  sessions?: string[];
+  jobs?: string[];
+}
+
+/** What finishing a forget is told: the clock, where to log, and what takes out of the host's keeping what the harness kept for the sessions and jobs it took, outside the database (none: nothing is kept there). */
+export interface ForgetHooks {
+  now: () => number;
+  log: Log;
+  outside?: (taken: { sessions: string[]; jobs: string[] }) => Promise<void>;
 }
 
 /** Each session's root, by the session (the host's store); each job's own session, and the session it was started in where its record names one, by the job's id. */
@@ -221,42 +235,71 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
   return out;
 }
 
-/** Takes out what the note names, rewrites the database whole and folds its log, and takes the note out, from the step it stands at; answers how long the rewrite took, in milliseconds. */
-async function finish(seat: Seat, session: string, note: Note, now: () => number): Promise<number> {
+/**
+ * Takes out what the note names, then what the harness kept for its sessions and jobs outside the
+ * database, rewrites the database whole and folds its log, and takes the note out, from the step it
+ * stands at. Answers how long the rewrite took, in milliseconds; none where nothing was taken out of
+ * the database (nothing to rewrite); or `unfolded`, where the rewrite and the fold could not be made
+ * (another connection reads the database): the note stays, and the fold is tried again
+ * (`finishForgets`).
+ */
+async function finish(seat: Seat, session: string, note: Note, hooks: ForgetHooks): Promise<{ ms?: number } | "unfolded"> {
+  const removing = note.conversations.length > 0 || note.documents.length > 0;
   if (note.step === "taking") {
-    // Those already gone (a forget a kill cut after its removal) are passed over: pi durable answers an unknown one as none to take.
-    const conversations: ConversationId[] = [];
-    for (const id of note.conversations) if ((await seat.harness.conversation(id as ConversationId, seat.own)) !== undefined) conversations.push(id as ConversationId);
-    const taken = await seat.harness.forget(conversations, { documents: note.documents }, seat.own);
-    if (taken.status !== "forgotten") throw new Error(`pi durable did not take the session's records out: ${taken.status}.`);
+    if (removing) {
+      // Those already gone (a forget a kill cut after its removal) are passed over: pi durable answers an unknown one as none to take.
+      const conversations: ConversationId[] = [];
+      for (const id of note.conversations) if ((await seat.harness.conversation(id as ConversationId, seat.own)) !== undefined) conversations.push(id as ConversationId);
+      const taken = await seat.harness.forget(conversations, { documents: note.documents }, seat.own);
+      if (taken.status !== "forgotten") throw new Error(`pi durable did not take the session's records out: ${taken.status}.`);
+    }
     await seat.harness.commit(async (tx) => {
       (await tx.doc(FORGETTING, session, null))["step"] = "folding";
       for (const { session: one, ...earlier } of note.earlier ?? []) {
-        const forgotten: CarriedRecord = { ...earlier, at: now(), forgotten: now() };
+        const forgotten: CarriedRecord = { ...earlier, at: hooks.now(), forgotten: hooks.now() };
         const doc = await tx.doc(CARRIED, one, null);
         for (const [key, value] of Object.entries(forgotten)) doc[key] = value;
       }
     }, seat.own);
   }
-  const began = performance.now();
-  if (!(await seat.vacuum(true))) throw new Error("Its database's log could not be folded: another connection reads it.");
-  const ms = performance.now() - began;
+  await hooks.outside?.({ sessions: note.sessions ?? [session], jobs: note.jobs ?? [] });
+  let ms: number | undefined;
+  if (removing) {
+    const began = performance.now();
+    let folded = false;
+    let cause: string | undefined;
+    try {
+      folded = await seat.vacuum(true);
+    } catch (error) {
+      cause = error instanceof Error ? error.message : String(error);
+    }
+    if (!folded) {
+      hooks.log.warn("WORDS forget.unfolded", { ...(seat.chat !== undefined ? { chat: seat.chat } : {}), session, ...(cause !== undefined ? { cause } : {}) });
+      return "unfolded";
+    }
+    ms = performance.now() - began;
+  }
   // The note goes, and the log that took its removal is folded too: it holds ids and keys alone.
   await seat.harness.forget([], { documents: [{ kind: FORGETTING.definition.kind, key: session }] }, seat.own);
   await seat.vacuum(false);
-  return ms;
+  return ms !== undefined ? { ms } : {};
 }
 
-/** Finishes each forget a kill cut, from its note, at the step it stood at. */
-export async function finishForgets(seat: Seat, now: () => number): Promise<void> {
+/**
+ * Finishes each forget not yet whole, from its note, at the step it stood at: one a kill cut, or one
+ * whose fold could not be made yet. Run at each open of the chat's database, when it closes, and
+ * before each forget and press of it. One that cannot be finished now stays, said in the log, and
+ * is tried again at the next of them.
+ */
+export async function finishForgets(seat: Seat, hooks: ForgetHooks): Promise<void> {
   for (const session of await seat.keysOf(FORGETTING.definition.kind)) {
     const note = await seat.harness.snapshot(FORGETTING, session, seat.own);
-    if (note !== undefined) await finish(seat, session, note as unknown as Note, now);
+    if (note !== undefined) await finish(seat, session, note as unknown as Note, hooks);
   }
 }
 
-/** What a forget is told of the chat and the session: who and which, each session's root and each job's sessions, what it takes, its sessions at work in this process, an earlier store of it not carried yet, the clock, and where to log. */
-export interface ForgetOptions {
+/** What a forget is told of the chat and the session: who and which, each session's root and each job's sessions, what it takes, its sessions at work in this process, the earlier databases of what it takes, an earlier store of it not carried yet, whether the host's keeping holds anything of what it takes, and how to finish. */
+export interface ForgetOptions extends ForgetHooks {
   user: string;
   chat: string;
   session: string;
@@ -265,60 +308,79 @@ export interface ForgetOptions {
   /** What it takes (`takenBy`). */
   taken: { sessions: ReadonlySet<string>; jobs: ReadonlySet<string> };
   working: readonly string[];
-  /** The earlier builds' databases that still hold records of the sessions it takes, by path. */
-  earlier: string[];
+  /** The earlier builds' databases that still hold records of the sessions it takes, by the session, where their files stand. */
+  earlier: ReadonlyMap<string, string>;
   uncarried?: SeatUnkept;
+  /** Whether the host's store keeps anything for what it takes. */
+  outsideHolds: boolean;
+  /** The folders of the tree that hold files of what it takes, by the paths the host gave. */
+  folders: string[];
   /** The chat's database's size in bytes with its log, as it stands. */
   bytes: () => number;
-  now: () => number;
-  log: Log;
 }
 
 /** Forgets the session in its chat's database on `seat`, with every session and job it takes (`takenBy`), or with `plan` answers what that would take and takes nothing. */
 export async function forgetSession(seat: Seat, options: ForgetOptions): Promise<ForgetView> {
   const { session } = options;
   const taken = options.taken.sessions;
+  const paths = [...options.earlier.values()];
   const extra = options.uncarried !== undefined ? { uncarried: options.uncarried } : {};
+  // A forget a kill cut or whose fold could not be made is finished first.
+  if (!options.plan) await finishForgets(seat, options);
   const all = await keyed(seat, options.owners);
   const mine = all.filter((one) => one.session !== undefined && taken.has(one.session));
   const keys = (await seat.keysOf(KEYS.definition.kind, true)).filter((key) => {
     const root = rootOfKey(key, options.owners);
     return root !== undefined && taken.has(root);
   });
-  // Their earlier databases carried: the record that each was forgotten takes the place of the carry's. One not carried keeps its record (its path and why), and is tried again.
+  // Their earlier databases, carried or not: the record that each was forgotten takes the place of the carry's record, so that none is carried again.
   const earlier: NonNullable<Note["earlier"]> = [];
+  const recorded: string[] = [];
   for (const one of taken) {
     const carried = await seat.harness.snapshot(CARRIED, one, seat.own);
+    if (carried !== undefined && typeof carried["path"] === "string") recorded.push(one);
+    if (carried?.["forgotten"] !== undefined) continue;
     if (typeof carried?.["path"] === "string" && carried["carried"] !== undefined) earlier.push({ session: one, path: carried["path"], bytes: Number(carried["bytes"]), mtime: Number(carried["mtime"]) });
+    else {
+      const path = options.earlier.get(one);
+      const stat = path !== undefined ? statSync(path, { throwIfNoEntry: false }) : undefined;
+      if (path !== undefined && stat !== undefined) earlier.push({ session: one, path, bytes: stat.size, mtime: stat.mtimeMs });
+    }
   }
-  const documents = await recordsOf(seat, taken, keys, mine.map((one) => one.id), options.owners, earlier.map((one) => one.session));
-  if (mine.length === 0 && documents.length === 0) return { session, refused: "none", earlier: options.earlier, ...extra };
+  const documents = await recordsOf(seat, taken, keys, mine.map((one) => one.id), options.owners, recorded.filter((one) => earlier.some((record) => record.session === one)));
+  if (mine.length === 0 && documents.length === 0 && earlier.length === 0 && !options.outsideHolds) return { session, refused: "none", earlier: paths, ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return { session, refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
   const ids = mine.map((one) => one.id);
-  const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);
-  if (planned.status === "unsupported") return { session, refused: "unsupported" };
-  if (planned.status === "busy") return { session, refused: "working", sessions: [...work.sessions] };
-  if (planned.status === "not_found") return { session, refused: "none", earlier: options.earlier, ...extra };
-  const counts = { session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes };
-  if (options.plan) return { ...counts, done: false, earlier: options.earlier, ...extra };
-  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}) };
+  let footprint = { conversations: 0, entries: 0, bytes: 0 };
+  if (ids.length > 0 || documents.length > 0) {
+    const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);
+    if (planned.status === "unsupported") return { session, refused: "unsupported" };
+    if (planned.status === "busy") return { session, refused: "working", sessions: [...work.sessions] };
+    if (planned.status === "forgotten" || planned.status === "planned") footprint = { conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes };
+  }
+  const sessions = [...taken];
+  const jobs = [...options.taken.jobs];
+  const counts = { session, ...footprint, sessions, jobs, folders: options.folders };
+  if (options.plan) return { ...counts, done: false, earlier: paths, ...extra };
+  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs };
   await seat.harness.commit(async (tx) => {
     for (const one of mine) await tx.retireDoc(KEYS, one.key);
     const doc = await tx.doc(FORGETTING, session, null);
     for (const [key, value] of Object.entries(note)) doc[key] = JSON.parse(JSON.stringify(value)) as JsonObject;
   }, seat.own);
   const before = options.bytes();
-  const ms = await finish(seat, session, note, options.now);
-  const rewrite = { ms: Math.round(ms), before, after: options.bytes() };
-  options.log.info("A session was forgotten from its chat's database.", { user: options.user, chat: options.chat, session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes, rewriteMs: rewrite.ms, before, after: rewrite.after });
-  return { ...counts, done: true, earlier: options.earlier, rewrite, ...extra };
+  const finished = await finish(seat, session, note, options);
+  const rewrite = finished !== "unfolded" && finished.ms !== undefined ? { ms: Math.round(finished.ms), before, after: options.bytes() } : undefined;
+  options.log.info("A session was forgotten from its chat's database.", { user: options.user, chat: options.chat, session, ...footprint, ...(rewrite !== undefined ? { rewriteMs: rewrite.ms, before, after: rewrite.after } : {}) });
+  return { ...counts, done: true, earlier: paths, ...(rewrite !== undefined ? { rewrite } : {}), ...(finished === "unfolded" ? { unfolded: true as const } : {}), ...extra };
 }
 
-/** Compacts the chat's database whole on `seat`, unless anything of the chat is at work. */
-export async function compactChat(seat: Seat, options: { user: string; chat: string; working: readonly string[]; owners: Owners; bytes: () => number; log: Log }): Promise<CompactView> {
+/** Compacts the chat's database whole on `seat`, unless anything of the chat is at work; a forget not yet whole is finished first. */
+export async function compactChat(seat: Seat, options: ForgetHooks & { user: string; chat: string; working: readonly string[]; owners: Owners; bytes: () => number }): Promise<CompactView> {
   const work = await atWork(seat, await keyed(seat, options.owners));
   if (options.working.length > 0 || work.any) return { refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
+  await finishForgets(seat, options);
   const before = options.bytes();
   await seat.vacuum(true);
   const after = options.bytes();

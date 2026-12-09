@@ -130,6 +130,16 @@ export function storeCases(ctx: KitContext<"store">): void {
     expect(await ctx.env.store.jobs.get(ctx.scope, "kit-old-100")).toBeUndefined();
   });
 
+  test("a job record removed by its id is gone whole, and no other is touched; one never kept is passed over", async () => {
+    const chat = "kit-chat-removed";
+    for (const id of ["kit-removed-a", "kit-removed-b"]) await ctx.env.store.jobs.set(ctx.scope, job(chat, id, 400));
+    await ctx.env.store.jobs.delete(ctx.scope, "kit-removed-a");
+    expect(await ctx.env.store.jobs.get(ctx.scope, "kit-removed-a")).toBeUndefined();
+    expect(ids((await ctx.env.store.jobs.list(ctx.scope, { chat })).jobs)).toEqual(["kit-removed-b"]);
+    await ctx.env.store.jobs.delete(ctx.scope, "kit-removed-none");
+    expect(ids((await ctx.env.store.jobs.list(ctx.scope, { chat })).jobs)).toEqual(["kit-removed-b"]);
+  });
+
   test("a job record survives a new instance over the same place", async () => {
     const place = await mkdtemp(join(tmpdir(), "rph-kit-jobs-"));
     try {

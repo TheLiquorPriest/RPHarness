@@ -131,7 +131,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     models: folderModels(site),
     store: folderStore(site),
     trace: folderTrace(site, appender, log),
-    events: folderEvents(site, clock, fileSerial),
+    events: folderEvents(site, clock, fileSerial, appender),
     clock,
     log,
     // Each chat's database in the chat's folder, beside its sessions, and each root session's of no chat in its own folder under the user's jobs; where an earlier build kept a root session's, in that session's folder. Unless the host is made to run its agents in memory.

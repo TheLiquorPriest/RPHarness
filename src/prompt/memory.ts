@@ -43,13 +43,12 @@ export async function keptTurns(store: StorePort, user: string, chat: string): P
   return keptOf(await store.get({ user }, keyOf({ user, chat, session: "" })));
 }
 
-/** Lets go of the kept turns that `sessions` played (a forget of them); their files go with their folders, which are the host's. */
-export async function dropKeptTurns(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>): Promise<void> {
-  await store.update({ user }, keyOf({ user, chat, session: "" }), (current) => {
-    if (current === undefined) return undefined;
-    const kept = keptOf(current);
-    return kept.some((k) => sessions.has(k.session)) ? ({ turns: kept.filter((k) => !sessions.has(k.session)) } as unknown as JsonValue) : current;
-  });
+/** Lets go of the kept turns that `sessions` played (a forget of them); their files go with their folders, which are the host's. With `plan`, only counts them. Answers how many it lets go of or would. */
+export async function dropKeptTurns(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  const count = (await keptTurns(store, user, chat)).filter((k) => sessions.has(k.session)).length;
+  if (plan || count === 0) return count;
+  await store.update({ user }, keyOf({ user, chat, session: "" }), (current) => (current === undefined ? undefined : ({ turns: keptOf(current).filter((k) => !sessions.has(k.session)) } as unknown as JsonValue)));
+  return count;
 }
 
 /** What a turn's file keeps of its prompt: its messages as text, where its slices were found, and what it held for the comparison of the turn after. */

@@ -96,5 +96,14 @@ export function folderJobs(site: Site): JobRecords {
       }
       return removed;
     },
+
+    async delete(scope, id) {
+      const folder = await folderOf(scope);
+      const wanted = `~${checked(id)}`;
+      for (const stem of (await stems(folder)).filter((s) => s.endsWith(wanted))) {
+        const file = join(folder, `${stem}${SUFFIX}`);
+        await serial.run(file, () => rm(file, { force: true }));
+      }
+    },
   };
 }

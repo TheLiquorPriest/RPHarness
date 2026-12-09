@@ -33,7 +33,7 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } fro
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
-import { compactChat, finishForgets, forgetSession, type Owners, takenBy } from "./forget";
+import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy } from "./forget";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
@@ -109,8 +109,10 @@ interface Open {
   seat: Promise<Seat>;
   holds: number;
   timer: Timer | undefined;
-  /** Whose it is: a chat's, or a root session's of no chat, as its log lines name it. */
+  /** Whose it is: a chat's, or a root session's of no chat, as its log lines name it; its user; and whether it writes (a host that reads alone opens to read). */
   chat: boolean;
+  user: string;
+  writes: boolean;
   /** What its open could not carry of the chat's earlier databases (`carry.ts`), until a run told it. */
   uncarried?: Uncarried[];
   /** What its storage failed on, where pi durable reported it failed: the cause a failure after it is told with. */
@@ -168,6 +170,12 @@ export class Seats {
    */
   roots: ((user: string, chat: string) => Promise<string[]>) | undefined;
   /**
+   * Takes out of the host's keeping what the harness kept for sessions and jobs a forget of the
+   * chat took (`ForgetHooks.outside`), run with the forget's last step and again wherever a forget
+   * not yet whole is finished. None: nothing is kept there.
+   */
+  outside: ((user: string, chat: string, taken: { sessions: string[]; jobs: string[] }) => Promise<void>) | undefined;
+  /**
    * The chats `chat` was branched from, nearest first, as the host's chat says (`ChatPort.source`):
    * a chat's database first opened, where it has no earlier build's of its own, begins as a copy of
    * the nearest of them that has one. None: no chat is a branch.
@@ -201,6 +209,7 @@ export class Seats {
     this.latest = settings;
     this.#open = open;
     this.roots = undefined;
+    this.outside = undefined;
     this.ancestors = undefined;
     this.carrying = undefined;
     this.#models = models;
@@ -483,28 +492,29 @@ export class Seats {
   /**
    * Forgets a session in its chat's database (`SessionsApi.forget`, `forget.ts`), with every session
    * and job it takes (`takenBy`); `owners`, each session's root and each job's sessions;
-   * `uncarried`, an earlier store of it not carried yet. The forget's own hold of the chat's seat
-   * counts for no session's `live`. None where the chat has no database (none is made), and none a
-   * host that reads alone can forget.
+   * `uncarried`, an earlier store of it not carried yet; `outsideHolds`, whether the host's store
+   * keeps anything for what it takes, which `outside` takes out. The forget's own hold of the chat's
+   * seat counts for no session's `live`. None where the chat has no database (none is made), and
+   * none a host that reads alone can forget.
    */
-  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept }): Promise<ForgetView> {
+  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[] }): Promise<ForgetView> {
     const port = this.#port;
     const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
     const taken = takenBy(owner.session, how.owners);
     // The earlier builds' databases of the sessions it takes, where they stand: they still hold those sessions' records, which the forget does not touch.
-    const earlier: string[] = [];
+    const earlier = new Map<string, string>();
     if (port !== undefined) {
       for (const session of taken.sessions) {
         const path = await port.earlier({ user: owner.user, chat: owner.chat, session });
-        if (isFile(path)) earlier.push(path);
+        if (isFile(path)) earlier.set(session, path);
       }
     }
-    if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", earlier, ...extra };
+    if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", earlier: [...earlier.values()], ...extra };
     if (port.readOnly === true) return { session: owner.session, refused: "unsupported" };
     const real = realFile(await placeOf(port, owner), false);
     const held = await this.#holding(port, owner, this.latest);
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, bytes: () => sizeWithLog(real), now: this.now, log: this.#log });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
     } finally {
       held.release();
     }
@@ -519,10 +529,16 @@ export class Seats {
     const held = await this.#holding(port, owner, this.latest);
     try {
       const real = realFile(file, false);
-      return await compactChat(held.seat, { user, chat, working: this.working(user, chat), owners, bytes: () => sizeWithLog(real), log: this.#log });
+      return await compactChat(held.seat, { user, chat, working: this.working(user, chat), owners, bytes: () => sizeWithLog(real), ...this.#hooks(user, chat) });
     } finally {
       held.release();
     }
+  }
+
+  /** What finishing a forget of the chat is told (`ForgetHooks`). */
+  #hooks(user: string, chat: string): ForgetHooks {
+    const outside = this.outside;
+    return { now: this.now, log: this.#log, ...(outside !== undefined ? { outside: (taken: { sessions: string[]; jobs: string[] }) => outside(user, chat, taken) } : {}) };
   }
 
   /** `held`, counted for its root session's `live` until it is let go. */
@@ -556,7 +572,7 @@ export class Seats {
     const key = seatKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined, user: owner.user, writes: false };
       opening.seat = this.#open({
         memory: true,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
@@ -625,7 +641,7 @@ export class Seats {
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     let open = OPEN.get(file);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
@@ -667,8 +683,8 @@ export class Seats {
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
         const chat = owner.chat;
         if (chat === undefined || readOnly) return seat;
-        // A forget a kill cut is finished before anything runs.
-        await finishForgets(seat, this.now).catch((error: unknown) => this.#log.warn("A session's forgetting, cut off before it ended, could not be finished; it is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) }));
+        // A forget a kill cut, or whose fold could not be made, is finished before anything runs.
+        await finishForgets(seat, this.#hooks(owner.user, chat)).catch((error: unknown) => this.#log.warn("A session's forgetting, cut off before it ended, could not be finished; it is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) }));
         if (roots === undefined) return seat;
         try {
           const carrying = this.#carryingOf(owner.user, chat);
@@ -800,7 +816,12 @@ export class Seats {
     OPEN.delete(file);
     clearTimeout(open.timer);
     const closed = open.seat
-      .then((seat) => seat.close())
+      // A forget whose fold could not be made is tried again as the database closes.
+      .then(async (seat) => {
+        const chat = seat.chat;
+        if (open.writes && chat !== undefined) await finishForgets(seat, this.#hooks(open.user, chat)).catch((error: unknown) => this.#log.warn("A session's forgetting, cut off before it ended, could not be finished; it is tried again the next time the chat's database is opened.", { user: open.user, chat, cause: error instanceof Error ? error.message : String(error) }));
+        await seat.close();
+      })
       .catch((error: unknown) => this.#log.error(open.chat ? "A chat's database could not be closed." : "A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
       .finally(() => {
         if (CLOSING.get(file) === closed) CLOSING.delete(file);

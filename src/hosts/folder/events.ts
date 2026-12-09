@@ -4,17 +4,27 @@
 // it does not keep, since nobody was given it. Dropping an agent's writes puts back each file
 // that agent wrote this turn, as it was before the agent's first write, unless someone changed the
 // file after the agent's last write; such a file is kept, and the record says so.
+//
+// A forget of sessions of a chat (`forgotten`) takes out of the host's own files every record of them
+// it was told or traced: their lines and their jobs' lines of `events.jsonl` and `trace.jsonl`, the
+// streamed text of each run those lines name (`deltas/<run>.jsonl`), and each session's folder of
+// its own records (`sessions/<session>/`, its list of tools). `events.jsonl` and `trace.jsonl` are
+// logs that only grow: each is written again whole without those lines, in the same order as the
+// lines appended to it, so no line is lost between, and moved over the old one. The job records are
+// the store's, which the forget takes out through it; the files of the tree are taken out by whoever
+// removes the folders the forget names.
 
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
 import type { Clock, RunScope, Scope, TurnEvents } from "../../contract/index";
-import type { Serial } from "./disk";
-import { readLines, sha256, writeWhole } from "./disk";
+import type { Appender, Serial } from "./disk";
+import { readLines, safeId, sha256, writeWhole } from "./disk";
 import { journalPath } from "./files";
 import type { JournalLine } from "./shape";
 import { journalLine } from "./shape";
 import type { Site } from "./site";
+import { deltasPath, tracePath } from "./trace";
 import { locate } from "./view";
 
 /** Where a run's events are kept: its chat's records, or its user's for a job of no chat. */
@@ -22,11 +32,18 @@ export function eventsPath(site: Site, scope: RunScope): string {
   return join(site.recordsOf(scope), "events.jsonl");
 }
 
-export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): TurnEvents {
+/** Whether a line of the host's events or trace is of the forgotten sessions or jobs: by the session its scope names, or by the job it tells of. */
+function ofForgotten(value: unknown, sessions: ReadonlySet<string>, jobs: ReadonlySet<string>): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const { scope, job, event } = value as { scope?: { session?: unknown }; job?: { id?: unknown }; event?: { job?: { id?: unknown } } };
+  if (typeof scope?.session === "string" && sessions.has(scope.session)) return true;
+  const id = job?.id ?? event?.job?.id;
+  return typeof id === "string" && jobs.has(id);
+}
+
+export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appender: Appender): TurnEvents {
   async function keep(scope: RunScope, kind: string, fields: Record<string, unknown>): Promise<void> {
-    const path = eventsPath(site, scope);
-    await mkdir(dirname(path), { recursive: true });
-    await appendFile(path, `${JSON.stringify({ at: clock.now(), scope, kind, ...fields })}\n`, "utf8");
+    await appender.append(eventsPath(site, scope), { at: clock.now(), scope, kind, ...fields });
   }
 
   return {
@@ -64,6 +81,21 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): Turn
     job: (scope, job) => keep(scope, "job", { job }),
 
     picture: (scope, picture) => keep(scope, "picture", { picture }),
+
+    async forgotten(scope, taken) {
+      const first = taken.sessions[0];
+      if (first === undefined) return;
+      const at = { ...scope, session: first };
+      site.check(at);
+      const sessions = new Set(taken.sessions);
+      const jobs = new Set(taken.jobs);
+      const records = site.chatRecords(scope.chat);
+      await appender.rewrite(eventsPath(site, at), (value) => !ofForgotten(value, sessions, jobs));
+      const traced = await appender.rewrite(tracePath(site, at), (value) => !ofForgotten(value, sessions, jobs));
+      const runs = new Set(traced.flatMap((value) => (typeof value === "object" && value !== null && typeof (value as { run?: unknown }).run === "string" ? [(value as { run: string }).run] : [])));
+      for (const run of runs) await rm(deltasPath(site, at, run), { force: true });
+      for (const session of sessions) await rm(join(records, "sessions", safeId("session", session)), { recursive: true, force: true });
+    },
   };
 }
 

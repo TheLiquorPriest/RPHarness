@@ -11,7 +11,7 @@ import { type Api, type Message, type Model, normalizeContext, type SimpleStream
 import { streamSimple as anthropicSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { streamSimple as completionsSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { streamSimple as responsesSimple } from "@earendil-works/pi-ai/api/openai-responses";
-import { toolChangesOf } from "../../src/model/tool-changes";
+import { declaredFor, toolChangesOf } from "../../src/model/tool-changes";
 
 const OWN: Tool = { name: "tide_table", description: "Fixture: gives the tide table.", parameters: { type: "object", properties: { day: { type: "integer" } } } as never };
 const FOUND: Tool = { name: "anchor_drop", description: "Fixture: drops the anchor.", parameters: { type: "object", properties: { depth: { type: "integer" } } } as never };
@@ -89,4 +89,39 @@ test("none: a model that takes no tool mid-conversation declares the found tool 
   const body = await bodyOf(completionsSimple as Stream, on);
   expect(opening(body)).toEqual([OWN.name, FOUND.name]);
   expect(toolChangesOf(on)).toBe("none");
+});
+
+/** The names a body declares a tool by: in its list, or in a Responses server's `additional_tools` items. */
+function declaredIn(body: string): string[] {
+  type Declared = { name?: string; function?: { name?: string } };
+  const sent = JSON.parse(body) as { tools?: Declared[]; input?: { type?: string; tools?: Declared[] }[] };
+  return [...(sent.tools ?? []), ...(sent.input ?? []).flatMap((item) => (item.type === "additional_tools" ? (item.tools ?? []) : []))].map((tool) => tool.name ?? tool.function?.name ?? "");
+}
+
+test("a call's own model decides: on a Responses server of each kind, and on a chat-completions model that takes none, the found tool is declared and no request carries pi-ai's words", async () => {
+  const kinds = [
+    { kind: "changes", on: model("openai-responses", { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true }), stream: responsesSimple as Stream, moved: true },
+    { kind: "additions", on: model("openai-responses", { supportsMidConvoSystemMessages: true, supportsToolSearch: true }), stream: responsesSimple as Stream, moved: false },
+    { kind: "none", on: model("openai-responses", { supportsMidConvoSystemMessages: true }), stream: responsesSimple as Stream, moved: true },
+    { kind: "none", on: model("openai-completions", {}), stream: completionsSimple as Stream, moved: true },
+  ];
+  for (const { on, stream, moved } of kinds) {
+    const messages = declaredFor(CONTEXT.messages, on);
+    // Where its model takes the tool in place, the messages go as they are.
+    expect(messages === CONTEXT.messages).toBe(!moved);
+    let taken: unknown;
+    await stream(on, normalizeContext({ messages: [...messages] }), {
+      apiKey: "fixture-key",
+      onPayload: (payload) => {
+        taken = payload;
+        throw new Error("Fixture: taken before sending.");
+      },
+    }).result();
+    const body = JSON.stringify(taken);
+    // Declared in the list or its items; on a Responses server that searches tools, in the search's own items, in place.
+    expect(moved ? declaredIn(body) : [FOUND.name]).toContain(FOUND.name);
+    expect(body).toContain(`"name":"${FOUND.name}"`);
+    expect(body).not.toContain(PI_WORDS);
+    if (moved) expect(messages.slice(1).some((message) => message.role === "system" && message.toolsAdded !== undefined)).toBe(false);
+  }
 });

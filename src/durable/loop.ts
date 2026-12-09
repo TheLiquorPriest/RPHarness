@@ -240,6 +240,10 @@ export class DurableLoop implements AgentLoop {
     return this.#seat.load(this, tools);
   }
 
+  offer(names: readonly string[]): Promise<void> {
+    return this.#seat.offer(this, names);
+  }
+
   repeats(run: string, agent: string): RepeatsKept {
     return this.#seat.repeats(run, agent);
   }

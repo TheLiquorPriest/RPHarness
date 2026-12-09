@@ -3,7 +3,7 @@
 // in a plain, stable order.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { JsonValue } from "../../../src/contract";
-import type { LoopToolResult } from "../../../src/loop/types";
+import type { LoadedTools, LoopToolResult } from "../../../src/loop/types";
 import { TOOL_SEARCH, TOOL_USE, toolSearch } from "../../../src/tools/search";
 import { type Bench, bench, ctxOf, fixtureTools, standIn, textOf } from "./support";
 
@@ -84,7 +84,8 @@ describe("tool_search", () => {
   });
 
   test("on a model that loads them, the tools it shows are loaded, and named so: those loaded now, those loaded earlier and still the agent's, or both; on any other, nothing is loaded or said of it", async () => {
-    const loading = (loaded: readonly string[]) => toolSearch(b.deps(standIn(fixtureTools([]), { fixed: FIXED }))).run({ words: "weather" }, { ...ctxOf(), loaded });
+    const loads = (offered: readonly string[]): LoadedTools => ({ changes: "additions", list: () => offered.map((name) => ({ name, tokens: 10, age: 0, offered: true })), offer: async () => ({ spared: 0, following: 0, block: 0, line: 0 }) });
+    const loading = (offered: readonly string[]) => toolSearch(b.deps(standIn(fixtureTools([]), { fixed: FIXED }))).run({ words: "weather" }, { ...ctxOf(), loads: loads(offered) });
     const loadedOf = (result: LoopToolResult) => (result.load ?? []).map((tool) => tool.name);
     const last = (result: LoopToolResult) => textOf(result).split("\n").at(-1);
 

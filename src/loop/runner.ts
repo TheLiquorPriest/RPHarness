@@ -40,14 +40,14 @@ import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
-import { toolChangesOf } from "../model/tool-changes";
+import { type ToolChanges, toolChangesOf } from "../model/tool-changes";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
 import { PlaceLine } from "./line";
 import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -431,12 +431,14 @@ export class AgentRunner {
   readonly #line: PlaceLine | undefined;
   /** The last tool call it made and how many times in a row, with the run's writes when it was made: the loop's count (`limits.repeats`). */
   #last: { key: string; writes: number; wrote: number; count: number } | undefined;
-  /** Whether its model loads the tools `tool_search` finds (`toolChangesOf`): its tools are declared for that, and a search's finds become its own. */
+  /** How its model takes a tool added in the middle of a conversation (`toolChangesOf`). */
+  readonly #changes: ToolChanges;
+  /** Whether its model loads the tools `tool_search` finds: its tools are declared for that, and a search's finds become its own. */
   readonly #loads: boolean;
-  /** The tools a search loaded for it, by name, in the order loaded: its own besides its list. */
-  readonly #loaded = new Set<string>();
-  /** Loaded and not yet declared to its model: the next request carries them, after the work so far. */
-  #adding: Tool[] = [];
+  /** The tools a search loaded for it, in the order loaded, each as its model is declared it and the calls it had made then: its own besides its list. */
+  readonly #loaded = new Map<string, { declared: Tool; since: number }>();
+  /** Those of them it let go (`window`): no longer offered to its model; each with its note and the line that stands for it at the request that takes it away, where it gave one. */
+  readonly #letGo = new Map<string, { note: string; line: string } | undefined>();
   /** Whether the tools its work holds as loaded were found again in this process (`#reload`). */
   #reloaded = false;
   /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
@@ -499,7 +501,8 @@ export class AgentRunner {
     this.#budget = this.#ownBudget();
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
-    this.#loads = toolChangesOf(options.model) !== "none";
+    this.#changes = toolChangesOf(options.model);
+    this.#loads = this.#changes !== "none";
     for (const tool of options.tools ?? []) {
       this.#own.set(tool.name, tool);
       this.#tools.set(tool.name, heldOf(tool, this.#loads));
@@ -880,30 +883,42 @@ export class AgentRunner {
    */
   async #load(tools: readonly LoopTool[]): Promise<void> {
     const fresh = tools.filter((tool) => !this.#loaded.has(tool.name) && !this.#own.has(tool.name));
-    if (fresh.length === 0) return;
-    this.#adding.push(...(await this.#pi.load(this.#holdLoaded(fresh))));
+    // One let go and found again is offered again.
+    const back = tools.filter((tool) => this.#letGo.delete(tool.name));
+    if (fresh.length > 0) for (const declared of await this.#pi.load(this.#holdLoaded(fresh))) this.#loaded.set(declared.name, { declared, since: this.#calls });
+    if (fresh.length > 0 || back.length > 0) await this.#pi.offer(this.#offered());
   }
 
   /**
-   * The tools its work holds as loaded (what its later system messages add, less what they take away),
-   * found again by its searcher (`LoopTool.finds`) and offered again, where this process has not:
-   * declared where they were loaded, as its work holds them. A tool out of its reach now stays out.
+   * The tools its work holds as loaded (each a later system message adds), found again by its
+   * searcher (`LoopTool.finds`) and made its own again, where this process has not: those its work
+   * last took away stay let go. A tool out of its reach now stays out, and its next request takes it
+   * away.
    */
   async #reload(): Promise<void> {
     if (this.#reloaded) return;
     this.#reloaded = true;
     if (!this.#loads) return;
-    const names = new Set<string>();
+    const added = new Set<string>();
+    const removed = new Set<string>();
     for (const message of this.#pi.state.messages) {
       if (message.role !== "system") continue;
-      for (const tool of message.toolsAdded ?? []) names.add(tool.name);
-      for (const tool of message.toolsRemoved ?? []) names.delete(tool.name);
+      for (const tool of message.toolsAdded ?? []) {
+        added.add(tool.name);
+        removed.delete(tool.name);
+      }
+      for (const tool of message.toolsRemoved ?? []) removed.add(tool.name);
     }
-    const searcher = [...this.#own.values()].find((tool) => tool.finds !== undefined);
-    if (names.size === 0 || searcher?.finds === undefined) return;
-    const found = await Promise.all([...names].filter((name) => !this.#own.has(name)).map((name) => searcher.finds!(name, this.agent, this.#o.trace.scope)));
+    const finds = [...this.#own.values()].find((tool) => tool.finds !== undefined)?.finds;
+    if (added.size === 0 || finds === undefined) return;
+    const found = await Promise.all([...added].filter((name) => !this.#own.has(name)).map((name) => finds(name, this.agent, this.#o.trace.scope)));
     const tools = found.flatMap((tool) => (tool === undefined ? [] : [tool]));
-    if (tools.length > 0) await this.#pi.load(this.#holdLoaded(tools));
+    if (tools.length === 0) return;
+    for (const declared of await this.#pi.load(this.#holdLoaded(tools))) {
+      this.#loaded.set(declared.name, { declared, since: this.#calls });
+      if (removed.has(declared.name)) this.#letGo.set(declared.name, undefined);
+    }
+    await this.#pi.offer(this.#offered());
   }
 
   /** Makes `tools` loaded ones of its own, each as its loop is handed it. */
@@ -912,9 +927,55 @@ export class AgentRunner {
       const held = heldOf(tool, this.#loads);
       this.#own.set(tool.name, tool);
       this.#tools.set(tool.name, held);
-      this.#loaded.add(tool.name);
       return held;
     });
+  }
+
+  /** The tools a search loaded for it that its model is offered now, in the order loaded. */
+  #offered(): string[] {
+    return [...this.#loaded.keys()].filter((name) => !this.#letGo.has(name));
+  }
+
+  /** The tools later system messages of its work declare now (each one's last word, added or taken away), by name. */
+  #declaredInWork(): Set<string> {
+    const declared = new Set<string>();
+    for (const message of this.#pi.state.messages) {
+      if (message.role !== "system") continue;
+      for (const tool of message.toolsAdded ?? []) declared.add(tool.name);
+      for (const tool of message.toolsRemoved ?? []) declared.delete(tool.name);
+    }
+    return declared;
+  }
+
+  /** Its tools loaded by search, as `tool_search` and `window` hold them (`LoopToolCtx.loads`). */
+  #loadedTools(): LoadedTools {
+    const changes = this.#changes === "native" ? "native" : "additions";
+    const blockOf = (message: SystemMessage): number => promptTokens([message], this.#ratio());
+    const declaredTokens = (tool: Tool): number => blockOf({ role: "system", content: "", toolsAdded: [tool], timestamp: 0 });
+    return {
+      changes,
+      list: () =>
+        [...this.#loaded].map(([name, { declared, since }]) => {
+          const noted = this.#letGo.get(name);
+          return { name, tokens: declaredTokens(declared), age: Math.max(0, this.#calls - since), offered: !this.#letGo.has(name), ...(noted !== undefined ? { note: noted.note } : {}) };
+        }),
+      offer: async (name, offered, noted) => {
+        const loaded = this.#loaded.get(name);
+        if (loaded === undefined) return { spared: 0, following: 0, block: 0, line: 0 };
+        if (offered) this.#letGo.delete(name);
+        else this.#letGo.set(name, noted);
+        await this.#pi.offer(this.#offered());
+        const tokens = declaredTokens(loaded.declared);
+        const line = noted === undefined ? 0 : tokensOf(noted.line, this.#ratio());
+        const block = offered ? tokens : blockOf({ role: "system", content: noted?.line ?? "", toolsRemoved: [{ name }], timestamp: 0 });
+        if (changes === "native") return { spared: 0, following: block, block, line };
+        if (offered) return { spared: -tokens, following: tokens, block, line };
+        // Folded into the list its requests open with, the tool leaves the place it was declared at: the cache is written again from there.
+        const request = this.#request();
+        const at = request.findLastIndex((message) => message.role === "system" && (message.toolsAdded ?? []).some((tool) => tool.name === name));
+        return { spared: tokens - line, following: at < 0 ? 0 : promptTokens(request.slice(at) as Message[], this.#ratio()), block, line };
+      },
+    };
   }
 
   /**
@@ -944,10 +1005,15 @@ export class AgentRunner {
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // The rules on what it writes, as the files stand at the start of this call.
       await this.#o.stream?.fresh?.();
-      // Tools a search loaded since its last request are declared after its work so far, where its model takes them.
-      if (this.#adding.length > 0) {
-        this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: "", toolsAdded: this.#adding, timestamp: this.#clock.now() }];
-        this.#adding = [];
+      // The tools loaded by search that its model is offered now are what its work declares: one loaded or brought back since its last request, or one a handoff or a summary left out, is declared after its work so far; one let go is taken away there.
+      if (this.#loads) {
+        const declared = this.#declaredInWork();
+        const offered = this.#offered();
+        const added = offered.filter((name) => !declared.has(name)).flatMap((name) => this.#loaded.get(name)?.declared ?? []);
+        const removed = [...declared].filter((name) => !offered.includes(name));
+        // The agent's note on a tool it let go stands where the tool is taken away.
+        const notes = removed.flatMap((name) => this.#letGo.get(name)?.line ?? []).join("\n");
+        if (added.length > 0 || removed.length > 0) this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: notes, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed.map((name) => ({ name })) } : {}), timestamp: this.#clock.now() }];
       }
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
@@ -2272,7 +2338,7 @@ export class AgentRunner {
       },
       record: (event) => this.#emit(stint, event),
       model: this.#settings.model ?? this.#on.model,
-      ...(this.#loads ? { loaded: [...this.#loaded] } : {}),
+      ...(this.#loads ? { loads: this.#loadedTools() } : {}),
     };
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);

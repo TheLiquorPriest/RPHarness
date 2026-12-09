@@ -196,7 +196,8 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
         waiting.set(key, entry);
       }
       // On a model that loads them, the tools it shows become the agent's own: those loaded earlier are named as still its own.
-      const loaded = ctx.loaded;
+      // Those let go are loaded again.
+      const loaded = ctx.loads?.list().flatMap((tool) => (tool.offered ? [tool.name] : []));
       const loading = loaded === undefined ? [] : shown.filter((tool) => !loaded.includes(tool.name));
       const again = loaded === undefined ? [] : shown.filter((tool) => loaded.includes(tool.name));
       // A value whose schema gives no type is written in the file's word for it.

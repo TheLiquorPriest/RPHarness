@@ -43,7 +43,7 @@ function sound(file: string): { check: unknown; mode: unknown } {
 async function turnsOver(copy: string): Promise<number | undefined> {
   const other = await stage({ durable: true, answers: [] });
   open.push(other);
-  const file = await other.env.durable!.file(OWNER);
+  const file = await other.env.durable!.earlier(OWNER);
   await mkdir(dirname(file), { recursive: true });
   await copyFile(copy, file);
   return (await other.harness.sessions.get(OWNER))?.turns;
@@ -115,7 +115,7 @@ test("a session with no store answers that there is none, and none is made", asy
   const copy = join(await backups(), "never.sqlite");
   expect(await s.harness.sessions.copyStore(never, copy)).toEqual({ copied: false, reason: "none" });
   expect(existsSync(copy)).toBe(false);
-  expect(existsSync(dirname(await s.env.durable!.file(never)))).toBe(false);
+  expect(existsSync(dirname(await s.env.durable!.earlier(never)))).toBe(false);
 });
 
 test("a host with no place for stores has none to copy", async () => {

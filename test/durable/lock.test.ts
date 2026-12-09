@@ -66,7 +66,7 @@ if (process.env.LOCK_CHILD !== undefined) {
   test("a turn whose scene's database another process holds fails in the refusal's words, played nowhere", async () => {
     const s = await stage({ durable: true, files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [] });
     const asked = request("t1", { lead: "keeper" });
-    const child = await holder(await s.env.durable!.file({ user: USER, chat: CHAT, session: asked.scope.session }));
+    const child = await holder(await s.env.durable!.earlier({ user: USER, chat: CHAT, session: asked.scope.session }));
     try {
       const { outcome } = await s.turn(asked);
       expect(outcome.status).toBe("failed");
@@ -81,7 +81,7 @@ if (process.env.LOCK_CHILD !== undefined) {
   test("a host that only looks reads a played session from its database and changes nothing of it; beside a process that holds it, it is refused with seat_held", async () => {
     const s = await stage({ durable: true, files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
     expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
-    const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+    const file = await s.env.durable!.earlier({ user: USER, chat: CHAT, session: "s1" });
     await s.restart("read");
     const before = await Bun.file(file).bytes();
     const scope = { user: USER, chat: CHAT, session: "s1" };
@@ -108,7 +108,7 @@ if (process.env.LOCK_CHILD !== undefined) {
     await symlink(real, join(dir, "linked"));
     const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
     const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
-    const port = (folder: string): DurablePort => ({ file: async (owner) => join(dir!, folder, "sessions", owner.session, "rph.sqlite") });
+    const port = (folder: string): DurablePort => ({ file: async (owner) => ("chat" in owner ? join(dir!, folder, "rph.sqlite") : join(dir!, folder, "jobs", owner.session, "rph.sqlite")), earlier: async (owner) => join(dir!, folder, "sessions", owner.session, "rph.sqlite") });
     const one = new Seats(port("chats/lighthouse"), log, settings);
     const two = new Seats(port("linked"), log, settings);
     const owner = { user: "reader", chat: "lighthouse", session: "s1" };

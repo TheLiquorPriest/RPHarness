@@ -43,6 +43,16 @@ export interface SeatOwner {
   session: string;
 }
 
+/**
+ * Where a root session's database is opened: a root session of no chat at the port's own place for it;
+ * a root session of a chat, until each chat has its one database (task 4.112, the move of the seats to
+ * the chat), still at the place it has had since build 2, which the port now names as an earlier
+ * build's (`DurablePort.earlier`).
+ */
+export function rootPlace(port: DurablePort, owner: SeatOwner): Promise<string> {
+  return owner.chat !== undefined ? port.earlier({ user: owner.user, chat: owner.chat, session: owner.session }) : port.file({ user: owner.user, session: owner.session });
+}
+
 /** A seat held: let it go once the work is done. */
 export interface HeldSeat {
   seat: Seat;
@@ -132,7 +142,7 @@ export class Seats {
   async #holding(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
     const readOnly = this.#port.readOnly === true;
-    const file = realFile(await this.#port.file(owner), !readOnly);
+    const file = realFile(await rootPlace(this.#port, owner), !readOnly);
     this.#files.set(ownerKey(owner), file);
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
@@ -238,7 +248,7 @@ export class Seats {
    * file for the copy alone where none is; none where the session has no database, and none is made.
    */
   async copy(owner: SeatOwner, to: string): Promise<StoreCopy> {
-    const file = realFile(await this.#port.file(owner), false);
+    const file = realFile(await rootPlace(this.#port, owner), false);
     for (;;) {
       if (OPEN.has(file)) {
         const held = await this.hold(owner, this.latest);

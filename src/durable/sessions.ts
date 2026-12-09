@@ -13,7 +13,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { DurablePort, RunScope, StorePort } from "../contract";
 import type { CarriedFile, SessionDatabase, SessionPiece } from "../sessions/book";
-import type { SeatOwner, SeatSettings, Seats } from "./seats";
+import { rootPlace, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Conversation } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 import { entriesOf } from "./view";
@@ -47,7 +47,7 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
   const known = new Set<string>();
   /** Whether the root's database is there: none is made by asking. */
   async function there(owner: SeatOwner): Promise<boolean> {
-    return Bun.file(await port.file(owner)).exists();
+    return Bun.file(await rootPlace(port, owner)).exists();
   }
   async function onSeat<T>(scope: RunScope, root: string, make: boolean, work: (conversation: Conversation | undefined) => Promise<T>): Promise<T> {
     const held = await seats.hold(ownerOf(scope.user, scope.chat, root), settings());

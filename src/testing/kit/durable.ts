@@ -1,10 +1,12 @@
-// The kit's cases for the place of each root session's database (build 2, `DurablePort`): where a
-// host gives one, the path is the host's own and absolute, one for each root session and the same
-// every time it is asked, a seat opened there keeps what it was given across a close, and a store a
-// seat holds is copied, for a backup, to a path the host names, the copy holding what was given.
-// Resumable: what going on with a turn reads from there (its lead's work, its ended batches) is
-// found again after a close. A host that gives no such place runs every agent in memory, and these
-// cases ask nothing of it.
+// The kit's cases for the place of each chat's database and each root session's of no chat (task
+// 4.112, `DurablePort`): where a host gives one, a chat's database has one absolute path, the same
+// every time it is asked; a root session of no chat has its own, apart from it; an earlier build's
+// database of each root session of a chat has the place it had then, one for each root session and
+// apart from the chat's own; a seat opened at the chat's place keeps what it was given across a
+// close; and a store a seat holds is copied, for a backup, to a path the host names, the copy holding
+// what was given. Resumable: what going on with a turn reads from there (its lead's work, its ended
+// batches) is found again after a close. A host that gives no such place runs every agent in memory,
+// and these cases ask nothing of it.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -26,20 +28,30 @@ function seatAt(file: string): Promise<Seat> {
 }
 
 export function durableCases(ctx: KitContext<"durable">): void {
-  test("where the host gives a place for root sessions' databases, each root session has its own absolute path, the same each time it is asked", async () => {
+  test("where the host gives a place for databases, a chat's database has one absolute path, the same each time it is asked", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const chat = { user: ctx.scope.user, chat: ctx.scope.chat };
+    const path = await port.file(chat);
+    expect(isAbsolute(path)).toBe(true);
+    expect(await port.file(chat)).toBe(path);
+  });
+
+  test("where the host gives that place, the place an earlier build kept each root session's database is absolute, the same each time it is asked, one for each root session, and apart from the chat's own", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
     const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: ctx.scope.session };
-    const path = await port.file(owner);
+    const path = await port.earlier(owner);
     expect(isAbsolute(path)).toBe(true);
-    expect(await port.file(owner)).toBe(path);
+    expect(await port.earlier(owner)).toBe(path);
     expect(path).toContain(ctx.scope.session);
-    const other = await port.file({ ...owner, session: "kit-session-other" });
+    const other = await port.earlier({ ...owner, session: "kit-session-other" });
     expect(other).not.toBe(path);
     expect(other).toContain("kit-session-other");
+    expect(await port.file({ user: ctx.scope.user, chat: ctx.scope.chat })).not.toBe(path);
   });
 
-  test("where the host gives that place, a talk thread of no chat (the user's own, as a job of no chat is) has an absolute path of its own, apart from a chat's session of the same id, and a seat opened there keeps what it was given", async () => {
+  test("where the host gives that place, a talk thread of no chat (the user's own, as a job of no chat is) has an absolute path of its own, apart from the chat's database and from any earlier place, and a seat opened there keeps what it was given", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
     const thread = { user: ctx.scope.user, session: "kit-talk-world" };
@@ -47,7 +59,8 @@ export function durableCases(ctx: KitContext<"durable">): void {
     expect(isAbsolute(path)).toBe(true);
     expect(await port.file(thread)).toBe(path);
     expect(path).toContain("kit-talk-world");
-    expect(await port.file({ ...thread, chat: ctx.scope.chat })).not.toBe(path);
+    expect(await port.file({ user: ctx.scope.user, chat: ctx.scope.chat })).not.toBe(path);
+    expect(await port.earlier({ ...thread, chat: ctx.scope.chat })).not.toBe(path);
     const seat = await seatAt(path);
     try {
       const made = await seat.conversation("talk:kit-agent");
@@ -60,18 +73,18 @@ export function durableCases(ctx: KitContext<"durable">): void {
     }
   });
 
-  test("where the host gives that place, a seat opened there keeps what it was given, and a seat opened again over it finds it", async () => {
+  test("where the host gives that place, a seat opened at the chat's database keeps what it was given, and a seat opened again over it finds it", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
-    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-seat" });
+    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat });
     const first = await seatAt(file);
-    const made = await first.conversation("kit-lead");
+    const made = await first.conversation("kit-lead-seat");
     const handle = (await first.harness.conversation(made, BACKGROUND_CONTEXT))!;
     await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "The lamp was lit at dusk." } } }, BACKGROUND_CONTEXT);
     await first.close();
     const again = await seatAt(file);
     try {
-      expect(await again.conversation("kit-lead")).toBe(made);
+      expect(await again.conversation("kit-lead-seat")).toBe(made);
       const entries = await (await again.harness.conversation(made, BACKGROUND_CONTEXT))!.entries({}, 10, undefined, BACKGROUND_CONTEXT);
       expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The lamp was lit at dusk." });
     } finally {
@@ -111,16 +124,16 @@ export function durableCases(ctx: KitContext<"durable">): void {
     }
   });
 
-  test("resumable: where the host gives that place, a lead's work kept there is found whole after the seat is closed and opened again, thinking and all, with no answer that failed in it", async () => {
+  test("resumable: where the host gives that place, a lead's work kept in the chat's database is found whole after the seat is closed and opened again, thinking and all, with no answer that failed in it", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
-    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-resume" });
+    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat });
     const asked: AgentMessage = { role: "user", content: "Light the lamp.", timestamp: 1 };
     const answer: AgentMessage = { role: "assistant", content: [{ type: "thinking", thinking: "The lamp is above the stair." }, { type: "toolCall", id: "kit-call-1", name: "kit_light", arguments: {} }], api: "kit", provider: "kit", model: "kit", usage: KIT_USAGE, stopReason: "toolUse", timestamp: 2 };
     const result: AgentMessage = { role: "toolResult", toolCallId: "kit-call-1", toolName: "kit_light", content: [{ type: "text", text: "The lamp is lit." }], isError: false, timestamp: 3 };
     const failed: AgentMessage = { ...answer, content: [], stopReason: "error", errorMessage: "Kit: the provider failed.", timestamp: 4 };
     const first = await seatAt(file);
-    const made = await first.conversation("kit-lead");
+    const made = await first.conversation("kit-lead-resume");
     await (await first.harness.conversation(made, BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: INPUT, model: [asked, answer, result, failed] } }, BACKGROUND_CONTEXT);
     await first.close();
     const again = await seatAt(file);
@@ -131,10 +144,10 @@ export function durableCases(ctx: KitContext<"durable">): void {
     }
   });
 
-  test("resumable: where the host gives that place, a turn's ended batches kept there are found after the seat is opened again by the run that goes on with it, and by no other", async () => {
+  test("resumable: where the host gives that place, a turn's ended batches kept in the chat's database are found after the seat is opened again by the run that goes on with it, and by no other", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
-    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-batches" });
+    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat });
     const quiet = (): void => undefined;
     const log = { debug: quiet, info: quiet, warn: quiet, error: quiet };
     const batch: KeptBatch = { agent: "kit-piece", outcome: { agent: { id: "kit-piece", definition: "kit" }, status: "done", text: "Two lamps.", usage: KIT_USAGE_OUT }, result: { content: [{ type: "text", text: "Two lamps." }] } };

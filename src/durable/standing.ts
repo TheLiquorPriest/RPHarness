@@ -46,7 +46,7 @@ import type { DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
-import type { HeldSeat, SeatOwner, SeatSettings, Seats } from "./seats";
+import { type HeldSeat, rootPlace, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
 
@@ -227,12 +227,12 @@ export class StandingRecords implements SessionRecords {
   }
 
   async exists(scope: Scope, key: SessionKey): Promise<boolean> {
-    return existsSync(await this.#port.file(this.#owner(scope.user, scope.chat, key)));
+    return existsSync(await rootPlace(this.#port, this.#owner(scope.user, scope.chat, key)));
   }
 
   async open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord> {
     const owner = this.#owner(scope.user, scope.chat, key);
-    const file = await this.#port.file(owner);
+    const file = await rootPlace(this.#port, owner);
     for (;;) {
       const copying = COPYING.get(file);
       if (copying === undefined) break;
@@ -261,7 +261,7 @@ export class StandingRecords implements SessionRecords {
   async #copy(user: string, key: SessionKey, file: string, ancestors: () => Promise<string[]>): Promise<void> {
     for (const chat of await ancestors()) {
       const source = this.#owner(user, chat, key);
-      if (!existsSync(await this.#port.file(source))) continue;
+      if (!existsSync(await rootPlace(this.#port, source))) continue;
       const making = `${file}.copying`;
       await mkdir(dirname(file), { recursive: true });
       await rm(making, { force: true });

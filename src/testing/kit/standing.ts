@@ -29,7 +29,7 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
       expect(play.of("stretch_began").map((r) => [r.agent?.key, r.event.stretch.key, r.event.stretch.turn])).toEqual([["kit-gm", "kit-gm", "kit-play-1"]]);
       const [gm] = await play.harness.sessions.standing(play.scope.user, play.scope.chat);
       expect(gm).toMatchObject({ key: "kit-gm", definition: "kit-gm", stretches: 1, state: "idle", last: { turn: "kit-play-1", status: "done", words: "Kit ruling: the jump fails." } });
-      expect(existsSync(await play.host.env.durable!.file({ user: play.scope.user, chat: play.scope.chat, session: gm!.session }))).toBe(true);
+      expect(existsSync(await play.host.env.durable!.earlier({ user: play.scope.user, chat: play.scope.chat, session: gm!.session }))).toBe(true);
     }),
   );
 

@@ -134,7 +134,7 @@ if (process.env.JOB_CHILD !== undefined) {
   /** The kinds of task still live in the job's own database, read once the harness is closed: none once nothing of the job may run. */
   async function liveIn(s: Stage, session: string): Promise<string[]> {
     await s.harness.close();
-    const seat = await Seat.open({ file: await s.env.durable!.file({ user: USER, chat: CHAT, session }), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+    const seat = await Seat.open({ file: await s.env.durable!.earlier({ user: USER, chat: CHAT, session }), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
     try {
       return (await seat.harness.inspect(BACKGROUND_CONTEXT)).tasks.map((task) => task.record.kind).sort();
     } finally {

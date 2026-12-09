@@ -58,9 +58,9 @@ export interface Environment {
   /** What a person calls an agent, in the lines a person reads. Without it, an agent is named by its definition's name. */
   names?: NamesPort;
   /**
-   * Where each root session's database is kept (build 2): with it, RPH runs its agents on pi durable,
-   * each run stored as it goes and going on after RPH starts again. Without it, every agent runs in
-   * memory and each session is kept in its file alone, as before.
+   * Where each chat's database is kept, and each root session's of no chat: with it, RPH runs its
+   * agents on pi durable, each run stored as it goes and going on after RPH starts again. Without it,
+   * every agent runs in memory and each session is kept in its file alone, as before.
    */
   durable?: DurablePort;
   /**
@@ -75,14 +75,20 @@ export interface Environment {
 }
 
 /**
- * The place of a root session's database (build 2's design, §3): a scene's session, a talk thread, or
- * a job started outside a turn. It holds that session's conversation and everything owned beneath it,
- * the sub-agents, instances, forks and jobs its turns start among them, so a prune of the session's
- * folder takes it whole.
+ * The place of a chat's database: every conversation of the chat's agents is in it, its scenes'
+ * sessions, its standing sessions, its talks and its jobs with everything beneath them; and of a root
+ * session of no chat (a job or a talk of no chat), which holds that session and everything beneath it.
+ * A session is taken out of its chat's database by `SessionsApi.forget`, on the owner's word.
  */
 export interface DurablePort {
-  /** The absolute path of the database of root session `session` of `user` (in `chat`, or of no chat), inside that session's own folder; its folder need not exist. */
-  file(owner: { user: string; chat?: string; session: string }): Promise<string>;
+  /** The absolute path of the database of chat `chat` of `user`, or of root session `session` of `user` of no chat, inside a folder of its own; its folder need not exist. */
+  file(owner: { user: string; chat: string } | { user: string; session: string }): Promise<string>;
+  /**
+   * Where an earlier build kept the database of root session `session` of `user` (in `chat`, or of no
+   * chat): the path `file` answered for that root session then. RPH reads it to carry it into the
+   * chat's database and never writes it; nothing need be there.
+   */
+  earlier(owner: { user: string; chat?: string; session: string }): Promise<string>;
   /** Every database is opened to read alone (a host that only looks, such as a command line beside a running app): nothing is made or written, and one another process has open is refused with `seat_held`. A database an earlier build wrote is read only after a writer has opened it once: until then it is refused with `seat_behind`. */
   readOnly?: true;
 }

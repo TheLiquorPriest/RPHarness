@@ -21,7 +21,7 @@ import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { Seat } from "./seat";
-import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
+import { type HeldSeat, rootPlace, type SeatOwner, type Seats, type SeatSettings } from "./seats";
 
 const context: Context = BACKGROUND_CONTEXT;
 
@@ -269,7 +269,7 @@ export interface FoundJob {
  */
 export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
-  if (!(await Bun.file(await port.file(owner)).exists())) return undefined;
+  if (!(await Bun.file(await rootPlace(port, owner)).exists())) return undefined;
   const held = await seats.hold(owner, settings);
   try {
     const kept = await held.seat.harness.snapshot(JOBS, job, context);

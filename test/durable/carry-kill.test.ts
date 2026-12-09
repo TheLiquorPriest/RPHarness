@@ -21,7 +21,7 @@ import { CHARACTER, CHAT, USER } from "../harness/support";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "build-4-chat");
 const ROOTS = ["id-53", "s1", "s2", "st-gm", "talk-1"];
-const SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000 } };
+const SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000, sinkWaitMs: 10_000 } };
 const QUIET: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
 const OWNER = { user: USER, chat: CHAT, session: "s1" };
 

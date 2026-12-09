@@ -8,6 +8,7 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
+import { guardedLive } from "../loop/telemetry-guard";
 import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, UserScope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
@@ -88,6 +89,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();
+  // The host's telemetry, wrapped once in the harness's own context (`telemetry-guard.ts`) for the seats and the model layer alike: one sink, its failures said once each. A span it has not opened within `telemetry.sinkWaitSeconds` is let go (the seats, made below before any work, hold the setting as last read).
+  const telemetry = env.telemetry !== undefined ? guardedLive(env.telemetry, (text, fields) => env.log.warn(text, fields), () => seats.latest.telemetry?.sinkWaitMs) : undefined;
   const layer = createModelLayer({
     ratios,
     store: env.models,
@@ -101,7 +104,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
     // What a search by meaning spent, in the user's day (the book is made below, before any call).
     embedded: (user, spent) => usage.embedded(user, spent),
-    ...(env.telemetry !== undefined ? { telemetry: env.telemetry } : {}),
+    ...(telemetry !== undefined ? { telemetry } : {}),
     appName: options.appName ?? env.id,
     texts: (scope) => modelTexts(env.files, scope),
     settings: (scope) => readModelSettings(env.files, scope, env.log),
@@ -112,7 +115,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, env.telemetry);
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, telemetry);
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();

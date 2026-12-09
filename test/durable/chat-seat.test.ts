@@ -162,7 +162,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
 
   test("a kill during a branch's copy, or before its move into place, leaves nothing of the copy: the next open finds the branch's database whole, copied again, or makes it afresh where there is nothing to copy", async () => {
     const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "rph-branch-"));
-    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000 } };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000, sinkWaitMs: 10_000 } };
     const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
     const fileOf = (chat: string): string => join(dir, chat, "rph.sqlite");
     const port: DurablePort = { file: async (owner) => ("chat" in owner ? fileOf(owner.chat) : join(dir, `_${owner.session}`, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };

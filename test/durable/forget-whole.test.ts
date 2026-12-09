@@ -35,7 +35,7 @@ import { rigAgent, said, terms, tool, TraceRecorder, user } from "../loop/suppor
 const context = BACKGROUND_CONTEXT;
 const USER = "u-1";
 const CHAT = "c-1";
-const SETTINGS: SeatSettings = { progressMs: 0, persistWithinMs: 0, resumeJobs: true, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000 } };
+const SETTINGS: SeatSettings = { progressMs: 0, persistWithinMs: 0, resumeJobs: true, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000, sinkWaitMs: 10_000 } };
 const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
 
 let dir: string | undefined;

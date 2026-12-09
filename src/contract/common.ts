@@ -110,6 +110,13 @@ export interface Usage {
   imageOutput?: number;
   /** What the calls cost, in US dollars; absent where no call of them was priced. */
   cost?: UsageCost;
+  /**
+   * Of `calls`, those whose provider reported no usage at all for an answer that came whole, with the
+   * harness's own estimate of what they sent (`input`) and wrote (`output`), made as every request's
+   * tokens are estimated. Kept apart: nothing of it is in the counts above or in `cost`, which stay
+   * what the providers said, as Pi's ledger keeps them. Absent where every call was reported.
+   */
+  estimated?: { calls: number; input: number; output: number };
 }
 
 /**

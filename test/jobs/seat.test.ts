@@ -12,6 +12,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Seat } from "../../src/durable/seat";
+import { asEarlierBuild, modelsNamed, rewritten, rowsOf } from "../durable/earlier";
 import { createFolderHost } from "../../src/hosts/folder";
 import { createHarness } from "../../src/index";
 import { type Answer, FakeClock, gate, type RecordedRequest, scriptedModel } from "../../src/testing/rig";
@@ -59,14 +60,16 @@ function asking(): Answer[] {
   return Array.from({ length: 10 }, () => route);
 }
 
-/** How the killed process's job is started: over a list in batches, the same with its start saying it never goes on by itself after a restart, or a job that asks at its ask point. */
-type ChildKind = "batches" | "batches-interrupted" | "asking";
+/** How the killed process's job is started: over a list in batches, the same with its start saying it never goes on by itself after a restart, the same by a build that gave every conversation its seat's own model, or a job that asks at its ask point. */
+type ChildKind = "batches" | "batches-interrupted" | "batches-earlier" | "asking";
 
 if (process.env.JOB_CHILD !== undefined) {
   // The process that is killed: it starts the job and, once it is where the test wants it (two batches ended and the third under way, or the job asking and its agent held), says so and waits; with `JOB_CHILD_END=close` it closes RPH there instead, as a host stops it, and ends.
   const dir = process.env.JOB_CHILD;
   const kind = (process.env.JOB_CHILD_KIND ?? "batches") as ChildKind;
   const closes = process.env.JOB_CHILD_END === "close";
+  // A build before the seat ran on the real model.
+  if (kind === "batches-earlier") asEarlierBuild();
   const clock = new FakeClock();
   let third = false;
   const model = scriptedModel(
@@ -174,6 +177,33 @@ if (process.env.JOB_CHILD !== undefined) {
     // Each batch under a handle of its own: the one worked again takes none the two before took.
     const handles = [...again.matchAll(/(scout-\d+) \(batch \d\) made/g)].map((match) => match[1]);
     expect(new Set(handles).size).toBe(3);
+  });
+
+  test("a job an earlier build left at work on its seat's own model goes on when its database is opened again: its run is ended at the open, the job goes on from its record on the real model, and nothing it finished runs again", async () => {
+    const runs = { count: 0 };
+    const s = await staged(undefined, runs, (at) => (at === 3 ? "Batch 3 indexed." : `Batch ${at} run again.`));
+    expect(await killed(s.dir, "batches-earlier")).toContain("asked");
+    const files = [...new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+    expect(files).toHaveLength(1);
+    const before = rowsOf(files[0]!);
+    // The job's agent and its three batches' scouts, every one on the seat's own model then.
+    expect(await modelsNamed(files[0]!)).toEqual(["rph/seat", "rph/seat", "rph/seat", "rph/seat"]);
+
+    await s.harness.jobs.list({ user: USER });
+    await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
+    expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "The ledger is indexed." });
+    // The job's own run was ended at the open, though jobs go on after a restart: the model it named is no longer there.
+    expect(s.logged.filter((line) => line.message === "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." && line.fields?.owner === "rph.job")).toHaveLength(1);
+    expect(s.logged.filter((line) => line.message.startsWith("A run a restart cut off was ended"))).toEqual([]);
+    expect(s.trace.of("resumed").find((record) => "agents" in record.event)?.event).toMatchObject({ run: "job", after: "restart" });
+    expect(runs.count).toBe(0);
+    expect(s.model.requests.filter((request) => batchOf(request) === 1 || batchOf(request) === 2)).toEqual([]);
+    expect(s.model.requests.filter((request) => batchOf(request) === 3).length).toBe(1);
+    // The job's agent went on on the real model, and the batch worked again on a scout made anew there; the two scouts whose batches had ended are not run again and name the model they ran on.
+    await s.harness.close();
+    expect((await modelsNamed(files[0]!)).sort()).toEqual(["rph/seat", "rph/seat", "rph/seat", `rig/${s.model.model.id}`, `rig/${s.model.model.id}`].sort());
+    const changed = rewritten(before, rowsOf(files[0]!));
+    expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: [] });
   });
 
   test("a job at work when its host stops RPH (harness.close(), not a crash) is kept running, and goes on at the next start where it stood", async () => {

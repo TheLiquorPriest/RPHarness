@@ -15,7 +15,9 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
 import type { LoopMaker } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
+import { LiveDoc } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
+import { Seats } from "../../src/durable/seats";
 import { gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
@@ -161,6 +163,34 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(textOf(again!.messages.at(-1)!)).toBe("Fixture: note_read did not finish.");
     // The run taken up again ends the call in the trace, so a page that follows it shows it ended.
     expect(rig.recorder.of("tool_ended").map((record) => [record.event.callId, record.event.tool, record.event.result.error, textOf(record.event.result)])).toEqual([["n-1", "note_read", true, "Fixture: note_read did not finish."]]);
+  });
+
+  test("a run taken up when its database is opened again that pi durable ends before its agent's loop is made, for its model is among no models the seat has, is told with that model as the agent's next run goes on, once", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const file = join(dir, "sessions", "s1", "rph.sqlite");
+    expect(await killedAt(file, "tool")).toContain("asked");
+
+    // Held as the harness holds a root session's seat, its runs left to be taken up as a job's are.
+    const logged: { message: string; fields: unknown }[] = [];
+    const warn = (message: string, fields?: unknown): void => void logged.push({ message, fields });
+    const seats = new Seats({ file: async () => file }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" }, (options) => Seat.open({ ...options, takenUp: () => true }));
+    const held = await seats.hold({ user: "u-1", session: "s1" }, seats.latest);
+    seat = held.seat;
+    const lost = () => logged.filter((line) => line.message === "A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.").map((line) => line.fields);
+    const conversation = await seat.conversation("lead-1", BACKGROUND_CONTEXT);
+    // No loop of its agent yet, and no models given the seat: the run taken up ends for want of its model.
+    await (await seat.harness.conversation(conversation, BACKGROUND_CONTEXT))!.waitForIdle(BACKGROUND_CONTEXT);
+    expect((await seat.harness.snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT))?.runFailure?.reason).toBe("no_model");
+    expect(lost()).toEqual([]);
+
+    const rig = await killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Nobody can say yet." }] }, { pieces: [{ text: "Still nobody." }] }], { count: 0 });
+    expect(await rig.runner.start({ resume: true }).done).toMatchObject({ status: "done", text: "Nobody can say yet." });
+    expect(lost()).toEqual([{ file, conversation, model: "rig/model-of-lead-1" }]);
+    expect(await rig.runner.start({ messages: [user("And now?")] }).done).toMatchObject({ status: "done", text: "Still nobody." });
+    expect(lost()).toHaveLength(1);
+    held.release();
+    await seats.close();
+    seat = undefined;
   });
 
   test("a run whose point throws on a seat ends failed with the cause whole, as it ends off a seat, and its agent's next run goes on", async () => {

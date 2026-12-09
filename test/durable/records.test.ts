@@ -13,7 +13,7 @@ import { forgetRunRecords, runsUnderWay } from "./earlier";
 import { CHAT, type HostToolFixture, request, type Stage, stageAt, USER } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
-const LEFT = "A turn's run a restart left parked was ended: its turn left the path.";
+const LEFT = "A turn's run left parked by a restart was ended: its turn left the chat's path.";
 
 /** A host tool that never finishes, saying so the moment it starts. */
 const HANGS: HostToolFixture = {

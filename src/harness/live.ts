@@ -104,7 +104,7 @@ export class LiveHub implements LiveApi {
     if (store === undefined) return Promise.resolve();
     const written = (this.#writes.get(key) ?? Promise.resolve())
       .then(() => (paused ? store.set({ user }, key, { paused: true }) : store.delete({ user }, key)))
-      .catch((error: unknown) => this.#log?.warn("The owner's pause could not be kept in the store; a restart may let it go.", { key, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => this.#log?.warn("The owner's pause, or his letting go of it, could not be written to the host's store; a restart may undo it.", { key, error: error instanceof Error ? error.message : String(error) }));
     this.#writes.set(key, written);
     void written.finally(() => {
       if (this.#writes.get(key) === written) this.#writes.delete(key);

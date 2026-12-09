@@ -21,9 +21,9 @@ import { CHAT, type HostToolFixture, type RecordedRequest, request, type Stage, 
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
-const LET_GO = "A run a restart left parked was ended: a new turn of its session began.";
+const LET_GO = "A run left parked by a restart was ended: a new turn of its session began, and its work so far is kept.";
 /** The words the open logs a run it ended with that nothing takes up (beneath a call or apart from any). */
-const ENDED = "A run a restart cut off was ended when its database was opened again: it ran beneath a call or apart from any, and nothing takes it up.";
+const ENDED = "A run a restart cut off was ended as its database was opened: it ran beneath a call, or apart from any call, and no such run is taken up again.";
 
 /** A host tool that never finishes, saying so the moment it starts. */
 const HANGS: HostToolFixture = {

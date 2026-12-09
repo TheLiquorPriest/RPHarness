@@ -36,7 +36,7 @@ export class RunRecords {
     const before = this.#chains.get(key) ?? Promise.resolve();
     const written = before
       .then(() => (entries.length === 0 ? this.#store.delete({ user: owner.user }, key) : this.#store.set({ user: owner.user }, key, value)))
-      .catch((error: unknown) => this.#log.warn("What is at work or waits on a session's database could not be kept in the store; a read of what waits may miss it until the database is opened again.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => this.#log.warn("What is at work or waiting in a database could not be written to the host's store; until that database is next opened, a read of what waits may not show it.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
     this.#chains.set(key, written);
     void written.finally(() => {
       if (this.#chains.get(key) === written) this.#chains.delete(key);

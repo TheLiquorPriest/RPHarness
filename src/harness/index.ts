@@ -269,7 +269,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       if (conversation === undefined) return;
       const about = await seat.about(conversation, seat.own);
       if (about?.what !== "turn" || !("turn" in about.scope) || about.scope.turn !== turn) return;
-      if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run a restart left parked was ended: its turn left the path.", { session: scope.session, turn });
+      if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run left parked by a restart was ended: its turn left the chat's path.", { session: scope.session, turn });
     });
   };
   const answering = new Set<Promise<unknown>>();

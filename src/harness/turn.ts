@@ -1437,7 +1437,7 @@ export class Turn {
     let first: AgentMessage[] = [];
     if (resuming === undefined || req.resume === undefined) {
       // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
-      if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run a restart left parked was ended: a new turn of its session began.", { session: scope.session, turn: scope.turn });
+      if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run left parked by a restart was ended: a new turn of its session began, and its work so far is kept.", { session: scope.session, turn: scope.turn });
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));

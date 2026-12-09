@@ -259,7 +259,7 @@ export class Seats {
         ended: (conversation, kind, earlier) => {
           const fields = { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) };
           if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);
-          else this.#log.info("A run a restart cut off was ended when its database was opened again: it ran beneath a call or apart from any, and nothing takes it up.", fields);
+          else this.#log.info("A run a restart cut off was ended as its database was opened: it ran beneath a call, or apart from any call, and no such run is taken up again.", fields);
         },
         cutOff: (conversation, about, times) => this.#log.warn("A run was cut off by a restart as many times in a row as durable.restartLimit allows and was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.", { file, conversation, what: about.what, run: about.run, times }),
         ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve() } : {}),

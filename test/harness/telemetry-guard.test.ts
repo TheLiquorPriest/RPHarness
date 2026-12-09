@@ -124,7 +124,7 @@ test("a host's context that never opens a span is let go after telemetry.sinkWai
   expect(held.length).toBeGreaterThan(0);
   await Bun.sleep(1_200);
   const lines = s.logged.filter((line) => line.message === "The host's telemetry failed; the work goes on, and that record is lost.");
-  expect(lines.map((line) => line.fields?.["what"])).toEqual(["startSpan"]);
+  expect(lines.map((line) => [line.fields?.["what"], line.fields?.["error"]])).toEqual([["startSpan", "The host's telemetry did not take the record within 1 seconds."]]);
   // Opened at last, past the bound: its record was let go, and it ends at once, waiting on nothing.
   await kept.startSpan({ name: "fixture.late" }, (span) => expect(held[0]!(span)).toBeUndefined());
 });

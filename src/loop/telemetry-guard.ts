@@ -92,7 +92,7 @@ function once(failed: SinkFailed): SinkFailed {
 /** A sink that did not open a span within the bound (`telemetry.sinkWaitSeconds`). */
 class SinkSilent extends Error {
   constructor(ms: number) {
-    super(`It did not answer within ${ms / 1000} seconds.`);
+    super(`The host's telemetry did not take the record within ${ms / 1000} seconds.`);
   }
 }
 

@@ -274,7 +274,7 @@ export function copyEarlier(path: string, to: string): string {
   }
   if (state() !== before) {
     for (const suffix of parts) rmSync(`${to}${suffix}`, { force: true });
-    throw new Error(`The earlier database ${path} changed while it was copied; it is carried the next time its chat's database is opened.`);
+    throw new Error("The earlier database changed while it was copied; its carry is tried again at the next open of its chat's database.");
   }
   // What was copied, its file and its log: the same bytes are the same database.
   const hash = new Bun.CryptoHasher("sha256");

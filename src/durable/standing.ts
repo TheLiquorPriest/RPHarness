@@ -484,7 +484,10 @@ class StandingRecord implements SessionRecord {
   }
 
   async uncarried(): Promise<SeatUnkept | undefined> {
-    return (await this.#seats.pendingCarry(this.#owner, this.#settings())) ?? this.#use(async (seat) => (await carriedRecords(seat, [this.session])).get(this.session)?.uncarried);
+    return (await this.#seats.pendingCarry(this.#owner, this.#settings())) ?? this.#use(async (seat) => {
+      const record = (await carriedRecords(seat, [this.session])).get(this.session);
+      return record?.uncarried ?? record?.inPart;
+    });
   }
 
   async settle(): Promise<StretchRecord[]> {

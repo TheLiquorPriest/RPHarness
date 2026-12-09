@@ -344,7 +344,7 @@ export class Seats {
       return out;
     }
     for (const [session, record] of records) {
-      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
+      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}) } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
       if (state === undefined) continue;
       out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
     }
@@ -592,14 +592,14 @@ export class Seats {
               const path = await port.earlier({ user: owner.user, chat, session: root });
               if (isFile(path) && records.get(root)?.carried === undefined && records.get(root)?.forgotten === undefined) opening.uncarried.push({ session: root, unkept: { code: "seat_uncarried", path, cause } });
             }
-            this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause });
+            this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again once the earlier database has changed, and once at each start.", { user: owner.user, chat, cause });
           }
           // What this open could not carry, as the session's reads tell it where the chat's database could not record it.
           const told = this.#uncarriedOf(owner.user, chat);
           told.clear();
           for (const one of opening.uncarried ?? []) told.set(one.session, one.unkept);
         } catch (error) {
-          this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: errorWords(error) });
+          this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again once the earlier database has changed, and once at each start.", { user: owner.user, chat, cause: errorWords(error) });
         }
         return seat;
       });

@@ -146,7 +146,8 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
       const pending = await seats.pendingCarry(ownerOf(scope.user, scope.chat, root), settings());
       if (pending !== undefined) return pending;
       try {
-        return (await seats.carried(scope.user, scope.chat, settings())).get(root)?.uncarried ?? seats.uncarriedNow(scope.user, scope.chat, root);
+        const record = (await seats.carried(scope.user, scope.chat, settings())).get(root);
+        return record?.uncarried ?? record?.inPart ?? seats.uncarriedNow(scope.user, scope.chat, root);
       } catch (error) {
         const held = seats.heldElsewhere(error);
         if (held !== undefined) return held;

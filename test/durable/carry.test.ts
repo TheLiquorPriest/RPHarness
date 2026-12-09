@@ -22,7 +22,7 @@ import { carriedLinesKey } from "../../src/durable/carry";
 import { Seat } from "../../src/durable/seat";
 import { Seats, type SeatSettings } from "../../src/durable/seats";
 import { BunSqliteDatabase } from "../../src/durable/sqlite";
-import type { DurablePort, Log } from "../../src/contract";
+import type { DurablePort, Log, SeatUnkept } from "../../src/contract";
 import { entriesOf } from "../../src/durable/view";
 import type { Answer } from "../../src/testing/rig";
 import { CHARACTER, CHAT, request, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
@@ -599,4 +599,29 @@ test("an earlier database a killed process left with its log is carried with wha
     await chmod(folder, 0o755).catch(() => undefined);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a root the published build played a turn on after it was carried has the lines it gained carried, and is told carried in part where the user looks: in the session's reads, on the root among the earlier databases, once on the trace of the run that opened the chat, and in the log", async () => {
+  const { s, dir } = await started([{ pieces: [{ text: "<reply>Fixture: the lamp holds.</reply>" }] }, { pieces: [{ text: "<reply>Fixture: the lamp holds again.</reply>" }] }]);
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
+  await s.harness.close();
+  // The user went back to the published build and played a turn on s1: its database as that build left it (`fixtures/make-build-4-chat-again.ts`).
+  const earlier = join(dir, SESSIONS, "s1", "rph.sqlite");
+  await cp(join(import.meta.dir, "fixtures", "build-4-chat-again", "s1", "rph.sqlite"), earlier);
+  await s.restart(true);
+  const inPart: SeatUnkept = { code: "seat_carried_in_part", path: earlier, cause: "An earlier database was written again after it was carried into its chat's database; the lines it gained were carried, and what else it gained was not." };
+  expect((await s.turn(request("t6", { lead: "chief", scope: at("s2", "t6"), parent: "t4" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t7", { lead: "chief", scope: at("s2", "t7"), parent: "t6" }))).outcome.status).toBe("released");
+  // Told once, on the trace of the run that opened the chat.
+  const told = s.trace.records.map((record) => record.event).filter((event) => event.kind === "session" && "code" in event && event.code === "seat_carried_in_part");
+  expect(told).toEqual([expect.objectContaining({ change: "unkept", ...inPart })]);
+  expect(s.trace.records.find((record) => record.event === told[0])?.run).toEqual(s.trace.records.find((record) => record.event.kind === "run_started")?.run);
+  // The lines it gained are read: the turn it played is the session's third.
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 3, unkept: inPart });
+  expect((await s.harness.sessions.earlier(USER, CHAT)).find((one) => one.session === "s1")?.state).toEqual({ carried: expect.any(Number), inPart });
+  expect(s.logged.filter((line) => line.message === inPart.cause)).toEqual([expect.objectContaining({ level: "warn" })]);
+  // Opened again, nothing is carried or told again, and it is still said.
+  await s.restart(true);
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 3, unkept: inPart });
+  expect(s.logged.filter((line) => line.message === inPart.cause)).toHaveLength(1);
 });

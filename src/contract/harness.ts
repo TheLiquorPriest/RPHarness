@@ -372,7 +372,10 @@ export interface SessionView {
   /**
    * An earlier build kept its root session in a database of its own, which its chat's database could
    * not carry yet (`seat_uncarried`, with the cause whole): its earlier turns are read once it is
-   * carried, which is tried again the next time the chat's database is opened. Its new turns are kept.
+   * carried, which is tried again once the earlier database has changed, and once at each start. Its
+   * new turns are kept. Or one the earlier build wrote to again after it was carried
+   * (`seat_carried_in_part`): the lines it gained were carried, and what else it gained was not. Or,
+   * for a host that reads alone, why it cannot be read now (`seat_carry_pending`, `seat_held`).
    */
   unkept?: SeatUnkept;
   /** Turns played in it. */
@@ -503,8 +506,8 @@ export interface EarlierStore {
   /** Its path, and its size when it was last read. */
   path: string;
   bytes: number;
-  /** Carried into the chat's database (when, in milliseconds since 1970), or not yet: why, as the code and its data; tried again the next time the chat's database is opened. Or its session was forgotten (when): it is never carried again. */
-  state: { carried: number } | { uncarried: SeatUnkept } | { forgotten: number };
+  /** Carried into the chat's database (when, in milliseconds since 1970), and where an earlier build wrote to it again after, carried in part (`inPart`, `seat_carried_in_part`); or not yet: why, as the code and its data, tried again once the earlier database has changed, and once at each start. Or its session was forgotten (when): it is never carried again. */
+  state: { carried: number; inPart?: SeatUnkept } | { uncarried: SeatUnkept } | { forgotten: number };
 }
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that there is no such store. */

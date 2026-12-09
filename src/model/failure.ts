@@ -151,22 +151,46 @@ export function refusedTokens(words: string): { count?: number; maximum?: number
 const REFUSING_STOPS: Readonly<Record<string, true>> = { refusal: true, sensitive: true, content_filter: true, SAFETY: true, PROHIBITED_CONTENT: true, BLOCKLIST: true, SPII: true, IMAGE_SAFETY: true, IMAGE_PROHIBITED_CONTENT: true };
 /** A refusal in the words pi-ai or a provider gives it, where no stop reason reached the layer: Anthropic's explanations, pi-ai's own words for each such stop, Google's prompt blocked. */
 const REFUSED = /request was blocked|violat\w* (?:\S+ ){0,4}?(?:terms of service|usage polic|acceptable use)|refused to complete the request|content filtering policy|Provider stopped with: (?:sensitive|SAFETY|PROHIBITED_CONTENT|BLOCKLIST|SPII|IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT)\b|Provider finish_reason: content_filter|prompt blocked:/i;
-/** A wait a provider asks for in its words: "Please try again in 6.124s", "retry after 20 seconds". */
-const ASKED = /(?:try again|retry)(?: (?:in|after))? (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)\b/i;
+/**
+ * The units a wait is said in, as Go prints a duration ("6m0s", "1m26.4s", "436ms") or in words ("1
+ * minute", "30 seconds", "2 hours"); each runs to the end of its word, so that "5 months" is none.
+ */
+const UNIT_NAMES = "milliseconds?|ms|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s";
+/** One part of a wait said in a sentence: a number, a fraction on it where there is one, and its unit. */
+const WAIT_PART = String.raw`(\d+(?:\.\d+)?)\s*(${UNIT_NAMES})(?![a-zµ])`;
+const PART = String.raw`\d+(?:\.\d+)?\s*(?:${UNIT_NAMES})(?![a-zµ])`;
+/** A wait a provider asks for in its words, one part or a run of them: "Please try again in 6.124s", "in 6m0s", "retry after 1 minute 30 seconds". */
+const ASKED = new RegExp(String.raw`(?:try again|retry)(?: (?:in|after))? (${PART}(?:(?:\s*,\s*|\s+and\s+|\s*)${PART})*)`, "i");
+/** Each unit's milliseconds, largest first: a run names each unit once, the larger before the smaller, as Go and a sentence both do. */
+const UNITS: readonly { test: RegExp; ms: number }[] = [
+  { test: /^(?:hours?|hrs?|h)$/, ms: 3_600_000 },
+  { test: /^(?:minutes?|mins?|m)$/, ms: 60_000 },
+  { test: /^(?:seconds?|secs?|s)$/, ms: 1000 },
+  { test: /^(?:milliseconds?|ms)$/, ms: 1 },
+];
 /** Google's own way of saying the wait in its error's body: the `retryDelay` of its `RetryInfo`, a duration in seconds ("23s", "0.5s"). */
 const RETRY_DELAY = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/;
 /** ChatGPT's own way of saying when a usage limit ends: `resets_in_seconds` in its error's body. */
 const RESETS_IN = /"resets_in_seconds"\s*:\s*(\d+(?:\.\d+)?)/;
 
-/** The wait a provider's words ask for, in milliseconds: said in a sentence, or in the fields of its error's body that Google and ChatGPT say it in. */
+/**
+ * The wait a provider's words ask for, in milliseconds: said in a sentence, one part or a run of them
+ * summed, or in the fields of its error's body that Google and ChatGPT say it in. A run that names a
+ * unit twice, or a smaller one before a larger, is not read for certain: no wait.
+ */
 function askedIn(words: string): number | undefined {
   const delay = RETRY_DELAY.exec(words)?.[1] ?? RESETS_IN.exec(words)?.[1];
   if (delay !== undefined) return Math.ceil(Number(delay) * 1000);
-  const found = ASKED.exec(words);
-  if (found?.[1] === undefined || found[2] === undefined) return undefined;
-  const n = Number(found[1]);
-  const unit = found[2].toLowerCase();
-  const ms = unit.startsWith("ms") || unit.startsWith("milli") ? n : unit.startsWith("m") ? n * 60_000 : n * 1000;
+  const run = ASKED.exec(words)?.[1];
+  if (run === undefined) return undefined;
+  let ms = 0;
+  let rank = -1;
+  for (const part of run.matchAll(new RegExp(WAIT_PART, "gi"))) {
+    const at = UNITS.findIndex((unit) => unit.test.test((part[2] ?? "").toLowerCase()));
+    if (at <= rank) return undefined;
+    rank = at;
+    ms += Number(part[1]) * (UNITS[at]?.ms ?? 0);
+  }
   return Math.ceil(ms);
 }
 

@@ -471,3 +471,24 @@ test("on a seat, an answer that stopped at its length with its words, from a pro
   await again.talk!(THREAD, "keeper", "Fixture: and now?", new WatchedSink());
   expect(all(s.model.requests[2]!)).toContain(WORDS);
 });
+
+test("a saved read's answer of text and pictures within the door, refused as too long by a count that puts it past the door, is turned into its line, which names the size the rescue weighed and its pictures", async () => {
+  const PICTURE = { type: "image" as const, data: "aGFyYm91cg==", mimeType: "image/png" };
+  const CAPTION = "Fixture chart caption: the tide at the bar. ".repeat(12).slice(0, 480);
+  const content = [{ type: "text" as const, text: CAPTION }, PICTURE, PICTURE];
+  const refusedAt = (scale: number) => (req: RecordedRequest): Reply => TOO_LONG(Math.ceil(promptTokens(req.messages, 3.2, 1372) * scale));
+  const s = (open = await stage({
+    config: "results:\n  doorTokens: 3000\n",
+    tools: { chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content }) } },
+    files: { ".agents/chief.md": lead(["chart"]) },
+    answers: [call("chart", {}, "c-1"), refusedAt(1.05), REPLY, REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  // Laid whole first: its text and its two pictures, under the door by this count.
+  const size = promptTokens([s.model.requests[1]!.messages.find((message) => message.role === "toolResult")!], 3.2, 1372);
+  expect(size).toBeLessThan(3000);
+  // Sent again as its line, which names its size as the refusal counted it, and its pictures.
+  const again = answered(s.model.requests[2]!.messages, "c-1");
+  expect(again).toMatch(new RegExp(`^\\[chart answered \\d+ tokens \\(${CAPTION.length} characters, pictures: 2\\)`));
+  expect(Number(/answered (\d+) tokens/.exec(again)?.[1])).toBeGreaterThan(3000);
+});

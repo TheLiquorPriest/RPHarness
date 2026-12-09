@@ -154,7 +154,7 @@ export class AgentRuns {
         return gate.after(call, result, signal, added, room);
       },
       bound: (call, answer, added, room) => gate.bound(call, answer, added, room),
-      door: (call, text, tokens, scale) => gate.door(call, text, tokens, scale),
+      door: (call, text, size, scale) => gate.door(call, text, size, scale),
       rescued: (items) => gate.rescued(items),
       attached: (name, text, atHand, ratio) => gate.attached(name, text, atHand, ratio),
       permissionOf: (call) => gate.permissionOf(call),

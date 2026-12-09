@@ -25,7 +25,7 @@ import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
-import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
+import type { AnswerSize, Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
 import { contentTokens, scaledTokens, tokensOf } from "../model/tokens";
 import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
@@ -410,7 +410,7 @@ export class TurnGate implements ToolGate {
    * (its size and its outline), and the file it stands in or is to be kept at. `rescued`: the rescue's
    * line, which never asks for the call again. Undefined where the words have none.
    */
-  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean, scale = 1): Promise<{ text: string; path: string } | undefined> {
+  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean, scale = 1, size?: AnswerSize): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const { text, path } = whole;
     const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
@@ -420,7 +420,9 @@ export class TurnGate implements ToolGate {
     const ways = fileRead ? { file_read: true, ...(d.reader && (await d.takes("file_read", "question")) ? { read_question: true } : {}), ...((await d.takes("file_read", "into")) ? { read_into: true } : {}), ...(readWhole ? { read_whole: true } : {}) } : {};
     const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...((await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
     const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
-    const line = d.words("door", { tool: call.tool, tokens: scaledTokens(tokensOf(text, ratio), scale), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
+    // Its size as the door weighed it: with pictures, the whole count and how many there are; else its text's, as it always read.
+    const pictured = size !== undefined && size.pictures > 0 ? { tokens: scaledTokens(size.tokens, scale), pictures: size.pictures } : { tokens: scaledTokens(tokensOf(text, ratio), scale) };
+    const line = d.words("door", { tool: call.tool, ...pictured, chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
     if (line === undefined || line === "") return undefined;
     return { text: [line, ...outlineLines(d.words, text, terms)].join("\n"), path };
   }
@@ -432,28 +434,26 @@ export class TurnGate implements ToolGate {
    * keeps that answer (`recorded`), and gives the size and the outline of what that file holds. Only
    * an answer that names no such file is kept, under its call's name and `.rescued`: such an answer was
    * laid whole, and `text` is its whole. Where nothing is known of it, its file cannot be read, or it
-   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `tokens`:
-   * the answer's size as the request counted it, its pictures among it, which is what the door
-   * weighs where no file stands for it. `scale`: how far the provider's own count of the refused
-   * request is past the harness's, which its size is corrected by. Undefined for an answer within that
-   * door.
+   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `size`:
+   * the answer as the request counted it, its pictures among it, which is what the door weighs, on
+   * every path. `scale`: how far the provider's own count of the refused request is past the
+   * harness's, which its size is corrected by. Undefined for an answer within that door.
    */
-  async door(call: GateCall, text: string, tokens: number, scale = 1): Promise<{ text: string; path: string } | undefined> {
+  async door(call: GateCall, text: string, size: AnswerSize, scale = 1): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const at = d.door?.tokens(call.tool) ?? d.door?.every ?? 0;
     const ratio = this.#ratio();
     const laid = this.#laid.get(call.callId) ?? (await d.recorded?.(call.callId));
-    // Nothing known of it, or a cut whose whole is kept nowhere: no line would be true of it.
-    if (laid === undefined || laid.notKept === true) return undefined;
+    // Nothing known of it, or a cut whose whole is kept nowhere: no line would be true of it; nor where the request holds it within the door.
+    if (laid === undefined || laid.notKept === true || scaledTokens(size.tokens, scale) <= at) return undefined;
     const stands = laid.file;
     if (stands !== undefined) {
       const read = await d.files.read(d.scope, stands).catch(() => undefined);
-      if (read?.status !== "read" || scaledTokens(tokensOf(read.text, ratio), scale) <= at) return undefined;
-      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true, scale);
+      if (read?.status !== "read") return undefined;
+      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true, scale, size);
     }
-    if (scaledTokens(tokens, scale) <= at) return undefined;
     const file = `${call.callId}${RESCUED}`;
-    const line = await this.#doorLine(call, { text, path: this.#keptAt(file) }, at, ratio, true, scale);
+    const line = await this.#doorLine(call, { text, path: this.#keptAt(file) }, at, ratio, true, scale, size);
     if (line === undefined) return undefined;
     return (await this.#keep(call, text, file)) === undefined ? undefined : line;
   }
@@ -555,7 +555,7 @@ export class TurnGate implements ToolGate {
     if (door !== undefined && at !== undefined && counted > at) {
       // Its whole stands where its own tool or the saved read keeps it; else it is kept now, once its line is found smaller than it.
       const stands = result.kept ?? door.saved;
-      const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false);
+      const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false, 1, { tokens: counted, pictures: result.content.filter((part) => part.type === "image").length });
       // A line with its outline that is not smaller than the answer is not laid: the answer goes as it would with no door. Nor is one past the owner's ceiling or the call's room (`most`): the answer is cut there, its whole kept, as with no door.
       if (line !== undefined && line.text.length < answered.length && line.text.length <= most && (stands !== undefined || (await this.#keep(call, answered)) !== undefined)) {
         // A picture is no text to count: it stays, before the line.

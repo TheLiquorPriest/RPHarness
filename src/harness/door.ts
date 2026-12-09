@@ -124,7 +124,7 @@ export function pullSizes(settings: Pick<Settings, "partTokens" | "doorTokens" |
 
 /** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, with the file it names, and what its gate says of the answers so turned. */
 export function rescueOf(gate: ToolGate, agent: AgentRef): NonNullable<WindowDeps["rescue"]> {
-  return { line: async (call, text, tokens, scale) => gate.door?.({ agent, ...call }, text, tokens, scale), told: async (items) => gate.rescued?.(items) };
+  return { line: async (call, text, size, scale) => gate.door?.({ agent, ...call }, text, size, scale), told: async (items) => gate.rescued?.(items) };
 }
 
 /** What an agent's gate goes by of that agent (`GateDeps`): the ratio it is counted at, the tools it holds or reaches, and whether its own schema of a tool has an argument. */

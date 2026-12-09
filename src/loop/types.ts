@@ -423,10 +423,11 @@ export interface ToolGate {
   /**
    * The line an answer of this call is turned into where the rescue lets it go (release 3.2.2's
    * means, section 2.3): the door's line and outline, naming the file its whole stands in, with the
-   * size and outline of what that file holds; and that file. Absent, or undefined: no line would be
-   * true of it, and it stays as it is.
+   * size and outline of what that file holds; and that file. `size`: the answer as the request counts
+   * it, its pictures among it (`AnswerSize`), which is what the door weighs. Absent, or undefined: no
+   * line would be true of it, and it stays as it is.
    */
-  door?(call: GateCall, text: string, tokens: number, scale?: number): Promise<{ text: string; path: string } | undefined>;
+  door?(call: GateCall, text: string, size: AnswerSize, scale?: number): Promise<{ text: string; path: string } | undefined>;
   /** What the agent is told when the rescue turned answers into their lines, each by its name and the file its line names. Absent, or undefined: nothing is told. */
   rescued?(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
   /**
@@ -436,6 +437,12 @@ export interface ToolGate {
    * is laid again of a thing that has not changed is the same bytes. Absent, or undefined: it is given whole.
    */
   attached?(name: string, text: string, atHand: boolean, ratio?: number): Promise<string | undefined>;
+}
+
+/** An answer's size as the request counts it: its tokens, its pictures among them at `tokens.pictureTokens` each, and how many pictures it holds. */
+export interface AnswerSize {
+  tokens: number;
+  pictures: number;
 }
 
 /** What one model call is sent with besides its messages, decided in pi's request hook before that request alone. */

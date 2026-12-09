@@ -219,6 +219,7 @@ const SCRIPT_FILLS: Readonly<Record<CodemodeScriptWord, readonly string[]>> = {
   store_full: ["most", "hint"],
   store_hint: [],
   output_limit: ["chars", "items"],
+  value_too_deep: ["most"],
   image_expects: [],
   image_not_block: ["type"],
   image_no_data: [],

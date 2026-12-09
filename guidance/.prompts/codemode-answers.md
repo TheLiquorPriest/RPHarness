@@ -80,6 +80,7 @@ script_store_value_too_large: The value given to store({{key}}) is {{chars}} cha
 script_store_full: The store is full: with this value it would pass {{most}} characters of JSON. store(key, undefined) removes a key. {{hint}}
 script_store_hint: store() is for small things such as ids and sums. Show a picture with image(), keep large data in a variable, or write it to a file with a tool of yours.
 script_output_limit: The script printed more than {{chars}} characters, or made more than {{items}} calls of text(), image() and console. Print what you need of the data, or write the whole to a file with a tool of yours.
+script_value_too_deep: A value nested deeper than {{most}} levels cannot be handed to a tool, kept or printed. Flatten it.
 script_image_expects: image() takes a picture as a base64 data URI, as an object with image_url, or as a picture block { type: "image", data, mimeType }.
 script_image_not_block: image() takes a picture block and was given a block of type "{{type}}".
 script_image_no_data: The picture block given to image() has no data.

@@ -108,6 +108,8 @@ export interface KeptWindow {
   opened?: { name: string; seen: number }[];
   /** For each item whose copies add (`PlacedThing.adds`), by its name: the number the next copy to stop being the newest takes (`earlier:<n>:<name>`). Absent: none has. */
   earlier?: Record<string, number>;
+  /** The size each answer still carried whole was counted at when it came into the window, by its thing's name: listed the same when the window is made again, whatever the ratio then. Absent in what a build before kept: each is counted afresh. */
+  sizes?: Record<string, number>;
 }
 
 export interface KeptThing {
@@ -516,6 +518,10 @@ export class Window {
   readonly #opened = new Map<string, { seen: number; life: WindowLife }>();
   /** Whether what it was shown of a window moved since its window was last kept. */
   #seenMoved = false;
+  /** Whether an answer came into it and was counted since it was last kept: its size is kept at the request it came in. */
+  #sized = false;
+  /** The sizes the answers it carried whole were counted at, by their things' names, as a window made again was given them: each taken as its answer comes in again. */
+  readonly #sizes = new Map<string, number>();
   /**
    * Each call's result it let go before it was made again (a restart, a later stretch of a standing
    * session), by its thing's name, with what was kept of it: where the work it goes on from holds
@@ -752,8 +758,9 @@ export class Window {
     // What the request holds from here, for what the window says of it until the next.
     this.#last = now;
     if (!moved) {
-      if (compacted || this.#seenMoved || this.#unkept) this.#d.keep?.(this.kept());
+      if (compacted || this.#seenMoved || this.#sized || this.#unkept) this.#d.keep?.(this.kept());
       this.#seenMoved = false;
+      this.#sized = false;
       this.#unkept = false;
       return inner;
     }
@@ -770,6 +777,7 @@ export class Window {
     }
     this.#d.keep?.(this.kept());
     this.#seenMoved = false;
+    this.#sized = false;
     this.#unkept = false;
     return spans.length > 0 ? spans : undefined;
   }
@@ -917,7 +925,11 @@ export class Window {
         continue;
       }
       // One let go by the rescue that the work holds whole again (a session's file keeps each answer as it was first read): the let-go asked again lays its door's line.
-      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: this.#tokens([message]), state: "carried", ...(saved?.door !== undefined ? { door: saved.door } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
+      // Its size is the one it was first counted at, where the window was made again with it; else it is counted now, and kept.
+      const size = saved?.tokens ?? this.#sizes.get(name);
+      this.#sizes.delete(name);
+      if (size === undefined) this.#sized = true;
+      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: size ?? this.#tokens([message]), state: "carried", ...(saved?.door !== undefined ? { door: saved.door } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }
 
@@ -1938,7 +1950,9 @@ export class Window {
         ...(thing.door !== undefined && thing.state === "let_go" && thing.call !== undefined ? { door: thing.door } : {}),
       });
     }
-    return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}) };
+    // Each answer carried whole, by the size it was counted at, so a window made again lists it the same.
+    const sizes = Object.fromEntries([...this.#things.values()].filter((thing) => thing.kind === "call" && thing.state === "carried" && thing.call !== undefined).map((thing) => [thing.name, thing.tokens]));
+    return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}), ...(Object.keys(sizes).length > 0 ? { sizes } : {}) };
   }
 
   /**
@@ -1950,6 +1964,7 @@ export class Window {
    */
   #restore(kept: KeptWindow): void {
     for (const [name, next] of Object.entries(kept.earlier ?? {})) this.#earlierNext.set(name, next);
+    for (const [name, tokens] of Object.entries(kept.sizes ?? {})) this.#sizes.set(name, tokens);
     if (kept.handoff !== undefined) this.#queued.push({ op: "handoff", note: kept.handoff.note, keep: kept.handoff.keep, after: kept.handoff.after, quiet: true });
     for (const open of kept.opened ?? []) this.#queued.push({ op: "reopen", name: open.name, seen: open.seen });
     const handed = new Set(kept.handoff?.keep ?? []);

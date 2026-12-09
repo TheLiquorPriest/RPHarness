@@ -1,10 +1,13 @@
 // What a standing session's window holds across its stretches, on the folder host: a thing let go in
-// one stretch is listed in a later one with its true size, and `bring_back` there brings it whole.
-// Every text is invented.
+// one stretch is listed in a later one with its true size, and `bring_back` there brings it whole; an
+// answer still carried is listed in a later stretch at the size it was first counted at, though its
+// connection's ratio moved between. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { type RecordedRequest, request, type Stage, stage, textOf, WatchedSink } from "./support";
+import { Ratios } from "../../src/model/ratio";
+import { promptTokens } from "../../src/model/tokens";
+import { type RecordedRequest, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -16,8 +19,8 @@ const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
 const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
 
 /** A stage whose chief says each turn's words to the warden and waits, the warden working as `warden` scripts it. */
-async function wardenStage(warden: string, files: Record<string, string>, answers: Parameters<typeof stage>[0]["answers"]) {
-  const s = (open = await stage({ files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden, ...files }, answers }));
+async function wardenStage(warden: string, files: Record<string, string>, answers: Parameters<typeof stage>[0]["answers"], ratios?: Ratios) {
+  const s = (open = await stage({ files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden, ...files }, answers, ...(ratios !== undefined ? { ratios } : {}) }));
   const play = async (turn: string, parent: string | null) => {
     const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
     await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
@@ -687,3 +690,48 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
     expect(listed[0]).toEndWith("carried.");
   }, 30_000);
 }
+
+test("an answer still carried is listed in a later stretch at the size it was first counted at, though its connection's ratio moved between", async () => {
+  const LEDGER = `Fixture ledger: ${"the west stair is swept at dawn. ".repeat(60)}`;
+  const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\n---\nFixture warden: keep the stair.\n";
+  /** Ratios that keep the name each call was heard under. */
+  class Named extends Ratios {
+    readonly names = new Set<string>();
+    override heard(user: string, connection: string, chars: number, tokens: number, keep: number): void {
+      this.names.add(connection);
+      super.heard(user, connection, chars, tokens, keep);
+    }
+  }
+  const ratios = new Named();
+  const { s, play } = await wardenStage(
+    WARDEN,
+    { [`${PLACE}ledger.md`]: `${LEDGER}\n` },
+    [
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }], usage: { input: 1_000, output: 10 } },
+      { pieces: [{ call: "file_read", args: { path: "persistent-workspace/ledger.md" }, id: "r-1" }] },
+      { pieces: [{ call: "window", args: {}, id: "w-1" }] },
+      { pieces: [{ text: "Fixture warden 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+      { pieces: [{ call: "window", args: {}, id: "w-2" }] },
+      { pieces: [{ text: "Fixture warden 2." }] },
+      { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+    ],
+    ratios,
+  );
+  await play("t1", null);
+  const sizeIn = (listed: string | undefined): number => Number(/call:r-1: the result of file_read, (\d+) tokens/.exec(listed ?? "")?.[1]);
+  const first = sizeIn(resultText(s.model.requests[3]!, "w-1"));
+  expect(first).toBeGreaterThan(100);
+  // The connection's calls are now heard at ten characters a token: counted afresh, the answer would be another size.
+  const [connection] = [...ratios.names];
+  expect(connection).toBeDefined();
+  ratios.heard(USER, connection!, 10_000_000, 1_000_000, 20);
+  const answer = s.model.requests[3]!.messages.find((message) => message.role === "toolResult" && message.toolCallId === "r-1")!;
+  expect(promptTokens([answer], ratios.of(USER, connection!)!, 1372)).not.toBe(first);
+
+  await play("t2", "t1");
+  const listed = resultText(s.model.requests[7]!, "w-2");
+  expect(listed).toContain("call:r-1: the result of file_read");
+  expect(sizeIn(listed)).toBe(first);
+});

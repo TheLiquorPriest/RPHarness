@@ -8,6 +8,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { FilesPort, JsonValue, RunScope } from "../../src/contract";
+import type { KeptWindow } from "../../src/loop/window";
 import { promptChars } from "../../src/model/tokens";
 import { all, answered, call, CHIEF, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, TOO_LONG } from "./door-support";
 import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
@@ -483,7 +484,7 @@ test("a talk's next message lays what it was handed the same, byte for byte, tho
   expect(next!.tools).toEqual(first!.tools);
 });
 
-test("a turn with a lead and a helper that let nothing go writes no window of either, on a seat and off one; the helper's session names in its opening the ratio its item at hand was laid at", async () => {
+test("a turn with a lead and a helper that let nothing go keeps no thing in the window of either, only the sizes their answers were counted at, on a seat and off one; the helper's session names in its opening the ratio its item at hand was laid at", async () => {
   const GIVEN = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [file_read, window]\ngiven: [at-hand:file:persistent-workspace/note.md]\n---\nFixture helper: you read what you are asked.\n";
   const NOTE = Array.from({ length: 40 }, (_, n) => `Fixture note ${n}: the tide turned at the pier.`).join("\n");
   for (const durable of [true, false]) {
@@ -494,7 +495,8 @@ test("a turn with a lead and a helper that let nothing go writes no window of ei
     }));
     expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
     expect(all(s.model.requests[1]!)).toMatch(/\[At hand: given:file:persistent-workspace\/note\.md, \d+ tokens/);
-    expect([durable, await Array.fromAsync(new Bun.Glob("**/cache/window/**").scan({ cwd: s.dir }))]).toEqual([durable, []]);
+    const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/**/*.json").scan({ cwd: s.dir, absolute: true }));
+    for (const path of kept) expect([durable, ((await Bun.file(path).json()) as KeptWindow).things]).toEqual([durable, []]);
     if (!durable) {
       const opening = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).map((path) => JSON.parse(readFileSync(path, "utf8").split("\n")[0]!) as { type: string; agent?: string; laidAt?: number }).find((header) => header.type === "session" && header.agent === "helper");
       expect(opening?.laidAt).toBe(3.2);

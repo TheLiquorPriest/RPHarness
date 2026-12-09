@@ -10,6 +10,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { RunScope } from "../../src/contract";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import type { KeptWindow } from "../../src/loop/window";
 import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
 import type { Answer, Reply } from "../../src/testing/rig";
@@ -183,7 +184,7 @@ test("refused again: a refusal that names no count turns one answer at a time, o
   expect(s.trace.of("compacted")).toEqual([]);
 });
 
-test("a durable thread holds an answer laid whole under a large window, its window keeping nothing of it; its window then smaller than that answer, the next message goes through with the answer as its line, which names the file the read was kept in, with no refusal played and nothing kept anew", async () => {
+test("a durable thread holds an answer laid whole under a large window, its window keeping nothing of it but the size it was counted at; its window then smaller than that answer, the next message goes through with the answer as its line, which names the file the read was kept in, with no refusal played and nothing kept anew", async () => {
   const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read, window]\n---\nFixture keeper: you answer the user about the harbor.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-small" };
   const s = (open = await stage({
@@ -194,11 +195,11 @@ test("a durable thread holds an answer laid whole under a large window, its wind
   const first = new WatchedSink();
   await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", first);
   expect(answered(s.model.requests[1]!.messages, "r-1")).toBe(LEDGER);
-  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it.
+  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it, only the size it was counted at.
   const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/*.json").scan({ cwd: s.dir, absolute: true }));
-  const texts = await Promise.all(kept.map((path) => Bun.file(path).text()));
-  expect(texts.some((text) => text.includes(`"call:r-2"`))).toBe(true);
-  for (const text of texts) expect(text).not.toContain(`"call:r-1"`);
+  const windows = (await Promise.all(kept.map((path) => Bun.file(path).json()))) as KeptWindow[];
+  expect(windows.some((window) => window.things.some((thing) => thing.name === "call:r-2"))).toBe(true);
+  for (const window of windows) expect(window.things.map((thing) => thing.name)).not.toContain("call:r-1");
 
   // Its room is now some 6,000 tokens: less than the ledger alone.
   await Bun.write(`${s.dir}/files/config.yml`, "compaction:\n  reserveTokens: 58000\n");

@@ -1,11 +1,13 @@
 // What a restart does to jobs (§13.5): a job that was running is found interrupted with what it had
 // said, written and spent as the process stood when it was cut off; a job that was only waiting waits
 // again from its kept start. The cut-off is a second harness over the same store, found at the user's
-// first call, while the first still runs: nothing it kept after the cut is the second's to read.
+// first call, while the first still runs: nothing it kept after the cut is the second's to read. A job
+// gone on with after a restart lists what its agent still carries at the sizes they were counted at.
 // Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import type { JobView } from "../../src/contract";
 import { createHarness } from "../../src/index";
+import { Ratios } from "../../src/model/ratio";
 import { gate, scriptedModel } from "../../src/testing/rig";
 import { CHAT, request, said, type Stage, stage, textOf, USER } from "../harness/support";
 import { jobOf, userHarness } from "./support";
@@ -206,4 +208,56 @@ describe("a job that was waiting", () => {
       await harness.close();
     }
   });
+});
+
+describe("a job gone on with after a restart", () => {
+  test("an answer its agent still carries is listed after the restart at the size it was first counted at, though its connection's ratio moved between", async () => {
+    const LEDGER = `Fixture ledger: ${"the north bell was rung at noon. ".repeat(60)}`;
+    const READER = "---\nname: reader\ndescription: Fixture reader of the ledger.\nmodel: default\ntools: [window, ledger]\n---\nFixture reader: you read the ledger.\n";
+    /** Ratios that keep the name each call was heard under. */
+    class Named extends Ratios {
+      readonly names = new Set<string>();
+      override heard(user: string, connection: string, chars: number, tokens: number, keep: number): void {
+        this.names.add(connection);
+        super.heard(user, connection, chars, tokens, keep);
+      }
+    }
+    const ratios = new Named();
+    const held = gate();
+    const s = (open = await stage({
+      durable: true,
+      ratios,
+      files: { ".agents/reader.md": READER },
+      tools: { ledger: { tier: "read", description: "Fixture: reads the ledger.", run: async () => said(LEDGER) } },
+      answers: [
+        { pieces: [{ call: "ledger", args: {}, id: "r-1" }], usage: { input: 1_000, output: 10 } },
+        { pieces: [{ call: "window", args: {}, id: "w-1" }] },
+        { pieces: [{ hold: held }, { text: "Never written." }] },
+        { pieces: [{ call: "window", args: {}, id: "w-2" }] },
+        { pieces: [{ text: "The ledger is read." }] },
+      ],
+    }));
+    const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "reader", brief: "Read the ledger." }));
+    await s.trace.seen((record) => record.event.kind === "call_started" && record.event.call === 3);
+    const sizeIn = (listed: string | undefined): number => Number(/call:r-1: the result of ledger, (\d+) tokens/.exec(listed ?? "")?.[1]);
+    const resultIn = (id: string): string | undefined => {
+      for (const req of s.model.requests) {
+        const found = req.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+        if (found !== undefined) return textOf(found);
+      }
+      return undefined;
+    };
+    const first = sizeIn(resultIn("w-1"));
+    expect(first).toBeGreaterThan(100);
+    // The connection's calls are now heard at ten characters a token, as they may be after the restart.
+    const [connection] = [...ratios.names];
+    expect(connection).toBeDefined();
+    ratios.heard(USER, connection!, 10_000_000, 1_000_000, 20);
+
+    await s.restart(true);
+    await s.harness.jobs!.list({ user: USER });
+    await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.id === job.id && record.event.job.state === "done"));
+    expect(resultIn("w-2")).toContain("call:r-1: the result of ledger");
+    expect(sizeIn(resultIn("w-2"))).toBe(first);
+  }, 30_000);
 });

@@ -48,7 +48,7 @@ import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
 import { unkeptOf } from "../durable/unkept";
 import type { Joins } from "../loop/types";
-import type { FirstAgent, KeptBatch, TalkOpened } from "../agents/team";
+import type { FirstAgent, KeptBatch, TalkOpened, TeamLoops } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
 const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE] as const;
@@ -131,7 +131,7 @@ export interface JobAsk {
    * at the thread's last message, and where the one it is made from now is told (`Team.talker`). It
    * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; memory?: RuleMemory; opened?: TalkOpened };
+  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -325,6 +325,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   for (const problem of rules.problems) env.log.warn("A rule cannot be used.", { path: problem.path, problem: problem.message });
   /** Its run on its root session's seat (build 2), once it has one. */
   let seated: SeatedJob | undefined;
+  /** The loops of what its agents start and of its runs apart from any call: its seat's, or its thread's for a talk. */
+  const loops = (): TeamLoops | undefined => seated?.loops ?? ask.talk?.loops;
   /** Why its session's database could not be opened for this run, told once the run has begun. */
   let unkept: SeatUnkept | undefined;
   /** RPH stopped and left its run for its next start (`leave`): what the run does after is none of the job's. */
@@ -435,6 +437,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       return () => working.delete(entry);
     },
     keep: (agent) => runs.keep(agent),
+    loop: async (agent) => loops()?.own(agent),
     // A job has no briefing to hold a rule's text for.
     late: (agent, judged) => env.log.info("A rule's question was answered yes after its agent's work had ended; its text went to no agent.", { job: ask.id, agent: agent.id, rule: judged.fired.firing.rule }),
   });
@@ -543,7 +546,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     // On its root session's seat (build 2): what a call of its agents starts runs on a conversation that call owns, and each batch of a list is kept as it ends.
     ...(core.seats !== undefined
       ? {
-          loops: { child: async () => seated?.loops.child(), fork: async (callId: string) => seated?.loops.fork(callId), kept: async () => seated?.loops.kept?.() },
+          loops: { child: async () => loops()?.child(), fork: async (callId: string) => loops()?.fork(callId), kept: async () => loops()?.kept?.(), own: async (agent: AgentRef) => loops()?.own(agent) },
           batches: { take: (key: string, at: string) => seated?.batches.take(key, at), ended: (key: string, at: string, batch: KeptBatch) => seated?.batches.ended(key, at, batch), settled: (at: string) => seated?.batches.settled(at) },
         }
       : {}),

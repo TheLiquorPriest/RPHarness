@@ -15,6 +15,7 @@ import { joined } from "../agents/attachments";
 import type { AgentRef, Environment, ModelsApi, RuleView } from "../contract";
 import type { Guidance, Question, RuleRun, TemplatePart } from "../files/api";
 import { AgentRunner, type Budget, type Finished, type Judged, type Judgment, type KeepRequest, type QuestionRules, type RunTrace, type Work } from "../loop";
+import type { LoopMaker } from "../loop/types";
 import type { AgentModel, ModelSource } from "../model/source";
 import { connectionNamed } from "../model/runs-on";
 import { type Connection, connectionOf, template } from "./means";
@@ -44,6 +45,8 @@ export interface JudgeDeps {
   late(agent: AgentRef, judged: Judged): void;
   /** Keeps what a judge's call is sent, as the run keeps every agent's (`trace.requests`). */
   keep?(agent: AgentRef): KeepRequest | undefined;
+  /** The loop a judge's call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). None: in memory. */
+  loop?(agent: AgentRef): Promise<LoopMaker | undefined>;
 }
 
 /** Whether an answer gives the word that fires the rule: as its first word, whatever the case of its letters. */
@@ -134,6 +137,7 @@ export class Judges implements QuestionRules {
     // A judge of a job's agent is that job's: what it spends counts as the job's, against the jobs' day too.
     const agent: AgentRef = { id: d.ids(), definition: question.agent.definition, parent: question.agent.id, ...(question.agent.job !== undefined ? { job: question.agent.job } : {}) };
     const keep = d.keep?.(agent);
+    const loop = await d.loop?.(agent);
     const runner = new AgentRunner({
       agent,
       trace: d.trace,
@@ -146,6 +150,7 @@ export class Judges implements QuestionRules {
       texts: { continueAfterRule: () => "" },
       turn: d.budget,
       ...(keep !== undefined ? { keep } : {}),
+      ...(loop !== undefined ? { loop } : {}),
       // Its start record says it is a judge, of which rule, about whose message.
       judges: { rule: question.rule, agent: question.agent.id },
       operation: "judge",

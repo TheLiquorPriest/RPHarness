@@ -1043,6 +1043,7 @@ export class Turn {
       },
       late: (agent, judged) => this.#late(agent, judged),
       keep: (agent) => this.#agentRuns().keep(agent),
+      loop: (agent) => this.#own(agent),
     });
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
@@ -1282,9 +1283,10 @@ export class Turn {
       log: env.log,
       ended: (session) => this.#c.models.ended?.(scope.user, session),
       keep: (agent) => this.#keeper(agent).keep,
+      loop: (agent) => this.#own(agent),
       track,
       stopped: () => this.#ended(),
-      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), track, stopped: () => this.#ended(), given: handed, sent }),
+      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), loop: (agent) => this.#own(agent), track, stopped: () => this.#ended(), given: handed, sent }),
       ...(earlierTurns !== undefined ? { earlier: earlierTurns } : {}),
       // A summary of the lead's own older calls is the turn's compaction too; it stands for those entries, which the file keeps.
       written: (summary, facts) => void file.add({ type: "compacted", parent: file.log.tip(scope.turn) ?? begun.id, turn: scope.turn, summary, kept: begun.id, of: "run", ...facts }),
@@ -1636,6 +1638,11 @@ export class Turn {
   /** The context the turn waits on its seat under: the seat's own, cut short by the turn's stop. */
   #waits(seat: Seat): Context {
     return withAbortSignal(this.#halt.signal, seat.own);
+  }
+
+  /** The loop of a run of the turn's apart from any call (the writer, a judge, a compaction's save or summary): a conversation of its own on the turn's seat. */
+  async #own(agent: AgentRef): Promise<LoopMaker | undefined> {
+    return this.#seat?.seat.teamLoops().own(agent);
   }
 
   /**
@@ -2476,6 +2483,7 @@ export class Turn {
     // Its window holds the prompt and the brief as its own work: what it can let go of is what it was handed by name and the results of its own calls.
     const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
+    const loop = await this.#own(ref);
     const runner = new AgentRunner({
       agent: ref,
       trace: this.#trace,
@@ -2508,6 +2516,7 @@ export class Turn {
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
+      ...(loop !== undefined ? { loop } : {}),
     });
     const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false };
     return { writer, messages, given, sent };

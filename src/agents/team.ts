@@ -76,7 +76,7 @@ const GIVEN_PART = "given";
 /** The mark on a result that is a sub-agent's question (§10.5), which a rule's condition can name (`marked question`). */
 const QUESTION_MARK = "question";
 
-/** Where the agents a call starts run, on a seat (`TeamDeps.loops`). Each answers none outside a seat's tool call. */
+/** Where the agents a call starts run, on a seat (`TeamDeps.loops`). `child`, `fork` and `kept` answer none outside a seat's tool call. */
 export interface TeamLoops {
   /** A sub-agent's or an instance's loop, on a conversation of its own that the call owns. */
   child(): Promise<LoopMaker | undefined>;
@@ -84,6 +84,8 @@ export interface TeamLoops {
   fork(callId: string): Promise<LoopMaker | undefined>;
   /** A kept agent's loop (`keep: true`), on a conversation of its own that a background task the call makes owns, which ends with the turn or job that kept it (`KeptLoop.end`). None: it runs as any sub-agent does. */
   kept?(): Promise<KeptLoop | undefined>;
+  /** The loop of a run of `agent` apart from any call (an agent started outside one, a writer, a judge, a compaction's save or summary, a tag check): a conversation of its own, owned by nobody, on the run's seat. */
+  own(agent: AgentRef): Promise<LoopMaker | undefined>;
 }
 
 /** A kept agent's loop on a seat, and the end of the task that holds it, once its turn's or job's work is over. */
@@ -1220,7 +1222,7 @@ export class Team implements TeamWork {
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
     // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
     const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops?.kept?.() : undefined;
-    const loop = origin.loop ?? anchor?.loop ?? (await d.loops?.child());
+    const loop = origin.loop ?? anchor?.loop ?? (await d.loops?.child()) ?? (await d.loops?.own(ref));
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
@@ -1314,13 +1316,14 @@ export class Team implements TeamWork {
       log: d.env.log,
       ended: (summary) => d.models.ended?.(d.trace.scope.user, summary),
       keep: (agent) => d.keep?.(agent),
+      loop: async (agent) => d.loops?.own(agent),
       track: (entry) => d.track(entry),
       stopped: () => false,
       written: (summary, facts) => d.compacted?.(ref, summary, facts),
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
       before: (request) => {
         const saving = d.keep?.(ref, "save");
-        return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
+        return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), loop: async (agent) => d.loops?.own(agent), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
       },
     });
   }
@@ -1409,8 +1412,9 @@ export class Team implements TeamWork {
     };
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows.
-    const loop = await d.loops?.fork(ctx.callId);
+    // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
+    const forked = await d.loops?.fork(ctx.callId);
+    const loop = forked ?? (await d.loops?.own(ref));
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
     const reports = this.#lost(given, fields, loaded);
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
@@ -1429,7 +1433,7 @@ export class Team implements TeamWork {
       door: { gate, ratio },
       session,
       model: model.model,
-      start: { messages: loop !== undefined ? [...answered, briefLaid] : [...source.work, ...answered, briefLaid] },
+      start: { messages: forked !== undefined ? [...answered, briefLaid] : [...source.work, ...answered, briefLaid] },
       ...(limits?.messages !== undefined ? { most: limits.messages } : {}),
     };
   }

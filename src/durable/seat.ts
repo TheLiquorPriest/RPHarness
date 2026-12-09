@@ -315,6 +315,21 @@ export class Seat {
   }
 
   /**
+   * A conversation of its own for one run of an agent apart from any tool call (a writer, a judge, a
+   * tag check, a compaction's save or summary, an agent started outside a call): ownerless, so it
+   * holds no other run until it ends, and made anew each time, so it begins empty; its key names the
+   * newest made under it. Made under the seat's own context, whole: no caller waits on it alone.
+   */
+  async side(key: string): Promise<ConversationId> {
+    const made = await this.harness.createConversation({ ownership: { kind: "ownerless" } }, this.own);
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(KEYS, key, made.id);
+      doc.id = made.id;
+    }, this.own);
+    return made.id;
+  }
+
+  /**
    * The loop of an agent on `conversation`: fresh (`fresh`, a new agent's work begins here, from
    * `view`), or the work the conversation holds, as a reopen finds it, read under `context`. Give it
    * as the runner's `loop`. A fresh loop's `view` taken from `work` of the same conversation keeps its
@@ -652,6 +667,8 @@ export class Seat {
       },
       // A kept agent's conversation is owned by a background task of its own, which ends with its turn's or job's work.
       kept: () => keptLoop(this),
+      // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the agent's id.
+      own: async (agent) => this.loop(await this.side(`agent:${agent.id}`), { fresh: true }, this.own),
     };
   }
 

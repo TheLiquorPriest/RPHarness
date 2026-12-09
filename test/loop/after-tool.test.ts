@@ -26,7 +26,7 @@ const TIDE_RULE = `---\ndescription: Fixture - a reminder after every tide table
 const HOLD_TEXT = "Fixture rule: the bell stays silent at night.";
 const HOLD = `---\ndescription: Fixture - the bell is not tolled at night.\nagents: all\nscope: [arguments:bell_toll]\ncondition: night\nhold: true\n---\n${HOLD_TEXT}\n`;
 
-const NEVER_ON_ENGINE: ApprovalsPort = { permission: async (_scope, lane) => (lane === "engine" ? "never" : "auto"), ask: async () => ({ go: true }) };
+const NEVER_ON_ENGINE: ApprovalsPort = { permission: async (_scope, lane) => (lane === "engine" ? "never" : "auto"), asked: async () => ({ go: true }), settled: async () => undefined };
 
 function hostTools(ran: string[]): Record<string, HostToolFixture> {
   const runs = (name: string, text: string): HostToolFixture["run"] => async (args) => {

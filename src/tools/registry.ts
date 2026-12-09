@@ -28,6 +28,8 @@ export interface HeldTool extends LoopTool {
    * them is its. A name that is a tool's own stands for that tool alone.
    */
   formerly?: readonly string[];
+  /** For a host's tool of the write tier that gives them: the lanes a call writes to (`HostTool.lanes`). */
+  lanes?: HostTool["lanes"];
 }
 
 /**
@@ -77,7 +79,7 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), from }, windows));
+        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}), from }, windows));
       }
     }
     for (const given of owner) {

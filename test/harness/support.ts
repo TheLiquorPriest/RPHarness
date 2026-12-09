@@ -12,7 +12,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
-import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
+import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -118,6 +118,8 @@ export interface HostToolFixture {
   reading?: true;
   /** It may run beside the other calls of its answer (`HostTool.parallel`). */
   parallel?: true;
+  /** The lanes a call of it writes to (`HostTool.lanes`). */
+  lanes?: HostTool["lanes"];
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -292,11 +294,14 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const trace = new WatchedTrace();
   // The folder host's manifest says nothing of switches: the stage gives each tool what it calls out to, as a host whose tools call out would.
   const calls = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.switchable !== undefined ? [[name, tool.switchable] as const] : [])));
+  // Nor of a tool's lanes, which are code: the stage gives each tool that gives them its own.
+  const lanes = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.lanes !== undefined ? [[name, tool.lanes] as const] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
-        return switchable === undefined ? tool : { ...tool, switchable };
+        const given = lanes.get(tool.name);
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}) };
       }),
   };
   const env: Environment = {
@@ -325,7 +330,13 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
   };
-  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  // The folder host hands the answers written beside its questions to the harness made over it.
+  const made = (over: Environment) => {
+    const fresh = harnessOf(over);
+    host.answering(fresh);
+    return fresh;
+  };
   let harness = made(env);
   // A second host over the same folder, for its place of each root session's database alone.
   let other: FolderHost | undefined;

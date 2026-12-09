@@ -74,16 +74,17 @@ function ended(s: Stage, callId: string): Extract<TraceRecord["event"], { kind: 
 }
 
 /** The player's settings per lane, and what he answers when asked; each question is recorded as `tool:call`, and the first can be held until the test lets it be answered. */
-function player(lanes: Readonly<Record<string, LanePermission>>, answer: ApprovalAnswer, holdFirst?: Promise<void>): ApprovalsPort & { asked: string[] } {
-  const asked: string[] = [];
+function player(lanes: Readonly<Record<string, LanePermission>>, answer: ApprovalAnswer, holdFirst?: Promise<void>): ApprovalsPort & { questions: string[] } {
+  const questions: string[] = [];
   return {
-    asked,
+    questions,
     permission: async (_scope, lane) => lanes[lane] ?? "auto",
-    ask: async (_scope, ask) => {
-      asked.push(`${ask.tool}:${ask.callId}`);
-      if (asked.length === 1 && holdFirst !== undefined) await holdFirst;
+    asked: async (_scope, ask) => {
+      questions.push(`${ask.tool}:${ask.callId}`);
+      if (questions.length === 1 && holdFirst !== undefined) await holdFirst;
       return answer;
     },
+    settled: async () => undefined,
   };
 }
 
@@ -136,7 +137,7 @@ describe("before a tool runs, in Pi's beforeTool", () => {
 
     const lines = await notices(s);
     const declined = lines.line("declined", { tool: "ledger_open", reason: "Not tonight." }) ?? "";
-    expect(port.asked.toSorted()).toEqual(["ledger_open:u-1", "ledger_open:w-1"]);
+    expect(port.questions.toSorted()).toEqual(["ledger_open:u-1", "ledger_open:w-1"]);
     expect(ran).toEqual([]);
     expect([answerTo(s, "w-1"), answerTo(s, "u-1")]).toEqual([declined, declined]);
     expect(s.trace.of("tool_started").map((record) => [record.event.callId, record.event.tool, record.event.via])).toEqual([

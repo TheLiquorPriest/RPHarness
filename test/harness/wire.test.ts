@@ -351,7 +351,8 @@ const HARBOUR: Record<string, HostToolFixture> = {
 /** The player's word: the ledger's lane waits for it, and he says no. */
 const DECLINES: ApprovalsPort = {
   permission: async (_scope, lane) => (lane === "engine" ? "confirm" : "auto"),
-  ask: async () => ({ go: false, reason: "Not tonight." }),
+  asked: async () => ({ go: false, reason: "Not tonight." }),
+  settled: async () => undefined,
 };
 /** The host's switches: the dice tower is off. */
 const TOWER_OFF: SwitchesPort = { state: async () => "off" };

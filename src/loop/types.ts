@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
@@ -37,9 +37,12 @@ export interface AgentLoop {
    * Runs a tool found through `tool_use` as a call nested under the carrier's call `callId`, by the
    * engine's own steps for a call (a seat's: Pi's `executeTool`, through the same hooks as any call,
    * which ask the runner's steps for it under the carrier's call), with `args` as its tool takes them;
-   * settles once it has ended. What the model reads of it is the runner's, kept under the carrier's call.
+   * settles once it has started or ended. Started (`parked`): the carrier waits on it holding nothing,
+   * and its run is made again once it has ended, which finds the same call by its key and gives its
+   * answer: what the model reads of it as the runner's steps after it gave it (kept under the
+   * carrier's call while this process lasts, and with the call's own record after a restart).
    */
-  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<void>;
+  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall>;
   /**
    * The tools its requests offer, each as a request declares it, as the engine under it resolves
    * them (a seat's loop: Pi, with each tool as its agent holds it): what the runner's opening declares
@@ -79,8 +82,12 @@ export interface LoopHeldTool extends Declaration {
   added?: readonly string[];
 }
 
-/** What the steps before a call decided: it does not run (`block`: its answer is the runner's, given after), it runs with these arguments (a hook's change that fits its tool), or it runs as it was sent. */
-export type CallBefore = { block: true } | { args: JsonObject } | undefined;
+/**
+ * What the steps before a call decided: it does not run (`block`: its answer is the runner's, given
+ * after), it waits for the user's word on these keys (`sleep`: asked about again when one comes), it
+ * runs with these arguments (a hook's change that fits its tool), or it runs as it was sent.
+ */
+export type CallBefore = { block: true } | { sleep: string[] } | { args: JsonObject } | undefined;
 
 /**
  * How a call ended before the steps after it, as the loop's engine ended it: its tool ran and gave
@@ -107,7 +114,9 @@ export interface LoopCalls {
    * The limits, then the gate before the call. `again`: the call was asked about at an earlier pass
    * (the engine asks again at each wake of a call that waited), so it is not counted again.
    */
-  before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, again: boolean): Promise<CallBefore>;
+  before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, again: boolean, pass?: CallPass): Promise<CallBefore>;
+  /** How a question of a call the work's end cut off was taken down: `stopped` where the work was stopped, else `ended`. */
+  takenDown(): "stopped" | "ended";
   /** The call's tool, with `args` as they stand after the steps before it and without what its agent was handed without (`LoopHeldTool.leftOut`, `added`). */
   execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<LoopToolResult>;
   /** The gate after the call, or the runner's words for a call that never ran, held to the bound. */
@@ -188,6 +197,12 @@ export interface LoopTool {
    */
   carrier?: boolean;
   /**
+   * A carrier's: the tool a call of it with `args` carries, found again as its run found it, for its
+   * agent in `scope` (none where it reaches none of that name now). A found tool's call taken up after
+   * a restart is asked about and run as itself before its carrier runs again.
+   */
+  found?(args: JsonValue, agent: AgentRef, scope: RunScope): Promise<LoopTool | undefined>;
+  /**
    * The arguments its schema leaves out of what the agent is handed (a tool file's `leaves_out`):
    * one a call sends anyway is dropped before the tool runs, and the answer says so.
    */
@@ -212,7 +227,12 @@ export interface Declaration {
 }
 
 /** A tool's answer, with what only RPH's own tools may add. */
+/** A found tool's call nested under its carrier's (`AgentLoop.found`): started, the task the carrier waits on; or ended, with what the model reads of it. */
+export type FoundCall = { parked: number } | { read: ToolContent[]; isError: boolean; details?: JsonValue };
+
 export interface LoopToolResult extends ToolResult {
+  /** The call waits on this task of its engine's (a found tool's call it started) and is run again once that has ended: it has no answer yet. */
+  parked?: number;
   /**
    * Ends the agent's work with this question for whoever started it (`ask_author`, §10.5): the
    * outcome is `asked`, and the next message the agent is given becomes this call's answer. A
@@ -238,6 +258,28 @@ export interface GateCall {
   callId: string;
   tool: string;
   args: JsonValue;
+  /** What a pass of the steps before it holds of the call's own task, where its engine keeps one: what an earlier pass decided, and the user's word on a question of it. */
+  pass?: CallPass;
+}
+
+/**
+ * What a pass of the steps before a call holds of the call's own task, where its engine keeps one (a
+ * seat's: Pi's tool task, through its hook's API). The steps before a call run again at each wake of
+ * a call that waited on the user's word, so what they decided once is read back here, and the word
+ * given on a key the call waited on is read here.
+ */
+export interface CallPass {
+  /**
+   * The id a question asked of the call on `key` is known by (`ApprovalAsk.id`), which the harness
+   * answers it by (`ApprovalsApi.answer`): the same at every pass.
+   */
+  question(key: string): string;
+  /** What an earlier pass kept under `name`, where one did. */
+  kept<T extends JsonValue>(name: string): Promise<T | undefined>;
+  /** Keeps `value` under `name` for the passes after this one. */
+  keep(name: string, value: JsonValue): Promise<void>;
+  /** The user's word given on `key`, where it came. */
+  answer(key: string): Promise<ApprovalAnswer | undefined>;
 }
 
 /**
@@ -253,8 +295,12 @@ export interface GateBefore {
   hold?: Fired;
   remind: Fired[];
   permission?: CallPermission;
+  /** For a tool that gives `lanes` (`HostTool.lanes`): each lane's permission, in the order the tool gave them, the user's word among them where he was asked. */
+  permissions?: CallPermission[];
   /** The call's arguments as a hook before it changed them (§5.4 "Hooks"): the tool runs with these, where they still fit its schema. */
   args?: JsonValue;
+  /** It waits for the user's word on these keys (`CallPass.answer`), each a question kept by the host: asked about again at the next pass. */
+  wait?: string[];
 }
 
 /**

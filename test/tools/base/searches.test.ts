@@ -132,7 +132,8 @@ describe("web_search", () => {
         lanes.push(lane);
         return lane === "external" ? "never" : "auto";
       },
-      ask: async () => ({ go: true }),
+      asked: async () => ({ go: true }),
+      settled: async () => undefined,
     };
     const gate = await turnGate(b, { approvals, tools: b.tools({ web: WEB }) });
 

@@ -12,8 +12,9 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import type { AgentEvent, AgentMessage, AgentOptions, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, type CallEnding, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool } from "../loop/types";
-import type { ConversationId, JsonObject, ToolExecutionResult } from "@earendil-works/pi-durable";
+import { type AgentLoop, type FoundCall, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool } from "../loop/types";
+import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import type { JsonValue } from "../contract";
 import type { Seat } from "./seat";
 
 /** One call of the round under way, as it ended: its result message, and whether it asked to end the work. */
@@ -160,19 +161,24 @@ export class DurableLoop implements AgentLoop {
    * runs, and with what arguments. `again`: it was asked about at an earlier pass (a wake), so its
    * counts stand as they were. A block's mark is the harness's own; the words for it are given after.
    */
-  async before(callId: string, tool: string, args: JsonObject, again: boolean, signal: AbortSignal | undefined): Promise<{ block?: string; arguments?: JsonObject } | undefined> {
+  async before(callId: string, tool: string, args: JsonObject, again: boolean, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
     this.#begin(callId, tool, args);
-    const decided = await this.#calls.before(callId, tool, args, signal, again);
-    if (decided === undefined) return undefined;
-    return "block" in decided ? { block: BLOCKED } : { arguments: decided.args };
+    return decidedOf(await this.#calls.before(callId, tool, args, signal, again, pass));
+  }
+
+  /** How a question of a call the work's end cut off is taken down: `stopped` where the work was stopped, else `ended`. */
+  takenDown(): "stopped" | "ended" {
+    return this.#calls.takenDown();
   }
 
   /** A call's tool (Pi's `execute`), with its arguments as Pi hands them, once a run of its work has begun in this process (one a restart left to run again waits for it). */
-  async execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+  async execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
     await this.#running.promise;
     this.#begin(callId, tool, args);
-    this.#begun.set(callId, Date.now());
+    if (this.#begun.get(callId) === undefined) this.#begun.set(callId, Date.now());
     const ran = await this.#calls.execute(callId, tool, args, signal);
+    // A carrier that started its found tool's call waits on it, holding nothing, and runs again once it has ended.
+    if (ran.parked !== undefined) return { kind: "wait", on: [ran.parked as TaskId], policy: "allSettled" };
     return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
   }
 
@@ -217,15 +223,13 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** Runs a tool found through `tool_use` as a call nested under the carrier's call `callId` (Pi's `executeTool`); settles once it ended. */
-  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<void> {
+  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall> {
     return this.#seat.found(this, callId, tool, args);
   }
 
   /** Before a found tool's call nested under the carrier's call `parent` (Pi's `beforeTool`): the runner's steps before it, under the carrier's call. */
-  async beforeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<{ block?: string; arguments?: JsonObject } | undefined> {
-    const decided = await this.#calls.before(parent, tool, args, signal, false);
-    if (decided === undefined) return undefined;
-    return "block" in decided ? { block: BLOCKED } : { arguments: decided.args };
+  async beforeFound(parent: string, tool: string, args: JsonObject, again: boolean, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+    return decidedOf(await this.#calls.before(parent, tool, args, signal, again, pass));
   }
 
   /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */
@@ -237,7 +241,8 @@ export class DurableLoop implements AgentLoop {
   /** After a found tool's call nested under the carrier's call `parent` (Pi's `afterTool`): the runner's steps after it, under the carrier's call, whose answer the carrier gives. */
   async afterFound(parent: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
     const answer = await this.#calls.after(parent, tool, args, endingOf(result, code), signal);
-    return { output: answer.content, isError: answer.isError, ...(answer.details !== undefined ? { details: answer.details } : {}) };
+    // What the model reads of it is kept with its record too, where its carrier, run again after a restart, reads it.
+    return { output: answer.content, isError: answer.isError, details: { [FOUND_READ]: answer.content as unknown as JsonValue, ...(answer.details !== undefined ? { [FOUND_DETAILS]: answer.details } : {}) } };
   }
 
   /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
@@ -526,11 +531,25 @@ export class DurableLoop implements AgentLoop {
   }
 }
 
+/** What the steps before a call decided, as the seat's hook gives it to Pi: a block (its mark the harness's own), the keys it waits on, or the arguments it runs with. */
+export type Decided = { block?: string; sleep?: string[]; arguments?: JsonObject } | undefined;
+
+function decidedOf(decided: CallBefore): Decided {
+  if (decided === undefined) return undefined;
+  if ("block" in decided) return { block: BLOCKED };
+  if ("sleep" in decided) return { sleep: decided.sleep };
+  return { arguments: decided.args };
+}
+
 /** How a call ended before the steps after it, from Pi's result and the diagnostic code it ended the call with (none where its tool ran); a call Pi cut off is a failure here, its words the runner's. */
 function endingOf(result: ToolExecutionResult, code: string | undefined): CallEnding {
   if (code === undefined) return { ran: result.output ?? [], isError: result.isError === true };
   return { not: code === "tool_unavailable" ? "unavailable" : code === "invalid_arguments" ? "invalid" : code === "blocked" ? "blocked" : "failed" };
 }
+
+/** What a found tool's call keeps of what the model read of it, with its record (`NestedToolExecutionResult.details`): the read, and the tool's own details. */
+export const FOUND_READ = "rph.read";
+export const FOUND_DETAILS = "rph.details";
 
 /** The mark a call the runner's steps before it blocked is blocked with: the harness's own, never read by a model (its words are given after it). */
 const BLOCKED = "rph.blocked";

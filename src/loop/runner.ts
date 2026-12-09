@@ -45,7 +45,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallEnding, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -327,6 +327,8 @@ interface Stint {
   readonly sent: Map<number, string>;
   /** The permission each call of a write or external tool ran under, by call id, for the record of its end. */
   readonly permissions: Map<string, CallPermission>;
+  /** For a call of a tool that gives its lanes: each lane's permission, in the tool's order, by call id: given the tool (`ToolCtx.permissions`) and recorded at its end. */
+  readonly lanes: Map<string, CallPermission[]>;
   /** Why each call that never ran did not, by call id, for the record of its end (C1's note). */
   readonly refusals: Map<string, CallRefusal>;
   /** Calls pi answered in its own words, reworded by the runner and waiting to be held to the bound before the next request (`#finishTurn`), by call id. */
@@ -501,7 +503,8 @@ export class AgentRunner {
       identity: { attribution: null },
     };
     const calls: LoopCalls = {
-      before: (callId, tool, args, signal, again) => this.#before(callId, tool, args, signal, again),
+      before: (callId, tool, args, signal, again, pass) => this.#before(callId, tool, args, signal, again, pass),
+      takenDown: () => (this.#stint?.halt?.status === "stopped" ? "stopped" : "ended"),
       execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
       after: (callId, tool, args, ending, signal) => this.#after(callId, tool, args, ending, signal),
       unfinished: (tool) => options.texts.unfinished?.({ tool }),
@@ -611,6 +614,7 @@ export class AgentRunner {
       writing: new Map(),
       sent: new Map(),
       permissions: new Map(),
+      lanes: new Map(),
       refusals: new Map(),
       reworded: new Map(),
       argued: new Map(),
@@ -1494,7 +1498,8 @@ export class AgentRunner {
     const clean = !isError && isClean(result) && !stint.unclean.has(id);
     if (carried !== undefined && ranAs === undefined) this.#emit(stint, { kind: "tool_started", callId: id, tool, args: named?.args ?? carried.args, ...(named !== undefined ? { via: "tool_use" as const } : {}) });
     const permission = stint.permissions.get(id);
-    this.#emit(stint, { kind: "tool_ended", callId: id, tool, result, clean, endedRun: stint.ended.has(id), ms, ...(permission !== undefined ? { permission } : {}), ...(refused !== undefined ? { refused } : {}) });
+    const lanes = stint.lanes.get(id);
+    this.#emit(stint, { kind: "tool_ended", callId: id, tool, result, clean, endedRun: stint.ended.has(id), ms, ...(permission !== undefined ? { permission } : {}), ...(lanes !== undefined ? { permissions: lanes } : {}), ...(refused !== undefined ? { refused } : {}) });
   }
 
   /** pi's own words for the calls of the step that just finished, held to the bound, then recorded: before the next request reads them. */
@@ -1596,8 +1601,10 @@ export class AgentRunner {
    * back here as itself. A stop does not wait on the gate (a permission still asked, say): the call
    * never runs.
    */
-  async #before(id: string, name: string, given: JsonValue, signal: AbortSignal | undefined, again = false): Promise<CallBefore> {
+  async #before(id: string, name: string, given: JsonValue, signal: AbortSignal | undefined, again = false, pass?: CallPass): Promise<CallBefore> {
     const stint = this.#stint;
+    // A found tool's call taken up after a restart is known again by its carrier's call, before its carrier runs again.
+    if (stint !== undefined && !this.#found.has(id) && !this.#own.has(name)) await this.#foundAgain(stint, id, name);
     // A found tool is asked about with the arguments its carrier sent it, those the harness added with them.
     const args = this.#argsOf(id, name, given);
     if (stint === undefined || stint.halt !== undefined || stint.cut !== undefined) return { block: true };
@@ -1629,7 +1636,7 @@ export class AgentRunner {
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
     if (this.#carriers.has(name)) return undefined;
-    const call: GateCall = { agent: this.agent, callId: id, tool: name, args };
+    const call: GateCall = { agent: this.agent, callId: id, tool: name, args, ...(pass !== undefined ? { pass } : {}) };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
     let before: GateBefore | undefined;
@@ -1641,8 +1648,13 @@ export class AgentRunner {
       stint.refusals.set(id, { by: "unasked", error: error instanceof Error ? error.message : String(error) });
       return this.#blocked(stint, call, this.#failed(name, error), []);
     }
+    // The engine's own end (its host closing it) cuts the steps off: the call is left as it stood, to be asked about again where the engine takes it up, never answered.
+    if (before === undefined && stint.halt === undefined && signal?.aborted === true) throw signal.reason;
     if (before === undefined || stint.halt !== undefined) return { block: true };
     if (before.permission !== undefined) stint.permissions.set(id, before.permission);
+    // It waits for the user's word: asked about again when it comes, or at the next wake.
+    if (before.wait !== undefined) return { sleep: before.wait };
+    if (before.permissions !== undefined) stint.lanes.set(id, before.permissions);
     if (before.refuse !== undefined) {
       if (before.refused !== undefined) stint.refusals.set(id, before.refused);
       return this.#blocked(stint, call, before.refuse, []);
@@ -2049,6 +2061,9 @@ export class AgentRunner {
       record: (event) => this.#emit(stint, event),
       model: this.#settings.model ?? this.#on.model,
     };
+    // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
+    const lanes = stint.lanes.get(callId);
+    if (lanes !== undefined) ctx.permissions = Object.fromEntries(lanes.map((one) => [one.lane, one]));
     // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
     const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
     if (reader !== undefined) ctx.reader = (question, sources) => reader(ctx, question, sources);
@@ -2063,6 +2078,8 @@ export class AgentRunner {
       const done = await untilAborted(this.#run(tool, args, ctx), signal);
       answered = true;
       if (done === undefined) return { content: [] };
+      // A carrier that started its found tool's call has no answer yet: it waits on that call, and runs again once it ended.
+      if (done.parked !== undefined) return done;
       // A found tool's answer says which arguments it was sent that its agent was handed it without, as a call of the agent's own list does.
       const line = own || found.leftOut.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: found.leftOut.join(", ") });
       const ran = line === undefined || line === "" ? done : { ...done, content: [...done.content, { type: "text" as const, text: line }] };
@@ -2087,6 +2104,25 @@ export class AgentRunner {
     return free;
   }
 
+  /**
+   * A found tool's call nested under the carrier's call `id`, taken up after a restart, when its
+   * carrier has not run again in this process: its tool found again by the carrier
+   * (`LoopTool.found`), with the arguments its carrier sent it, as `runAs` keeps them.
+   */
+  async #foundAgain(stint: Stint, id: string, name: string): Promise<void> {
+    const call = this.#pi.state.messages.flatMap((message) => (message.role === "assistant" ? message.content : [])).find((part): part is ToolCall => part.type === "toolCall" && part.id === id);
+    const carrier = call === undefined ? undefined : this.#own.get(call.name);
+    const named = call === undefined ? undefined : foundOf(call.arguments as JsonValue);
+    if (carrier?.carrier !== true || named?.name !== name) return;
+    const tool = await carrier.found?.(call!.arguments as JsonValue, this.agent, this.#o.trace.scope);
+    if (tool === undefined || tool.name !== name) return;
+    const checked = check(tool.parameters, named.args);
+    if ("misfits" in checked) return;
+    const sent = typeof checked.args === "object" && checked.args !== null && !Array.isArray(checked.args) ? checked.args : {};
+    this.#found.set(id, { tool, args: sent, leftOut: handedOnly(tool, sent).leftOut });
+    stint.ranAs.set(id, name);
+  }
+
   /** The arguments the steps around a call see: a found tool's, those its carrier sent it (with what the harness added); any other's, as given. */
   #argsOf(id: string, name: string, given: JsonValue): JsonValue {
     const found = this.#found.get(id);
@@ -2105,8 +2141,9 @@ export class AgentRunner {
     const callId = ctx.callId;
     const carried = stint?.carried.get(callId);
     if (stint === undefined || carried === undefined || stint.last === undefined || stint.halt !== undefined) return { content: [] };
+    // Run again once its found tool's call ended, it is that same call: it began once.
+    if (!stint.ranAs.has(callId)) this.#emit(stint, { kind: "tool_started", callId, tool: tool.name, args, via: "tool_use" });
     stint.ranAs.set(callId, tool.name);
-    this.#emit(stint, { kind: "tool_started", callId, tool: tool.name, args, via: "tool_use" });
     const checked = check(tool.parameters, args);
     if ("misfits" in checked) {
       // Arguments that do not fit the found tool are answered in the runner's words, never the engine's.
@@ -2118,18 +2155,21 @@ export class AgentRunner {
     const sent = typeof checked.args === "object" && checked.args !== null && !Array.isArray(checked.args) ? checked.args : {};
     // What its agent was handed it without reaches neither the engine nor the tool.
     const handed = handedOnly(tool, sent);
+    // Its found call reads, while it runs, what its carrier sent it; it is let go once its carrier has its answer.
     this.#found.set(callId, { tool, args: sent, leftOut: handed.leftOut });
-    try {
-      await this.#pi.found(callId, heldOf(tool), handed.args);
-    } finally {
-      this.#found.delete(callId);
-    }
+    const found = await this.#pi.found(callId, heldOf(tool), handed.args);
+    if ("parked" in found) return { content: [], parked: found.parked };
+    this.#found.delete(callId);
     if (stint.halt !== undefined) return { content: [] };
+    // What the model reads of it, as the steps after it gave it: kept here while this process lasts, else with the call's own record (run again after a restart).
     const kept = stint.results.get(callId);
+    const read = stint.read.get(callId) ?? found.read;
+    const error = kept !== undefined ? kept.error === true : found.isError;
+    const details = kept !== undefined ? kept.details : found.details;
     return {
-      content: stint.read.get(callId) ?? [],
-      ...(kept?.error === true ? { error: true as const } : {}),
-      ...(kept?.details !== undefined ? { details: kept.details } : {}),
+      content: read,
+      ...(error ? { error: true as const } : {}),
+      ...(details !== undefined ? { details } : {}),
       ...(kept?.ask !== undefined ? { ask: kept.ask } : {}),
     };
   }

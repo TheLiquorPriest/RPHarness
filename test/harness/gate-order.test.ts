@@ -23,11 +23,12 @@ const REPLY = { pieces: [{ text: "<reply>The ledger is open.</reply>" }] };
 function confirms(order: string[], answer: ApprovalAnswer = { go: true }, held?: Promise<void>): ApprovalsPort {
   return {
     permission: async (_scope, lane) => (lane === "ledger" ? "confirm" : "auto"),
-    ask: async (_scope, ask): Promise<ApprovalAnswer> => {
+    asked: async (_scope, ask): Promise<ApprovalAnswer> => {
       order.push(ask.callId === "w-1" ? "asked" : `asked:${ask.callId}`);
       await held;
       return answer;
     },
+    settled: async () => undefined,
   };
 }
 

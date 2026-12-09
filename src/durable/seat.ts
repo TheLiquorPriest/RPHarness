@@ -22,6 +22,18 @@
 // order (`modelTools`), and the opening of its requests declares them as Pi resolves them, so that
 // what Pi keeps of a conversation (its system entries) is what its agent was offered.
 //
+// A tool an agent finds and calls through `tool_use` is a call Pi nests under the carrier's, started
+// by its key: the carrier waits on it holding nothing (it parks), and runs again once it has ended,
+// finding the same call. On Pi: a registry keeps nothing, and a nested call resolves its tool among
+// those its conversation enables. So the seat keeps, of its own, each found tool's declaration
+// (`FOUND_TOOLS`), offers those from its open, and keeps them enabled on a conversation that enabled
+// them: a found call a restart left (its question waiting on the user's word) resolves before any
+// agent finds its tool again.
+//
+// A call on a lane set to Confirm sleeps on Pi's signal (`APPROVAL`) under its question's key, its
+// question kept as a memo of its task; the user's word is that signal (`approvals.ts`). A call that
+// ends without his word has its question taken down, and its host told.
+//
 // Its store is one of pi durable's two a seat opens: its SQLite storage over the database the host's
 // `durable` port places (kept), or its memory storage (`MemoryStorage`), where the host gives no
 // such port or the database could not be opened, which keeps nothing past the seat's close. Every
@@ -37,12 +49,15 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiC
 import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import { handedOnly } from "../loop/check";
-import type { LoopCalls, LoopHeldTool, LoopMaker } from "../loop/types";
-import { DurableLoop } from "./loop";
+import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
+import { bool, obj, opt, str } from "@earendil-works/pi-schema";
+import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
+import type { CallPass, FoundCall, LoopCalls, LoopHeldTool, LoopMaker } from "../loop/types";
+import { DurableLoop, FOUND_DETAILS, FOUND_READ } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
 import { endKept, keptLoop } from "./kept";
@@ -51,6 +66,14 @@ import type { Joins } from "../loop/types";
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
+  /** The root session the seat holds: what the id of a question asked of a call on it names (`questionId`). */
+  owner?: { chat?: string; session: string };
+  /**
+   * Tells the host a question it kept no longer waits (`ApprovalsPort.settled`), where a call the
+   * work's end cut off waited on one: taken down. Told from what the call's task kept, so at an open
+   * too. Answered questions are settled by the gate that read the answer.
+   */
+  settled?(scope: RunScope, id: string, how: ApprovalSettled): Promise<void>;
   /** How many times in a row a task may be cut off by a crash before it ends (`durable.restartLimit`); `Infinity` for none. */
   restartLimit: number;
   /** The least pause between two stored pieces of an answer being written or of a tool's output (`durable.progressMs`). */
@@ -111,8 +134,25 @@ const RPH = "rph";
 /** The key of the one call a carrier's call (`tool_use`) nests under itself: its found tool, as itself. Pi names the nested call `<the carrier's call id>/found`. */
 const FOUND = "found";
 
+/** The user's word on a call's question (`ApprovalsApi.answer`), delivered to the call's task under the key it waits on. */
+export const APPROVAL = defineSignal({ name: "rph.approval", version: 1, schema: obj({ go: bool(), reason: opt(str()) }) });
+
 /** The memo of a call's tool task that says its counts were taken (`LoopCalls.before`'s `again`): a call is counted once, at its first pass. */
 const COUNTED = "rph.counted";
+
+/**
+ * The tools found and called through a carrier in this session (`AgentLoop.found`), by name, as each
+ * is offered: a seat opened again offers them from its start, so a found tool's call a restart left
+ * (a question waiting on the user's word) resolves before any agent finds the tool again.
+ */
+const FOUND_TOOLS = defineDocFamily<{ tools: { [name: string]: JsonObject } }, null>({
+  kind: "rph.found-tools",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ tools: {} }),
+  checkpointWhen: () => true,
+});
 
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
 const KEYS = defineDocFamily<{ id: number }, number>({
@@ -183,6 +223,10 @@ export class Seat {
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
+  /** The questions this process told its host were taken down. */
+  readonly #takenDown = new Set<string>();
+  /** The found tools kept in `FOUND_TOOLS` by this process. */
+  readonly #keptFound = new Set<string>();
   /** The found tools each loop's conversation has enabled beyond its agent's own (`found`), in the order they were found: a loop made later on the conversation begins from its agent's own again (`#prepare`). */
   readonly #enabled = new WeakMap<DurableLoop, string[]>();
   /** A loop not yet made for a conversation that a call of it waits for (a call a restart left to run again), by the conversation. */
@@ -214,6 +258,10 @@ export class Seat {
   /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
   readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
   #lost: SeatOptions["lost"];
+  /** The root session it holds (`SeatOptions.owner`). */
+  #owner: SeatOptions["owner"];
+  /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
+  #settled: SeatOptions["settled"];
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }) {
     this.harness = harness;
@@ -288,8 +336,13 @@ export class Seat {
     );
     const seat = new Seat(harness, registry, options.report, db, own);
     seat.#lost = options.lost;
+    seat.#owner = options.owner;
+    seat.#settled = options.settled;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
+    // The tools found in this session before are offered from the start, as they were.
+    const found = (await harness.snapshot(FOUND_TOOLS, FOUND, own.context))?.tools ?? {};
+    for (const [name, kept] of Object.entries(found)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
     seat.#install();
     if (!readOnly) await seat.#settle(options.takenUp, options.ended);
     return seat;
@@ -759,11 +812,16 @@ export class Seat {
     if (added) this.#install();
     const wraps = this.#wrapsOf(loop.tools);
     const handle = await this.#conversation(loop.conversation, context);
-    const tools = loop.tools.flatMap((tool) => {
+    const own = loop.tools.flatMap((tool) => {
       const registered = this.#tools.get(tool.name);
       return registered !== undefined ? [registered] : [];
     });
-    await handle.configure({ tools, modelTools: tools, extensions: { add: [wraps] } }, context);
+    // The tools found on this conversation before stay callable by the carriers that called them (a call of one a restart left waits on the user's word), never offered to the model.
+    const enabled = (await this.harness.snapshot(AgentDoc, loop.conversation, context))?.tools;
+    const found = (Array.isArray(enabled) ? enabled : []).filter((name) => !loop.tools.some((tool) => tool.name === name) && this.#tools.has(name));
+    if (found.length > 0) this.#enabled.set(loop, found);
+    const tools = [...own, ...found.flatMap((name) => this.#tools.get(name) ?? [])];
+    await handle.configure({ tools, modelTools: own, extensions: { add: [wraps] } }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
     if (fresh !== undefined) await this.record(loop, fresh);
   }
@@ -805,6 +863,47 @@ export class Seat {
     return extension;
   }
 
+  /**
+   * What a pass of the steps before a call holds of the call's own task (`CallPass`): its memos, the
+   * word delivered on a key it waits on (`rph.approval`), and the id a question of it is known by,
+   * which names the root session the seat holds, the call's task and the key.
+   */
+  #pass(api: HookApi, context: Context): CallPass {
+    const owner = this.#owner;
+    return {
+      question: (key) => questionId({ ...(owner?.chat !== undefined ? { chat: owner.chat } : {}), session: owner?.session ?? "", task: api.taskId, key }),
+      kept: async <T extends JsonValue>(name: string) => api.memo<T>(name, context),
+      keep: async (name, value) => {
+        await api.memo(name, value as never, context);
+      },
+      answer: async (key) => {
+        const state = await api.readSignal(APPROVAL, key, context);
+        if (state?.kind !== "value") return undefined;
+        return state.value.go ? { go: true } : { go: false, ...(state.value.reason !== undefined ? { reason: state.value.reason } : {}) };
+      },
+    };
+  }
+
+  /** Tells the host each question a call's task kept and no answer settled is taken down (`ApprovalSettled.takenDown`): its own and one per lane its tool gave. */
+  async #takeDown(api: HookApi, context: Context, how: "stopped" | "ended"): Promise<void> {
+    const settled = this.#settled;
+    if (settled === undefined) return;
+    const lanes = await api.memo<JsonValue>(LANES_KEPT, context);
+    const keys = [QUESTION, ...(Array.isArray(lanes) ? lanes.flatMap((one) => (typeof one === "object" && one !== null && !Array.isArray(one) && typeof one["lane"] === "string" ? [`${QUESTION}:${one["lane"]}`] : [])) : [])];
+    for (const key of keys) {
+      const kept = await api.memo<JsonObject>(`${ASKED}:${key}`, context);
+      if (kept === undefined || (await api.memo<boolean>(`${SETTLED}:${key}`, context)) === true) continue;
+      const ask = kept["ask"];
+      const scope = kept["scope"];
+      if (typeof ask !== "object" || ask === null || Array.isArray(ask) || typeof ask["id"] !== "string" || typeof scope !== "object" || scope === null || Array.isArray(scope)) continue;
+      // Told once, though the call's end is given to the steps after it more than once.
+      if (this.#takenDown.has(ask["id"])) continue;
+      this.#takenDown.add(ask["id"]);
+      await settled(scope as unknown as RunScope, ask["id"], { takenDown: how });
+      await api.memo(`${SETTLED}:${key}`, true, context);
+    }
+  }
+
   /** The loop of a conversation, made in this process; waited for where none is made yet (a call a restart left to run again, whose work is taken up later), as long as `context` lets it wait. */
   async #loopFor(conversation: ConversationId, context: Context): Promise<DurableLoop> {
     const loop = this.#loops.get(conversation);
@@ -822,12 +921,21 @@ export class Seat {
    * `executeTool`, awaited): registered as every agent of the run is declared it, and enabled for the
    * loop's conversation (never offered to its model), so Pi resolves it among the tools a call may call.
    */
-  async found(loop: DurableLoop, callId: string, tool: LoopHeldTool, args: JsonObject): Promise<void> {
+  async found(loop: DurableLoop, callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall> {
     const call = this.#call();
     if (call === undefined || call.api.callId !== callId) throw new Error(`A found tool runs inside its carrier's call ${callId}, which is not the call being run.`);
     if (this.#tools.get(tool.name) === undefined) {
       this.#tools.set(tool.name, this.#tool(tool));
       this.#install();
+    }
+    // Kept as it is offered now, for a seat opened again.
+    const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}) };
+    if (!this.#keptFound.has(tool.name)) {
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(FOUND_TOOLS, FOUND, null);
+        doc.tools[tool.name] = declared;
+      }, this.own);
+      this.#keptFound.add(tool.name);
     }
     const handle = await this.#conversation(loop.conversation, call.context);
     const enabled = [...loop.tools.map((one) => one.name), ...(this.#enabled.get(loop) ?? [])];
@@ -837,7 +945,14 @@ export class Seat {
       const tools = [...loop.tools.map((one) => one.name), ...names].flatMap((name) => this.#tools.get(name) ?? []);
       await handle.configure({ tools }, call.context);
     }
-    await call.api.executeTool(tool.name, args, call.context, { key: FOUND });
+    // Started by its key, so a carrier run again finds the call it made; the first run waits on it holding nothing (a question the found call asks may wait for days, and a restart).
+    const nested = await call.api.executeTool(tool.name, args, call.context, { key: FOUND, wait: false });
+    if (call.api.wake === undefined) return { parked: nested.taskId };
+    const result = await nested.result(call.context);
+    const details = result.details;
+    const kept = typeof details === "object" && details !== null && !Array.isArray(details) ? details : {};
+    const read = Array.isArray(kept[FOUND_READ]) ? (kept[FOUND_READ] as unknown as ToolContent[]) : [];
+    return { read, isError: result.isError, ...(kept[FOUND_DETAILS] !== undefined ? { details: kept[FOUND_DETAILS] } : {}) };
   }
 
   /** The tools a loop's conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. */
@@ -885,16 +1000,23 @@ export class Seat {
           hook(ToolTask, {
             // The steps before a call of an agent's own, asked of its loop: its counts (once, whatever wakes it again later), then the gate. A call that waits for its loop (a restart left it) waits, as long as its task does.
             beforeTool: async (call, api, hookContext) => {
-              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call: its carrier is running, so its loop is here.
-              if (call.parent !== undefined) return this.#loops.get(api.conversationId)?.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), hookContext.abortSignal);
+              // A call woken after a restart waits for its agent's loop to be made, as long as its task does.
               const loop = await this.#loopFor(api.conversationId, hookContext);
               const again = (await api.memo<boolean>(COUNTED, hookContext)) === true;
               if (!again) await api.memo(COUNTED, true, hookContext);
-              return loop.before(call.id, call.name, argumentsOf(call.arguments), again, hookContext.abortSignal);
+              const pass = this.#pass(api, hookContext);
+              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call.
+              const decided = call.parent !== undefined ? await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), again, pass, hookContext.abortSignal) : await loop.before(call.id, call.name, argumentsOf(call.arguments), again, pass, hookContext.abortSignal);
+              if (decided === undefined) return undefined;
+              if (decided.sleep !== undefined) return { sleep: { signals: decided.sleep.map((key) => APPROVAL.key(key)) } };
+              return decided.block !== undefined ? { block: decided.block } : decided.arguments !== undefined ? { arguments: decided.arguments } : undefined;
             },
             // Every result Pi writes, by its diagnostic code: what the model reads of it is the runner's, and none of Pi's words. A call of a conversation no agent of this process works on (its run ended at the open) keeps what Pi wrote, which its rebuilt work answers in the runner's words.
             afterTool: async (call, result, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
+              const code = result.diagnostics?.[0]?.code;
+              // A question of a call that ended without its answer (a stop, the work's end, a restart that cut it off) no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
+              if (code !== undefined) await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
               if (loop === undefined) return undefined;
               if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
               return loop.after(call.id, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
@@ -922,7 +1044,7 @@ export class Seat {
       replay: held.replay ?? "unsafe",
       ...(held.sequential === true ? { executionMode: "sequential" as const } : {}),
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
-      execute: async (args, api, callContext): Promise<ToolExecutionResult> => {
+      execute: async (args, api, callContext): Promise<ToolExecutionResult | ToolPark> => {
         const loop = await this.#loopFor(api.conversationId, callContext);
         // A found tool's call nested under its carrier's runs in the carrier's place.
         const parent = api.callId.endsWith(`/${FOUND}`) ? api.callId.slice(0, -FOUND.length - 1) : undefined;
@@ -1023,4 +1145,10 @@ function unclaimed(model: Model<Api>): AssistantMessageEventStream {
   out.push({ type: "error", reason: "error", error: message });
   out.end(message);
   return out;
+}
+
+/** A found tool as `FOUND_TOOLS` keeps it, offered as it was. */
+function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
+  const general = kept["general"] as unknown as LoopHeldTool["general"];
+  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}) };
 }

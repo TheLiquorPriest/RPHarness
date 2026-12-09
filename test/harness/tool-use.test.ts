@@ -52,7 +52,7 @@ async function notices(s: Stage): Promise<LinesPart> {
   return part;
 }
 
-const NEVER_ON_ENGINE: ApprovalsPort = { permission: async (_scope, lane) => (lane === "engine" ? "never" : "auto"), ask: async () => ({ go: true }) };
+const NEVER_ON_ENGINE: ApprovalsPort = { permission: async (_scope, lane) => (lane === "engine" ? "never" : "auto"), asked: async () => ({ go: true }), settled: async () => undefined };
 
 describe("a call through tool_use", () => {
   test("the found tool is refused by the player's Never, held by a rule on its arguments, and clipped once, each as itself; its arguments are taken by its own schema", async () => {

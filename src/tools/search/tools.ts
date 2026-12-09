@@ -217,11 +217,18 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_USE);
   return {
     name: TOOL_USE,
+    // Run again after a crash, it finds the call of its found tool that it made, by its key, rather than making another (which follows its own tool's rule for running again): a question that call waits on outlives a restart.
+    replay: "safe",
     // What a call of it names is what its found tool's call names: so it is ordered with the calls of its answer as that tool's own would be.
     touches: async (args, agent) => {
       const given = fieldsOf(args);
       const found = (await deps.reach.of(agent)).tools.find((one) => one.name === (text(given, "name") ?? "").trim());
       return (await found?.touches?.(given["args"] ?? {}, agent)) ?? [];
+    },
+    // The tool a call of it carries, found again as its run finds it: a found call taken up after a restart is asked about as itself before this call runs again.
+    found: async (args, agent, scope) => {
+      const at = await new Reach(await handedReach(deps, agent), deps.switches, scope.user).named((text(fieldsOf(args), "name") ?? "").trim());
+      return at.at === "fixed" || at.at === "found" ? at.tool : undefined;
     },
     family: FAMILY,
     carrier: true,

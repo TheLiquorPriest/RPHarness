@@ -7,7 +7,7 @@
 // database is closed under it, and the log says so once. And whatever the close ends, every database
 // is free to another process once it has resolved. Every name and text is invented.
 import { expect, test } from "bun:test";
-import type { Environment, ReplyError, RunScope } from "../../src/contract";
+import type { Environment, ReplyError, RunScope, StorePort } from "../../src/contract";
 import { HarnessClosed } from "../../src/harness/closed";
 import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
@@ -116,3 +116,40 @@ test("a parked job is not taken up by a list asked once the close has begun: the
     await s.close();
   }
 }, 30_000);
+
+for (const what of ["talk", "piece"] as const) {
+  for (const two of [false, true]) {
+    test(`${two ? "two stops" : "a stop"} of a ${what}'s run asked as the close begins, the store refusing every write of a stop, ${two ? "each answer" : "answers"} once its database is closed again`, async () => {
+      const refusing = (store: StorePort): StorePort =>
+        new Proxy(store, {
+          get(target, prop, receiver) {
+            const inner = Reflect.get(target, prop, receiver);
+            if (typeof inner !== "function") return inner;
+            if (prop !== "set") return inner.bind(target);
+            return async (...args: unknown[]) => {
+              if (String(args[1]).startsWith("durable/stops/")) throw new Error("Fixture: the store is down.");
+              return (inner as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+            };
+          },
+        });
+      const model = silent();
+      const s = await stage({ durable: true, files: FILES, around: (env: Environment) => ({ ...env, store: refusing(env.store) }), answers: Array(4).fill(model.answer) });
+      try {
+        if (what === "talk") void s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
+        else await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: is the gate shut?");
+        await model.all;
+        const closing = s.harness.close();
+        const stop = (): Promise<boolean> => (what === "talk" ? s.harness.talks!.stop(THREAD) : s.harness.live.stopSession(USER, CHAT, "warden"));
+        const stops = two ? [stop(), stop()] : [stop()];
+        const locked: string[][] = [];
+        // Each answer is read, with what another process finds, as it comes.
+        const answers = await Promise.all(stops.map((one) => one.then((answered) => (locked.push(lockedToAnother(s.dir)), answered))));
+        await closing;
+        expect(answers.filter((answered) => answered)).toHaveLength(1);
+        expect(locked).toEqual(stops.map(() => []));
+      } finally {
+        await s.close();
+      }
+    }, 30_000);
+  }
+}

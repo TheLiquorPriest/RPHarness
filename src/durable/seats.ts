@@ -90,6 +90,8 @@ interface Open {
   /** Of its holds, those of work (`HoldFor` `work`): what the harness's close closes the seat under, once every other hold is let go. */
   work: number;
   timer: Timer | undefined;
+  /** Settles once the seat is closed. */
+  closed: PromiseWithResolvers<void>;
 }
 
 /**
@@ -321,7 +323,7 @@ export class Seats {
     const key = ownerKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>() };
       opening.seat = this.#open({
         memory: true,
         telemetry: this.#telemetryOf(settings, undefined, false),
@@ -400,7 +402,7 @@ export class Seats {
     }
     let open = OPEN.get(file);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>() };
       const opened = this.#open({
         file,
         telemetry: this.#telemetryOf(settings, file, readOnly),
@@ -485,7 +487,8 @@ export class Seats {
       release,
       letGo: async () => {
         release();
-        if (this.#closing) await CLOSING.get(file);
+        // While the harness closes, a step answers once its database is closed again, whoever let go of it last.
+        if (this.#closing) await held.closed.promise;
       },
       close: async () => {
         this.#drop(file, held);
@@ -513,6 +516,7 @@ export class Seats {
       .catch((error: unknown) => this.#log.error("A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
       .finally(() => {
         if (CLOSING.get(file) === closed) CLOSING.delete(file);
+        open.closed.resolve();
       });
     CLOSING.set(file, closed);
   }
@@ -600,6 +604,11 @@ export class Seats {
   }
 
   /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */
+  /** The harness's close begins: from now a seat is closed at its last hold's release, and a step's `letGo` answers once its database is closed. */
+  begin(): void {
+    this.#closing = true;
+  }
+
   /**
    * Closes every seat over a database this harness opened, and waits until none is open. A seat a
    * step holds (a read, an owner's stop that opens a database to stop a run there) is closed once the

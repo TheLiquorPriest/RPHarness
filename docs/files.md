@@ -218,6 +218,38 @@ limit on how deep do not bear on it, since a tool starts it and whatever it woul
 held to both. The trace marks its calls `operation: reader`. A host's own tool does the same through
 `ToolCtx.reader(question, sources)` ([hosts.md](hosts.md)).
 
+### Code mode
+
+An agent whose `tools` (in its header, or its folder's `tools.yml`) names `codemode` may write a
+script: JavaScript that calls its tools as `await tools.<name>(arguments)` and prints what it wants to
+read with `text()`, `image()` and `console`. The script runs in a sandbox of its own, with no file
+system, network, process, timer or module of the server's; it reaches nothing but its agent's tools.
+Its model reads the script's printed output, and only that: nothing a script's calls answered stands
+in the agent's work, the earlier turns its session carries or their summing-up, a fork of it, or what
+it hands a piece by name. Each call a script makes goes through the same steps as a call of the
+agent's own (the owner's word where its tier asks for it, hooks, rules, limits), is traced as the
+script's, and is kept in the turn's folder as its answer.
+
+A script calls the agent's own tools, less those only a model calls: `tool_search`, `tool_use`,
+`window`, `workflow`, `ask_author` and `codemode` itself. `tool_use` never reaches `codemode`. A
+value a script hands a tool, keeps with `store()`, prints or returns is refused in the script where it
+is nested deeper than 790 levels, the most the session's database keeps. A script may ask the
+classifier named for rules' questions (`rules.classifier.*`), and may draw on the connection named
+for pictures (`pictures.connection`, `pictures.model`), only where its agent has the right to draw.
+Each such call counts as its agent's, in the turn's, the day's and the database's records.
+
+Nothing of code mode runs until the owner of the server switches it on: it is one thing to switch on,
+listed as `code-mode codemode scripts` once for each file that names it, whatever agent that file is
+for ([hosts](hosts.md)). Until then a file that names it says so on the Files page, at the line that
+names it, and the agent is not given the tool. `codemode.*` bounds each script ([settings](settings.md));
+a script's first line, `// @options: {"timeout_ms": …, "max_output_tokens": …}`, may set less than they
+do, never more.
+
+Its words are files: `.tools/codemode.md` describes the tool, `.prompts/codemode.md` is what an agent
+that holds it is told of the tools its scripts call (the declarations of those that give data, as many
+as `codemode.listedTokens` holds, and a line naming the rest), and `.prompts/codemode-answers.md` (a
+lines part) words every line of a script's answer and every message the script's own code reads.
+
 ### The window
 
 An agent whose definition lists the tool `window` sees and changes what its requests carry after its

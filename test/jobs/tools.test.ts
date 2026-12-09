@@ -2,16 +2,24 @@
 // definition's list, found with `tool_search` and called with `tool_use`, by a turn's agent and by a
 // job's; `job_start` naming an earlier job to start again, through its own path and an agent's limits.
 // The refusals a start gives are facts with their numbers, not sentences. Everything here is invented.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { JobView, JsonObject } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import type { LinesPart } from "../../src/files/api";
 import { type Answer, gate, type Reply } from "../../src/testing/rig";
 import { request, type Stage, stage, textOf, USER } from "../harness/support";
 import { jobOf } from "./support";
+import { Jobs } from "../../src/jobs/jobs";
+import type { JobsWork } from "../../src/jobs/tool";
+import { jobTools } from "../../src/jobs/tools";
+import { dataMisfit } from "../../src/loop/check";
+import type { LoopToolResult } from "../../src/loop/types";
 
 let open: Stage | undefined;
+/** Spies a case set, taken away after it. */
+const watched: { mockRestore(): void }[] = [];
 afterEach(async () => {
+  for (const spy of watched.splice(0)) spy.mockRestore();
   await open?.close();
   open = undefined;
 });
@@ -71,7 +79,22 @@ async function words(s: Stage): Promise<LinesPart> {
 }
 
 describe("the job tools behind the search", () => {
-  test("an agent lists the jobs its turn started, reads one whole and cancels one through tool_use, and starts one again by naming it; the declared tool list is unchanged", async () => {
+  test("an agent lists the jobs its turn started, reads one whole and cancels one through tool_use, and starts one again by naming it; the declared tool list is unchanged; the list and the read give data that fits their schemas", async () => {
+    // What the list and the read answered, data and all.
+    const answered: { tool: string; result: LoopToolResult }[] = [];
+    const listFor = Jobs.prototype.listFor;
+    const readFor = Jobs.prototype.readFor;
+    const listing = spyOn(Jobs.prototype, "listFor").mockImplementation(async function (this: Jobs, ...args: Parameters<typeof listFor>) {
+      const result = await listFor.apply(this, args);
+      answered.push({ tool: "job_list", result });
+      return result;
+    });
+    const reading = spyOn(Jobs.prototype, "readFor").mockImplementation(async function (this: Jobs, ...args: Parameters<typeof readFor>) {
+      const result = await readFor.apply(this, args);
+      answered.push({ tool: "job_read", result });
+      return result;
+    });
+    watched.push(listing, reading);
     const held = gate();
     const ids = { done: "", slow: "" };
     const s = (open = await stage({
@@ -112,6 +135,12 @@ describe("the job tools behind the search", () => {
     expect(read).toContain(jobs.line("read", { id: ids.done, agent: "keeper", state: "done" })!);
     expect(read).toContain(jobs.line("brief", { brief: BRIEF })!);
     expect(read).toContain(jobs.line("report", { report: "Counted seven." })!);
+    // Each answer's data fits its tool's schema.
+    const schemas = new Map(jobTools({} as JobsWork, new Map(), 10).map((tool) => [tool.name, tool.dataSchema]));
+    expect(answered.map(({ tool, result }) => [tool, result.data !== undefined && dataMisfit(schemas.get(tool)!, result.data) === undefined])).toEqual([
+      ["job_list", true],
+      ["job_read", true],
+    ]);
     // Cancelled: it stops, with what it had.
     expect(answerTo(s, "cancel-1")).toBe(jobs.line("cancelled", { id: ids.slow, state: "cancelled" })!);
     const cancelled = await s.harness.jobs.get(USER, ids.slow);

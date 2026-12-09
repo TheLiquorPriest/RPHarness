@@ -11,7 +11,7 @@
 //
 // And what of a call's arguments reaches its tool: none its agent was handed the tool without
 // (`handedOnly`), whichever engine runs the call.
-import { compile, type CoercingValidator, type JsonSchema } from "@earendil-works/pi-schema";
+import { compile, type CoercingValidator, type JsonSchema, Validator } from "@earendil-works/pi-schema";
 import { formats } from "@earendil-works/pi-schema/formats";
 import type { JsonObject, JsonValue } from "../contract";
 import type { LoopHeldTool } from "./types";
@@ -57,6 +57,82 @@ export function check(schema: JsonSchema, args: JsonValue): Checked {
     misfits.push({ argument, missing: value === undefined || value === null });
   }
   return { misfits };
+}
+
+/**
+ * Where a tool's data did not fit its schema (a JSON Pointer, "" for the whole), and by which of the
+ * schema's keywords (`required` where an answer gave none); or, kind `schema`, where in the schema
+ * itself what it holds is no schema, or the check could not be made of it, so that no data can fit it.
+ */
+export type DataMisfit = { at: string; kind: string };
+
+/** The keywords whose value is one schema, those whose value is a list of them, and those whose value is an object of them, by name. */
+const ONE = new Set(["items", "additionalItems", "additionalProperties", "not", "contains", "if", "then", "else", "propertyNames", "unevaluatedItems", "unevaluatedProperties"]);
+const LIST = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+const NAMED = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
+/** The keywords whose value is a number, and those whose value is a whole number not below 0. */
+const NUMBER = new Set(["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]);
+const COUNT = new Set(["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains"]);
+const TYPES = new Set(["null", "boolean", "object", "array", "number", "integer", "string"]);
+
+/** Where `schema` holds what JSON Schema does not let its keywords hold (a JSON Pointer into it), or none: a keyword Pi's check reads past without a word, as `properties: 5`. */
+function noSchema(schema: unknown, at: string): string | undefined {
+  if (typeof schema === "boolean") return undefined;
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return at;
+  const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+  for (const [key, value] of Object.entries(schema)) {
+    const here = `${at}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
+    let fault: string | undefined;
+    if (ONE.has(key)) fault = key === "items" && Array.isArray(value) ? value.map((one, n) => noSchema(one, `${here}/${n}`)).find((one) => one !== undefined) : noSchema(value, here);
+    else if (LIST.has(key)) fault = !Array.isArray(value) || value.length === 0 ? here : value.map((one, n) => noSchema(one, `${here}/${n}`)).find((one) => one !== undefined);
+    else if (NAMED.has(key)) fault = !isObject(value) ? here : Object.entries(value).map(([name, one]) => noSchema(one, `${here}/${name.replaceAll("~", "~0").replaceAll("/", "~1")}`)).find((one) => one !== undefined);
+    else if (key === "type") fault = (Array.isArray(value) ? value.length > 0 && value.every((one) => typeof one === "string" && TYPES.has(one)) : typeof value === "string" && TYPES.has(value)) ? undefined : here;
+    else if (key === "required") fault = Array.isArray(value) && value.every((one) => typeof one === "string") ? undefined : here;
+    else if (key === "enum") fault = Array.isArray(value) ? undefined : here;
+    else if (key === "dependentRequired") fault = isObject(value) && Object.values(value).every((one) => Array.isArray(one) && one.every((name) => typeof name === "string")) ? undefined : here;
+    else if (NUMBER.has(key)) fault = typeof value === "number" && (key !== "multipleOf" || value > 0) ? undefined : here;
+    else if (COUNT.has(key)) fault = Number.isInteger(value) && (value as number) >= 0 ? undefined : here;
+    else if (key === "pattern" || key === "format" || key === "$ref" || key === "$id" || key === "$schema") fault = typeof value === "string" ? undefined : here;
+    else if (key === "uniqueItems") fault = typeof value === "boolean" ? undefined : here;
+    if (fault !== undefined) return fault;
+  }
+  return undefined;
+}
+
+/** The check of data compiled for each schema, as Pi compiles it (no coercion); or why none can be made of it. */
+const dataChecks = new WeakMap<object, Validator | DataMisfit>();
+
+/** Why a tool's data schema is none that data can be checked by (`kind` `schema`, and where in it), or none: a schema Pi can be given. */
+export function unreadSchema(schema: JsonObject): DataMisfit | undefined {
+  const check = checkOf(schema);
+  return check instanceof Validator ? undefined : check;
+}
+
+function checkOf(schema: JsonObject): Validator | DataMisfit {
+  let check = dataChecks.get(schema);
+  if (check === undefined) {
+    const fault = noSchema(schema, "");
+    if (fault !== undefined) check = { at: fault, kind: "schema" };
+    else {
+      try {
+        check = compile(schema, { formats, unresolvedRefs: "reject" });
+      } catch {
+        // Pi's check cannot be made of it (a pattern that is no expression, say): no data can fit it.
+        check = { at: "", kind: "schema" };
+      }
+    }
+    dataChecks.set(schema, check);
+  }
+  return check;
+}
+
+/** Pi's check of a tool's data against its schema (`structuredOutputSchema`), as it makes it before it commits an answer: where it did not fit, or none; a schema no data can be checked by fits none. */
+export function dataMisfit(schema: JsonObject, data: JsonValue): DataMisfit | undefined {
+  const validator = checkOf(schema);
+  if (!(validator instanceof Validator)) return validator;
+  if (validator.check(data)) return undefined;
+  const [first] = validator.errors(data);
+  return { at: first?.path ?? "", kind: first?.keyword ?? "type" };
 }
 
 /**

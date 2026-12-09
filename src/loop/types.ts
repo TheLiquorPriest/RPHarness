@@ -2,7 +2,7 @@
 import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
@@ -23,6 +23,8 @@ export type Joins = "steer" | "follow-up";
  * holds in memory, with the same hooks and events.
  */
 export interface AgentLoop {
+  /** What its agent keeps for its work in documents of its conversation: `todo`'s list and `workflow`'s choices. */
+  readonly kept: KeptDocs;
   readonly state: {
     messages: AgentMessage[];
     readonly model: Model<Api>;
@@ -119,6 +121,8 @@ export interface LoopHeldTool extends Declaration {
   sequential?: true;
   /** A call a crash cut off may simply run again (`LoopTool.replay`). */
   replay?: "safe";
+  /** The schema of the data its answers give a program that calls it (`LoopTool.dataSchema`). */
+  dataSchema?: JsonSchema;
   /** The arguments its schema leaves out of what the agent is handed, dropped from a call that sends them anyway (`LoopTool.leftOut`). */
   leftOut?: readonly string[];
   /** The arguments the harness added to its schema (`whole`, `into`), taken out of a call before its tool runs (`LoopTool.added`). */
@@ -223,6 +227,8 @@ export interface LoopToolCtx extends ToolCtx {
   model?: Model<Api>;
   /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */
   loads?: LoadedTools;
+  /** What the agent keeps for its work in documents of its conversation (`AgentLoop.kept`). Absent where a tool is run apart from any agent's loop. */
+  kept?: KeptDocs;
 }
 
 /** A tool a search loaded for an agent (`LoadedTools`). */
@@ -300,6 +306,8 @@ export interface LoopTool {
    * such a call is answered as cut off, and never runs again.
    */
   replay?: "safe";
+  /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
+  dataSchema?: JsonSchema;
   /**
    * Carries a call of another tool (`tool_use`): the tool it carries runs through
    * `AgentRunner.runAs`, gated, ruled on and traced as itself, so the carrier itself is never gated
@@ -356,6 +364,37 @@ export interface RepeatsRow {
  * write, by its call) and before the engine records that thing as done, so that a kill on either
  * side leaves it saying no more and no less than happened.
  */
+/**
+ * What an agent keeps for its work in a document of its conversation, so that a restart finds it as it
+ * stood, a fork of the conversation has it as it stood at the fork, and a handoff or a compaction
+ * leaves it be. Its work is the turn it is part of, whatever run of the turn (a turn gone on with is the
+ * same turn under a new run), or else its run (a job's, a talk's): read for other work, it is as
+ * nothing was written.
+ */
+export interface Kept<T> {
+  /** As it stands for the work of `at` (a call's `ToolCtx`, or a runner's scope and run). */
+  now(at: KeptAt): T;
+  /** Written for the work of `at`, in the call being run where there is one. */
+  write(at: KeptAt, value: T): Promise<void>;
+}
+
+/** Whose work a kept document is read or written for: the scope (its turn, where it has one) and the run. */
+export type KeptAt = { scope: RunScope; run: string };
+
+/** What `workflow` keeps of an agent's run: the workflow it follows now, those whose body it was given, and the skills their phases gave it whole. */
+export interface WorkflowKept {
+  chosen?: string;
+  loaded: readonly string[];
+  skills: readonly string[];
+}
+
+/** The documents of an agent's conversation that its own tools keep (`AgentLoop.kept`). */
+export interface KeptDocs {
+  /** `todo`'s list. */
+  todo: Kept<readonly TodoItem[]>;
+  workflow: Kept<WorkflowKept>;
+}
+
 export interface RepeatsKept {
   /** The writes of the run kept so far, and the agent's row: the answer it last counted, each of that answer's calls' counts, and the row after it (none: no row). */
   read(): Promise<{ wrote: number; answer?: string; counts?: Record<string, CallCounts>; after?: RepeatsRow }>;

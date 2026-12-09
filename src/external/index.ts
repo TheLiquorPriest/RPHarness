@@ -15,6 +15,7 @@ import type { Settings } from "../harness/settings";
 import type { Words } from "../tools/kit";
 import { askRuleCommand } from "./command";
 import { externalList } from "./list";
+import { resourceTools } from "./mcp/resources";
 import { McpServers } from "./mcp/servers";
 import { ownerTools } from "./tools";
 
@@ -51,8 +52,11 @@ export class External implements ExternalApi {
   async tools(guidance: Guidance, settings: ExternalSettings, words: Words): Promise<HostTool[]> {
     const terms = { commandTimeout: settings.commandTimeout, httpTimeout: settings.httpTimeout, answerMax: settings.answerMax, secrets: { wordsMost: settings.model.wordsMost, secretFloor: settings.model.secretFloor } };
     const servers = (await guidance.mcpServers()).flatMap((read) => (read.server !== undefined ? [read.server] : []));
-    const [own, mcp] = await Promise.all([ownerTools({ guidance, switches: this.#d.switches, shell: this.#d.shell, words, terms, secret: this.#d.secret }), this.#servers.tools(guidance.scope.user, servers, guidance, { ...terms, startMs: settings.mcpStartTimeout, callMs: settings.mcpCallTimeout }, words)]);
-    return [...own, ...mcp];
+    const mcpTerms = { ...terms, startMs: settings.mcpStartTimeout, callMs: settings.mcpCallTimeout };
+    const [own, mcp] = await Promise.all([ownerTools({ guidance, switches: this.#d.switches, shell: this.#d.shell, words, terms, secret: this.#d.secret }), this.#servers.tools(guidance.scope.user, servers, guidance, mcpTerms, words)]);
+    // His servers' resources, read through three tools of the harness's own while some server offers them.
+    const resources = await resourceTools({ servers: this.#servers, user: guidance.scope.user, list: servers, guidance, terms: mcpTerms, words });
+    return [...own, ...mcp, ...resources];
   }
 
   /** How a run's rules ask a rule's command (`RuleRunOptions.command`), under the user's `rules.commandTimeoutSeconds`. */

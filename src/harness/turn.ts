@@ -71,7 +71,7 @@ import type { UsageBook } from "./usage";
 import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
-import { failedOpen } from "../durable/seats";
+import { failedOpen, stoppedBy } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
@@ -788,7 +788,8 @@ export class Turn {
       Object.assign(this.#lead, { definition: named, key: named });
     }
     const req = this.#req;
-    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote, file] = await Promise.all([
+    // Its first read of its session's lines opens the chat's database, which may wait on another process or a carry: a stop ends that wait at once, and the turn stopped.
+    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote, file] = await Promise.race([stoppedBy(this.#halt.signal), Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
       guidance.definition(req.lead),
@@ -801,7 +802,7 @@ export class Turn {
       guidance.part("carried"),
       guidance.part("role-note"),
       (this.#holding = this.#c.book.hold(scope)).then((held) => held.file),
-    ]);
+    ])]);
     this.#settings = settings;
     // Its definition's lane and tier on the lead's ref, before its first record.
     Object.assign(this.#lead, laneOf(definition));
@@ -809,9 +810,9 @@ export class Turn {
     /** Why the session's database could not be opened for this turn, told once the run has begun. */
     let unkept: SeatUnkept | undefined;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-    this.#seat = await seats.hold(owner, settings.durable).finally(() => this.#unwatch()).catch((error: unknown) => {
-      // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
-      if (error instanceof SeatHeld) throw error;
+    this.#seat = await seats.hold(owner, settings.durable, this.#halt.signal).finally(() => this.#unwatch()).catch((error: unknown) => {
+      // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words. A stop while it waited ends it stopped.
+      if (error instanceof SeatHeld || (error instanceof Error && error.name === "AbortError")) throw error;
       if (scope.chat !== undefined) env.log.error("The chat's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, chat: scope.chat, error: errorWords(error) });
       else env.log.error("The session's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, error: errorWords(error) });
       unkept = unkeptOf(error);
@@ -2967,7 +2968,9 @@ export class Turn {
   async #settled(): Promise<void> {
     await this.#told();
     await this.#file?.flush();
-    (await this.#holding?.catch(() => undefined))?.release();
+    // A hold a stop left coming (its database still waited for) is let go once it comes; the turn does not wait for it.
+    if (this.#file === undefined) void this.#holding?.then((held) => held.release(), () => undefined);
+    else (await this.#holding?.catch(() => undefined))?.release();
   }
 
   /** What this run spent: the turn's counts less what its earlier runs had spent (N-22). */

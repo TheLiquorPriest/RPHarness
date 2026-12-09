@@ -45,6 +45,12 @@ if (process.env.LOCK_RACE !== undefined) {
   }
   await seats.close();
   process.stdout.write(`${looks}\n`);
+} else if (process.env.LOCK_HOLD_FOR !== undefined) {
+  // A host that reads alone, holding the database for the time it is given, then letting it go.
+  const seat = await Seat.open({ file: process.env.LOCK_HOLD_FILE!, ...OPTIONS, readOnly: true });
+  process.stdout.write("open\n");
+  await Bun.sleep(Number(process.env.LOCK_HOLD_FOR));
+  await seat.close();
 } else if (process.env.LOCK_CHILD !== undefined) {
   // The other process: it opens the database, says so, and keeps it open until it is killed (held by the global object: a seat nothing holds is collected, and its database closed with it).
   (globalThis as { kept?: Seat }).kept = await Seat.open({ file: process.env.LOCK_CHILD, ...OPTIONS });
@@ -121,6 +127,50 @@ if (process.env.LOCK_RACE !== undefined) {
     }
     expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 1 });
     await s.close();
+  }, 30_000);
+
+  test("a branch's first open waits for a reader of its source to let it go, and begins as its copy", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-lock-"));
+    const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", heldWaitMs: 2000 };
+    const port: DurablePort = { file: async (owner) => join(dir!, "chat" in owner ? owner.chat! : "own", "rph.sqlite"), earlierSessions: async () => [], earlier: async (owner) => join(dir!, "earlier", owner.session, "rph.sqlite") };
+    const made = new Seats(port, log, settings);
+    (await made.hold({ user: USER, chat: "source", session: "s1" }, settings)).release();
+    await made.close();
+    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, LOCK_HOLD_FOR: "300", LOCK_HOLD_FILE: join(dir, "source", "rph.sqlite") }, stdout: "pipe", stderr: "inherit" });
+    const reader = child.stdout.getReader();
+    await reader.read();
+    reader.releaseLock();
+    const seats = new Seats(port, log, settings);
+    seats.ancestors = async () => ["source"];
+    try {
+      (await seats.hold({ user: USER, chat: "branch", session: "s1" }, settings)).release();
+    } finally {
+      await seats.close();
+      await child.exited;
+    }
+    expect(existsSync(join(dir, "branch", "rph.sqlite"))).toBe(true);
+  }, 30_000);
+
+  test("a stop while a turn waits for another process's hold on its database ends the wait at once, and the turn stopped", async () => {
+    const s = await stage({ durable: true, config: "durable:\n  readerWaitMs: 20000\n", files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }, { pieces: [{ text: "<reply>Never.</reply>" }] }] });
+    expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+    const file = await s.env.durable!.file({ user: USER, chat: CHAT });
+    await s.restart(true);
+    const child = await holder(file);
+    try {
+      const stop = new AbortController();
+      const began = Date.now();
+      const turn = s.turn(request("t2", { lead: "keeper", parent: "t1" }), undefined, stop.signal);
+      await Bun.sleep(300);
+      stop.abort();
+      expect((await turn).outcome.status).toBe("stopped");
+      expect(Date.now() - began).toBeLessThan(5000);
+    } finally {
+      child.kill(9);
+      await child.exited;
+      await s.close();
+    }
   }, 30_000);
 
   test("a turn whose scene's database another process holds fails in the refusal's words, played nowhere", async () => {

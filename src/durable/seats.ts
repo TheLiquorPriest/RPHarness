@@ -39,6 +39,15 @@ import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
 import { causeWords, errorWords } from "../model/words";
 
+/** Rejects with an `AbortError` once `signal` is aborted. */
+export function stoppedBy(signal: AbortSignal): Promise<never> {
+  const { promise, reject } = Promise.withResolvers<never>();
+  const stop = (): void => reject(new DOMException("The run was stopped while it waited for its database.", "AbortError"));
+  if (signal.aborted) stop();
+  else signal.addEventListener("abort", stop, { once: true });
+  return promise;
+}
+
 const DAY = 24 * 60 * 60 * 1000;
 /** Beside a database, the mark of a writer waiting for a reader to let it go. */
 const WRITER_WAITING = ".writer-waiting";
@@ -350,12 +359,15 @@ export class Seats {
    * else in memory. A hold that fails is known for one (`failedOpen`), with the database's path where
    * it was found.
    */
-  async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+  async hold(owner: SeatOwner, settings: SeatSettings, signal?: AbortSignal): Promise<HeldSeat> {
     if (this.#port === undefined) return this.memory(owner, settings);
     let held: HeldSeat;
+    const holding = this.#holding(this.#port, owner, settings);
     try {
-      held = await this.#holding(this.#port, owner, settings);
+      // A stop ends the wait at once (for another process, or a carry): the open goes on for whoever else waits on it, and what it holds for this one is let go.
+      held = signal === undefined ? await holding : await Promise.race([holding, stoppedBy(signal)]);
     } catch (error) {
+      if (signal?.aborted === true) void holding.then((one) => one.release(), () => undefined);
       if (typeof error === "object" && error !== null) FAILED_OPENS.set(error, this.#files.get(seatKey(owner)));
       throw error;
     }
@@ -759,7 +771,7 @@ export class Seats {
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
-      const begun = owner.chat !== undefined && !readOnly && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }) : Promise.resolve();
+      const begun = owner.chat !== undefined && !readOnly && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }, settings) : Promise.resolve();
       opening.seat = begun.then(() => this.#pastReaders(file, owner, readOnly, settings, () => this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
@@ -889,7 +901,7 @@ export class Seats {
    * written beside it and moved into its place once whole, so a kill in the middle leaves none the
    * next open would take for one.
    */
-  async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }): Promise<void> {
+  async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }, settings: SeatSettings): Promise<void> {
     const { user, chat } = owner;
     // What a kill during a copy, or before its move into place, left of it (the copy, whole or not, its journal, and the telemetry copied beside it) is never read: taken out, whether or not a copy is made now.
     const making = `${file}.copying`;
@@ -907,7 +919,9 @@ export class Seats {
       if (!isFile(await placeOf(port, { user, chat: from, session: "" }))) continue;
       let copied: StoreCopy | undefined;
       try {
-        copied = await this.copy({ user, chat: from }, making);
+        // Its copy waits on another process that has the source open, as any writer's open does.
+        const source = realFile(await placeOf(port, { user, chat: from, session: "" }), false);
+        copied = await this.#pastReaders(source, owner, false, settings, () => this.copy({ user, chat: from }, making));
       } finally {
         // A copy that failed, or was not made, leaves nothing; one made is moved into place whole, at once.
         if (copied?.copied !== true) unmake();

@@ -71,18 +71,33 @@ export class External implements ExternalApi {
 
   /**
    * His servers' sign-ins (`ExternalApi.signIn`): the owner's own presses. A server is named as his files
-   * at his own levels name it; one they do not name, or one that asks for no sign-in, is refused as such.
+   * at his own levels name it; one they do not name, one they switch off, or one that asks for no sign-in,
+   * is refused as such.
    */
   signIn(user: string): ServerSignInApi {
     const serverOf = async (name: string): Promise<McpServer> => {
       const read = (await loadGuidance(this.#d.files, { user }).mcpServers()).find((one) => one.name === name);
-      if (read?.server === undefined) throw new Error(`The server "${name}" asks for no sign-in.`);
+      if (read?.server === undefined) throw new Error(`There is no server named "${name}".`);
       return read.server;
     };
     const signIns = this.#servers.signIns;
     return {
       start: async (name, options) => signIns.start(user, await serverOf(name), options),
-      finish: (flow, answer) => signIns.finish(user, flow, answer),
+      // A flow whose server his files no longer name, or now switch off, ends unfinished: nothing more is sent for it.
+      finish: async (flow, answer) => {
+        const name = signIns.flowOf(user, flow);
+        if (name !== undefined) {
+          const server = await serverOf(name).catch(async (error: unknown) => {
+            await signIns.cancel(user, flow);
+            throw error;
+          });
+          if (server.off === true) {
+            await signIns.cancel(user, flow);
+            throw new Error(`The server "${name}" is switched off in its file, so nothing signs in to it.`);
+          }
+        }
+        return signIns.finish(user, flow, answer);
+      },
       cancel: (flow) => signIns.cancel(user, flow),
       out: async (name) => signIns.out(user, await serverOf(name)),
       state: async (name) => signIns.state(user, await serverOf(name)),

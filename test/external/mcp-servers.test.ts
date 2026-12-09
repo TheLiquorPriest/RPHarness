@@ -96,6 +96,19 @@ test("a server of Pi's shape, as his file writes it: its variable names its secr
   await pidsOf(tools);
 });
 
+test("the folder a server starts in is part of what its switch allows: a server with none keeps its line as its target, and one whose folder changed waits again", async () => {
+  expect(McpServers.target(started())).toBe(FIXTURE_SERVER);
+  const inTools: McpServer = { ...started(), runs: { command: FIXTURE_SERVER, cwd: import.meta.dir } };
+  expect(McpServers.target(inTools)).toBe(`${FIXTURE_SERVER} (in ${import.meta.dir})`);
+  const allowed = new Set([McpServers.target(inTools)]);
+  const switches: SwitchesPort = { state: async (_user, thing) => (allowed.has(thing.target) ? "on" : "waiting") };
+  const tools = await keep(switches).tools(USER, [inTools], guidance, terms(), words);
+  expect(textOf(await toolNamed(tools, "echo").run({ tide: "high" }, ctx()))).toBe('{"tide":"high"}');
+  await pidsOf(tools);
+  const moved: McpServer = { ...started(), runs: { command: FIXTURE_SERVER, cwd: join(import.meta.dir, "fixtures") } };
+  expect((await servers?.tools(USER, [moved], guidance, terms(), words))?.map((tool) => [tool.name, tool.switchable?.target])).toEqual([["harbor", `${FIXTURE_SERVER} (in ${join(import.meta.dir, "fixtures")})`]]);
+});
+
 test("a call whose server sends nothing for mcp.callTimeoutSeconds is given up and said", async () => {
   const tools = await keep().tools(USER, [started()], guidance, terms({ callMs: 300 }), words);
   const slow = await toolNamed(tools, "slow").run({ ms: 2_000 }, ctx());

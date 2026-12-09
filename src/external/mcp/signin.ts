@@ -257,6 +257,7 @@ export class SignIns {
 
   /** Starts, or goes on with, a server's sign-in, once its own switch is on (`ExternalApi.signIn`'s `start`). */
   async start(user: string, server: McpServer, options: { redirect?: string; listen?: true } = {}): Promise<ServerSignInStart> {
+    if (server.off === true) throw new Error(`The server "${server.name}" is switched off in its file, so nothing signs in to it.`);
     if (!signsIn(server)) throw new Error(`The server "${server.name}" asks for no sign-in.`);
     const state = this.#d.switches === undefined ? "off" : await this.#d.switches.state(user, { kind: "mcp-server", name: server.name, target: server.runs.address });
     if (state !== "on") throw new Error(`The server "${server.name}" is not switched on: switch it on, then sign in.`);
@@ -298,6 +299,12 @@ export class SignIns {
       );
     }
     return { flow: flow.id, url: started.authorizationUrl, redirect: redirectUrl };
+  }
+
+  /** The name of the server an open flow of the user's signs in to. */
+  flowOf(user: string, flow: string): string | undefined {
+    const open = this.#flows.get(flow);
+    return open?.user === user ? open.server.name : undefined;
   }
 
   /** Finishes a flow with the address the browser ended at, pasted, or with what the host's route received. */

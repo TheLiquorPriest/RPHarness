@@ -63,7 +63,7 @@ export interface McpRead {
   path: string;
   level: LayerLevel;
   server?: McpServer;
-  /** Its command line or address, where the file gives one. */
+  /** What its switch allows, where the file gives it: its command line (and, after it, the folder it starts in) or its address. */
   written?: string;
   problems: string[];
 }
@@ -347,7 +347,8 @@ function readPi(name: string, given: unknown, file: FileText, read: Read): void 
     path: file.path,
     level: file.level,
   };
-  read(name, own, { server, written });
+  // The switch's target holds the folder a command starts in, after its line (`McpServers.target`).
+  read(name, own, { server, written: "command" in runs && runs.cwd !== undefined ? `${written} (in ${runs.cwd})` : written });
 }
 
 /** The part of a schema at a path of an entry: a property, a map's value, or a list's item. */

@@ -33,6 +33,11 @@ test("a server of Pi's shape reached at a url: its headers and its sign-in's own
   expect(servers[0]?.server?.protocol).toBeUndefined();
 });
 
+test("the line a server's switch allows holds the folder it starts in, after its command line", () => {
+  expect(read({ mcpServers: { harbor: { command: "node", args: ["./server.js"], cwd: "tools" } } }).servers[0]?.written).toBe("node ./server.js (in tools)");
+  expect(read({ mcpServers: { harbor: { command: "node", args: ["./server.js"] } } }).servers[0]?.written).toBe("node ./server.js");
+});
+
 test("a server its file switches off is read, and marked off", () => {
   expect(read({ mcpServers: { harbor: { command: "harbor", enabled: false } } }).servers[0]?.server?.off).toBe(true);
 });

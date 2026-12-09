@@ -11,6 +11,7 @@ import { externalList } from "../../src/external/list";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
 import type { McpServer } from "../../src/files/mcp";
+import { type Stage, stage, USER as READER } from "../harness/support";
 import { ctx, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
 
 const ACCESS = "fixture-access-token-5518";
@@ -20,9 +21,12 @@ const terms: McpTerms = { commandTimeout: 5_000, httpTimeout: 5_000, answerMax: 
 
 let opened: Server<undefined>[] = [];
 let servers: McpServers | undefined;
+let staged: Stage | undefined;
 afterEach(async () => {
   await servers?.close();
   servers = undefined;
+  await staged?.close();
+  staged = undefined;
   for (const one of opened) one.stop(true);
   opened = [];
 });
@@ -145,6 +149,16 @@ test("a sign-in his file gives its own client and callback port goes back to tha
   expect(new URL(started.url).searchParams.get("client_id")).toBe("harbor-client");
   expect(authorization.asked).not.toContain("/register");
   await servers.signIns.cancel(USER, started.flow);
+});
+
+test("the host's press refuses a server his files do not name, and one his file switches off, sending nothing to it or its authorization server", async () => {
+  const authorization = authorizationServer();
+  const address = protectedServer(authorization.origin);
+  const s = (staged = await stage({ files: { ".tools/mcp.json": JSON.stringify({ mcpServers: { vault: { url: address, enabled: false } } }) }, switches: { state: async () => "on" }, answers: [] }));
+  const signIn = s.harness.external.signIn(READER);
+  await expect(signIn.start("harbor")).rejects.toThrow('There is no server named "harbor".');
+  await expect(signIn.start("vault")).rejects.toThrow('The server "vault" is switched off in its file, so nothing signs in to it.');
+  expect(authorization.asked).toEqual([]);
 });
 
 test("a sign-in is refused while the server's own switch is not on, and for a server that asks for none", async () => {

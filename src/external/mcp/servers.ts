@@ -134,7 +134,9 @@ export class McpServers {
 
   /** What exactly the server runs or calls: what its switch is for. */
   static target(server: McpServer): string {
-    return "command" in server.runs ? server.runs.command : server.runs.address;
+    if (!("command" in server.runs)) return server.runs.address;
+    // The folder it starts in is part of what it runs: `./server.js` is another program elsewhere.
+    return server.runs.cwd !== undefined ? `${server.runs.command} (in ${server.runs.cwd})` : server.runs.command;
   }
 
   /** How long a request of the server may go without a word from it: its file's own `timeout`, else `mcp.callTimeoutSeconds`. */

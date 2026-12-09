@@ -202,6 +202,12 @@ export interface RunnerOptions {
    * briefing.
    */
   changed?(): Promise<string>;
+  /**
+   * What is handed to it again before a request, once it has made a call (a file pinned for it that
+   * changed since it was handed it, 4.103): a message that goes into its work after all its work so
+   * far, so that the start of its requests does not move; none where nothing is.
+   */
+  again?(): Promise<AgentMessage | undefined>;
   /** A judging model's run (§5.4): the question rule it answers and the agent whose message it judges, which its start record names. */
   judges?: { rule: string; agent: string };
   /** What its calls are for, which its start record names and its run's usage is split by (`agent_started.operation`); none in a runner made bare. */
@@ -1073,6 +1079,11 @@ export class AgentRunner {
       }
       const changed = this.#o.changed;
       if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
+      const again = this.#o.again;
+      if (stint !== undefined && again !== undefined && stint.halt === undefined && this.#calls > 0) {
+        const handed = await again();
+        if (handed !== undefined) this.#pi.state.messages = [...this.#pi.state.messages, handed];
+      }
       const point = this.#o.point;
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // A start that goes on from earlier work, weighed as its first request is about to go, the point's work done: past its room it is not sent, and the work ends refused with its size.

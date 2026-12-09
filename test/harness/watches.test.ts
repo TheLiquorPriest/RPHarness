@@ -11,7 +11,8 @@ import { join } from "node:path";
 import type { FileChange, FilesPort, FileWatcher, Layer, Log, Refused, Scope, TurnRequest, UserScope, WatchTarget } from "../../src/contract";
 import { FileError } from "../../src/hosts/disk";
 import { Watches } from "../../src/harness/watches";
-import { request, type Stage, stage, textOf } from "./support";
+import { heard, type HostToolFixture, request, type Stage, stage, textOf } from "./support";
+import { jobOf } from "../jobs/support";
 
 const SCOPE: Scope = { user: "reader", chat: "lighthouse", session: "s1" };
 const LAYERS: Layer[] = [
@@ -196,52 +197,28 @@ describe("a reader kept by the watches", () => {
   });
 });
 
-/**
- * The folder host's file port as the harness is given it, hearing what its watches are told: how many watches stand,
- * and each view path reported to the harness, after the harness was told it.
- */
-function heard(): { wrap: (inner: FilesPort) => FilesPort; until: (what: () => boolean) => Promise<void>; stood: () => number; paths: string[] } {
-  let stood = 0;
-  const paths: string[] = [];
-  const waiting = new Set<() => void>();
-  const wake = () => {
-    for (const one of waiting) one();
-  };
-  const until = (what: () => boolean): Promise<void> => {
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    if (what()) resolve();
-    else {
-      // The platform's watch is what is waited on: it reports within about two seconds where it is native.
-      const timer = setTimeout(() => reject(new Error("The watch did not tell the harness in 10 s.")), 10_000);
-      const one = () => {
-        if (!what()) return;
-        clearTimeout(timer);
-        waiting.delete(one);
-        resolve();
-      };
-      waiting.add(one);
-    }
-    return promise;
-  };
-  const wrap = (inner: FilesPort): FilesPort => {
-    const watch = inner.watch;
-    if (watch === undefined) throw new Error("The folder host gives a watch.");
-    return {
-      ...inner,
-      watch: async (scope, targets, onChange) => {
-        const made = await watch.call(inner, scope, targets, (change) => {
-          onChange(change);
-          if (change.kind === "paths") paths.push(...change.paths);
-          wake();
-        });
-        if (!("status" in made)) stood += 1;
-        wake();
-        return made;
-      },
-    };
-  };
-  return { wrap, until, stood: () => stood, paths };
-}
+describe("a run's pinned files", () => {
+  test("the chat's watch is set again over a file pinned for a run; the run is told every file may have changed until then and after lost events, and else the paths reported", async () => {
+    const d = driven();
+    const watches = new Watches(d.files, d.log);
+    watches.fresh(SCOPE, async () => 0);
+    await settled(d, 2);
+    const changed = watches.pinned(SCOPE, ["persistent-workspace/plan.md"]);
+    await settled(d, 2);
+    const chats = d.set.filter((one) => one.chat);
+    expect(chats.map((one) => ({ stopped: one.stopped, plan: one.targets.some((target) => target.path === "persistent-workspace/plan.md") }))).toEqual([
+      { stopped: true, plan: false },
+      { stopped: false, plan: true },
+    ]);
+    expect(changed().all).toBe(true);
+    expect(changed()).toEqual({ all: false, paths: new Set() });
+    chats[1]!.tell({ kind: "paths", paths: ["persistent-workspace/plan.md"] });
+    expect(changed()).toEqual({ all: false, paths: new Set(["persistent-workspace/plan.md"]) });
+    chats[1]!.tell({ kind: "overflow" });
+    expect(changed().all).toBe(true);
+    await watches.close();
+  });
+});
 
 describe("through real turns, the watch standing", () => {
   let open: Stage | undefined;
@@ -303,5 +280,66 @@ describe("through real turns, the watch standing", () => {
     expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
     expect(s.trace.of("rule_fired").map((record) => record.event.firing.rule)).toEqual([]);
     expect(s.model.requests).toHaveLength(2);
+  });
+
+  /** A keeper with a window and its pinned plan, a tool of the host's that changes the plan on the disk as its user would and answers once the watch has told the harness, and the stage's files. */
+  function pinnedKeeper(ear: ReturnType<typeof heard>, dir: () => string): { files: Record<string, string>; config: string; tools: Record<string, HostToolFixture> } {
+    const plan = "chats/wren-hale/lighthouse/persistent-workspace/plan.md";
+    return {
+      files: {
+        ".agents/lead.md": "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n",
+        ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [fixture_tide, window]\n---\nFixture keeper: keep the plan.\n",
+        [plan]: "Fixture plan: sail at the first tide.\n",
+      },
+      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: keeper }\n",
+      tools: {
+        fixture_tide: {
+          tier: "read",
+          description: "Fixture tool: the tide turns.",
+          run: async () => {
+            // The watch over the pinned file stands (the chat's, set again once the file was pinned) before the file changes.
+            await ear.until(() => ear.covers("persistent-workspace/plan.md"));
+            await writeFile(join(dir(), "files", plan), "Fixture plan: sail at the second tide.\n");
+            await ear.until(() => ear.paths.includes("persistent-workspace/plan.md"));
+            return { content: [{ type: "text", text: "The tide turned." }] };
+          },
+        },
+      },
+    };
+  }
+
+  /** Its request after the plan changed: the plan's new text after its work, the copy before gone from its place. */
+  function handedAgain(before: { messages: readonly unknown[] }, after: { messages: readonly Parameters<typeof textOf>[0][] }): void {
+    const told = after.messages.slice(before.messages.length).map((message) => textOf(message)).join("\n");
+    expect(told).toContain("Fixture plan: sail at the second tide.");
+    expect(after.messages.map((message) => textOf(message)).join("\n")).not.toContain("sail at the first tide");
+  }
+
+  test("a sub-agent's pinned file changed on the disk while its work goes on is handed to it again before its next request, in the place of the copy before", async () => {
+    const ear = heard();
+    let s: Stage | undefined;
+    const keeper = pinnedKeeper(ear, () => s!.dir);
+    s = open = await stage({
+      filesPort: ear.wrap,
+      ...keeper,
+      answers: [{ pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Keep the plan." } }] }, { pieces: [{ call: "fixture_tide", args: {} }] }, { pieces: [{ text: "The plan is kept." }] }, REPLY],
+    });
+    expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
+    const [, first, second] = s.model.requests;
+    expect(first!.messages.map((message) => textOf(message)).join("\n")).toContain("sail at the first tide");
+    handedAgain(first!, second!);
+  });
+
+  test("a job's agent's pinned file changed on the disk while its work goes on is handed to it again before its next request, in the place of the copy before", async () => {
+    const ear = heard();
+    let s: Stage | undefined;
+    const keeper = pinnedKeeper(ear, () => s!.dir);
+    s = open = await stage({ filesPort: ear.wrap, ...keeper, answers: [{ pieces: [{ call: "fixture_tide", args: {} }] }, { pieces: [{ text: "The plan is kept." }] }] });
+    const ended = () => s!.trace.seen(() => s!.trace.of("job").some((record) => record.event.job.state === "done"));
+    jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Keep the plan." }));
+    await ended();
+    const [first, second] = s.model.requests;
+    expect(first!.messages.map((message) => textOf(message)).join("\n")).toContain("sail at the first tide");
+    handedAgain(first!, second!);
   });
 });

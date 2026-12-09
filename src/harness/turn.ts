@@ -16,6 +16,7 @@
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
 import type { Watches } from "./watches";
+import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, ThinkingContent } from "@earendil-works/pi-ai";
@@ -1349,7 +1350,21 @@ export class Turn {
     this.#thoughts = this.#seat?.seat.kept !== true && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
     const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
+    // Each file pinned for the lead, handed again before its next request where it changed (4.103): read as it was at the start, laid by the given part after its work so far, in the place of the copy before it in its window.
+    const watching = this.#c.watches;
+    const handedAgain =
+      watching === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope,
+            handed: givenFound,
+            pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => (await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice)).found,
+            lay: async (items) => layAgain(items, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
+          });
     const leadOptions: Omit<RunnerOptions, "loop"> = {
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: this.#lead,
       trace: this.#trace,
       model: model.model,
@@ -2576,7 +2591,22 @@ export class Turn {
     const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
     const loop = await this.#own(ref);
+    // Each file pinned for the writer, handed again before its next request where it changed (4.103), as the lead's are.
+    const watching = this.#c.watches;
+    const writerSlice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    const handedAgain =
+      watching === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope: this.scope,
+            handed: givenFound,
+            pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => (await this.#given(guidance, ref, names.map((item) => ({ ref: item, from: "again" as const })), writerSlice)).found,
+            lay: async (items) => layAgain(items, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
+          });
     const runner = new AgentRunner({
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: this.#trace,
       model: model.model,

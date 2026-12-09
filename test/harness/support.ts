@@ -464,3 +464,55 @@ export function png(width: number, height: number): Uint8Array {
   header[9] = 2;
   return new Uint8Array(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", new Uint8Array())]));
 }
+
+/**
+ * The folder host's file port as the harness is given it, hearing what its watches are told: how many watches stand,
+ * whether one stood over a path, and each view path reported to the harness, after the harness was told it.
+ */
+export function heard(): { wrap: (inner: FilesPort) => FilesPort; until: (what: () => boolean) => Promise<void>; stood: () => number; covers: (path: string) => boolean; paths: string[] } {
+  let stood = 0;
+  /** The targets of each watch that stood, the latest last. */
+  const standing: string[][] = [];
+  const paths: string[] = [];
+  const waiting = new Set<() => void>();
+  const wake = () => {
+    for (const one of waiting) one();
+  };
+  const until = (what: () => boolean): Promise<void> => {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    if (what()) resolve();
+    else {
+      // The platform's watch is what is waited on: it reports within about two seconds where it is native.
+      const timer = setTimeout(() => reject(new Error(`The watch did not tell the harness in 10 s: stood ${stood}, paths ${JSON.stringify(paths)}`)), 10_000);
+      const one = () => {
+        if (!what()) return;
+        clearTimeout(timer);
+        waiting.delete(one);
+        resolve();
+      };
+      waiting.add(one);
+    }
+    return promise;
+  };
+  const wrap = (inner: FilesPort): FilesPort => {
+    const watch = inner.watch;
+    if (watch === undefined) throw new Error("The folder host gives a watch.");
+    return {
+      ...inner,
+      watch: async (scope, targets, onChange) => {
+        const made = await watch.call(inner, scope, targets, (change) => {
+          onChange(change);
+          if (change.kind === "paths") paths.push(...change.paths);
+          wake();
+        });
+        if (!("status" in made)) {
+          stood += 1;
+          standing.push(targets.map((target) => target.path));
+        }
+        wake();
+        return made;
+      },
+    };
+  };
+  return { wrap, until, stood: () => stood, covers: (path) => standing.some((targets) => targets.includes(path)), paths };
+}

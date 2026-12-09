@@ -53,6 +53,7 @@ import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import type { Watches } from "../harness/watches";
+import { layAgain, pinsAgain } from "../harness/pins";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
@@ -1193,7 +1194,22 @@ export class Team implements TeamWork {
     const openingLaid = laid !== undefined && instructions !== "";
     const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
     const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
+    // Each file pinned for it, handed again before its next request where it changed (4.103): read as it was at its start, through its door, laid by its given part after its work so far, in the place of the copy before it in its window.
+    const watching = d.watches;
+    const where = d.trace.scope;
+    const handedAgain =
+      watching === undefined || where.chat === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope: { user: where.user, chat: where.chat, session: where.session, ...(where.turn !== undefined ? { turn: where.turn } : {}) },
+            handed: given.blocks,
+            pins: wanted.list.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => (await attach({ env: d.env, scope: where, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, names.map((name) => ({ ref: name, from: "again" as const })))).blocks.map((block) => handedText(block, undefined)),
+            lay: async (items) => layAgain(await doored(gate, items, holds, laidAt), own.given, agentWindow, d.trace.clock.now()),
+          });
     const options: Omit<RunnerOptions, "loop"> = {
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: d.trace,
       model: model.model,

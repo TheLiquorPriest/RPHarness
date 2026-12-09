@@ -12,6 +12,10 @@
 // not be set or stopped is said in the log once for each cause, and set again at the next run of its
 // chat; one is closed after `files.watchIdleSeconds` with no check of its chat.
 //
+// A chat's watch covers too each file pinned for an agent of it that a run has asked for (`pinned`),
+// and tells the run which of its files were reported since it last asked, or that any of them may
+// have changed where the watch was not whole; a pinned file new to the watch sets it again.
+//
 // Built on Pi: the watch is Pi's (`FileWatcher`, `FileChange`); the harness keeps only what it reads
 // again by them.
 
@@ -33,6 +37,23 @@ interface Watch {
   idleMs?: number;
   /** The causes said in the log, each once. */
   said: Set<string>;
+  /** Files pinned for a run, watched besides the guidance; and those the watch stands over now. */
+  pins: Set<string>;
+  covers: Set<string>;
+  /** What each run that asked for pinned files has not yet been told, held only while the run holds it. */
+  told: Set<WeakRef<Pending>>;
+}
+
+/** What a run has not yet been told of its pinned files: the paths reported, or that any of them may have changed. */
+interface Pending {
+  all: boolean;
+  paths: Set<string>;
+}
+
+/** What changed of a run's pinned files since it last asked: the view paths reported, or `all`, any of them. */
+export interface PinsChanged {
+  all: boolean;
+  paths: ReadonlySet<string>;
 }
 
 const NOT_SET = "The files of guidance could not be watched; they are read again before each of an agent's requests.";
@@ -74,6 +95,37 @@ export class Watches {
     };
   }
 
+  /**
+   * The chat's watch over `paths` too (files pinned for a run), and a reader of what changed of them
+   * since it was last asked: the paths reported; or all of them, at its first ask (a change made
+   * since they were read before the run's start), and wherever the watch is not whole.
+   */
+  pinned(scope: Scope, paths: readonly string[]): () => PinsChanged {
+    const key = JSON.stringify([scope.user, scope.chat]);
+    const watch = this.#watch(key);
+    const pending: Pending = { all: true, paths: new Set() };
+    watch.told.add(new WeakRef(pending));
+    for (const path of paths) watch.pins.add(path);
+    const where = { user: scope.user, chat: scope.chat, session: scope.session };
+    if (this.#files.watch !== undefined) {
+      // A pinned file the watch does not stand over sets it again, once it is set.
+      const again = () => {
+        if (watch.watcher !== undefined && paths.some((path) => !watch.covers.has(path))) void this.#drop(watch).then(() => this.#open(key, where));
+      };
+      if (watch.opening !== undefined) void watch.opening.then(again);
+      else if (watch.watcher !== undefined) again();
+      else this.#open(key, where);
+    }
+    return () => {
+      this.#keep(watch);
+      if (!watch.whole) return { all: true, paths: new Set() };
+      const changed: PinsChanged = { all: pending.all, paths: pending.paths };
+      pending.all = false;
+      pending.paths = new Set();
+      return changed;
+    };
+  }
+
   /** Stops every watch. */
   async close(): Promise<void> {
     this.#closed = true;
@@ -110,13 +162,21 @@ export class Watches {
   /** Sets a watch where none stands and none is being set. */
   #open(key: string, scope: Scope | UserScope): void {
     if (this.#closed) return;
-    const known = this.#watches.get(key);
-    if (known !== undefined && (known.watcher !== undefined || known.opening !== undefined)) return;
-    const watch: Watch = known ?? { whole: false, count: 0, said: new Set() };
-    this.#watches.set(key, watch);
+    const watch = this.#watch(key);
+    if (watch.watcher !== undefined || watch.opening !== undefined) return;
     watch.opening = this.#set(key, scope, watch).finally(() => {
       watch.opening = undefined;
     });
+  }
+
+  /** The watch of a key, made where there is none yet. */
+  #watch(key: string): Watch {
+    let watch = this.#watches.get(key);
+    if (watch === undefined) {
+      watch = { whole: false, count: 0, said: new Set(), pins: new Set(), covers: new Set(), told: new Set() };
+      this.#watches.set(key, watch);
+    }
+    return watch;
   }
 
   async #set(key: string, scope: Scope | UserScope, watch: Watch): Promise<void> {
@@ -131,10 +191,18 @@ export class Watches {
       targets.push({ path: layer.mount });
       for (const folder of Object.values(layer.folders)) if (folder !== undefined) targets.push({ path: `${layer.mount}${folder}/`, recursive: true });
     }
+    const covers = new Set(watch.pins);
+    for (const path of covers) targets.push({ path });
     let made: FileWatcher | Refused;
     try {
       made = await files.watch.call(files, scope, targets, (change) => {
         watch.count += 1;
+        for (const ref of watch.told) {
+          const pending = ref.deref();
+          if (pending === undefined) watch.told.delete(ref);
+          else if (change.kind === "paths") for (const path of change.paths) pending.paths.add(path);
+          else pending.all = true;
+        }
         if (change.kind === "paths") return;
         // Lost events or a stop: every file may have changed, and is read as before until a watch stands again.
         watch.whole = false;
@@ -159,6 +227,7 @@ export class Watches {
       return;
     }
     watch.watcher = made;
+    watch.covers = covers;
     watch.whole = true;
     if (settings.watchIdle !== undefined) watch.idleMs = settings.watchIdle;
     this.#keep(watch);
@@ -168,6 +237,12 @@ export class Watches {
   async #drop(watch: Watch): Promise<void> {
     clearTimeout(watch.idle);
     watch.whole = false;
+    // Until a watch stands again, nothing is known of the pinned files: every run is told they may have changed.
+    for (const ref of watch.told) {
+      const pending = ref.deref();
+      if (pending === undefined) watch.told.delete(ref);
+      else pending.all = true;
+    }
     const watcher = watch.watcher;
     watch.watcher = undefined;
     await watcher?.stop(BACKGROUND_CONTEXT);

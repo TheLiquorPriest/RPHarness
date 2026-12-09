@@ -292,13 +292,22 @@ export interface ModelLimits {
   asked: ModelFigure[];
 }
 
-/** The providers RPH can sign in to (§13.2). */
-export type SignInProvider = "anthropic" | "openai";
+/** A provider RPH can sign in to: the id of one the Connections page offers whose `auth` holds `signin`. */
+export type SignInProvider = string;
 
-/** A sign-in started: the flow to finish, the address the user opens, and what to know first. */
+/** A sign-in started: the flow, the address the user opens, what he gives back, and what to know first. */
 export interface SignInStart {
   flow: string;
+  /** Where he signs in, or where he enters `code`. */
   url: string;
+  /**
+   * What he pastes back to finish it (`finish`): the code the provider shows, or the address his
+   * browser ended at. Null: nothing; the flow finishes by itself once he has signed in at `url`,
+   * and `state` says when.
+   */
+  paste: "code" | "address" | null;
+  /** The code he enters at `url`, for a sign-in that gives one. */
+  code?: string;
   note: string;
 }
 

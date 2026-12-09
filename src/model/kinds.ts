@@ -23,11 +23,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ConnectionAuth, ProviderOffer, SignInProvider } from "../contract";
-
-export function isSignInProvider(value: unknown): value is SignInProvider {
-  return value === "anthropic" || value === "openai";
-}
+import type { ConnectionAuth, ProviderOffer } from "../contract";
 
 /** Sampling parameters by their usual names, as a chat application's preset sets them; each one left out is the connection's own. */
 export interface Sampling {

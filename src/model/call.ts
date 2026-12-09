@@ -63,7 +63,7 @@ import { createHash } from "node:crypto";
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
-import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
@@ -329,8 +329,8 @@ interface PayloadChanges {
   thinking: boolean;
   /** Nobody knows how long a reply the model can write and the call asked for no room: the cap pi-ai fills in on its own (one token, for a model with no limit) is taken out, so the provider's own default stands. */
   uncapped: boolean;
-  /** A call on an Anthropic sign-in: the line pi-ai puts first in the system prompt is this one, or none where it is undefined. */
-  signin?: { line: string | undefined };
+  /** A call on a sign-in, on Anthropic's API: the line pi-ai puts first in the system prompt on an Anthropic sign-in is this one, or none where it is undefined. `own` is the call's own first system text: a first block that is it is no line of pi-ai's (a GitHub Copilot sign-in's request has none). */
+  signin?: { line: string | undefined; own: string | undefined };
   /** A call to DeepSeek whose transcript ends on the model's own message: that message is marked for DeepSeek to continue it, carrying the thinking it continues only where it has some, as Lumiverse sends one. */
   prefix: boolean;
   /** The transcript holds a picture given by its web address (`PICTURE_ADDRESS`): each is sent by that address. */
@@ -348,8 +348,8 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       if (!thinking) setAll(payload, sampling, { top_p: "top_p", top_k: "top_k" });
       setAll(payload, sampling, { stop: "stop_sequences" });
       if (serial && hasTools) payload.tool_choice = { ...(isRecord(payload.tool_choice) ? payload.tool_choice : { type: "auto" }), disable_parallel_tool_use: true };
-      // pi-ai puts its own line first on a sign-in's request (it signs the request as Claude Code's): the file's stands in its place.
-      if (signin !== undefined && Array.isArray(payload.system) && isRecord(payload.system[0])) {
+      // pi-ai puts its own line first on an Anthropic sign-in's request (it signs the request as Claude Code's): the file's stands in its place. A first block that is the call's own is left as it is.
+      if (signin !== undefined && Array.isArray(payload.system) && isRecord(payload.system[0]) && payload.system[0].text !== signin.own) {
         if (signin.line !== undefined) payload.system[0] = { ...payload.system[0], text: signin.line };
         else payload.system.shift();
         if (payload.system.length === 0) delete payload.system;
@@ -710,7 +710,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       providerDefault: leftToProvider,
       thinking: reasoning !== undefined || leftToProvider,
       uncapped: room === undefined,
-      ...(connection.auth === "signin" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine } } : {}),
+      ...(connection.auth === "signin" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine, own: messages[0]?.role === "system" ? contentText(messages[0].content) : undefined } } : {}),
       prefix,
       addresses: holdsAddress(context.messages),
     };

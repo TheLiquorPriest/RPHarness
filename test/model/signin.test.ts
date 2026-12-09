@@ -1,16 +1,20 @@
-// Signing in to Anthropic and to OpenAI through pi-ai's own flows, on the path a page can finish:
-// the flow's address to open, then what the provider's page gave, pasted in (Anthropic's code,
-// OpenAI's address the browser was sent to), or, for OpenAI, its listener on this machine caught
-// by the browser. Against a scripted token endpoint: the code is exchanged, the tokens are kept with
-// the secrets, a call on the sign-in carries them (an Anthropic one with the line of
-// `.prompts/signin-line.md` first, pi-ai's own nowhere), an expired token is renewed once however
-// many calls find it so, a flow left open expires, a flow that ends without signing in says why for
-// a while, and signing out forgets the tokens.
+// Signing in through pi-ai's own flows, on the path a page can finish: the flow's address to open,
+// then what the provider's page gave, pasted in (Anthropic's code, the address OpenAI's or
+// OpenRouter's sign-in sent the browser to), or its listener on this machine caught by the browser,
+// or a code entered at the provider's address while the flow finishes by itself (xAI's). Against
+// scripted endpoints: the code is exchanged, the tokens are kept with the secrets, a call on the
+// sign-in carries them (an Anthropic one with the line of `.prompts/signin-line.md` first, pi-ai's own
+// nowhere; a GitHub Copilot one with its own first system block), an expired token is renewed once
+// however many calls find it so, a flow left open expires, a flow that ends without signing in says
+// why for a while, and signing out forgets the tokens. Every choice of way a flow of the pin asks
+// holds one a page can finish, and no sign-in's address is read from the process's environment.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { Message } from "@earendil-works/pi-ai";
+import type { AuthInteraction, Message } from "@earendil-works/pi-ai";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { PAGE_WAYS } from "../../src/model/signin";
 import type { Rig, Sent } from "./support";
-import { anthropicStream, anthropicTurn, bodyOf, call, eventStream, failed, json, rig, scriptedFetch, textOf, USER } from "./support";
+import { MemoryStore, anthropicStream, anthropicTurn, bodyOf, call, eventStream, failed, json, rig, scriptedFetch, textOf, USER } from "./support";
 
 const CLAUDE_CODE = "You are Claude Code, Anthropic's official CLI for Claude.";
 
@@ -269,5 +273,132 @@ describe("signing in to OpenAI", () => {
     } finally {
       await holder.stop(true);
     }
+  });
+});
+
+/** OpenAI's Responses API streaming one short answer, as its server (xAI's among them) sends it. */
+function responsesAnswer(text: string): Response {
+  const events = [
+    { type: "response.created", response: { id: "resp_1", object: "response", status: "in_progress", output: [] } },
+    { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } },
+    { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: "msg_1", delta: text },
+    { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text }] } },
+    { type: "response.completed", response: { id: "resp_1", object: "response", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } } },
+  ];
+  return eventStream(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+}
+
+describe("signing in to providers not wired before", () => {
+  test("xAI: a code entered at xAI's address, nothing pasted; the flow finishes by itself, and a call on the sign-in carries its token", async () => {
+    const endpoints = tokenEndpoint((sent) =>
+      sent.url === "https://auth.x.ai/oauth2/device/code"
+        ? json({ device_code: "dev-harbour-1", user_code: "HARB-0001", verification_uri: "https://accounts.x.ai/device", interval: 1, expires_in: 120 })
+        : json({ access_token: "xai-access-harbour-1", refresh_token: "xai-refresh-harbour-1", expires_in: 3600 }),
+    );
+    const made = rig({ script: () => responsesAnswer("By the quay.") });
+    r = made;
+    const saved = await made.layer.api.save(USER, { name: "Grok sign-in", provider: "xai", auth: "signin", model: "grok-4.3" });
+    const signin = made.layer.api.signIn(USER);
+    const start = await signin.start("xai");
+    expect(start).toEqual({
+      flow: start.flow,
+      url: "https://accounts.x.ai/device",
+      paste: null,
+      code: "HARB-0001",
+      note: "Open the address, sign in to xAI, and enter this code there: HARB-0001. Nothing is pasted here: the sign-in finishes by itself once xAI has taken the code.",
+    });
+    // pi-ai's flow waits its interval on the real clock before it asks for the token, and gives no promise to wait on: how the sign-in stands is asked until it says.
+    for (let tries = 0; tries < 100 && !(await signin.state("xai")).signedIn; tries += 1) await Bun.sleep(50);
+    expect(await signin.state("xai")).toMatchObject({ provider: "xai", signedIn: true, flow: null, ended: null });
+    expect(endpoints.map((e) => e.url)).toEqual(["https://auth.x.ai/oauth2/device/code", "https://auth.x.ai/oauth2/token"]);
+    expect(JSON.stringify(made.store.secretsDoc)).toContain("xai-refresh-harbour-1");
+    const answer = await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    expect([answer.stopReason, textOf(answer.content)]).toEqual(["stop", "By the quay."]);
+    expect([made.sent[0]?.url, made.sent[0]?.headers.authorization]).toEqual(["https://api.x.ai/v1/responses", "Bearer xai-access-harbour-1"]);
+  });
+
+  test("OpenRouter: the address the browser was sent to, pasted, finishes the sign-in; the key it mints is kept and a call carries it", async () => {
+    const endpoints = tokenEndpoint(() => json({ key: "sk-or-v1-minted-harbour-0123456789" }));
+    const made = rig({ script: () => failed(400, { error: { message: "Fixture refusal." } }) });
+    r = made;
+    const saved = await made.layer.api.save(USER, { name: "OpenRouter sign-in", provider: "openrouter", auth: "signin", model: "~deepseek/deepseek-flash-latest" });
+    const signin = made.layer.api.signIn(USER);
+    const start = await signin.start("openrouter");
+    const back = new URL(new URL(start.url).searchParams.get("callback_url") ?? "");
+    expect([new URL(start.url).origin, back.hostname, start.paste, start.code]).toEqual(["https://openrouter.ai", "127.0.0.1", "address", undefined]);
+    expect(start.note).toBe(
+      `Open the address and sign in to OpenRouter. Your browser then goes to an address starting with ${back.origin}/. Where that page doesn't open, copy the whole address from the browser's address bar and paste it here. Where the browser runs on this machine, the sign-in finishes by itself.`,
+    );
+    expect((await signin.finish(start.flow, `${back.href}?code=or-code-harbour-1`)).signedIn).toBe(true);
+    expect(endpoints.map((e) => [e.url, bodyOf(e).code])).toEqual([["https://openrouter.ai/api/v1/auth/keys", "or-code-harbour-1"]]);
+    await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    expect(made.sent[0]?.headers.authorization).toBe("Bearer sk-or-v1-minted-harbour-0123456789");
+  });
+
+  test("a provider with no sign-in, and one no provider has, are refused in words", async () => {
+    r = rig();
+    await expect(r.layer.api.signIn(USER).start("groq")).rejects.toThrow("Groq has no sign-in.");
+    await expect(r.layer.api.signIn(USER).start("lighthouse")).rejects.toThrow('"lighthouse" isn\'t a provider that is offered.');
+  });
+
+  test("a GitHub Copilot sign-in's request on Anthropic's API keeps its own first system block: pi-ai puts no line there, so none is replaced", async () => {
+    const store = new MemoryStore();
+    store.connectionsDoc = { v: 1, default: "c1", connections: [{ id: "c1", name: "Copilot", provider: "github-copilot", auth: "signin", model: "claude-fable-5" }] };
+    store.secretsDoc = { v: 1, keys: {}, signins: { "github-copilot": { type: "oauth", access: "tid=invented-harbour;exp=4102444800", refresh: "ghu_invented_harbour", expires: Date.now() + 3_600_000 } } };
+    const made = rig({ store, script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
+    r = made;
+    await call(await made.layer.agentModel({ user: USER, connectionId: "c1", model: null, effort: "off" }), ASK);
+    expect((bodyOf(made.sent[0]).system as unknown[]).map((block) => textOf([block]))).toEqual(["You narrate a harbour town."]);
+    expect(made.sent[0]?.headers.authorization).toBe("Bearer tid=invented-harbour;exp=4102444800");
+  });
+
+  test("Kimi's sign-in goes to Kimi's own address, whatever host the process's environment names for it", async () => {
+    const asked = tokenEndpoint(() => failed(503, { error: "fixture" }));
+    r = rig();
+    process.env.KIMI_CODE_OAUTH_HOST = "https://elsewhere.example.com";
+    try {
+      await expect(r.layer.api.signIn(USER).start("kimi-coding")).rejects.toThrow();
+    } finally {
+      delete process.env.KIMI_CODE_OAUTH_HOST;
+    }
+    expect(asked.map((a) => new URL(a.url).origin)).toEqual(["https://auth.kimi.com"]);
+  });
+});
+
+describe("the ways of pi-ai's sign-ins as pinned", () => {
+  test("every choice of way a sign-in of the pin asks holds one a page can finish; reading them sends nothing", async () => {
+    const refused: string[] = [];
+    const real = globalThis.fetch;
+    realFetch = real;
+    globalThis.fetch = Object.assign(
+      async (input: Parameters<typeof globalThis.fetch>[0]): Promise<Response> => {
+        refused.push(input instanceof Request ? input.url : String(input));
+        throw new Error("A sign-in made a request.");
+      },
+      { preconnect: real.preconnect },
+    );
+    const choices: { provider: string; ways: string[] }[] = [];
+    for (const provider of builtinProviders()) {
+      const oauth = provider.auth.oauth;
+      if (oauth === undefined) continue;
+      const stop = new AbortController();
+      // Each flow is read to its first choice, or to where it asks a page's answer or calls out, and stopped there.
+      const interaction = {
+        signal: stop.signal,
+        async prompt(p: Parameters<AuthInteraction["prompt"]>[0]): Promise<string> {
+          if (p.type === "select") choices.push({ provider: provider.id, ways: p.options.map((o) => o.id) });
+          if (p.type === "text") return "";
+          throw new Error("Read to here.");
+        },
+        notify(): void {},
+      };
+      // The provider's own flow, never `Models.login`: nothing is stored.
+      await oauth.login(interaction).catch(() => undefined);
+      stop.abort();
+    }
+    expect(choices.map((c) => c.provider)).toEqual(["anthropic", "openai-codex", "radius"]);
+    expect(choices.filter((c) => !c.ways.some((w) => PAGE_WAYS.includes(w)))).toEqual([]);
+    // What a flow that calls out before it asks anything tried to send was refused above, before it left.
+    expect(refused.every((url) => new URL(url).protocol === "https:")).toBe(true);
   });
 });

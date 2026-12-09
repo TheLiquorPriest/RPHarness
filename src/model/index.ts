@@ -8,8 +8,9 @@
 //   it calls its model through (`agentModel`, whose choice names the user the agent acts for); each
 //   call is shaped from the agent's connection as it stands at the time of the call;
 // - the host's way in (the contract's `ModelsApi`): the connections as the Connections page keeps
-//   them, a connection's test call and its models, each model's limits, the sign-ins to Anthropic
-//   and OpenAI, requests passed through, and the vectors of texts for a host's search by meaning
+//   them, the kinds it offers (pi-ai's providers, kinds.ts), a connection's test call and its
+//   models, each model's limits, the sign-ins pi-ai has (signin.ts), requests passed through, and
+//   the vectors of texts for a host's search by meaning
 //   (embed.ts), each for the user it names;
 // - the end of an agent session's prompt cache (`ended`), the user's session alone;
 // - a turn's start (`turnStarting`): the user's connections are read again through the host, so that

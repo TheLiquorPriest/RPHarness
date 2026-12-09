@@ -39,6 +39,8 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
     },
     {
       name: JOB_CANCEL,
+      // It cancels a job: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+      sequential: true,
       family: "jobs",
       tier: "read",
       description: texts.get(JOB_CANCEL)?.description ?? "",

@@ -10,6 +10,8 @@ export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
   const names = { type: "array", items: { type: "string" } };
   return {
     name: "say",
+    // It says words to others: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

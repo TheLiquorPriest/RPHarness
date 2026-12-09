@@ -207,6 +207,8 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
   const member = { type: "object", properties: { who: { type: "string" }, as: { type: "string", enum: ["writer", "reader"] } }, required: ["who"] };
   return {
     name: WINDOW,
+    // It opens, lets go of and brings back the agent's windows: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: WINDOW,
     tier: "read",
     description: deps.text?.description ?? "",

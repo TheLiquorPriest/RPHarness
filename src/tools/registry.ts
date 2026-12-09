@@ -61,6 +61,7 @@ export class Registry {
    * that tool; a name that is a tool's own stands for that tool alone.
    */
   constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly OwnerTool[] = [], windows = true) {
+    // A host's or an owner's tool runs alone unless it says it may run beside the other calls of its answer (`HostTool.parallel`): one that says nothing loses nothing of the order its answer gave its calls.
     // Each as it is declared to every agent of the run, before any agent's wording and what the harness adds (`LoopTool.general`).
     for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const, general: { description: tool.description, parameters: tool.parameters } }, windows));
     for (const [tools, from] of [
@@ -73,7 +74,7 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), from }, windows));
+        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { sequential: true }), from }, windows));
       }
     }
     for (const given of owner) {

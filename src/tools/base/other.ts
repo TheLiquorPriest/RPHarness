@@ -70,6 +70,8 @@ export function suggest(deps: BaseToolsDeps): OwnTool {
   const own = deps.texts.get("suggest");
   return {
     name: "suggest",
+    // It records a suggestion: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: "suggestions",
     tier: "read",
     description: own?.description ?? "",

@@ -305,6 +305,8 @@ export function agentMessage(work: TeamWork, own: ToolText | undefined): OwnTool
 export function agentDrop(work: TeamWork, own: ToolText | undefined): OwnTool {
   return {
     name: "agent_drop",
+    // It lets an agent go: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

@@ -25,6 +25,8 @@ export interface WindowWriteDeps {
 export function windowWriteTool(deps: WindowWriteDeps): OwnTool {
   return {
     name: WINDOW_WRITE,
+    // It writes a window: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: WINDOW,
     tier: "read",
     description: deps.text?.description ?? "",

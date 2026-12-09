@@ -107,6 +107,13 @@ export interface HostTool {
    */
   reading?: true;
   /**
+   * It may run beside the other calls of its answer: what it does touches nothing another call of
+   * the answer reads or changes (it only reads, or each call changes a thing of its own). None: it
+   * runs alone, and so its answer's calls run one after another, in the order the answer made them,
+   * so that what two calls do to the same thing happens in that order.
+   */
+  parallel?: true;
+  /**
    * What it does and what it takes (§6.8): the body of the host's editable file for it (§5.4
    * "Tools") and nothing else. When an agent uses a tool is said by its definition and the guides,
    * never by a description.

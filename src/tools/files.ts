@@ -235,6 +235,8 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
     name: "file_write",
     family: "files",
     tier: "write",
+    // It writes files: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

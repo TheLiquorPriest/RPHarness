@@ -5,7 +5,10 @@
 // as the model wrote it where it does not; the calls of one answer past its agent's count of them
 // are answered and not run, counted in their places in the answer. Between the calls of one answer
 // the order is Pi's: each is asked about at once, so every question of an answer is put to the
-// player without waiting on his answer to another. Everything here is invented.
+// player without waiting on his answer to another, unless a call of it runs alone (a host's tool
+// that does not say it may run beside the others): then its calls run one after another in the
+// answer's order, and the next is asked about only once the one before it ended. Everything here
+// is invented.
 import { expect, test } from "bun:test";
 import type { ApprovalAnswer, ApprovalsPort, SwitchesPort } from "../../src/contract";
 import { gate, type HostToolFixture, request, said, stage, textOf } from "./support";
@@ -28,9 +31,9 @@ function confirms(order: string[], answer: ApprovalAnswer = { go: true }, held?:
   };
 }
 
-/** The host's one tool, a write to the ledger's lane, each run of it recorded in `ran`. */
-function ledger(ran: string[]): Record<string, HostToolFixture> {
-  return { ledger_write: { tier: "write", lane: "ledger", description: "Fixture: writes a ledger for a holder.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async (args) => (ran.push(JSON.stringify(args)), said("written")) } };
+/** The host's one tool, a write to the ledger's lane, each run of it recorded in `ran`; `parallel` where the host says it may run beside the other calls of its answer. */
+function ledger(ran: string[], parallel = false): Record<string, HostToolFixture> {
+  return { ledger_write: { tier: "write", lane: "ledger", ...(parallel ? { parallel: true as const } : {}), description: "Fixture: writes a ledger for a holder.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async (args) => (ran.push(JSON.stringify(args)), said("written")) } };
 }
 
 test("before a call: the player's word, then his hooks, then the rules on its arguments, in that order; a hook's change of the arguments that fits the tool is what the rules and the tool see", async () => {
@@ -89,14 +92,14 @@ test("the calls of one answer past its agent's count of them are answered in the
   expect(s.trace.of("tool_ended").find((record) => record.event.callId === "w-3")?.event.refused).toEqual({ by: "answer", max: 2 });
 });
 
-test("two writes of one answer that both wait on the player: he is asked about both before he answers either, and on his no neither runs, each answered so", async () => {
+test("two writes of one answer that both wait on the player, of a tool its host says may run beside the others: he is asked about both before he answers either, and on his no neither runs, each answered so", async () => {
   const ran: string[] = [];
   const order: string[] = [];
   const answered = gate();
   const s = await stage({
     files: { ".agents/lead.md": LEAD },
     approvals: confirms(order, { go: false, reason: "Not tonight." }, answered.opened),
-    tools: ledger(ran),
+    tools: ledger(ran, true),
     answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }, { call: "ledger_write", args: { holder: "Okoro" }, id: "w-2" }] }, REPLY],
   });
   const turn = s.turn(request("t1", { lead: "lead" }));
@@ -112,4 +115,24 @@ test("two writes of one answer that both wait on the player: he is asked about b
     ["w-1", true],
     ["w-2", true],
   ]);
+});
+
+test("two writes of one answer that both wait on the player, of a tool that says nothing of running beside others: it runs alone, so he is asked about the second only once he answered the first, in the answer's order", async () => {
+  const ran: string[] = [];
+  const order: string[] = [];
+  const answered = gate();
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD },
+    approvals: confirms(order, { go: true }, answered.opened),
+    tools: ledger(ran),
+    answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }, { call: "ledger_write", args: { holder: "Okoro" }, id: "w-2" }] }, REPLY],
+  });
+  const turn = s.turn(request("t1", { lead: "lead" }));
+  await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-1");
+  await s.clock.idle();
+  expect(order).toEqual(["asked"]);
+  answered.open();
+  expect((await turn).outcome.status).toBe("released");
+  expect(order).toEqual(["asked", "asked:w-2"]);
+  expect(ran).toEqual(['{"holder":"Mira"}', '{"holder":"Okoro"}']);
 });

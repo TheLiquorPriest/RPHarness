@@ -217,6 +217,8 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_USE);
   return {
     name: TOOL_USE,
+    // It runs the tool it found, which may change things: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: FAMILY,
     carrier: true,
     tier: "read",

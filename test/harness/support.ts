@@ -116,6 +116,8 @@ export interface HostToolFixture {
   run: ToolHandler;
   /** Its answer is something it read (`HostTool.reading`). */
   reading?: true;
+  /** It may run beside the other calls of its answer (`HostTool.parallel`). */
+  parallel?: true;
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -254,7 +256,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const handlers: Record<string, ToolHandler> = {};
   const manifest = Object.entries(options.tools ?? {}).map(([name, tool]) => {
     handlers[name] = tool.run;
-    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.reading === true ? { reading: true } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
+    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.reading === true ? { reading: true } : {}), ...(tool.parallel === true ? { parallel: true } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
   });
   await writeFile(join(dir, "host", "tools.json"), JSON.stringify({ tools: manifest }));
 

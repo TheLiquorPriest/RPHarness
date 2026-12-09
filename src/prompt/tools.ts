@@ -106,6 +106,8 @@ export function promptMapWrite(deps: PromptToolsDeps & { signatureHead: number }
   };
   return {
     name: "prompt_map_write",
+    // It writes the map of the prompt: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
+    sequential: true,
     family: "prompt",
     tier: "write",
     description: own?.description ?? "",

@@ -606,7 +606,7 @@ describe("a number of thinking tokens the user set, on Anthropic's API and on a 
     await call(model, ASK, { reasoning: "high", maxTokens: 20_000 });
     const bodies = made.sent.map((sent) => bodyOf(sent) as { max_tokens: unknown; thinking?: { type?: unknown; budget_tokens?: unknown } });
     expect(bodies.map((body) => [body.max_tokens, body.thinking?.budget_tokens])).toEqual([[20_000, undefined], [20_000, undefined]]);
-    expect(made.warnings.filter((warning) => warning.text.startsWith("A call went without thinking")).map((warning) => warning.fields)).toEqual([{ connection: "Claude", model: "claude-haiku-4-5", room: 20_000, answerLeastTokens: 19_500, least: 1024 }]);
+    expect(made.warnings.filter((warning) => warning.text.startsWith("A call went without thinking")).map((warning) => warning.fields)).toEqual([{ connection: "Claude", model: "claude-haiku-4-5", room: 20_000, answerLeastTokens: 19_500, thinkingLeastTokens: 1024 }]);
   });
 
   test("on a chat-completions server that takes a thinking budget: the answer keeps one token at the least, and the budget stays within the call's room", async () => {
@@ -625,7 +625,9 @@ describe("a number of thinking tokens the user set, on Anthropic's API and on a 
     };
     expect(await at(`${set(20_000)}  answerLeastTokens: 0\n`)).toBe("20000/18976");
     expect(await at(`${set(20_000)}  answerLeastTokens: 1\n`)).toBe("20000/19999");
-    expect(await at("calls:\n  answerLeastTokens: 19500\n")).toBe("20000/500");
+    // 500 tokens left for thinking: under the least room for thinking by default, so none goes; within it where that least is 500.
+    expect(await at("calls:\n  answerLeastTokens: 19500\n")).toBe("20000/undefined");
+    expect(await at("calls:\n  answerLeastTokens: 19500\n  thinkingLeastTokens: 500\n")).toBe("20000/500");
   });
 });
 

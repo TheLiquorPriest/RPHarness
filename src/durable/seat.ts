@@ -363,6 +363,45 @@ interface Record {
   placed: string[];
 }
 
+/** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
+export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
+
+/**
+ * The one place a seat's database is opened: the file through the harness's SQLite adapter, and pi
+ * durable's storage over it (`SqliteStorage`), as `Seat.open` takes them. An earlier build's database
+ * is first kept beside itself as it stood (`schema.ts`), and one pi durable refuses to move on is
+ * refused with its cause whole (`SeatMigrationRefused`). The kit opens the databases it holds to Pi's
+ * storage suite here too, so that what a seat opens on is what the suite is run on. The caller closes
+ * `db`.
+ */
+export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: BunSqliteDatabase; storage: Storage }> {
+  const readOnly = options.readOnly === true;
+  const opened = openBunSqlite(options.file, {
+    synchronous: options.synchronous ?? "normal",
+    ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
+    ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
+    ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
+    ...(readOnly ? { readOnly: true } : {}),
+  });
+  let behind: number | undefined;
+  try {
+    if (options.ownCopy === true) {
+      const version = await schemaVersion(opened);
+      behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
+    } else behind = await keepBeforeMigration(opened, options.file, readOnly);
+  } catch (error) {
+    await opened.close();
+    throw error;
+  }
+  // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
+  const storage = await SqliteStorage.open(opened).catch((cause: unknown) => {
+    throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
+  });
+  // A reader changes nothing past the storage's own check of its schema.
+  if (readOnly) opened.queryOnly();
+  return { db: opened, storage };
+}
+
 export class Seat {
   readonly harness: Harness;
   readonly #registry: Registry;
@@ -479,32 +518,8 @@ export class Seat {
     let storage: Storage;
     let db: BunSqliteDatabase | undefined;
     const readOnly = "file" in options && options.readOnly === true;
-    if ("file" in options) {
-      const opened = openBunSqlite(options.file, {
-        synchronous: options.synchronous ?? "normal",
-        ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
-        ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
-        ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
-        ...(readOnly ? { readOnly: true } : {}),
-      });
-      let behind: number | undefined;
-      try {
-        if (options.ownCopy === true) {
-          const version = await schemaVersion(opened);
-          behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
-        } else behind = await keepBeforeMigration(opened, options.file, readOnly);
-      } catch (error) {
-        await opened.close();
-        throw error;
-      }
-      // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
-      storage = await SqliteStorage.open(opened).catch((cause: unknown) => {
-        throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
-      });
-      // A reader changes nothing past the storage's own check of its schema.
-      if (readOnly) opened.queryOnly();
-      db = opened;
-    } else storage = new MemoryStorage();
+    if ("file" in options) ({ db, storage } = await openSeatStore(options));
+    else storage = new MemoryStorage();
     const telemetry = await options.telemetry?.();
     const own = withCancel(BACKGROUND_CONTEXT);
     const registry = createRegistry();

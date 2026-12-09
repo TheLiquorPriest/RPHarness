@@ -78,8 +78,13 @@ export type AgentStatus = "done" | "asked" | "limit" | "stopped" | "failed";
  * the request under its own policy: Anthropic's stop reason `refusal`, a stop for content its
  * filters flagged, or words that say so) has settings of its own: it is made again as it is
  * `calls.refusalRetries` times, then, where `calls.refusalFallback` names a connection, on that one.
+ * `restarted` (the host stopped while the call was in flight) is no failure of the connection: where
+ * the run is taken up after the restart (`durable.resumeJobs`), the call is made again at once, going
+ * on from what of the reply was shown, with no switch of its own and not counted against
+ * `calls.retries`; a run cut off by restarts more times in a row than `durable.restartLimit` allows
+ * ends. Each such call made again is a call against every limit.
  */
-export type CallFailureKind = "connection" | "timeout" | "overloaded" | "server" | "other" | "credit" | "key" | "invalid" | "too-long" | "unmade" | "refused";
+export type CallFailureKind = "connection" | "timeout" | "overloaded" | "server" | "other" | "credit" | "key" | "invalid" | "too-long" | "unmade" | "refused" | "restarted";
 
 /**
  * Where in a model call it broke: before any of its answer came (`before`); while it thought

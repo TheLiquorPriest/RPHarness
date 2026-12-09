@@ -4,12 +4,13 @@
 // host's whole environment, each definition answering from a script of its own, the trace recorded
 // on its way to the host's. Every name and text is invented.
 
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ApprovalAsk, ApprovalSettled, ApprovalsPort, Environment, Harness, JsonObject, LanePermission, NamesPort, PromptMessage, ReplyError, ReplySink, Scope, TraceEvent, TraceRecord, TurnOutcome, Usage } from "../../contract/index";
 import { createHarness } from "../../harness/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
+import { hostDisk, machineEnv } from "../../hosts/disk";
 import { type Answer, scriptedModel, type ScriptedModel, scriptedSource } from "../rig/index";
 import { expect, test } from "bun:test";
 import type { KitFactory, KitHost } from "./context";
@@ -71,13 +72,13 @@ export const KIT_DEFINITIONS: readonly KitFile[] = [
   definition("kit-clerk", "tools: [tool_search, tool_use]\n", "The kit's clerk: it finds the host's tools and calls them."),
 ];
 
-/** Every file of a folder, by its path below it, dotted folders too. */
-async function filesUnder(root: string, at = ""): Promise<{ path: string; text: string }[]> {
+/** Every file of a folder of this machine's (RPH's own shipped files), by its path below it, dotted folders too, read through Pi's environment of this machine. */
+async function filesUnder(root: string, at = "", disk = hostDisk(machineEnv(), { flushFolders: false })): Promise<{ path: string; text: string }[]> {
   const out: { path: string; text: string }[] = [];
-  for (const entry of await readdir(join(root, at), { withFileTypes: true })) {
+  for (const entry of (await disk.list(join(root, at))) ?? []) {
     const path = at === "" ? entry.name : `${at}/${entry.name}`;
-    if (entry.isDirectory()) out.push(...(await filesUnder(root, path)));
-    else if (entry.isFile()) out.push({ path, text: await readFile(join(root, path), "utf8") });
+    if (entry.kind === "directory") out.push(...(await filesUnder(root, path, disk)));
+    else if (entry.kind === "file") out.push({ path, text: (await disk.text(join(root, path))) ?? "" });
   }
   return out;
 }

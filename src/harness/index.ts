@@ -31,7 +31,7 @@ import { type SeatSettings, Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, takeOutside, windowsOf, writersOf } from "./forgotten";
+import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, type RunsOnDeps, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -492,7 +492,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
               const keys = await standingKeysOf(env.store, scope.user, scope.chat);
               const takenKeys = new Set(keys.filter((key) => taken.sessions.has(standingSession(key))));
               const tree = await windowsOf(env.files, scope.user, scope.chat, scope.session, sessionFolders, new Set(keys.filter((key) => !takenKeys.has(key))), takenKeys);
-              const folders = tree.folders;
+              // What is a staying session's stays wherever it lies: a folder goes whole only where every file in it is what the forget takes (`stayingSplit`), once the calls of what stays are known.
               // Each file of what it takes in a folder that stays, by who wrote it as the records say: every agent session's agent, and every standing session's stretch where its record says where it ran. A folder it cannot be sure of is given, its files not named.
               const agents = await standingAgentsOf(env.store, scope.user, scope.chat);
               const ran = (await records?.ranOf(scope.user, scope.chat, agents.map((one) => one.key))) ?? [];
@@ -501,10 +501,14 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
                 return agent !== undefined && one.ran !== undefined ? [{ session: agent.session, definition: agent.definition, ran: one.ran }] : [];
               });
               const legacy = agents.filter((agent) => taken.sessions.has(agent.session) && ran.some((one) => one.key === agent.key && one.ran === undefined));
-              const attributed = await attributedFiles(env.files, scope.user, scope.chat, await writersOf(env.files, scope.user, scope.chat, all, stretches), taken.sessions, sessionFolders, legacy);
-              const files = [...new Set([...tree.files, ...attributed.files])].sort();
-              const answersOf = (calls: readonly string[], kept: ReadonlySet<string>) => answersOfCalls(env.files, scope.user, scope.chat!, scope.session, calls, kept, sessionFolders);
-              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, unattributed: attributed.unattributed, answersOf, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });
+              const writers = await writersOf(env.files, scope.user, scope.chat, all, stretches);
+              const attributed = await attributedFiles(env.files, scope.user, scope.chat, writers, taken.sessions, sessionFolders, legacy);
+              const treeOf = async (calls: readonly string[], kept: ReadonlySet<string>) => {
+                const split = await stayingSplit(env.files, { user: scope.user, chat: scope.chat!, session: scope.session }, writers, taken.sessions, kept, tree);
+                const answers = await answersOfCalls(env.files, scope.user, scope.chat!, scope.session, calls, kept, sessionFolders);
+                return { folders: split.folders, files: [...split.files, ...answers.files], unattributed: [...split.unattributed, ...answers.unattributed] };
+              };
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders: tree.folders, files: attributed.files, unattributed: attributed.unattributed, treeOf, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });
             },
             compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
           }

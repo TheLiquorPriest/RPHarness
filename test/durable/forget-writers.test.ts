@@ -144,7 +144,8 @@ test("the standing session forgotten, its waking session kept: every file of its
 test("the waking session forgotten, the standing session kept: its job is the standing session's and stays, with every word of the standing session", async () => {
   const s = await played();
   const kept = [...GM, ...TWO, ...PLANTED];
-  namesNoneKept(s, await s.harness.sessions.forget(scope("s1", "t1"), { plan: true }), ONE, kept);
+  // What gm answered s1's lead is also in that lead's saved read of its call, a file of s1's that goes with it; the answer stays in gm's conversation.
+  namesNoneKept(s, await s.harness.sessions.forget(scope("s1", "t1"), { plan: true }), ONE, kept.filter((one) => one !== mark("gm", "answer")));
   const deed = await s.harness.sessions.forget(scope("s1", "t1"));
   if (!("jobs" in deed)) throw new Error(`Not forgotten: ${JSON.stringify(deed)}`);
   expect(deed.jobs).toEqual([]);

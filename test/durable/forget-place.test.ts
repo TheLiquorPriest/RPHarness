@@ -213,14 +213,15 @@ test("E: a standing session woken by s1's turn, whose helper's long answer is ke
   await forgottenWhole(s, scope("st-gm", "t1"), [mark("gm", "delegated"), mark("gm", "brief")], [mark("gm", "answer"), mark("one", "say"), mark("one", "reply-t1")]);
 }, 120_000);
 
-test("F: s1 forgotten under whose turn a standing session's helper ran: the helper is the standing session's and stays, its work read from the chat's database, its files in s1's folder gone with that folder", async () => {
+test("F: s1 forgotten under whose turn a standing session's helper ran: the standing session and its helper stay, their work read from the chat's database, and their transcripts, saved reads and answers in s1's folder are left as they were", async () => {
   const long = Array.from({ length: 40 }, (_, i) => `${mark("gm", "delegated")} line ${i}.`).join("\n");
   const s = (open = await stage({
     durable: true,
     files: {
       ".agents/chief.md": def("chief", "say"),
       ".agents/gm.md": "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [delegate]\n---\nFixture GM: rule on what you are asked.\n",
-      ".agents/scribe.md": def("scribe", ""),
+      // Given no prompt: what the helper keeps of its own holds nothing of s1's.
+      ".agents/scribe.md": "---\nname: scribe\ndescription: Fixture scribe.\nmodel: default\ntools: []\n---\nFixture scribe: you do the work you are given.\n",
       "config.yml": "tools:\n  answerReceiptTokens: 20\n",
     },
     answers: [
@@ -234,7 +235,15 @@ test("F: s1 forgotten under whose turn a standing session's helper ran: the help
   expect((await s.turn(request("t1", { lead: "chief", scope: scope("s1", "t1"), prompt: [{ role: "user", content: mark("one", "prompt-t1") }] }))).outcome.status).toBe("released");
   const helper = (await s.harness.sessions.list(USER, CHAT)).sessions.find((view) => view.agent === "scribe");
   expect(helper).toBeDefined();
+  // The standing session's and its helper's own files in s1's turn folder: their transcripts and kept requests, the standing session's saved read, and the helper's answer kept whole.
+  const turn = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "turns", "t1");
+  const theirs = walk(turn).filter((path) => /\/(transcripts|queries)\/(gm-gm|scribe-scribe-[0-9]+)\.|\/cache\/answers\/gd-1\.md$/.test(path));
+  expect(theirs.some((path) => path.includes("/transcripts/gm-gm."))).toBe(true);
+  expect(theirs.some((path) => path.includes("/queries/gm-gm."))).toBe(true);
+  expect(theirs.some((path) => path.endsWith("/cache/answers/gd-1.md"))).toBe(true);
+  const before = Object.fromEntries(theirs.map((path) => [path, readFileSync(path).toString("base64")]));
   await forgottenWhole(s, scope("s1", "t1"), [mark("one", "prompt-t1"), mark("one", "reply-t1")], [mark("gm", "brief"), mark("gm", "delegated")]);
+  expect(Object.fromEntries(theirs.filter((path) => existsSync(path)).map((path) => [path, readFileSync(path).toString("base64")]))).toEqual(before);
   await s.restart(true);
   // The standing session and its helper stay; the helper's work is read from the chat's database.
   expect((await s.harness.sessions.standing(USER, CHAT)).map((view) => view.key)).toContain("gm");

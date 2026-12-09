@@ -228,6 +228,49 @@ export async function answersOfCalls(files: Environment["files"], user: string, 
   return { files: [...named].sort(), unattributed: [...unsure].sort() };
 }
 
+/**
+ * What is a staying session's stays, wherever it lies. Of the folders the forget would name whole
+ * and the files it would name: a folder is named whole only where every file in it is what the
+ * forget takes; otherwise its files are named one by one, and the folder is left. A file is a staying
+ * session's where a writer of a session that stays wrote it, as the records say (its transcripts and
+ * kept requests, saved reads and gap checks' evidence in its run's folder: `FolderWriter`), or where
+ * it keeps whole the answer to a call of a conversation that stays (`kept`, by call id). Where a
+ * writer that stays and a taken one write under one name in one folder, neither's files there are
+ * named and that folder is given as `unattributed`.
+ */
+export async function stayingSplit(files: Environment["files"], at: { user: string; chat: string; session: string }, writers: readonly FolderWriter[], taken: ReadonlySet<string>, kept: ReadonlySet<string>, tree: { folders: readonly string[]; files: readonly string[] }): Promise<{ folders: string[]; files: string[]; unattributed: string[] }> {
+  const staying = writers.filter((writer) => !taken.has(writer.session));
+  const shared = new Set(staying.filter((writer) => writers.some((other) => other.folder === writer.folder && other.name === writer.name && taken.has(other.session))).map((writer) => `${writer.folder}\u0000${writer.name}`));
+  const keptNames = [...kept].map((id) => fileName(id));
+  const unsure = new Set<string>();
+  const stays = async (path: string): Promise<boolean> => {
+    const base = path.slice(path.lastIndexOf("/") + 1);
+    for (const under of [TRANSCRIPTS, QUERIES]) {
+      if (!path.includes(`/${under}`)) continue;
+      const folder = folderOfFile(path, under);
+      const by = under === QUERIES && base.startsWith(GAP_CHECKS) ? await gapCheckBy(files, at, path) : undefined;
+      const writer = staying.find((one) => one.folder === folder && (by !== undefined ? by === one.name : base.startsWith(`${one.name}.`)));
+      if (writer === undefined) continue;
+      if (shared.has(`${writer.folder}\u0000${writer.name}`)) unsure.add(folder);
+      return true;
+    }
+    for (const under of ANSWERS) if (path.includes(`/${under}`) && keptNames.some((name) => base === `${name}.md` || base.startsWith(`${name}.rescued.`) || base.startsWith(`${name}.picture-`))) return true;
+    return false;
+  };
+  const outFolders: string[] = [];
+  const outFiles: string[] = [];
+  for (const folder of tree.folders) {
+    const every = await files.find(at, { by: "glob", pattern: "**/*", path: folder, limit: Number.POSITIVE_INFINITY });
+    const inside = every.status === "found" ? every.hits.filter((hit) => hit.type === "file").map((hit) => hit.path) : [];
+    const theirs: string[] = [];
+    for (const path of inside) if (!(await stays(path))) theirs.push(path);
+    if (theirs.length === inside.length) outFolders.push(folder);
+    else outFiles.push(...theirs);
+  }
+  for (const path of tree.files) if (!(await stays(path))) outFiles.push(path);
+  return { folders: outFolders, files: outFiles.sort(), unattributed: [...unsure].sort() };
+}
+
 /** What a run's agent session says of itself at its start: its definition, its handle in that run, and the session and turn of the run that started it. */
 export interface AgentStart {
   agent?: string;

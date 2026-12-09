@@ -227,4 +227,39 @@ describe("embed", () => {
     expect(text.slice(0, 8).isWellFormed()).toBe(true);
     await r.done();
   });
+
+  test("a request made again waits as the settings say on the layer's clock, a provider's asked wait kept to; a kind switched off is not made again; a connection's own count stands over calls.retries", async () => {
+    /** A script that answers every request with `status`, keeping the time of each on the rig's clock (read once the rig is made). */
+    const busy = (made: () => { clock: { now(): number } }, at: number[], status: number, headers: Record<string, string> = {}) => (): Response => {
+      at.push(made().clock.now());
+      return new Response(JSON.stringify({ error: { message: "The server is busy." } }), { status, headers: { "content-type": "application/json", ...headers } });
+    };
+    const grown: number[] = [];
+    const one = rig({ script: busy(() => one, grown, 503), global: `calls:\n  retryWaitSeconds: 2\n  retryWaitGrowth: 3\n${GLOBAL(undefined)}` });
+    await one.layer.api.save(USER, LOCAL, KEY);
+    expect((await one.clock.settle(one.layer.api.embed(USER, ["a quay"]))).status).toBe("failed");
+    expect(grown.map((t) => t - grown[0]!)).toEqual([0, 2_000, 8_000]);
+    await one.done();
+
+    const asked: number[] = [];
+    const kept = rig({ script: busy(() => kept, asked, 429, { "retry-after": "7" }), global: `calls:\n  retryWaitSeconds: 1\n  retries: 1\n${GLOBAL(undefined)}` });
+    await kept.layer.api.save(USER, LOCAL, KEY);
+    await kept.clock.settle(kept.layer.api.embed(USER, ["a quay"]));
+    expect(asked.map((t) => t - asked[0]!)).toEqual([0, 7_000]);
+    await kept.done();
+
+    const off: number[] = [];
+    const switched = rig({ script: busy(() => switched, off, 503), global: `calls:\n  retryOn:\n    overloaded: false\n${GLOBAL(undefined)}` });
+    await switched.layer.api.save(USER, LOCAL, KEY);
+    expect((await switched.clock.settle(switched.layer.api.embed(USER, ["a quay"]))).status).toBe("failed");
+    expect(off).toHaveLength(1);
+    await switched.done();
+
+    const own: number[] = [];
+    const counted = rig({ script: busy(() => counted, own, 503), global: `calls:\n  retryWaitSeconds: 0\n  retries: 4\n${GLOBAL(undefined)}` });
+    await counted.layer.api.save(USER, { ...LOCAL, retries: 1 }, KEY);
+    expect((await counted.clock.settle(counted.layer.api.embed(USER, ["a quay"]))).status).toBe("failed");
+    expect(own).toHaveLength(2);
+    await counted.done();
+  });
 });

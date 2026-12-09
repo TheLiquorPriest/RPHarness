@@ -11,6 +11,10 @@
 // holds its connection's throttle, and no secret is in its failure words. A request the provider
 // refuses for its length is not made again as it is: a batch is split in two, a text alone cut to
 // half, each said in the log, until it is taken, so that nothing fails for length.
+//
+// The tries of one request are pi-ai's (`retryProviderRequest`, by this repository's patch of
+// pi-ai): its engine makes them, and the decision and the wait it asks for are the user's settings,
+// as for every call; the wait is on the layer's clock.
 
 import type { Embedded, JsonValue } from "../contract";
 import { MODELS } from "../harness/settings/models";
@@ -18,6 +22,7 @@ import type { Connection } from "./book";
 import { providerIdOf } from "./book";
 import { type CallDeps, throttleOf } from "./call";
 import { unmadeIn } from "./unmade";
+import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
 import { KINDS, type ProviderKind, kindOf } from "./kinds";
@@ -98,6 +103,16 @@ function pause(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">, ms: number, 
   }, ms);
   signal?.addEventListener("abort", abort, { once: true });
   return promise;
+}
+
+/** A request that failed in a way a try may help: what was known of it, for the decision pi-ai's engine of tries asks (`retryProviderRequest`). */
+class Again extends Error {
+  readonly sent: { failed: string; again: FailureFacts };
+
+  constructor(sent: { failed: string; again: FailureFacts }) {
+    super(sent.failed);
+    this.sent = sent;
+  }
 }
 
 /** Where `connection`'s embedding requests go: its own address, or its provider's where it gives none or may give none of its own. */
@@ -219,17 +234,40 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
     if ("tooBig" in taken) return { ended: await failed(`These texts come to about ${taken.tooBig.value} tokens, more than the ${taken.tooBig.max} a minute the connection "${connection.name}" takes, so they were not sent. ${settingWords(MODELS.tokensPerMinute)} says how many it takes, ${settingWords(MODELS.embeddingBatch)} how many texts go at once.`) };
     let spent: number | undefined;
     try {
-      for (let tried = 0; ; tried += 1) {
-        const sent = await once(batch.map((p) => p.text));
-        if ("vectors" in sent) {
-          spent = sent.tokens;
-          return { vectors: sent.vectors };
-        }
-        if (sent.long === true) return { long: sent.failed };
-        const failure = sent.again !== undefined ? failureOf(sent.failed, sent.again) : undefined;
-        if (failure === undefined || !retried(terms, failure, tried, retriesOf(terms, failure, connection.retries))) return { ended: await failed(`The connection "${connection.name}" made no embeddings: ${sent.failed}`) };
-        if (!(await pause(deps, retryWait(terms, tried, failure.asked), signal))) return { ended: await failed(STOPPED) };
+      const retries = Math.max(terms.refusals, connection.retries ?? terms.retries);
+      let sent: Sent;
+      try {
+        // pi-ai's engine of tries for one request, its decision the user's: a failure is made again where its kind is switched on and a try is left, after the wait the settings give, on the layer's clock.
+        sent = await retryProviderRequest(
+          async () => {
+            const one = await once(batch.map((p) => p.text));
+            if ("failed" in one && one.again !== undefined) throw new Again({ failed: one.failed, again: one.again });
+            return one;
+          },
+          {
+            maxRetries: retries,
+            ...(signal !== undefined ? { signal } : {}),
+            decide: ({ error }, tried) => {
+              if (!(error instanceof Again)) return undefined;
+              const failure = failureOf(error.sent.failed, error.sent.again);
+              return retried(terms, failure, tried, retriesOf(terms, failure, connection.retries)) ? retryWait(terms, tried, failure.asked) : undefined;
+            },
+            sleep: async (ms, stop) => {
+              if (!(await pause(deps, ms, stop))) throw new Error(STOPPED);
+            },
+          },
+        );
+      } catch (error) {
+        if (error instanceof Again) return { ended: await failed(`The connection "${connection.name}" made no embeddings: ${error.sent.failed}`) };
+        if (signal?.aborted === true) return { ended: await failed(STOPPED) };
+        throw error;
       }
+      if ("vectors" in sent) {
+        spent = sent.tokens;
+        return { vectors: sent.vectors };
+      }
+      if (sent.long === true) return { long: sent.failed };
+      return { ended: await failed(`The connection "${connection.name}" made no embeddings: ${sent.failed}`) };
     } finally {
       taken.hold.settle(spent);
     }

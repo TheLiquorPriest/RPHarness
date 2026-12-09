@@ -1758,6 +1758,8 @@ export class Turn {
       texts,
       settings: this.#settings,
       pictures: this.#c.pictures,
+      // A job an agent starts is recorded as started in the session that agent belongs to.
+      rootOf: (agent) => this.#agentRuns().rootOf(agent),
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),

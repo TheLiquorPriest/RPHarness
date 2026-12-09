@@ -71,6 +71,19 @@ async function callIdsOf(seat: Seat, conversations: readonly ConversationId[]): 
   return ids;
 }
 
+/** Every conversation of the chat's database but `taken`: those that stay. */
+async function stayingConversations(seat: Seat, taken: readonly ConversationId[]): Promise<ConversationId[]> {
+  const out: ConversationId[] = [];
+  const gone = new Set(taken);
+  let cursor: Cursor | undefined;
+  for (;;) {
+    const page = await seat.harness.commit((tx) => tx.scanConversations({}, 500, cursor), seat.own);
+    for (const record of page.items) if (!gone.has(record.id)) out.push(record.id);
+    if (page.next === undefined) return out;
+    cursor = page.next;
+  }
+}
+
 /** The log's line for a forget whose rewrite and fold could not be made now. */
 export const FORGET_UNFOLDED = "A forgotten session is out of its chat's database, but the database could not be rewritten and its log folded now, so the log may still hold what was taken. It is tried again when the chat's database closes, at the next forget or press of the chat, and at its next open.";
 
@@ -392,8 +405,10 @@ export interface ForgetOptions extends ForgetHooks {
   folders: string[];
   /** The files of what it takes that lie in folders that stay, by the paths the host gave. */
   files: string[];
-  /** The files of the tree that keep answers to the calls these conversations made, outside the folders it names (an agent's answer kept whole in the turn's folder of the run it was a piece of, by its caller's call id). */
-  answersOf?: (callIds: readonly string[]) => Promise<string[]>;
+  /** The folders of the tree that may still hold files of what it takes, which it could not attribute to it for certain (`ForgetTaken.unattributed`). */
+  unattributed?: string[];
+  /** The files of the tree that keep answers to the calls these conversations made (`taken`), outside the folders it names (an agent's answer kept whole in the turn's folder of the run it was a piece of, by its caller's call id); `kept`, the calls of the conversations that stay, whose files are not named, their folders given as `unattributed`. */
+  answersOf?: (taken: readonly string[], kept: ReadonlySet<string>) => Promise<{ files: string[]; unattributed: string[] }>;
   /** The taken helpers that ran in a kept session's run (`Note.helpers`). */
   helpers?: { handle: string; session: string; turn: string }[];
   /** The chat's database's size in bytes with its log, as it stands. */
@@ -450,8 +465,10 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   const sessions = [...taken];
   const jobs = [...options.taken.jobs];
   // The answers to the calls it takes, kept by their call ids where a stretch was a piece of another session's run: found while it still holds the calls.
-  const files = options.answersOf !== undefined ? [...new Set([...options.files, ...(await options.answersOf(await callIdsOf(seat, ids)))])].sort() : options.files;
-  const counts = { session, ...footprint, sessions, jobs, folders: options.folders, files };
+  const answers = options.answersOf !== undefined ? await options.answersOf(await callIdsOf(seat, ids), new Set(await callIdsOf(seat, await stayingConversations(seat, ids)))) : { files: [], unattributed: [] };
+  const files = [...new Set([...options.files, ...answers.files])].sort();
+  const unattributed = [...new Set([...(options.unattributed ?? []), ...answers.unattributed])].sort();
+  const counts = { session, ...footprint, sessions, jobs, folders: options.folders, files, unattributed };
   if (options.plan) return { ...counts, done: false, earlier: paths, ...extra };
   const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs, folders: options.folders, files, helpers: options.helpers ?? [] };
   await seat.harness.commit(async (tx) => {

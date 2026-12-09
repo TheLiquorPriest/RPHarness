@@ -84,6 +84,15 @@ export interface StretchRecord extends Partial<StretchEnd> {
   status: StretchStatus;
   began: number;
   ended?: number;
+  /** Where its agent ran, as the run that ran it keeps its files (that run's session and turn), and its handle there; absent on a stretch an earlier build recorded. */
+  ran?: StretchRan;
+}
+
+/** Where a stretch's agent ran and as whom: what its files in that run's folder are named by (`agentFileName`). */
+export interface StretchRan {
+  session: string;
+  turn?: string;
+  handle: string;
 }
 
 /** Each turn's place on a line (oldest first, from 0), or null where it is not on it. */
@@ -129,7 +138,7 @@ export interface SessionRecord {
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
   take(ids: readonly string[], stretch: string): Promise<void>;
   /** Begins a stretch on the line: its start by the line rule, recorded `working`. */
-  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch>;
+  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan }): Promise<BegunStretch>;
   /** Keeps the stretch's window as it stands, for its successor and after a restart. */
   keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */

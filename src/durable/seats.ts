@@ -609,7 +609,7 @@ export class Seats {
    * seat counts for no session's `live`. None where the chat has no database (none is made), and
    * none a host that reads alone can forget.
    */
-  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[]; files?: string[]; answersOf?: (callIds: readonly string[]) => Promise<string[]>; helpers?: TakenOutside["helpers"] }): Promise<ForgetView> {
+  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[]; files?: string[]; unattributed?: string[]; answersOf?: (taken: readonly string[], kept: ReadonlySet<string>) => Promise<{ files: string[]; unattributed: string[] }>; helpers?: TakenOutside["helpers"] }): Promise<ForgetView> {
     const port = this.#port;
     const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
     const taken = takenBy(owner.session, how.owners);
@@ -635,7 +635,7 @@ export class Seats {
     this.#storageFailed.delete(real);
     let kept = false;
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], unattributed: how.unattributed ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
     } catch (error) {
       // The database's storage failed under the removal (a disk too full for it, say): pi durable let the seat go, and the next hold opens the database again; a forget whose note was kept is finished then.
       const cause = this.#storageFailed.get(real);

@@ -180,6 +180,11 @@ export class RunSessions {
     });
   }
 
+  /** The session `agent` belongs to, by the chain a helper's session follows (`Opened.root`): a standing session's agent, its own; a helper, its starter's; undefined for the run's own lead, which is the run's. */
+  rootOf(agent: string): string | undefined {
+    return this.#opened.get(agent)?.root;
+  }
+
   /**
    * What an agent's session file keeps of a call's answer (`ResultEntry`), its earlier runs' with
    * this one's: the file that holds it whole, where one does, or that it was cut and its whole kept

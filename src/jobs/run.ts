@@ -658,7 +658,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     agentDrop(team, own.get("agent_drop")),
     sayTool(team, own.get("say")),
     listenTool(team, own.get("listen")),
-    jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team),
+    jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team, (agent) => runs.rootOf(agent)),
     ...jobTools(core.jobs, own, settings.perCall),
     // A job's run follows no lead's window: every activated entry is read whole. A stretch's own run reads the lore as the lead of the turn it is tagged with keeps it, while that turn's run is open.
     promptTool({ prompt, guidance, texts: own, env, reading: { sizes, ...(piece !== undefined ? { kept: (id: string) => turn()?.loreKept(id) } : {}) } }),

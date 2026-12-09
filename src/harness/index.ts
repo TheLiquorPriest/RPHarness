@@ -30,7 +30,7 @@ import { type SeatSettings, Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { type AgentStart, agentFilesOf, answersOfCalls, filesOf, foldersOf, heldOutside, takeOutside, windowsOf } from "./forgotten";
+import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, takeOutside, windowsOf, writersOf } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, type RunsOnDeps, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -51,7 +51,7 @@ import { Registry } from "../tools";
 import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords, standingSession } from "../durable/standing";
-import { Standing, standingKeysOf } from "../standing/standing";
+import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
 import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
@@ -461,7 +461,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
               const uncarried = await book.unkept(scope);
               const owners = await ownersOf(env.store, scope.user, scope.chat);
               const taken = takenBy(scope.session, owners);
-              const starts: AgentStart[] = await Promise.all([...taken.sessions].map((session) => book.with({ user: scope.user, chat: scope.chat, session }, (file): AgentStart => file.header ?? {}).catch((): AgentStart => ({}))));
+              // Every agent session of the chat, by what its start says: whose it is, its definition and handle, and the run it ran in, whose folder holds its files.
+              const agentSessions = ((await listing.all(scope.user, scope.chat)) ?? []).filter((view) => view.kind !== "scene" && view.kind !== "standing").map((view) => view.id);
+              const all = await Promise.all([...new Set([...taken.sessions, ...agentSessions])].map(async (session) => ({ session, ...(await book.with({ user: scope.user, chat: scope.chat!, session }, (file): AgentStart => file.header ?? {}).catch((): AgentStart => ({}))) })));
+              const starts = all.filter((one) => taken.sessions.has(one.session));
               // The taken helpers that ran in a kept session's run: a helper is its starter's, whatever run it ran in.
               const helpers = starts.flatMap((start) => (start.handle !== undefined && start.ranIn?.turn !== undefined && !taken.sessions.has(start.ranIn.session) ? [{ handle: start.handle, session: start.ranIn.session, turn: start.ranIn.turn }] : []));
               const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, { ...taken, helpers });
@@ -471,9 +474,18 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
               const takenKeys = new Set(keys.filter((key) => taken.sessions.has(standingSession(key))));
               const tree = await windowsOf(env.files, scope.user, scope.chat, scope.session, sessionFolders, new Set(keys.filter((key) => !takenKeys.has(key))), takenKeys);
               const folders = tree.folders;
-              const files = [...new Set([...tree.files, ...(await filesOf(env, scope.user, scope.chat, taken.sessions, sessionFolders)), ...(await agentFilesOf(env.files, scope.user, scope.chat, starts, sessionFolders))])].sort();
-              const answersOf = (callIds: readonly string[]) => answersOfCalls(env.files, scope.user, scope.chat, scope.session, callIds, sessionFolders);
-              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, answersOf, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });
+              // Each file of what it takes in a folder that stays, by who wrote it as the records say: every agent session's agent, and every standing session's stretch where its record says where it ran. A folder it cannot be sure of is given, its files not named.
+              const agents = await standingAgentsOf(env.store, scope.user, scope.chat);
+              const ran = (await records?.ranOf(scope.user, scope.chat, agents.map((one) => one.key))) ?? [];
+              const stretches = ran.flatMap((one) => {
+                const agent = agents.find((two) => two.key === one.key);
+                return agent !== undefined && one.ran !== undefined ? [{ session: agent.session, definition: agent.definition, ran: one.ran }] : [];
+              });
+              const legacy = agents.filter((agent) => taken.sessions.has(agent.session) && ran.some((one) => one.key === agent.key && one.ran === undefined));
+              const attributed = await attributedFiles(env.files, scope.user, scope.chat, await writersOf(env.files, scope.user, scope.chat, all, stretches), taken.sessions, sessionFolders, legacy);
+              const files = [...new Set([...tree.files, ...attributed.files])].sort();
+              const answersOf = (calls: readonly string[], kept: ReadonlySet<string>) => answersOfCalls(env.files, scope.user, scope.chat!, scope.session, calls, kept, sessionFolders);
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, unattributed: attributed.unattributed, answersOf, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });
             },
             compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
           }

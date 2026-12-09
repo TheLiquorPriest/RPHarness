@@ -521,8 +521,10 @@ export interface ForgetTaken {
   jobs: string[];
   /** Every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these and the `files`. */
   folders: string[];
-  /** Every file of the tree that belongs to what the forget takes and lies in a folder that stays, by its path as the host's `FilesPort.find` gives it: a standing session's transcripts and kept requests, written in the turn's folder of the session whose turn woke it. The harness removes none of them, and a host removes exactly these with the `folders`. */
+  /** Every file of the tree that belongs to what the forget takes and lies in a folder that stays, by its path as the host's `FilesPort.find` gives it: named only where the harness knows by its records who wrote it (an agent's transcripts, saved reads, gap checks and answers kept whole, in the turn's folder of the run it was a piece of). The harness removes none of them, and a host removes exactly these with the `folders`. */
   files: string[];
+  /** Every folder of the tree that stays and may still hold files of what the forget takes that it could not attribute to it for certain (a file whose name another writer that stays writes under too, one of a call a session that stays stands on, or one an earlier build wrote that no record names), by the path the host gave: none of their files is named, and the host removes none of them. */
+  unattributed: string[];
   earlier: string[];
   /** The chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
   rewrite?: { ms: number; before: number; after: number };

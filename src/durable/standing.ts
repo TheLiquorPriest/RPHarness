@@ -46,7 +46,7 @@ import { defineDocFamily, type Conversation, type ConversationId, type EntryReco
 import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
 import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
-import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
+import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
 import { type HeldSeat, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
@@ -256,6 +256,33 @@ export class StandingRecords implements SessionRecords {
     return record;
   }
 
+  /**
+   * Each stretch of the standing sessions `keys` with where its agent ran and as whom, as its record
+   * says (`StretchRecord.ran`; none on a stretch an earlier build recorded): read alone, settling
+   * nothing and making nothing, where the chat keeps a database.
+   */
+  async ranOf(user: string, chat: string, keys: readonly SessionKey[]): Promise<{ key: SessionKey; ran?: StretchRan }[]> {
+    const [first] = keys;
+    if (first === undefined) return [];
+    const owner = this.#owner(user, chat, first);
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const out: { key: SessionKey; ran?: StretchRan }[] = [];
+      for (const key of keys) {
+        const index = await held.seat.harness.snapshot(INDEX, key, held.seat.own);
+        const ids = Array.isArray(index?.["stretches"]) ? (index["stretches"] as string[]) : [];
+        for (const id of ids) {
+          const ran = (await held.seat.harness.snapshot(STRETCH, id, held.seat.own))?.["ran"] as StretchRan | undefined;
+          out.push({ key, ...(ran !== undefined ? { ran } : {}) });
+        }
+      }
+      return out;
+    } finally {
+      held.release();
+    }
+  }
+
   #owner(user: string, chat: string, key: SessionKey): SeatOwner {
     return { user, chat, session: this.sessionOf(key) };
   }
@@ -330,7 +357,7 @@ class StandingRecord implements SessionRecord {
     await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
-  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch> {
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan }): Promise<BegunStretch> {
     const held = await this.#hold();
     const id = crypto.randomUUID();
     const state = stateOf(held.seat);
@@ -374,6 +401,7 @@ class StandingRecord implements SessionRecord {
         status: "working",
         began: this.#clock.now(),
         from: entries.at(-1)?.id ?? 0,
+        ...(start.ran !== undefined ? { ran: start.ran } : {}),
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
       };

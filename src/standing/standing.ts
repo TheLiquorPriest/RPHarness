@@ -911,16 +911,21 @@ export class Standing implements StandingApi {
     const job = wakerCause !== undefined && wakerCause.run.own === session.key ? wakerCause.run.team : undefined;
     // Any other is run by a run of its own, made for it here, which works where its waking words were said.
     const where: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: pick.session, turn };
-    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id) });
-    await record.take(
-      items.map((item) => item.id),
-      begun.record.id,
-    );
     // The id of the run of its own it is run by, taken once where it has one (not where a job runs it).
     let runId: string | undefined;
     const ownId = (): string => (runId ??= this.#d.ids());
     // The cause the words its agents say carry: the one whose words woke it, else its own, whose run is the stretch's own run and which stands whether or not that run can be made.
     const cause = wakerCause ?? this.#ownCause(ownId(), where);
+    // Its agent's handle in the run that runs it, taken before its record is begun, which says where that run keeps its agent's files and as whom (`StretchRecord.ran`): what a forget of the session names them by.
+    const nth = (cause.nth.get(session.key) ?? 0) + 1;
+    cause.nth.set(session.key, nth);
+    const handle = nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key);
+    const ranAt: { session: string; turn?: string } = job !== undefined ? wakerCause!.run.scope : where;
+    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id), ran: { session: ranAt.session, ...(ranAt.turn !== undefined ? { turn: ranAt.turn } : {}), handle } });
+    await record.take(
+      items.map((item) => item.id),
+      begun.record.id,
+    );
     const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, halt: new AbortController(), took: [], callers: new Map(), wokenBy: new Set(), cold: false };
     cause.stretches.add(stretch);
     session.stretch = stretch;
@@ -959,8 +964,6 @@ export class Standing implements StandingApi {
         stretch.place = new HeldPlace(places, stretch.halt.signal, run.lined);
         await stretch.place.take();
       }
-      const nth = (cause.nth.get(session.key) ?? 0) + 1;
-      cause.nth.set(session.key, nth);
       const plays = session.plays ?? (await this.#plays(chat, asked, session));
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
       // The earliest of the items it begins with that wakes: who it answers a question to.
@@ -970,7 +973,7 @@ export class Standing implements StandingApi {
         key: session.key,
         session: record.session,
         ...(plays !== undefined ? { plays } : {}),
-        handle: nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key),
+        handle,
         loop: begun.loop,
         loops: begun.loops,
         ...(purposed?.purpose !== undefined ? { purpose: purposed.purpose } : {}),
@@ -1741,10 +1744,10 @@ export async function forgetStanding(store: StorePort, user: string, chat: strin
   return count;
 }
 
-/** The agents of the chat's standing sessions among `sessions`, as their files are named: each one's definition and its handle (`<definition>-<handle>`, a second agent of one stretch `-<n>` after it). */
-export async function standingAgentsOf(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>): Promise<{ definition: string; handle: string }[]> {
+/** The agents of the chat's standing sessions, among `sessions` where it is given: each one's key, its session, its definition and its first handle in a run (`safeKey`; a later stretch of the same run `-<n>` after it). */
+export async function standingAgentsOf(store: StorePort, user: string, chat: string, sessions?: ReadonlySet<string>): Promise<{ key: string; session: string; definition: string; handle: string }[]> {
   const known = keysOf(await store.get({ user }, chatKeys(chat)));
-  return Object.entries(known).flatMap(([key, one]) => (sessions.has(standingSession(key)) ? [{ definition: one.definition, handle: safeKey(key) }] : []));
+  return Object.entries(known).flatMap(([key, one]) => (sessions === undefined || sessions.has(standingSession(key)) ? [{ key, session: standingSession(key), definition: one.definition, handle: safeKey(key) }] : []));
 }
 
 function keysOf(value: JsonValue | undefined): Record<string, { definition: string; plays?: string }> {

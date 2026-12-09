@@ -17,7 +17,8 @@ import { forgetFields, type HelperRan } from "../files/preview";
 import { dropKeptTurns, keptTurns } from "../prompt/memory";
 import { agentFileName, TRANSCRIPTS } from "./requests";
 import type { SessionListing } from "../sessions/listing";
-import { forgetStanding, standingAgentsOf } from "../standing/standing";
+import { forgetStanding } from "../standing/standing";
+import type { StretchRan } from "../standing/api";
 import { forgetMemories } from "./sessions";
 import { forgetTalks } from "./talk";
 
@@ -96,42 +97,126 @@ export async function foldersOf(files: Environment["files"], user: string, chat:
   return [...out];
 }
 
+/** One writer of files in a run's folder, as the harness recorded it: the run's folder, the name its files there begin with (`agentFileName`), and the session it belongs to. */
+export interface FolderWriter {
+  folder: string;
+  name: string;
+  session: string;
+}
+
+/** Where an agent's files under a run's folder lie, by what it wrote them as: its transcripts and kept requests, its saved reads and its gap checks' evidence. */
+const QUERIES = "queries/";
+const GAP_CHECKS = "gap-check-";
+/** Where an answer kept whole lies under a run's folder, by its call's id (`fileName`): a helper's answer to its caller, a task's answers, a clipped or rescued answer and its pictures. */
+const ANSWERS = ["cache/answers/", "cache/task/", "cache/results/"] as const;
+
 /**
- * Each file of the tree that belongs to the taken sessions and lies in a folder that stays: a
- * standing session's stretch is a piece of the run that woke it, so what its agent did, its
- * transcript and its kept requests, is written in that run's turn folder, a session's that stays
- * (`transcripts/<definition>-<handle>…`). Found before anything is taken, by its name, in every
- * transcripts folder of the chat; none under a folder the forget names already.
+ * Every writer of files in a run's folder the chat's records name: each agent session's agent by
+ * what its start says (`AgentStart`: its definition, its handle, the run it ran in), and each
+ * standing session's stretch by what its record says (`StretchRan`).
  */
-export async function filesOf(env: Pick<Environment, "files" | "store">, user: string, chat: string, sessions: ReadonlySet<string>, folders: readonly string[]): Promise<string[]> {
-  const agents = await standingAgentsOf(env.store, user, chat, sessions);
-  const [first] = sessions;
-  if (agents.length === 0 || first === undefined) return [];
-  const names = agents.map(({ definition, handle }) => new RegExp(`^${`${definition}-${handle}`.replace(/[^A-Za-z0-9_-]/g, "-")}(-[0-9]+)?\\.`));
-  const hits = [];
-  for (const under of [TRANSCRIPTS, "queries/"]) {
-    const found = await env.files.find({ user, chat, session: first }, { by: "glob", pattern: `**/${under}*`, limit: Number.POSITIVE_INFINITY });
-    if (found.status === "found") hits.push(...found.hits);
+export async function writersOf(files: Environment["files"], user: string, chat: string, starts: readonly (AgentStart & { session: string })[], stretches: readonly { session: string; definition: string; ran: StretchRan }[]): Promise<FolderWriter[]> {
+  const folderOf = async (ran: { session: string; turn?: string }): Promise<string> => {
+    const places = await files.places({ user, chat, session: ran.session, ...(ran.turn !== undefined ? { turn: ran.turn } : {}) });
+    return places.turn ?? places.session;
+  };
+  const out: FolderWriter[] = [];
+  for (const start of starts) {
+    if (start.agent === undefined || start.handle === undefined || start.ranIn === undefined) continue;
+    out.push({ folder: await folderOf(start.ranIn), name: agentFileName({ id: start.handle, definition: start.agent }), session: start.session });
   }
-  return hits
-    .filter((hit) => hit.type === "file" && !folders.some((folder) => hit.path.startsWith(folder)))
-    .filter((hit) => names.some((name) => name.test(hit.path.slice(hit.path.lastIndexOf("/") + 1))))
-    .map((hit) => hit.path)
-    .sort();
+  for (const one of stretches) out.push({ folder: await folderOf(one.ran), name: agentFileName({ id: one.ran.handle, definition: one.definition }), session: one.session });
+  return out;
+}
+
+/** The name of the agent a gap check's evidence says ran it (`GapCheck.by`), as its files are named; none where it cannot be read. */
+async function gapCheckBy(files: Environment["files"], at: { user: string; chat: string; session: string }, path: string): Promise<string | undefined> {
+  const read = await files.read(at, path);
+  if (read.status !== "read") return undefined;
+  try {
+    const by = (JSON.parse(read.text) as { by?: { id?: unknown; definition?: unknown } }).by;
+    return typeof by?.id === "string" && typeof by.definition === "string" ? agentFileName({ id: by.id, definition: by.definition }) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The run's folder a file under `under` of it lies in. */
+function folderOfFile(path: string, under: string): string {
+  return path.slice(0, path.lastIndexOf(`/${under}`) + 1);
 }
 
 /**
- * Each file of the tree that keeps an answer to one of `callIds`, outside the named folders: an
- * agent's answer kept whole is written in the turn folder of the run its caller was a piece of,
- * by the caller's call id (`cache/answers/<call>.md`), so a standing session's call answered in
- * another session's run lies in that session's folder.
+ * The files of the taken sessions' agents in folders that stay, named by who wrote them as the
+ * harness recorded it, never by the shape of a name alone: each taken writer's transcripts and kept
+ * requests, saved reads and gap checks' evidence in its run's folder. Where a writer that stays
+ * writes there under the same name, none of them is named and the folder is given as
+ * `unattributed`; so is each folder holding what an earlier build's standing session may have
+ * written there, which no record of the session names (`legacy`: its definition and handle).
  */
-export async function answersOfCalls(files: Environment["files"], user: string, chat: string, session: string, callIds: readonly string[], folders: readonly string[]): Promise<string[]> {
-  if (callIds.length === 0) return [];
-  const names = new Set(callIds.map((id) => `${fileName(id)}.md`));
-  const found = await files.find({ user, chat, session }, { by: "glob", pattern: "**/cache/answers/*", limit: Number.POSITIVE_INFINITY });
-  if (found.status !== "found") return [];
-  return found.hits.filter((hit) => hit.type === "file" && !folders.some((folder) => hit.path.startsWith(folder)) && names.has(hit.path.slice(hit.path.lastIndexOf("/") + 1))).map((hit) => hit.path).sort();
+export async function attributedFiles(files: Environment["files"], user: string, chat: string, writers: readonly FolderWriter[], taken: ReadonlySet<string>, folders: readonly string[], legacy: readonly { definition: string; handle: string }[]): Promise<{ files: string[]; unattributed: string[] }> {
+  const [first] = taken;
+  if (first === undefined) return { files: [], unattributed: [] };
+  const at = { user, chat, session: first };
+  const inTaken = (path: string): boolean => folders.some((one) => path.startsWith(one));
+  const named = new Set<string>();
+  const unsure = new Set<string>();
+  for (const writer of writers) {
+    if (!taken.has(writer.session) || inTaken(writer.folder)) continue;
+    if (writers.some((other) => other.folder === writer.folder && other.name === writer.name && !taken.has(other.session))) {
+      unsure.add(writer.folder);
+      continue;
+    }
+    for (const under of [TRANSCRIPTS, QUERIES]) {
+      const found = await files.find(at, { by: "list", path: `${writer.folder}${under}`, limit: Number.POSITIVE_INFINITY });
+      if (found.status !== "found") continue;
+      for (const hit of found.hits) {
+        if (hit.type !== "file") continue;
+        const base = hit.path.slice(hit.path.lastIndexOf("/") + 1);
+        if (base.startsWith(`${writer.name}.`) || (under === QUERIES && base.startsWith(GAP_CHECKS) && (await gapCheckBy(files, at, hit.path)) === writer.name)) named.add(hit.path);
+      }
+    }
+  }
+  if (legacy.length > 0) {
+    const shapes = legacy.map(({ definition, handle }) => new RegExp(`^${agentFileName({ id: handle, definition })}(-[0-9]+)?\\.`));
+    for (const under of [TRANSCRIPTS, QUERIES]) {
+      const found = await files.find(at, { by: "glob", pattern: `**/${under}*`, limit: Number.POSITIVE_INFINITY });
+      if (found.status !== "found") continue;
+      for (const hit of found.hits) {
+        if (hit.type !== "file" || inTaken(hit.path) || named.has(hit.path)) continue;
+        if (shapes.some((shape) => shape.test(hit.path.slice(hit.path.lastIndexOf("/") + 1)))) unsure.add(folderOfFile(hit.path, under));
+      }
+    }
+  }
+  return { files: [...named].sort(), unattributed: [...unsure].sort() };
+}
+
+/**
+ * Each file of the tree that keeps an answer to one of the calls of what the forget takes
+ * (`taken`), outside the named folders: an answer kept whole is written in the turn folder of the
+ * run its caller was a piece of, by the caller's call id, so a standing session's call answered in
+ * another session's run lies in that session's folder. One whose call is also a call of a
+ * conversation that stays (`kept`: a fork of what is taken stands on its calls) is not named, and
+ * its folder is given as `unattributed`.
+ */
+export async function answersOfCalls(files: Environment["files"], user: string, chat: string, session: string, taken: readonly string[], kept: ReadonlySet<string>, folders: readonly string[]): Promise<{ files: string[]; unattributed: string[] }> {
+  if (taken.length === 0) return { files: [], unattributed: [] };
+  const ids = [...new Set(taken)].map((id) => ({ id, name: fileName(id) }));
+  const callOf = (base: string): string | undefined => ids.find(({ name }) => base === `${name}.md` || base.startsWith(`${name}.rescued.`) || base.startsWith(`${name}.picture-`))?.id;
+  const named = new Set<string>();
+  const unsure = new Set<string>();
+  for (const under of ANSWERS) {
+    const found = await files.find({ user, chat, session }, { by: "glob", pattern: `**/${under}*`, limit: Number.POSITIVE_INFINITY });
+    if (found.status !== "found") continue;
+    for (const hit of found.hits) {
+      if (hit.type !== "file" || folders.some((folder) => hit.path.startsWith(folder))) continue;
+      const call = callOf(hit.path.slice(hit.path.lastIndexOf("/") + 1));
+      if (call === undefined) continue;
+      if (kept.has(call)) unsure.add(folderOfFile(hit.path, under));
+      else named.add(hit.path);
+    }
+  }
+  return { files: [...named].sort(), unattributed: [...unsure].sort() };
 }
 
 /** What a run's agent session says of itself at its start: its definition, its handle in that run, and the session and turn of the run that started it. */
@@ -140,31 +225,6 @@ export interface AgentStart {
   handle?: string;
   /** The session and turn of the run it ran in, whose turn folder holds its files. */
   ranIn?: { session: string; turn?: string };
-}
-
-/**
- * The files of the taken agents' sessions that lie in the turn folder of the run that started them,
- * where that folder is a session's that stays: each agent's transcripts and requests
- * (`transcripts/<definition>-<handle>…`) and its saved reads (`queries/<definition>-<handle>.…`).
- * A helper is its starter's: a standing session's helper ran in the run that woke it. Found by what
- * each session's start says of it (`AgentStart`); none under a folder the forget names already.
- */
-export async function agentFilesOf(files: Environment["files"], user: string, chat: string, starts: readonly AgentStart[], folders: readonly string[]): Promise<string[]> {
-  const out = new Set<string>();
-  for (const start of starts) {
-    const ran = start.ranIn;
-    if (start.agent === undefined || start.handle === undefined || ran?.turn === undefined) continue;
-    const at = { user, chat, session: ran.session, turn: ran.turn };
-    const folder = (await files.places(at)).turn;
-    if (folder === undefined || folders.some((one) => folder.startsWith(one))) continue;
-    const name = agentFileName({ id: start.handle, definition: start.agent });
-    for (const under of [TRANSCRIPTS, "queries/"]) {
-      const found = await files.find(at, { by: "list", path: `${folder}${under}`, limit: Number.POSITIVE_INFINITY });
-      if (found.status !== "found") continue;
-      for (const hit of found.hits) if (hit.type === "file" && hit.path.slice(hit.path.lastIndexOf("/") + 1).startsWith(`${name}.`)) out.add(hit.path);
-    }
-  }
-  return [...out].sort();
 }
 
 /** Who a window's files name: its members as written (`@<key>` or a definition's name) and the writers of its lines. */

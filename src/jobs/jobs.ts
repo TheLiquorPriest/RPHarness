@@ -156,7 +156,7 @@ export class Jobs implements JobsApi, JobsWork {
    * agent, brief, attachments and limits where the call gives none of its own: through this same
    * path, so an agent's limits hold, and never the owner's start again, which only his presses call.
    */
-  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs): Promise<LoopToolResult> {
+  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
     const { scope } = ctx;
     // Its place among the run's jobs is taken before anything is awaited, so the calls of one step
     // cannot pass the limit together; a call that starts nothing gives it back.
@@ -190,8 +190,8 @@ export class Jobs implements JobsApi, JobsWork {
         scope: scope.chat === undefined ? { user: scope.user, session: this.#core.ids() } : { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
         call: asked,
         by: ctx.agent,
-        // The session its starter works in: a forget of that session takes the job.
-        startedIn: scope.session,
+        // The session its starter belongs to (a helper's is its starter's, a standing session's agent's its own): a forget of that session takes the job.
+        startedIn: startedIn ?? scope.session,
         parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
         ...(limits !== undefined ? { limits } : {}),
         ...(call.repeats !== undefined ? { repeats: call.repeats } : {}),

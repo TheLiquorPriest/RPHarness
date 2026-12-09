@@ -3,17 +3,19 @@
 //
 //   { "*": { "world": "confirm", "external": "never" }, "<chat>": { "world": "auto" } }
 //
-// A lane it names nowhere is Auto (Appendix D.1). A Confirm is asked by writing the call to
-// `asks/<call>.json` in the chat's records (the host's own folder for a run of no chat); the host's
-// own way of asking (its command line, `rph-folder answer`, or a test) writes `answers/<call>.json`
-// beside it, `{ "go": true }` or `{ "go": false, "reason": "…" }`, which is read as it comes. A wait
-// the run ends takes the question down.
+// A lane it names nowhere is Auto (Appendix D.1). A Confirm is kept by writing its question to
+// `asks/<name>.json` in the chat's records (the host's own folder for a run of no chat), its name a
+// digest of RPH's id of it (`questionFile`), the id inside; the host's own way of answering (its
+// command line, `rph-folder answer <id>`, or a test) writes `answers/<name>.json` beside it, `{ "go": true }` or `{ "go": false, "reason": "…" }`, which the
+// process that keeps the question reads as it comes and hands to the harness (`answering`). A
+// question settled (answered, or taken down) is removed with its answer. A question told again (a
+// restart) is the one question, and is looked for again.
 
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { ApprovalAnswer, ApprovalsPort, LanePermission, RunScope } from "../../contract/index";
+import type { ApprovalAnswer, ApprovalsPort, Harness, LanePermission, Log, RunScope } from "../../contract/index";
 import { isRecord } from "../../contract/json";
-import { readJson, safeId, writeJson } from "./disk";
+import { readJson, sha256, writeJson } from "./disk";
 import type { Site } from "./site";
 
 /** How often an answer is looked for. */
@@ -31,8 +33,44 @@ export function asksBase(site: Site, scope: RunScope): string {
   return site.chatRecords(scope.chat);
 }
 
-export function folderApprovals(site: Site): ApprovalsPort {
+/** The folder host's questions: its port, and the means to hand the answers it finds to a harness. */
+export interface FolderApprovals extends ApprovalsPort {
+  /** Hands each answer found beside a question this process keeps to `harness`, from now on: what reads a question's answer and delivers it. */
+  answering(harness: Pick<Harness, "approvals">): void;
+}
+
+/** The name a question's files are kept under: a digest of its id, which may be longer than a file's name. */
+export function questionFile(id: string): string {
+  return sha256(id).slice(0, 32);
+}
+
+export function folderApprovals(site: Site, log: Log): FolderApprovals {
+  let deliver: Pick<Harness, "approvals"> | undefined;
+  /** The questions this process looks for an answer to, by id. */
+  const looking = new Set<string>();
+  /** Looks for the answer to a question until it is settled, and hands what it finds to the harness. */
+  const look = async (base: string, user: string, id: string): Promise<void> => {
+    const answered = join(base, "answers", `${questionFile(id)}.json`);
+    while (looking.has(id)) {
+      const raw: unknown = await readJson(answered);
+      if (isRecord(raw) && typeof raw.go === "boolean" && deliver !== undefined) {
+        const said: ApprovalAnswer = raw.go ? { go: true } : { go: false, ...(typeof raw.reason === "string" && raw.reason.trim() !== "" ? { reason: raw.reason } : {}) };
+        await rm(answered, { force: true });
+        const delivered = await deliver.approvals.answer(user, id, said).catch((error: unknown) => {
+          log.warn("An answer to a question could not be handed to the harness.", { question: id, error: error instanceof Error ? error.message : String(error) });
+          return undefined;
+        });
+        // An answer to a question that no longer waits ends the looking: nothing more will come of it.
+        if (delivered !== undefined && !delivered.answered) looking.delete(id);
+      }
+      await Bun.sleep(LOOK_MS);
+    }
+  };
   return {
+    answering(harness) {
+      deliver = harness;
+    },
+
     async permission(scope, lane) {
       asksBase(site, scope);
       const raw: unknown = await readJson(join(site.host, "permissions.json"));
@@ -46,27 +84,22 @@ export function folderApprovals(site: Site): ApprovalsPort {
       return "auto";
     },
 
-    async ask(scope, ask, signal) {
+    async asked(scope, ask) {
       const base = asksBase(site, scope);
-      const name = `${safeId("call", ask.callId)}.json`;
-      const asked = join(base, "asks", name);
-      const answered = join(base, "answers", name);
       await mkdir(join(base, "answers"), { recursive: true });
-      await writeJson(asked, ask);
-      try {
-        for (;;) {
-          if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("The question was taken down.");
-          const raw: unknown = await readJson(answered);
-          if (isRecord(raw) && typeof raw.go === "boolean") {
-            await rm(answered, { force: true });
-            const answer: ApprovalAnswer = raw.go ? { go: true } : { go: false, ...(typeof raw.reason === "string" && raw.reason.trim() !== "" ? { reason: raw.reason } : {}) };
-            return answer;
-          }
-          await Bun.sleep(LOOK_MS);
-        }
-      } finally {
-        await rm(asked, { force: true });
+      await writeJson(join(base, "asks", `${questionFile(ask.id)}.json`), ask);
+      if (!looking.has(ask.id)) {
+        looking.add(ask.id);
+        void look(base, scope.user, ask.id);
       }
+      return undefined;
+    },
+
+    async settled(scope, id, _how) {
+      const base = asksBase(site, scope);
+      looking.delete(id);
+      await rm(join(base, "asks", `${questionFile(id)}.json`), { force: true });
+      await rm(join(base, "answers", `${questionFile(id)}.json`), { force: true });
     },
   };
 }

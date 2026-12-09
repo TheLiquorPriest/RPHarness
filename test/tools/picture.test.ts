@@ -9,7 +9,6 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { deflateSync } from "node:zlib";
 import type { DrawAsk, Drawn, FilesPort, Log, PictureKept, Release, TraceEvent, TraceRecord, Usage } from "../../src/contract";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { parsePart } from "../../src/files/parts";
@@ -17,7 +16,7 @@ import { Images } from "../../src/harness/images";
 import { SHIPPED_GUIDANCE } from "../../src/harness/shipped";
 import type { LoopToolCtx, LoopToolResult } from "../../src/loop/types";
 import { pictureDraw, type PictureToolDeps } from "../../src/tools/picture";
-import { request, type Stage, stage, USER } from "../harness/support";
+import { png, request, type Stage, stage, USER } from "../harness/support";
 import { anthropicStream, anthropicTurn } from "../model/support";
 
 let open: Stage | undefined;
@@ -32,43 +31,6 @@ const EASEL = { name: "Easel", provider: "openrouter", auth: "key", model: "open
 const EASEL_KEY = "sk-or-fixture-easel-0123456789";
 const FLUX = "black-forest-labs/flux.2-pro";
 const NAMED = `pictures:\n  connection: Easel\n  model: ${FLUX}\n`;
-
-function crc32(bytes: Uint8Array): number {
-  let c = ~0;
-  for (const byte of bytes) {
-    c ^= byte;
-    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
-  }
-  return ~c >>> 0;
-}
-
-function pngChunk(type: string, data: Uint8Array): Buffer {
-  const head = Buffer.alloc(8);
-  head.writeUInt32BE(data.length, 0);
-  head.write(type, 4, "ascii");
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 0);
-  return Buffer.concat([head, data, crc]);
-}
-
-/** An invented picture: a PNG of colour bands, `width` by `height`. */
-function png(width: number, height: number): Uint8Array {
-  const raw = Buffer.alloc((width * 3 + 1) * height);
-  for (let y = 0; y < height; y++) {
-    const row = y * (width * 3 + 1);
-    for (let x = 0; x < width; x++) {
-      raw[row + 1 + x * 3] = (x * 7) & 255;
-      raw[row + 2 + x * 3] = (y * 5) & 255;
-      raw[row + 3 + x * 3] = 128;
-    }
-  }
-  const header = Buffer.alloc(13);
-  header.writeUInt32BE(width, 0);
-  header.writeUInt32BE(height, 4);
-  header[8] = 8;
-  header[9] = 2;
-  return new Uint8Array(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", new Uint8Array())]));
-}
 
 const PICTURE = png(64, 48);
 const B64 = Buffer.from(PICTURE).toString("base64");

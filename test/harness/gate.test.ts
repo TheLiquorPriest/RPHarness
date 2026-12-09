@@ -19,15 +19,16 @@ function answered(messages: readonly Message[], callId: string): string {
   return result === undefined ? "" : textOf(result);
 }
 
-function approvals(permission: LanePermission, answer: ApprovalAnswer = { go: true }): ApprovalsPort & { asked: string[] } {
-  const asked: string[] = [];
+function approvals(permission: LanePermission, answer: ApprovalAnswer = { go: true }): ApprovalsPort & { questions: string[] } {
+  const questions: string[] = [];
   return {
-    asked,
+    questions,
     permission: async () => permission,
-    ask: async (_scope, ask) => {
-      asked.push(`${ask.tool}:${ask.lane}`);
+    asked: async (_scope, ask) => {
+      questions.push(`${ask.tool}:${ask.lane}`);
       return answer;
     },
+    settled: async () => undefined,
   };
 }
 
@@ -62,7 +63,7 @@ describe("permissions", () => {
 
     await s.turn(request("t1"));
 
-    expect(port.asked).toEqual(["world_apply:engine"]);
+    expect(port.questions).toEqual(["world_apply:engine"]);
     expect(ran).toEqual([]);
     expect(s.trace.of("approval_answered").map((record) => record.event.answer)).toEqual([{ go: false, reason: "Not tonight." }]);
     expect(answered(s.model.requests[1]!.messages, "call_1_1")).toBe("world_apply was not run: the player said no. Their reason: Not tonight.");
@@ -71,7 +72,7 @@ describe("permissions", () => {
   test("each write is traced with its lane and the permission it ran under: Auto, Confirm with the player's word, and Never, three records; a read carries none", async () => {
     const ran: string[] = [];
     const lanes: Record<string, LanePermission> = { engine: "auto", story: "confirm", cast: "never" };
-    const port: ApprovalsPort = { permission: async (_scope, lane) => lanes[lane] ?? "auto", ask: async () => ({ go: true }) };
+    const port: ApprovalsPort = { permission: async (_scope, lane) => lanes[lane] ?? "auto", asked: async () => ({ go: true }), settled: async () => undefined };
     const write = (name: string, lane: string) => ({ tier: "write" as const, lane, description: `Fixture: writes to ${lane}.`, run: async () => (ran.push(name), said(`${name} recorded`)) });
     const s = (open = await stage({
       drafted: true,

@@ -4,7 +4,7 @@
 // says anything in words of its own: an answer whose line the file does not have is given empty.
 import type { JsonObject, JsonSchema, JsonValue, ToolTier } from "../contract";
 import type { Fields, PromptPart } from "../files/api";
-import type { Misfit } from "../loop/fit";
+import type { Misfit } from "../loop/check";
 import type { LoopTool, LoopToolResult } from "../loop/types";
 
 /** One of RPH's own tools as an agent holds it: a tool for the runner, with what the user's permissions are judged by. */
@@ -106,6 +106,12 @@ export function argumentsOf(properties: Readonly<Record<string, JsonObject>>, re
 /** The arguments a model sent, as an object; anything else is no arguments. */
 export function fieldsOf(args: JsonValue): Readonly<Record<string, JsonValue>> {
   return typeof args === "object" && args !== null && !Array.isArray(args) ? args : {};
+}
+
+/** What a call names by one of its text arguments, as a thing the calls of one answer are ordered by (`LoopTool.touches`): `<kind>:<the argument>`; nothing where it sends none. */
+export function touchedBy(kind: string, args: JsonValue, field: string): string[] {
+  const value = text(fieldsOf(args), field)?.trim();
+  return value === undefined || value === "" ? [] : [`${kind}:${value}`];
 }
 
 /** A text argument, when the model sent one. */

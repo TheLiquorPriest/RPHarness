@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import type { JsonValue, ToolResult } from "../../src/contract/index";
 import type { FolderHost, GivenPrompt, ToolHandler } from "../../src/hosts/folder/index";
 import { createFolderHost } from "../../src/hosts/folder/index";
-import type { KitFactory, KitHost, KitSeed } from "../../src/testing/kit/index";
+import type { KitFactory, KitGives, KitHost, KitSeed } from "../../src/testing/kit/index";
 
 async function put(path: string, text: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
@@ -113,4 +113,16 @@ export function folderKitHost(env: FolderHost): KitHost {
 export const folderKitFactory: KitFactory = async (seed, place) => folderKitHost(await makeFolderHost(seed, place, true));
 
 /** What the folder host gives of the optional ports the kit asks for. */
-export const FOLDER_GIVES = { standing: true, line: true, source: true, played: true, windows: true, carried: true } as const;
+export const FOLDER_GIVES: KitGives = {
+  standing: true,
+  line: true,
+  source: true,
+  played: true,
+  windows: true,
+  carried: true,
+  // The user's settings are `host/permissions.json`, by chat; `kit_stamp` writes to the engine's lane.
+  approvals: {
+    set: async (place, scope, lane, to) => put(join(place, "host", "permissions.json"), json({ [scope.chat ?? "*"]: { [lane]: to } })),
+    tool: { name: "kit_stamp", lane: "engine", args: { name: "Kit stamp" } },
+  },
+};

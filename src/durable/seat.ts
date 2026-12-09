@@ -72,7 +72,7 @@ import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../lo
 import { bool, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
 import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
-import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./work";
+import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
@@ -1724,8 +1724,10 @@ export class Seat {
               // A list of what is at work that the store refused is written again, round after round, until one is kept.
               if (this.#listUnkept) await this.#changed();
               try {
+                // A request a restart cut, made again now (`restarted`): its run is told so first, with what Pi kept of its answer.
+                const restart = await restartedBefore(api, hookContext);
                 // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
-                const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
+                const messages = await awaitWithContext(loop.beforeRequest(restart), hookContext);
                 await this.record(loop);
                 return { messages };
               } catch (error) {
@@ -1753,7 +1755,12 @@ export class Seat {
             // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Every other failed try is its runner's to decide (`SeatWork.failed`), with the tries before it in this row as Pi's record of the run keeps them; the wait it answers is Pi's durable sleep. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
             onFailedAttempt: async (failure, api, hookContext) => {
               const conversation = api.conversationId;
-              if (failure.interrupted === true || !this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
+              // A request a restart cut is no failure of its connection: it is made again at once, with no switch and outside the count of retries, and the attempt that makes it again knows it by Pi's record of its run (`RESTARTED`).
+              if (failure.interrupted === true) {
+                await api.memo(`${RESTARTED}${failure.attempt}`, true, hookContext);
+                return { retry: true, delayMs: 0 };
+              }
+              if (!this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
               const work = this.#loops.get(conversation);
               if (work === undefined) return { retry: false };
               // What the decision waits on (the run's point making room, 4.86's) ends with its invocation, so a close of the seat is not held up by it: the try is then made again at once by the run that takes it up.
@@ -1978,6 +1985,21 @@ async function rowOf(api: HookApi, context: Context): Promise<AssistantMessage[]
     if (page.next === undefined) return row;
     cursor = page.next;
   }
+}
+
+/** The memo of a generation task, by the attempt it names, that marks that attempt as a request a restart cut: Pi's record holds no entry of such a try where nothing of its answer had come. */
+const RESTARTED = "rph.restarted.";
+
+/**
+ * Whether the request about to be made makes again one a restart cut (the attempt before it is
+ * marked `RESTARTED`), and what Pi kept of that request's answer, where anything of it had come:
+ * none where it is not.
+ */
+async function restartedBefore(api: HookApi, context: Context): Promise<{ partial?: AssistantMessage } | undefined> {
+  const attempt = (await api.snapshot(LiveDoc, api.conversationId, context))?.generation?.attempt;
+  if (attempt === undefined || attempt < 2 || (await api.memo<boolean>(`${RESTARTED}${attempt - 1}`, context)) !== true) return undefined;
+  const last = (await rowOf(api, context)).at(-1);
+  return last !== undefined && last.stopReason === "aborted" && !wasCut(last) ? { partial: last } : {};
 }
 
 /** How many entries a read of a row of tries asks for at a time (`rowOf`). */

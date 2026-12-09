@@ -109,7 +109,12 @@ export interface GateHold {
  * `onFailedAttempt`, with the tries before it in the row, oldest first, as Pi's record of the run
  * keeps them.
  */
-export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions; failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision> };
+export type LoopOptions = AgentOptions & {
+  estimate?(): EstimateOptions;
+  failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision>;
+  /** The request about to be made makes again one a restart cut (a seat's run taken up after the restart), with what Pi kept of that request's answer, where anything of it had come. */
+  restarted?(partial: AssistantMessage | undefined): void;
+};
 
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentWork.spent`). */
 export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { of: "classify"; model: string };

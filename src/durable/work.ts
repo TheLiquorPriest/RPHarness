@@ -462,7 +462,9 @@ export class SeatWork implements AgentWork {
     return this.configured;
   }
 
-  async beforeRequest(): Promise<Message[]> {
+  async beforeRequest(restart?: { partial?: AssistantMessage }): Promise<Message[]> {
+    // A request a restart cut, made again now: told first, before anything of the request is laid.
+    if (restart !== undefined) this.#o.restarted?.(restart.partial);
     this.#place(this.#left);
     this.#place(this.#steering);
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });

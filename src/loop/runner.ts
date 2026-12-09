@@ -608,6 +608,7 @@ export class AgentRunner {
       },
       prepareRequest: () => this.#prepare(),
       failedAttempt: (earlier) => this.#failedAttempt(earlier),
+      restarted: (partial) => this.#restarted(partial),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
       // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
       sessionId: options.cacheSession ?? options.session,
@@ -936,6 +937,20 @@ export class AgentRunner {
       stint.failure = error instanceof Error ? error.message : String(error);
       return { retry: false };
     }
+  }
+
+  /**
+   * A request a restart cut is made again now, at once, by the run taken up after the restart: told as
+   * a failed call of its own kind (`restarted`), made again with no wait, outside the count of retries
+   * and with no switch; where in it the restart cut it, by what Pi kept of its answer (none: before any
+   * of it came). It is numbered as the call made again in its place.
+   */
+  #restarted(partial: AssistantMessage | undefined): void {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined) return;
+    const piece = partial?.content.at(-1);
+    const at: CallBreakPoint = piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
+    this.#emit(stint, { kind: "call_failed", call: this.#calls + 1, failure: "restarted", words: "", at, tries: 1, retries: 0, retried: true, wait: 0 });
   }
 
   /**

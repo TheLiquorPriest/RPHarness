@@ -36,7 +36,7 @@ const HANGS: HostToolFixture = {
 };
 const CALLS = { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] };
 
-type Shape = "turn" | "talk" | "job" | "halted" | "judge";
+type Shape = "turn" | "talk" | "job" | "halted" | "judge" | "calling";
 
 /** No wait between tries and no try again of a refusal, so one refusal halts the turn. */
 const ONCE = "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n";
@@ -61,7 +61,12 @@ if (process.env.CRASH_CHILD !== undefined) {
     const s = await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER, ".rules/fixture-reward.md": JUDGED }, answers: Array(5).fill(judged) });
     void s.turn(request("t1", { lead: "keeper" }));
   }
-  const s = shape === "judge" ? undefined : await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [shape === "halted" ? REFUSED : CALLS], ...(shape === "halted" ? { config: ONCE } : {}) });
+  // `calling`: the keeper's model call never answers, saying so the moment it is asked.
+  const asking = () => {
+    process.stdout.write("asked\n");
+    return new Promise<never>(() => undefined);
+  };
+  const s = shape === "judge" ? undefined : await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [shape === "halted" ? REFUSED : shape === "calling" ? asking : CALLS], ...(shape === "halted" ? { config: ONCE } : {}) });
   if (s === undefined) {
     // The judge's child waits to be killed.
   } else if (shape === "halted") {
@@ -69,7 +74,7 @@ if (process.env.CRASH_CHILD !== undefined) {
     if (outcome.status !== "failed") throw new Error(`The halted turn ended ${outcome.status}.`);
     await s.harness.close();
     process.stdout.write("asked\n");
-  } else if (shape === "turn") void s.turn(request("t1", { lead: "keeper" }));
+  } else if (shape === "turn" || shape === "calling") void s.turn(request("t1", { lead: "keeper" }));
   else if (shape === "talk") void s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
   else void s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture: check the lamp." });
 } else {
@@ -124,6 +129,21 @@ if (process.env.CRASH_CHILD !== undefined) {
       const [asked] = s.model.requests;
       expect(asked!.messages.filter((message) => message.role === "toolResult").map((message) => textOf(message))).toEqual(["lamp_check was stopped before it finished. It may have done its work, or not."]);
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+    } finally {
+      expect(await settles(s.close())).toBe(true);
+    }
+  });
+
+  test("a turn cut off in its model call by a crash, gone on with: the call is made again at once, said in the chat as made again after the restart and traced as restarted, outside the retries, and its reply released", async () => {
+    const s = await after(await crashed("calling"), { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
+    try {
+      const turn = s.turn(request("t1", { lead: "keeper", resume: {} }), new WatchedSink());
+      expect(await settles(turn)).toBe(true);
+      const { outcome, sink } = await turn;
+      expect(outcome.status).toBe("released");
+      expect([s.model.requests.length, s.model.requests[0]?.at]).toEqual([1, 0]);
+      expect(sink.lines.map(({ line }) => line).filter((line) => line.startsWith("The application stopped while a request of"))).toEqual(["The application stopped while a request of keeper was being answered. Asking its model again."]);
+      expect(s.trace.of("call_failed").map((record) => [record.event.failure, record.event.at, record.event.tries, record.event.retries, record.event.retried, record.event.wait])).toEqual([["restarted", "before", 1, 0, true, 0]]);
     } finally {
       expect(await settles(s.close())).toBe(true);
     }

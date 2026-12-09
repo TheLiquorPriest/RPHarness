@@ -3095,7 +3095,9 @@ export class Turn {
         // The failed try's thinking is over; a try made again thinks under its own heading.
         this.#thinking?.ended(record.agent, event.call);
         // A request sent again smaller (too long for its model): said in its own words at every resend, with the wait made first where one was. Any other call made again: said with what broke it, the wait and the try it goes on to.
-        if (event.retried && event.failure === "too-long") this.#say("resending", { ...this.#named(record.agent), ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}) });
+        // A request a restart cut, made again as the turn goes on: said in its own words, going on from what was shown where the turn does.
+        if (event.failure === "restarted") this.#say("restarting", { ...this.#named(record.agent), ...(this.#resumed?.from === "shown" ? { shown: true } : {}) });
+        else if (event.retried && event.failure === "too-long") this.#say("resending", { ...this.#named(record.agent), ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}) });
         else if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
         // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
         else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));

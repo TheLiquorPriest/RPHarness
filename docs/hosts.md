@@ -154,6 +154,11 @@ that time takes the file as it was.
   with already let go (`letGo`: `lore:<id>`, `briefing:<block>` and the rest, each one line from the
   lead's first request until it brings it back). The reply streams to the sink (`content`, with
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
+- `harness.models.pass(user, request, sink, signal)`: a request that is no turn, passed through to
+  the user's connection, its answer streamed to the sink. A call that failed before any of its
+  answer came is made again as `calls.*` says. An answer its provider cut to fit (a stop at its
+  length with nothing written, the request past the model's window) is no answer: it ends as a
+  failed call, too long, which no try helps, never as an empty stop at its length.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
 - **A turn that ended unfinished** (failed after its tries, stopped, at one of the turn's limits, or
@@ -302,7 +307,9 @@ that time takes the file as it was.
   on a database is left where it stands, as a restart leaves it, never stopped. Its model call is
   cut, its run is kept parked in the database, and the next start lists it (`live.waiting`,
   `resumable` with `parked: true`) and takes it up whole: the turn gone on with, the thread's next
-  message, the session's next words. A question its call waits on stays kept and is told again by
+  message, the session's next words. The model call the close or a restart cut is made again at once
+  as the run is taken up, outside the retries and whatever their switches say; the trace says it as
+  a `call_failed` of the kind `restarted`, and a turn's chat as its progress line `restarting`. A question its call waits on stays kept and is told again by
   the same id. The turn's caller and the talk's sink are told `closed`, never waited for to an
   answer. A run the owner stops while the close goes on stays stopped. A run on a seat in memory, or
   not yet at work, is stopped. A running or asking job goes on at the next start, as after a crash,

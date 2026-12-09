@@ -2505,13 +2505,14 @@ index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..c0006e5daf09b8d3e42c884e8c1d3bac
          recursive?: boolean;
          force?: boolean;
 diff --git a/dist/tools/index.d.ts b/dist/tools/index.d.ts
-index 4f1294e2b296c824441264407edd77f8e4889c01..fd2875d3dc3a45a370802066ff37f0c96d961b2f 100644
+index 4f1294e2b296c824441264407edd77f8e4889c01..f1cd000fb99f51c1b9d894bdc7f69bd948b88642 100644
 --- a/dist/tools/index.d.ts
 +++ b/dist/tools/index.d.ts
 @@ -1,6 +1,8 @@
  import { type ReadToolOptions } from "./read.ts";
  export { type BashExecution, type BashPrepare, type BashToolInput, type BashToolOptions, createBashTool, createPowerShellTool, type PowerShellToolInput, type PowerShellToolOptions, } from "./bash.ts";
- export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
+-export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
++export { createEditTool, type EditToolDetails, type EditToolInput, type EditToolOptions } from "./edit.ts";
 +export { EditMatchError, type EditMatchErrorCode } from "./edit-diff.ts";
 +export { withFileMutationQueue } from "./file-mutation-queue.ts";
  export { DEFAULT_IMAGE_LIMITS, type ImageLimits, type ImageProcessor, imageLimits, type PreparedImage, } from "./image-processor.ts";
@@ -3700,7 +3701,7 @@ index b87c2692791ca0aaf0966a08cde718aa0b8877f7..90a6b8c5f4a6c86f5b0a98d2673b8539
              severity: "info",
              code: "truncated",
 diff --git a/dist/tools/edit-diff.d.ts b/dist/tools/edit-diff.d.ts
-index cc63eec031d9d7c0b3f5ded3250f0ba6f155fe35..9bb7e8b894ceaa50f474a00e3b05ea833afc1e32 100644
+index cc63eec031d9d7c0b3f5ded3250f0ba6f155fe35..ed556fc9894d973f4f75f31a7cec51e2ffc09d55 100644
 --- a/dist/tools/edit-diff.d.ts
 +++ b/dist/tools/edit-diff.d.ts
 @@ -65,6 +65,24 @@ export declare function stripBom(content: string): {
@@ -3728,11 +3729,30 @@ index cc63eec031d9d7c0b3f5ded3250f0ba6f155fe35..9bb7e8b894ceaa50f474a00e3b05ea83
  /**
   * Apply one or more exact-text replacements to LF-normalized content.
   *
+@@ -72,9 +90,16 @@ export declare function stripBom(content: string): {
+  * then applied in reverse order so offsets remain stable. If any edit needs
+  * fuzzy matching, the operation runs in fuzzy-normalized content space and then
+  * overlays those line-level changes onto the original content so unchanged line
+- * blocks keep their original bytes.
++ * blocks keep their original bytes. With `options.fuzzyMatch` false, every edit
++ * is found and counted in the content as it is, and nothing runs in the
++ * normalized space.
+  */
+-export declare function applyEditsToNormalizedContent(normalizedContent: string, edits: Edit[], path: string): AppliedEditsResult;
++export declare function applyEditsToNormalizedContent(normalizedContent: string, edits: Edit[], path: string, options?: ApplyEditsOptions): AppliedEditsResult;
++/** How edits are found. */
++export interface ApplyEditsOptions {
++    /** Find an old text that is not in the content as it is in the fuzzy-normalized content; default true. */
++    readonly fuzzyMatch?: boolean;
++}
+ /** Generate a standard unified patch. */
+ export declare function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines?: number): string;
+ /**
 diff --git a/dist/tools/edit-diff.js b/dist/tools/edit-diff.js
-index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..dcc7d042a1beb91ccbb25640c80be37d4937d3c9 100644
+index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..499db4b60b55c053d81e7e586cd5268dbc19f4b9 100644
 --- a/dist/tools/edit-diff.js
 +++ b/dist/tools/edit-diff.js
-@@ -179,29 +179,47 @@ function countOccurrences(content, oldText) {
+@@ -179,29 +179,54 @@ function countOccurrences(content, oldText) {
      const fuzzyOldText = normalizeForFuzzyMatch(oldText);
      return fuzzyContent.split(fuzzyOldText).length - 1;
  }
@@ -3785,10 +3805,54 @@ index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..dcc7d042a1beb91ccbb25640c80be37d
      }
 -    return new Error(`No changes made to ${path}. The replacements produced identical content.`);
 +    return new EditMatchError("no_change", `No changes made to ${path}. The replacements produced identical content.`);
++}
++/**
++ * `oldText` found in `content` as it is, with no fuzzy match: the shape `fuzzyFindText` gives, `usedFuzzyMatch` false.
++ */
++function exactFindText(content, oldText) {
++    const index = content.indexOf(oldText);
++    return { found: index !== -1, index, matchLength: index === -1 ? 0 : oldText.length, usedFuzzyMatch: false, contentForReplacement: content };
  }
  /**
   * Apply one or more exact-text replacements to LF-normalized content.
-@@ -248,7 +266,7 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+@@ -210,9 +235,13 @@ function getNoChangeError(path, totalEdits) {
+  * then applied in reverse order so offsets remain stable. If any edit needs
+  * fuzzy matching, the operation runs in fuzzy-normalized content space and then
+  * overlays those line-level changes onto the original content so unchanged line
+- * blocks keep their original bytes.
++ * blocks keep their original bytes. With `options.fuzzyMatch` false, every edit
++ * is found and counted in the content as it is, and nothing runs in the
++ * normalized space.
+  */
+-export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
++export function applyEditsToNormalizedContent(normalizedContent, edits, path, options = {}) {
++    const fuzzy = options.fuzzyMatch !== false;
++    const find = fuzzy ? fuzzyFindText : exactFindText;
+     const normalizedEdits = edits.map((edit) => ({
+         oldText: normalizeToLF(edit.oldText),
+         newText: normalizeToLF(edit.newText),
+@@ -222,17 +251,17 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+             throw getEmptyOldTextError(path, i, normalizedEdits.length);
+         }
+     }
+-    const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
++    const initialMatches = normalizedEdits.map((edit) => find(normalizedContent, edit.oldText));
+     const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
+     const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
+     const matchedEdits = [];
+     for (let i = 0; i < normalizedEdits.length; i++) {
+         const edit = normalizedEdits[i];
+-        const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
++        const matchResult = find(replacementBaseContent, edit.oldText);
+         if (!matchResult.found) {
+             throw getNotFoundError(path, i, normalizedEdits.length);
+         }
+-        const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
++        const occurrences = fuzzy ? countOccurrences(replacementBaseContent, edit.oldText) : replacementBaseContent.split(edit.oldText).length - 1;
+         if (occurrences > 1) {
+             throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
+         }
+@@ -248,7 +277,7 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
          const previous = matchedEdits[i - 1];
          const current = matchedEdits[i];
          if (previous.matchIndex + previous.matchLength > current.matchIndex) {
@@ -3797,3 +3861,46 @@ index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..dcc7d042a1beb91ccbb25640c80be37d
          }
      }
      const baseContent = normalizedContent;
+diff --git a/dist/tools/edit.d.ts b/dist/tools/edit.d.ts
+index f6fa9ce3d11d572617eb2f1eaed276e3d4f735dd..40f0b65299a0d00dc7626d80311136c47b1c5045 100644
+--- a/dist/tools/edit.d.ts
++++ b/dist/tools/edit.d.ts
+@@ -13,6 +13,14 @@ export type EditToolDetails = {
+     patch: string;
+     firstChangedLine?: number;
+ };
+-export declare function createEditTool(): ToolRegistration<typeof editSchema, EditToolDetails>;
++export type EditToolOptions = {
++    /**
++     * Find an old text the file does not hold as it is in the file normalized (trailing spaces cut, quotes, dashes and
++     * special spaces made plain), and then rewrite each touched line from that normalized text; default true. False: an
++     * old text is found and counted only as the file holds it, and nothing is rewritten from the normalized text.
++     */
++    readonly fuzzyMatch?: boolean;
++};
++export declare function createEditTool(options?: EditToolOptions): ToolRegistration<typeof editSchema, EditToolDetails>;
+ export {};
+ //# sourceMappingURL=edit.d.ts.map
+\ No newline at end of file
+diff --git a/dist/tools/edit.js b/dist/tools/edit.js
+index a5dd5a1db98b8917be3005327971577b09b3554b..dc6b99d5b9d898a3dc38338b190a926e00f087e1 100644
+--- a/dist/tools/edit.js
++++ b/dist/tools/edit.js
+@@ -62,7 +62,7 @@ function validateEditInput(input) {
+ function editAccessError(path, error) {
+     return new Error(`Could not edit file: ${path}. Error code: ${error.code}.`, { cause: error });
+ }
+-export function createEditTool() {
++export function createEditTool(options = {}) {
+     return defineTool({
+         name: "edit",
+         description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+@@ -89,7 +89,7 @@ export function createEditTool() {
+                 const { bom, text: content } = stripBom(readResult.value);
+                 const originalEnding = detectLineEnding(content);
+                 const normalizedContent = normalizeToLF(content);
+-                const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path);
++                const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path, { fuzzyMatch: options.fuzzyMatch });
+                 if (context.abortSignal?.aborted)
+                     throw new Error("Operation aborted");
+                 const finalContent = bom + restoreLineEndings(newContent, originalEnding);

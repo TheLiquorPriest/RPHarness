@@ -30,8 +30,7 @@
 // or a value for a connection's new place lets go of what it doesn't give again of the old one; what
 // a server reported stays only while the connection goes to that server; a new connection starts
 // with only what it is given, whatever was kept under its id before. A connection that signs in goes
-// to its provider's own address, as does one of a provider whose calls can't go through the layer's
-// own fetch (Google's, which would follow a redirect elsewhere and take the key with it); an address
+// to its provider's own address, as does one of a provider that takes none of its own (Google's); an address
 // holds no name or password. A save refuses a key shorter than `calls.minSecretChars`, from which length
 // a secret is taken out of a server's words wherever it stands (words.ts); a header's value may be
 // any length.

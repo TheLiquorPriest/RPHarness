@@ -59,11 +59,7 @@ export interface ProviderKind {
   sampling: readonly SamplingName[];
   /** The catalogue a compatible server's model is looked up in, for how it reasons, what it takes in and its limits: a proxy serves another provider's models under their own names. */
   borrows?: string;
-  /**
-   * Its calls go to the provider's own address alone: pi-ai's client for its API takes no fetch but
-   * the process's own, which follows redirects, so the layer can't keep a call's key from going
-   * wherever another address would redirect it.
-   */
+  /** Its calls go to the provider's own address alone: a connection of it is given none of its own. */
   ownAddress?: true;
   /**
    * How its embeddings are asked for, where it offers them (§9.4, §10.5): on OpenAI's shape (an

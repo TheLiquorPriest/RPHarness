@@ -34,8 +34,8 @@
 // its key and headers would go with it to an address nobody gave them for, and neither a key nor a
 // header the loop passes in its options is sent. A key and headers' values given for another place
 // than the connection now goes to wait for the host's switches (book.ts), and the call isn't made
-// until then. Google's calls are the one kind that can't go out through the layer's own fetch, so a
-// Google connection takes no address but Google's own (book.ts).
+// until then. Every kind's calls go out through the layer's own fetch, Google's among them. A Google
+// connection takes no address but Google's own (book.ts).
 // A stream that goes silent once its answer has begun is ended after `calls.silentAfterSeconds`
 // (`silenceWatch`), in words that say so and name that setting. A call is made under its terms, read
 // as it is made at its agent's chat's levels, or, with no chat in view, at the levels every chat
@@ -264,6 +264,8 @@ export function modelOn(pi: MutableModels, kind: ProviderKind, connection: Conne
   const priced = limits.cost === null || limits.cost.from === "pi" || limits.cost.from === "earlier" ? found.cost : { input: limits.cost.input, output: limits.cost.output, cacheRead: limits.cost.cacheRead, cacheWrite: limits.cost.cacheWrite };
   let model: Model<Api> = { ...found, contextWindow: limits.contextWindow?.tokens ?? 0, maxTokens: limits.maxTokens?.tokens ?? 0, input: limits.pictures?.takes === true ? ["text", "image"] : ["text"], cost: priced };
   // On OpenAI's two APIs a system message may stand anywhere, as a chat application's custom connection sends it, and a compatible server is sent the `system` role every server knows, not OpenAI's newer `developer`. Both APIs' flags have these fields.
+  // Kept over pi-ai's own flag: the user's prompt is laid in the order he gave it, a system message in the middle among it, and that order is what a request holds. pi-ai's other ways put words of its own before it ("System note:") or move it to the front, which changes what the user laid and the cached start of the request on six kinds of connection.
+  // What it costs: where pi-ai knows a listed model takes no system message in the middle (`deepseek-v4-pro`), it is sent one in place all the same.
   if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.needsBaseUrl ? { supportsDeveloperRole: false } : {}) } };
   // Every request carries everything (see the head of this file); a connection that turns threads on gets pi-ai's own default, which is Anthropic's own endpoint alone.
   if (model.api === "anthropic-messages" && connection.messageThreads !== true) model = { ...model, compat: { ...(model.compat as AnthropicMessagesCompat | undefined), supportsMessageThreads: false } };
@@ -688,8 +690,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     const options: SimpleStreamOptions = {
       ...ask.carried,
       signal: ended,
-      // Google's client takes no fetch but the process's own (pi-ai refuses another), which is why its connections take no address of their own: only pi-ai's events tell of its life.
-      ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, wire, watching.alive) }),
+      fetch: callFetch(deps.fetch, wire, watching.alive),
       onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
@@ -738,7 +739,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           let used: number | undefined;
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
-            const answer = await deps.request(sentTo, { messages }, { ...reading, ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, {}, () => undefined) }), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
+            const answer = await deps.request(sentTo, { messages }, { ...reading, fetch: callFetch(deps.fetch, {}, () => undefined), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
             const { input, cacheRead, cacheWrite, output } = answer.usage;
             if (input + cacheRead + cacheWrite + output > 0) used = input + cacheRead + cacheWrite + output;
             return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer), await secrets(), settings) } : answer;
@@ -888,7 +889,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       }
       // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
       judge(failed);
-      // Google's client goes out through no fetch of the layer's: its status is the one its words lead with.
+      // Google's client hands over no response (`onResponse`): its status is the one its words lead with.
       const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed));
       // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
       if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {

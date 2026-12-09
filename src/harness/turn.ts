@@ -802,7 +802,7 @@ export class Turn {
           held.release();
         }
       } catch (error) {
-        this.#c.env.log.warn("The owner's stop of a turn left at a close could be neither kept nor made in its session's database; its run stays parked.", { session: this.scope.session, turn: this.scope.turn, error: errorWords(error) });
+        this.#c.env.log.warn("The owner's stop of a turn RPH's close left could be neither kept in the host's store nor made in the session's database; the turn's run stays parked, and the next start offers it to be gone on with.", { session: this.scope.session, turn: this.scope.turn, error: errorWords(error) });
       }
     }
     if (won && this.#keptAsLeft) {

@@ -489,13 +489,24 @@ export interface SessionsApi {
 /**
  * What `SessionsApi.forget` took, or with `plan` would take (`done: false`): how many conversations
  * and entries, and the bytes they held in the chat's database. Or refused: the chat at work
- * (`working`, its sessions at work), nothing of the session anywhere (`none`), or a
- * store that cannot forget (`unsupported`). `earlier`: the paths of the earlier builds' databases that
- * still hold records of the session, which the forget does not touch (none once they are gone).
- * `uncarried`: an earlier build's database of the session
- * stands uncarried, which a host's prune shows before it removes the session's folder.
+ * (`working`, its sessions at work and the jobs at work by their ids, which a host stops), nothing
+ * of the session anywhere (`none`), a store that cannot forget (`unsupported`), another process
+ * holding the chat's database past the wait for it (`held`, the seat's own code: `seat_held`, with
+ * the database's path), or the removal that could not begin or commit (`unwritten`, with the
+ * failure's own words, from beneath; nothing taken now, and the chat's database in use; where the
+ * forget's note was written before the failure, the forget is finished when the chat's database
+ * next opens). `earlier`: the paths of the earlier builds' databases that still hold records of
+ * the session, which the forget does not touch (none once they are gone). `uncarried`: an earlier
+ * build's database of the session stands uncarried, which a host's prune shows before it removes
+ * the session's folder.
  */
-export type ForgetView = ForgetTaken | { session: string; refused: "working"; sessions: string[] } | { session: string; refused: "none"; earlier: string[]; uncarried?: SeatUnkept } | { session: string; refused: "unsupported" };
+export type ForgetView =
+  | ForgetTaken
+  | { session: string; refused: "working"; sessions: string[]; jobs: string[] }
+  | { session: string; refused: "none"; earlier: string[]; uncarried?: SeatUnkept }
+  | { session: string; refused: "unsupported" }
+  | { session: string; refused: "held"; code: "seat_held"; path: string }
+  | { session: string; refused: "unwritten"; cause: string };
 
 /** What a forget took, or with `plan` would take (`done: false`). */
 export interface ForgetTaken {
@@ -513,13 +524,13 @@ export interface ForgetTaken {
   earlier: string[];
   /** The chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
   rewrite?: { ms: number; before: number; after: number };
-  /** What was taken is out of the chat's database, and its file and log are not yet rewritten and folded (another connection reads it); tried again when the chat's database next closes, at the next forget or press of the chat, and at its next open, until it is made. */
+  /** What was taken is out of the chat's database, and its file and log are not yet rewritten and folded: the rewrite or the fold could not be made (a full disk among the causes); tried again when the chat's database next closes, at the next forget or press of the chat, and at its next open, until it is made. */
   unfolded?: true;
   uncarried?: SeatUnkept;
 }
 
 /** What `SessionsApi.compactStore` did: the chat's database's size before and after, each its file with its log (`-wal`) beside it, so that a log folded by the press counts in what it gave back; or refused, the chat at work, or no database. */
-export type CompactView = { bytes: { before: number; after: number } } | { refused: "working"; sessions: string[] } | { refused: "none" };
+export type CompactView = { bytes: { before: number; after: number } } | { refused: "working"; sessions: string[]; jobs: string[] } | { refused: "none" };
 
 /** An earlier build's database of one of the chat's root sessions (`SessionsApi.earlier`). */
 export interface EarlierStore {

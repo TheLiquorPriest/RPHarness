@@ -359,13 +359,13 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   const documents = await recordsOf(seat, taken, keys, mine.map((one) => one.id), options.owners, recorded.filter((one) => earlier.some((record) => record.session === one)));
   if (mine.length === 0 && documents.length === 0 && earlier.length === 0 && !options.outsideHolds) return { session, refused: "none", earlier: paths, ...extra };
   const work = await atWork(seat, all);
-  if (options.working.length > 0 || work.any) return { session, refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
+  if (options.working.length > 0 || work.any) return working(session, [...options.working, ...work.sessions], options.owners);
   const ids = mine.map((one) => one.id);
   let footprint = { conversations: 0, entries: 0, bytes: 0 };
   if (ids.length > 0 || documents.length > 0) {
     const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);
     if (planned.status === "unsupported") return { session, refused: "unsupported" };
-    if (planned.status === "busy") return { session, refused: "working", sessions: [...work.sessions] };
+    if (planned.status === "busy") return working(session, work.sessions, options.owners);
     if (planned.status === "forgotten" || planned.status === "planned") footprint = { conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes };
   }
   const sessions = [...taken];
@@ -385,10 +385,20 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   return { ...counts, done: true, earlier: paths, ...(rewrite !== undefined ? { rewrite } : {}), ...(finished === "unfolded" ? { unfolded: true as const } : {}), ...extra };
 }
 
+/** A forget refused while the chat is at work: its sessions at work, and the jobs whose own sessions those are, by their ids, which a host stops. */
+function working(session: string, at: readonly string[], owners: Owners): { session: string; refused: "working"; sessions: string[]; jobs: string[] } {
+  const sessions = [...new Set(at)].sort();
+  const jobs = [...owners.jobs].flatMap(([id, own]) => (sessions.includes(own) ? [id] : [])).sort();
+  return { session, refused: "working", sessions, jobs };
+}
+
 /** Compacts the chat's database whole on `seat`, unless anything of the chat is at work; a forget not yet whole is finished first. */
 export async function compactChat(seat: Seat, options: ForgetHooks & { user: string; chat: string; working: readonly string[]; owners: Owners; bytes: () => number }): Promise<CompactView> {
   const work = await atWork(seat, await keyed(seat, options.owners));
-  if (options.working.length > 0 || work.any) return { refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
+  if (options.working.length > 0 || work.any) {
+    const { sessions, jobs } = working("", [...options.working, ...work.sessions], options.owners);
+    return { refused: "working", sessions, jobs };
+  }
   await finishForgets(seat, options);
   const before = options.bytes();
   await seat.vacuum(true);

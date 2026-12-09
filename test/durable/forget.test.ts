@@ -72,8 +72,8 @@ test("nothing is forgotten or compacted while anything of the chat is at work: t
   expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
   expect((await s.turn(request("t2", { lead: "lead", scope: at("s2", "t2") }))).outcome.status).toBe("released");
   expect(during).toEqual([
-    { session: "s1", refused: "working", sessions: ["s2"] },
-    { refused: "working", sessions: ["s2"] },
+    { session: "s1", refused: "working", sessions: ["s2"], jobs: [] },
+    { refused: "working", sessions: ["s2"], jobs: [] },
   ]);
   expect((await s.harness.sessions.get(at("s1", "t1")))?.turns).toBe(1);
 });
@@ -145,8 +145,8 @@ test("a forget of a session whose earlier build's database stands names that dat
   const earlier = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s2", "rph.sqlite");
   const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
   const scope = { user: USER, chat: CHAT, session: "s2" };
-  // The job the close cut off is the chat at work until it ends.
-  expect(await s.harness.sessions.forget(scope, { plan: true })).toEqual({ session: "s2", refused: "working", sessions: ["id-53"] });
+  // The job the close cut off is the chat at work until it ends: the refusal names its session, and the job itself, which a host stops.
+  expect(await s.harness.sessions.forget(scope, { plan: true })).toEqual({ session: "s2", refused: "working", sessions: ["id-53"], jobs: ["id-54"] });
   await s.harness.jobs.cancel(USER, "id-54");
   expect(await s.harness.sessions.forget(scope, { plan: true })).toMatchObject({ session: "s2", done: false, earlier: [earlier] });
   expect(await s.harness.sessions.forget(scope)).toMatchObject({ session: "s2", done: true, earlier: [earlier] });

@@ -203,6 +203,8 @@ export class Seats {
   readonly #heldWaits = new Map<string, { since?: number; watchers: Set<(since: number | undefined) => void> }>();
   /** What the last open of each chat's database in this process could not carry, by its user and chat, then its root. */
   readonly #uncarried = new Map<string, Map<string, SeatUnkept>>();
+  /** The cause of the last storage failure of each database, by its real path, until a forget under way answers it. */
+  readonly #storageFailed = new Map<string, string>();
 
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
@@ -597,9 +599,23 @@ export class Seats {
     if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", earlier: [...earlier.values()], ...extra };
     if (port.readOnly === true) return { session: owner.session, refused: "unsupported" };
     const real = realFile(await placeOf(port, owner), false);
-    const held = await this.#holding(port, owner, this.latest);
+    let held: HeldSeat;
+    try {
+      held = await this.#holding(port, owner, this.latest);
+    } catch (error) {
+      // Another process holds the chat's database past the wait for it: refused, nothing taken.
+      if (error instanceof SeatHeld) return { session: owner.session, refused: "held", code: "seat_held", path: error.path };
+      throw error;
+    }
+    this.#storageFailed.delete(real);
     try {
       return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
+    } catch (error) {
+      // The database's storage failed under the removal (a disk too full for it, say): pi durable let the seat go, and the next hold opens the database again.
+      const cause = this.#storageFailed.get(real);
+      if (cause === undefined) throw error;
+      this.#storageFailed.delete(real);
+      return { session: owner.session, refused: "unwritten", cause };
     } finally {
       held.release();
     }
@@ -761,6 +777,7 @@ export class Seats {
           // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again; what fails after it is told with this cause.
           if (report.kind === "storage_failed") {
             opening.storageCause ??= causeWords(report.error);
+            this.#storageFailed.set(file, opening.storageCause);
             this.#drop(file, opening);
           }
         },

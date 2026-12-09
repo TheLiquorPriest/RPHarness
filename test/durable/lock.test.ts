@@ -106,6 +106,22 @@ if (process.env.LOCK_RACE !== undefined) {
     await seat.close();
   });
 
+  test("a forget while another process holds the chat's database past the wait answers it refused as held, takes nothing and throws nothing", async () => {
+    const s = await stage({ durable: true, files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
+    expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+    const file = await s.env.durable!.file({ user: USER, chat: CHAT });
+    await s.restart(true);
+    const child = await holder(file);
+    try {
+      expect(await s.harness.sessions.forget({ user: USER, chat: CHAT, session: "s1" })).toEqual({ session: "s1", refused: "held", code: "seat_held", path: expect.any(String) });
+    } finally {
+      child.kill(9);
+      await child.exited;
+    }
+    expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 1 });
+    await s.close();
+  }, 30_000);
+
   test("a turn whose scene's database another process holds fails in the refusal's words, played nowhere", async () => {
     const s = await stage({ durable: true, files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [] });
     const asked = request("t1", { lead: "keeper" });

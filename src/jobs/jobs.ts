@@ -259,14 +259,15 @@ export class Jobs implements JobsApi, JobsWork {
     const { scope } = ctx;
     const part = lines(await loadGuidance(this.#core.env.files, scope).part(LINES_PART));
     const page = await this.list({ user: scope.user, chat: scope.chat, limit: most });
-    if (page.jobs.length === 0) return answer(part?.line("none"));
+    const data: JsonValue = { jobs: page.jobs.map((job) => ({ id: job.id, agent: job.agent, state: job.state, brief: (job.brief.split("\n")[0] ?? "").trim(), ...(job.repeats !== undefined ? { repeats: job.repeats } : {}) })), more: page.next !== undefined };
+    if (page.jobs.length === 0) return { ...answer(part?.line("none")), data };
     const rows = page.jobs.flatMap((job) => {
       const line = part?.line("listed", { id: job.id, agent: job.agent, state: job.state, brief: (job.brief.split("\n")[0] ?? "").trim(), ...(job.repeats !== undefined ? { repeats: job.repeats } : {}) });
       return line === undefined ? [] : [line];
     });
     const more = page.next === undefined ? undefined : part?.line("more", { count: page.jobs.length });
     const text = [...rows, ...(more === undefined ? [] : [more])].join("\n");
-    return answer(text === "" ? undefined : text);
+    return { ...answer(text === "" ? undefined : text), data };
   }
 
   /** `job_read`: one job of the caller's chat, its brief and its report whole. */
@@ -282,7 +283,8 @@ export class Jobs implements JobsApi, JobsWork {
       ...(job.missing ?? []).map((ref) => part?.line("missing", { agent: job.agent, ref })),
       report,
     ].flatMap((line) => (line === undefined ? [] : [line]));
-    return answer(rows.length === 0 ? undefined : rows.join("\n"));
+    const data: JsonValue = { id: job.id, agent: job.agent, state: job.state, brief: job.brief, ...(job.repeats !== undefined ? { repeats: job.repeats } : {}), ...(job.limit !== undefined ? { limit: job.limit.limit } : {}), missing: [...(job.missing ?? [])], report: job.report !== undefined && job.report.trim() !== "" ? job.report : null };
+    return { ...answer(rows.length === 0 ? undefined : rows.join("\n")), data };
   }
 
   /**

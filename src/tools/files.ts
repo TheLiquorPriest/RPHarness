@@ -6,7 +6,7 @@
 // there, by every way in.
 import { posix } from "node:path";
 import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, JsonValue, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
+import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, type PartOf, partWithLine, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
@@ -170,6 +170,20 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
   };
 }
 
+/** What a find's answer gives a program: each hit as its line names it (a file's size in bytes and tokens; a grep's line and its text), and why it stopped before it had looked everywhere. */
+const FIND_DATA = DATA.object(
+  {
+    hits: DATA.list(DATA.object({ path: DATA.string, type: { type: "string", enum: ["file", "folder"] }, bytes: DATA.count, tokens: DATA.count, line: DATA.count, text: DATA.string }, ["path", "type"])),
+    stopped: DATA.object({
+      limit: DATA.object({ max: DATA.count }, ["max"]),
+      large: DATA.object({ files: DATA.count, bytes: DATA.count }, ["files", "bytes"]),
+      cut: DATA.object({ lines: DATA.count, chars: DATA.count }, ["lines", "chars"]),
+      time: DATA.object({ ms: DATA.number }, ["ms"]),
+    }),
+  },
+  ["hits"],
+);
+
 export function fileFind(deps: FileToolsDeps): OwnTool {
   const own = deps.texts.get("file_find");
   return {
@@ -196,6 +210,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
       ["by"],
       own,
     ),
+    dataSchema: FIND_DATA,
     async run(args, ctx) {
       const given = fieldsOf(args);
       const by = text(given, "by");
@@ -233,14 +248,17 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
         const hits = found.hits.filter((hit) => reach.shows(atOf(hit))).map((hit) => (reach.reaches(atOf(hit)) ? hit : bare(hit)));
         found = { ...found, hits };
       }
+      const sizeOf = (hit: FileHit): { bytes?: number; tokens?: number } => (hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes(ctx.agent, "file_find")) });
       const hitLines = found.hits.flatMap((hit) => {
-        const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes(ctx.agent, "file_find")) };
+        const size = sizeOf(hit);
         const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path, ...size });
         return line === undefined ? [] : [line];
       });
       const none = deps.words("none_found");
       const lines = [...(found.hits.length === 0 ? (none === undefined ? [] : [none]) : hitLines), ...stoppedLines(deps.words, by === "list" || by === "glob" ? by : "grep", found.stopped)];
-      return { content: lines.length === 0 ? [] : [{ type: "text", text: lines.join("\n") }] };
+      const hits: JsonValue[] = found.hits.map((hit) => ({ path: hit.path, type: hit.type, ...sizeOf(hit), ...(hit.line !== undefined ? { line: hit.line, text: hit.text ?? "" } : {}) }));
+      const data: JsonValue = { hits, ...(found.stopped !== undefined ? { stopped: found.stopped as unknown as JsonValue } : {}) };
+      return { content: lines.length === 0 ? [] : [{ type: "text", text: lines.join("\n") }], data };
     },
   };
 }

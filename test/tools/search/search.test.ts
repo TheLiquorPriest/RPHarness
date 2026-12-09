@@ -1,6 +1,6 @@
 // `tool_search` (§6.8): every tool an agent may reach beyond its fixed list, found by words in its
 // name, its family and its description, each given with a line on what it does and what it takes,
-// in a plain, stable order.
+// in Pi's order, stable.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { JsonValue } from "../../../src/contract";
 import type { LoadedTools, LoopToolResult } from "../../../src/loop/types";
@@ -46,7 +46,8 @@ describe("tool_search", () => {
     expect(line).toContain("{region: string, state: string, minutes?: number}");
 
     expect(found(await search({ words: "deposit" }))).toEqual(["open_account"]);
-    expect(found(await search({ words: "money" }))).toEqual(["apply_credit", "open_account"]);
+    // Both by their family alone, as alike: in the order the tools are covered in.
+    expect(found(await search({ words: "money" }))).toEqual(["open_account", "apply_credit"]);
     expect(textOf(await search({ words: "line of sight" }))).toContain('{from: string, to: string, through?: "walls"|"doors", waypoints?: string[]}');
   });
 
@@ -58,14 +59,14 @@ describe("tool_search", () => {
     expect(found(own)).not.toContain(TOOL_SEARCH);
   });
 
-  test("ranking: a tool named exactly comes first, then name over family over description, a word many tools share counting for little; the same words give the same list", async () => {
-    // map_measure scores higher on these words, but map_lay is named exactly.
+  test("ranking: Pi's, a tool named exactly among the words coming first over it; a word of no meaning finds nothing; the same words give the same list", async () => {
+    // Pi puts map_measure first on these words, but map_lay is named exactly.
     expect(found(await search({ words: "map_lay measure distance squares sight" }))).toEqual(["map_lay", "map_measure"]);
     expect(found(await search({ words: "measure distance squares sight" }))).toEqual(["map_measure", "map_lay"]);
     // "drive" is a part of one tool's name, "sum" a word of another's description.
     expect(found(await search({ words: "sum drive" }))).toEqual(["vehicles_drive", "apply_credit"]);
-    // "a" starts a word of nearly every tool, so it finds them all and counts for little: the two named for the weather come first, and equal scores keep name order.
-    expect(found(await search({ words: "a weather" }))).toEqual(["weather_clear", "weather_set", "apply_credit", "open_account", "map_lay", "map_measure", "vehicles_drive"]);
+    // "a" is a word of no meaning, and finds nothing: the two named for the weather are found.
+    expect(found(await search({ words: "a weather" }))).toEqual(["weather_clear", "weather_set"]);
     const first = found(await search({ words: "map region sky account" }));
     expect(found(await search({ words: "map region sky account" }))).toEqual(first);
   });

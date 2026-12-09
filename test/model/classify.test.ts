@@ -5,9 +5,11 @@
 // nothing, billed and not tried again; what keeps a question from being put before any call (no key, a chat model, a
 // provider that classifies nothing, a text past the window, a connection gone); and a provider of classifiers alone,
 // offered as a kind that writes nothing, whose models are its classifiers, which no agent runs on and whose test is a
-// classification. Everything here is invented.
+// classification; and a classification in Pi's telemetry, one model call under its connection, carrying nothing of the
+// question or the text judged, through the harness's filter where it reaches a host's. Everything here is invented.
 
 import { describe, expect, test } from "bun:test";
+import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { UnmadeCall } from "../../src/model/unmade";
 import type { ClassifyEvent } from "../../src/model/classify";
 import { CLASSIFIER_PART, type Rig, TEST_PROMPT, USER, bodyOf, failed, json, rig } from "./support";
@@ -112,6 +114,35 @@ describe("classify", () => {
     expect(r.sent).toHaveLength(1);
     expect(r.sent[0]!.url).toBe("https://api.typesafe.ai/v1/systemone");
     expect(bodyOf(r.sent[0])).toEqual({ model: "jev-latest", state: { text: TEST_PROMPT }, questions: { [CLASSIFIER_PART.name]: { type: "noul", instructions: `Fixture: ${TEST_PROMPT}`, criteria: { true: CLASSIFIER_PART.meansYes, false: CLASSIFIER_PART.meansNo } } } });
+    await r.done();
+  });
+
+  test("a question classified at the second try is one model call in Pi's telemetry, under its connection, with what both tries spent and nothing of the question or the text judged", async () => {
+    let calls = 0;
+    const r = rig({ script: () => (++calls === 1 ? failed(429, { error: { message: "slow down" } }) : answered(0.4)), global: GLOBAL });
+    await withRouter(r);
+    const connection = (await r.layer.api.list(USER)).connections.find((one) => one.name === "Router")!.id;
+    const telemetry = new InMemoryTelemetryContext();
+    const result = await r.clock.settle(telemetry.startSpan({ name: "fixture.call" }, (span) => r.layer.classify!(ASK, { scope: { user: USER }, telemetry: span })));
+    expect(result).toMatchObject({ status: "answered", tries: 2 });
+    const requests = telemetry.getSpans().filter((span) => span.name === "pi.ai.request");
+    expect(requests.map((span) => [span.attributes["provider"], span.attributes["model"], span.attributes["stop"], span.attributes["usage.input"]])).toEqual([[`connection:${connection}`, D1, "stop", 40]]);
+    const recorded = JSON.stringify({ spans: telemetry.getSpans(), metrics: telemetry.getMetrics() });
+    for (const words of [ASK.instructions, ASK.meansYes, ASK.state.text]) expect(recorded).not.toContain(words);
+    await r.done();
+  });
+
+  test("the test of a connection that only classifies is one model call in the host's telemetry, beneath the harness's span, through its filter, carrying nothing of what it asked", async () => {
+    const telemetry = new InMemoryTelemetryContext();
+    const r = rig({ script: () => json({ answers: { fixture_question: { type: "noul", noul: 0.6 } }, usage: { input_tokens: 12, output_tokens: 0 } }), telemetry });
+    const saved = await r.layer.api.save(USER, { name: "Safe", provider: "typesafe", auth: "key", model: "jev-latest" }, "ts-fixture-0123456789");
+    expect(await r.layer.api.test(USER, saved.id)).toMatchObject({ ok: true });
+    const spans = telemetry.getSpans();
+    const request = spans.find((span) => span.name === "pi.ai.request");
+    expect(spans.some((parent) => parent.id === request?.parentId && parent.name === "rph.call" && parent.attributes["call.kind"] === "test")).toBe(true);
+    // Only what pi-ai's schema declares of a request.
+    expect(Object.keys(request?.attributes ?? {}).sort()).toEqual(["api", "cost.total", "model", "provider", "stop", "usage.cache_read", "usage.cache_write", "usage.input", "usage.output"]);
+    expect(JSON.stringify({ spans, metrics: telemetry.getMetrics() })).not.toContain(TEST_PROMPT);
     await r.done();
   });
 });

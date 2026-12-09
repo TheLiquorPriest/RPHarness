@@ -35,7 +35,7 @@ function simpleTurn(calls: boolean): Reply {
 describe("a simple turn", () => {
   test("an intent and a reply in tags, in a message that makes no call, make exactly one model call, and the reply streams to the sink", async () => {
     const { sink, reply } = writer();
-    const { runner, scripted, clock } = rigAgent(author, [simpleTurn(false)], { channel: reply });
+    const { runner, scripted, clock } = await rigAgent(author, [simpleTurn(false)], { channel: reply });
 
     const outcome = await clock.settle(runner.start({ messages: [user("A knock at the door.")] }).done);
 
@@ -57,7 +57,7 @@ describe("a simple turn", () => {
     const delays: number[] = [];
     for (let turn = 0; turn < 25; turn += 1) {
       const { sink, reply } = writer();
-      const { runner, scripted, clock } = rigAgent(author, [simpleTurn(false)], { channel: reply });
+      const { runner, scripted, clock } = await rigAgent(author, [simpleTurn(false)], { channel: reply });
       await clock.settle(runner.start({ messages: [user("A knock at the door.")] }).done);
       const firstReply = scripted.requests[0]?.pushed.find((piece) => piece.text.includes("<reply>"));
       delays.push(sink.pieces[0]!.wall - firstReply!.wall);
@@ -68,7 +68,7 @@ describe("a simple turn", () => {
   test("the same message with tool calls gets a further call", async () => {
     const { reply } = writer();
     const tools = [tool("scene_note", async () => said("noted")), tool("todo", async () => said("listed"))];
-    const { runner, scripted, clock } = rigAgent(author, [simpleTurn(true), { pieces: [{ text: "Done." }] }], { tools, channel: reply });
+    const { runner, scripted, clock } = await rigAgent(author, [simpleTurn(true), { pieces: [{ text: "Done." }] }], { tools, channel: reply });
     await clock.settle(runner.start({ messages: [user("A knock at the door.")] }).done);
     expect(scripted.requests).toHaveLength(2);
   });

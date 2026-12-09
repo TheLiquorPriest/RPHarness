@@ -10,9 +10,7 @@
 // naming it. No word of pi-ai's is made, and none is read: a sign-in's failure is known by the
 // structured code of the `ModelsError` pi-ai rejects with, never by its words.
 import type { AssistantMessage, JsonObject } from "@earendil-works/pi-ai";
-
-/** Why a call could not be signed. A redirect refused is no failure of signing, and is known by the call's own fetch (call.ts), but is said with the same diagnostic. */
-export type UnmadeCode = "connection_gone" | "connection_waits" | "secrets_unread" | "no_key" | "no_signin" | "signin_unrenewed" | "signin_store" | "redirected";
+import type { UnmadeCode } from "../contract";
 
 export interface Unmade {
   code: UnmadeCode;

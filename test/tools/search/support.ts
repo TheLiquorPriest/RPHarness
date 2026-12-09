@@ -253,7 +253,7 @@ export async function play(b: Bench, options: { answers: Answer[]; fixed: string
     reader: false,
   });
   const held = registry.hold(options.fixed).tools;
-  const { runner, scripted } = rigAgent(AUTHOR, options.answers, { tools: held, gate: carrierGate(gate), clock, recorder, trace });
+  const { runner, scripted } = await rigAgent(AUTHOR, options.answers, { tools: held, gate: carrierGate(gate), clock, recorder, trace });
   let started = false;
   return {
     scripted,

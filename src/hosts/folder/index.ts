@@ -80,7 +80,7 @@ export interface FolderHostOptions {
   clock?: Clock;
   /** Lines of `host/log.jsonl` when absent. */
   log?: Log;
-  /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `"read"`: every database is opened to read alone, for a host that only looks. `false`: every agent runs in memory and every session is its `.jsonl` file, as before build 2. */
+  /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `"read"`: every database is opened to read alone, for a host that only looks. `false`: every agent runs on a seat in memory and every session is its `.jsonl` file, as before build 2. */
   durable?: boolean | "read";
 }
 

@@ -62,7 +62,7 @@ class FakeRecord implements SessionRecord {
     const base = this.kept.at(-1);
     const record: StretchRecord = { id: `${this.key}/s${this.kept.length + 1}`, turn: start.turn, cause: start.cause, ...(base !== undefined ? { base: base.id } : {}), replayed: [], took: [...start.took], status: "working", began: this.kept.length + 1 };
     this.kept.push(record);
-    return { record, loop: (() => undefined) as never, first: base === undefined, held: {}, fired: [], ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}) };
+    return { record, loop: (() => undefined) as never, loops: (() => undefined) as never, first: base === undefined, held: {}, fired: [], ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}) };
   }
   keepWindow(): void {}
   async handed(): Promise<void> {}

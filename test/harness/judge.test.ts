@@ -88,3 +88,29 @@ test("a yes about the lead's last message gives it one more call before its run 
   // Its one more call carries the rule's text.
   expect(sent(s, s.model.requests.length - 1)).toContain(TEXT);
 });
+
+test("a turn stopped while a judge is being set up stops the judge too: no call is made after the stop, and the turn settles", async () => {
+  const setting = Promise.withResolvers<void>();
+  const letSet = gate();
+  let asked = 0;
+  const s = (open = await stage({
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\n") },
+    // The judge's model is asked for after the lead's: held there, as a provider that stalls holds a run being set up.
+    modelAsked: async () => {
+      asked += 1;
+      if (asked !== 2) return;
+      setting.resolve();
+      await letSet.opened;
+    },
+    answers: routed([{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }], [{ pieces: [{ text: "No." }] }]),
+  }));
+  const stop = new AbortController();
+  const turn = s.turn(request("t1", { lead: "lead" }), undefined, stop.signal);
+  await setting.promise;
+  const made = s.model.requests.length;
+  stop.abort();
+  letSet.open();
+  await turn;
+  expect(s.model.requests.length).toBe(made);
+  expect(s.model.requests.some((request) => request.messages.some((message) => textOf(message).includes(QUESTION)))).toBe(false);
+});

@@ -193,6 +193,8 @@ export interface Release {
   length: number;
   /** For the reply draft released (form `narrator`, RPH 1.2.1.3.05): its parts' names, in the order they were sent. */
   parts?: string[];
+  /** The pictures drawn in this turn to go with the reply (4.106), by their paths in the agents' view, in the order they were drawn, those still there at the release. Absent: none. */
+  pictures?: string[];
 }
 
 /**

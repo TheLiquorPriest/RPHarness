@@ -135,6 +135,8 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
     reply: { type: "keys", keys: { mend: { type: "state", states: ["yes", "no", "lent"] }, release: { type: "state", states: YES_NO } } },
     sessions: { type: "keys", keys: { read: { type: "state", states: ["yes", "no", "own-table"] }, pause: { type: "state", states: YES_NO }, stop: { type: "state", states: YES_NO }, tidy: { type: "state", states: YES_NO } } },
     records: { type: "keys", keys: { world: { type: "state", states: YES_NO }, story: { type: "state", states: YES_NO }, cast: { type: "state", states: ["yes", "no", "own", "perceive"] } } },
+    // 4.106: whether it may draw pictures (`picture_draw`), and send one with the reply; absent, it may not, and is neither handed the tool nor finds it.
+    draw: { type: "state", states: ["no", "yes", "reply"] },
   },
   context: {
     prompt: { type: "entries", states: ON_OFF, every: ON_OFF },

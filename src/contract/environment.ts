@@ -60,7 +60,7 @@ export interface Environment {
   /**
    * Where each chat's database is kept, and each root session's of no chat: with it, RPH runs its
    * agents on pi durable, each run stored as it goes and going on after RPH starts again. Without it,
-   * every agent runs in memory and each session is kept in its file alone, as before.
+   * every agent runs on a seat in memory, and each session is kept in its file alone.
    */
   durable?: DurablePort;
   /**

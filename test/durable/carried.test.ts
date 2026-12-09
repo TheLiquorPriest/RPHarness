@@ -115,6 +115,7 @@ test("the lore a session on the seat keeps across its turns: written once, a cha
     answers: [played(1), played(2), played(3), played(4), played(5)],
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
+      readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
       places: (scope, agent) => inner.places(scope, agent),
       find: (scope, query) => inner.find(scope, query),
       read: (scope, path, range) => inner.read(scope, path, range),

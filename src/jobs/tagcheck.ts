@@ -20,6 +20,7 @@ import { userMessage } from "../harness/prompt";
 import { callTerms, readSettings } from "../harness/settings";
 import { joined } from "../agents/attachments";
 import { type AgentOutcome, AgentRunner, Budget, emptyUsage, RunTrace } from "../loop";
+import type { HeldSeat } from "../durable/seats";
 import { TagParser, type ReplyTags } from "../reply/tags";
 import type { JobAsk, JobCore, PreparedJob } from "./run";
 import { keySegment } from "../keys";
@@ -156,7 +157,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
     limits: budget,
     day,
     missing: [],
-    // A tag check's turns run in memory: it holds nothing to let go, and nothing of it goes on after RPH stops.
+    // A tag check's turns run on a seat in memory of its own, each in a conversation of its own: a one-off whose answer is its record, it keeps nothing, makes no database, holds nothing past its run, and nothing of it goes on after RPH stops.
     release: async () => {},
     leave: async () => false,
     resumed: false,
@@ -173,17 +174,23 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       let kept = 0;
       let model = "";
       let ended: AgentOutcome = { agent: ref, status: "done", text: "", usage: emptyUsage() };
+      let held: HeldSeat | undefined;
       try {
+        held = await core.seats.memory({ user, session: scope.session }, settings.durable);
+        const turns = held.seat.teamLoops();
         const chosen = await core.models.agentModel({ user, scope, connectionId: connection.id, model: null });
         model = chosen.model.id;
         for (let i = 0; i < settings.checkTurns && !signal.aborted; i++) {
           // Each turn a fresh one: an agent of its own, in a session of its own, let go when it ends.
           const agent: AgentRef = { id: core.ids(), definition: TAG_CHECK, parent: ref.id, job: ask.id };
           const session = core.ids();
-          const runner = new AgentRunner({ agent, trace, model: chosen.model, streamFn: chosen.streamFn, connection: connection.name, session, thinkingLevel: chosen.thinkingLevel, instructions, terms: callTerms(settings), texts: { continueAfterRule: () => "" }, turn: budget, operation: "tag-check" });
+          const loop = await turns.own(agent);
+          const runner = new AgentRunner({ agent, trace, model: chosen.model, streamFn: chosen.streamFn, connection: connection.name, session, thinkingLevel: chosen.thinkingLevel, instructions, terms: callTerms(settings), texts: { continueAfterRule: () => "" }, turn: budget, operation: "tag-check", loop });
           const work = runner.start({ messages: [userMessage(played[i % played.length] ?? "", env.clock.now())] });
           const stop = (): void => work.stop();
           signal.addEventListener("abort", stop, { once: true });
+          // A check stopped while its turn was being made ready: the turn is stopped at once, and nothing of it is sent.
+          if (signal.aborted) stop();
           const outcome = await work.done.finally(() => {
             signal.removeEventListener("abort", stop);
             core.models.ended?.(user, session);
@@ -204,6 +211,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       } catch (error) {
         ended = { agent: ref, status: "failed", failure: "model", error: error instanceof Error ? error.message : String(error), text: "", usage: emptyUsage() };
       } finally {
+        held?.release();
         core.usage.end(ask.id);
         core.hub.ended(ask.id);
       }

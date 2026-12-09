@@ -3,17 +3,47 @@
 // rig's clock for every wait. Nothing reaches the network. Every call names the user it acts for:
 // the rig's own (`USER`), unless a test puts another beside him.
 
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import type { ConnectionsDoc, FilesPort, JsonValue, Layer, Log, ModelsPort, SecretsDoc, Switchable, SwitchesPort, SwitchState, UserScope } from "../../src/contract";
 import { readModelSettings } from "../../src/harness/settings";
+import { type AgentOutcome, AgentRunner, type LoopTool, RunTrace } from "../../src/loop";
 import type { AgentModel, ModelLayer, ModelTexts } from "../../src/model";
 import { createModelLayer } from "../../src/model";
 import { FakeClock } from "../../src/testing/rig";
+import { scope, seated, terms, texts, TraceRecorder } from "../loop/support";
 
 /** One call on an agent's model, as pi's loop makes it, and its answer once it has ended. */
 export async function call(agent: AgentModel, messages: Message[], options: SimpleStreamOptions = {}): Promise<AssistantMessage> {
   return (await agent.streamFn(agent.model, normalizeContext({ messages }), options)).result();
+}
+
+/** An agent on the layer's model as the harness runs one: a runner on a seat in memory of its own, with its opening block, its tools and the run's fixed context; `ask` runs its work on, from the messages given. */
+export interface SeatedAgent {
+  runner: AgentRunner;
+  recorder: TraceRecorder;
+  ask(messages: AgentMessage[]): Promise<AgentOutcome>;
+}
+
+export async function seatedAgent(agent: AgentModel, options: { instructions?: string; tools?: LoopTool[]; context?: Message[]; session?: string } = {}): Promise<SeatedAgent> {
+  const recorder = new TraceRecorder();
+  const runner = new AgentRunner({
+    agent: { id: "agent-1", definition: "agent" },
+    trace: new RunTrace(recorder, scope, "run-1", new FakeClock()),
+    model: agent.model,
+    streamFn: agent.streamFn,
+    thinkingLevel: agent.thinkingLevel,
+    connection: "connection-a",
+    session: options.session ?? "session-a",
+    texts,
+    terms,
+    ...(options.instructions !== undefined ? { instructions: options.instructions } : {}),
+    ...(options.tools !== undefined ? { tools: options.tools } : {}),
+    ...(options.context !== undefined ? { context: options.context } : {}),
+    loop: await seated(),
+  });
+  return { runner, recorder, ask: (messages) => runner.start({ messages }).done };
 }
 
 /** One request a scripted fetch was sent. */
@@ -233,6 +263,7 @@ export function configFiles(configs: Configs): FilesPort {
       const lines = text.split("\n").length;
       return { status: "read", path, level: path === GLOBAL_CONFIG ? "global" : "chat", kind: "yours", text, start: 1, end: lines, lines, bytes: Buffer.byteLength(text), hash: new Bun.CryptoHasher("sha256").update(text).digest("hex"), modified: 0 };
     },
+    readBytes: elsewhere,
     places: elsewhere,
     find: elsewhere,
     write: elsewhere,

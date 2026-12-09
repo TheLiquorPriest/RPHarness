@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Log } from "../../src/contract";
 import { Seat, type SeatOptions } from "../../src/durable/seat";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
@@ -37,8 +38,8 @@ test("a seat whose storage pi durable reports failed is let go and closed: the n
     expect(second.seat).not.toBe(first.seat);
     expect(reports).toHaveLength(2);
     // The new seat works: it finds and makes conversations as the first did.
-    expect(await second.seat.find("session:s1")).toBeUndefined();
-    expect(await second.seat.conversation("session:s1")).toBeDefined();
+    expect(await second.seat.find("session:s1", BACKGROUND_CONTEXT)).toBeUndefined();
+    expect(await second.seat.conversation("session:s1", BACKGROUND_CONTEXT)).toBeDefined();
     second.release();
     await seats.close();
   } finally {

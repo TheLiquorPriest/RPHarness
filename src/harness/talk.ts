@@ -38,7 +38,6 @@ import { readSettings } from "./settings";
 import { lines } from "./means";
 import { userMessage } from "./prompt";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 
@@ -246,11 +245,13 @@ export class Talks {
     }
     try {
       const { seat } = held;
+      // The talk's own steps on its seat run under the seat's own context: each is owed whole (its message stored before anything runs, what it owes read), and a stop of the thread stops its run, which the runner's signal ends.
+      const context = seat.own;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
-      const conversation = await seat.conversation(talkKey(agent));
-      thread.stored = () => seat.queued(conversation);
+      const conversation = await seat.conversation(talkKey(agent), context);
+      thread.stored = () => seat.queued(conversation, context);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
-      await seat.give(conversation, userMessage(message, env.clock.now()));
+      await seat.give(conversation, userMessage(message, env.clock.now()), context);
       if ((await guidance.definition(agent)) === undefined) {
         sink.error({ code: "no-definition", agent });
         return;
@@ -259,7 +260,7 @@ export class Talks {
       let answer: ReplySink | undefined = sink;
       while (answer !== undefined && !thread.stop.signal.aborted) {
         const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made);
-        answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation)) ? (thread.late ?? answer) : undefined;
+        answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
     } finally {
@@ -270,7 +271,7 @@ export class Talks {
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
   async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void): Promise<boolean> {
     const { core } = this.#d;
-    const loop = await seat.loop(conversation, { fresh: false });
+    const loop = await seat.loop(conversation, { fresh: false }, seat.own);
     const id = core.ids();
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
     const record = await this.#record(scope);
@@ -285,7 +286,7 @@ export class Talks {
         opening.now = now;
       },
     };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, memory, opened } });
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(), memory, opened } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });
@@ -392,11 +393,11 @@ export class Talks {
       let entries: TalkEntry[] = [];
       try {
         for (const agent of record.agents) {
-          const id = await held.seat.find(talkKey(agent));
+          const id = await held.seat.find(talkKey(agent), held.seat.own);
           if (id === undefined) continue;
-          const conversation = await held.seat.harness.conversation(id, BACKGROUND_CONTEXT);
+          const conversation = await held.seat.harness.conversation(id, held.seat.own);
           if (conversation === undefined) continue;
-          entries.push(...talkEntries(await entriesOf(conversation, BACKGROUND_CONTEXT), agent, record.agents.length > 1, this.#threads.has(threadKey(scope))));
+          entries.push(...talkEntries(await entriesOf(conversation, held.seat.own), agent, record.agents.length > 1, this.#threads.has(threadKey(scope))));
         }
       } finally {
         held.release();
@@ -424,8 +425,8 @@ export class Talks {
       try {
         let stopped = false;
         for (const agent of record.agents) {
-          const id = await held.seat.find(talkKey(agent));
-          if (id !== undefined && (await held.seat.stop(id))) stopped = true;
+          const id = await held.seat.find(talkKey(agent), held.seat.own);
+          if (id !== undefined && (await held.seat.stop(id, held.seat.own))) stopped = true;
         }
         return stopped;
       } finally {

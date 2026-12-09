@@ -13,7 +13,7 @@
 import type { DefinitionKeySource, DefinitionLimitsView, DefinitionPartView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
 import { AT_HAND_MARK, FIRST_MARK } from "../agents/attachments";
 import type { AgentDefinition, DefinitionLimits, DefinitionPart, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
-import { BODY_FIELDS, DEFINITION_FIELDS, NAME, SKILL_MODES } from "./api";
+import { BODY_FIELDS, DEFINITION_FIELDS, DRAW_TOOL, NAME, SKILL_MODES } from "./api";
 import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, normalized, problemAt, splitHeader, unknownFields } from "./header";
@@ -690,7 +690,12 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   const lane = whole !== undefined && !usersSet("agent", "lane") ? whole.lane : text("agent", "lane");
   const standing = whole !== undefined ? whole.standing : value("agent", "standing") === true ? (true as const) : undefined;
   const states = keys.toolStates();
-  const toolStates = whole === undefined || moves.added.tools.size > 0 || moves.added.families.size > 0 || usersSet("tools", "tools") || usersSet("tools", "families") ? states : undefined;
+  const stated = whole === undefined || moves.added.tools.size > 0 || moves.added.families.size > 0 || usersSet("tools", "tools") || usersSet("tools", "families") ? states : undefined;
+  // The right to draw is closed unless a file opens it: without it the tool is not held, and no state of the tools' files reaches it. The families it keeps out stand as they were, in the section that sets it off, where no file gave states.
+  const drawn = value("permissions", "draw");
+  const draw = drawn === "yes" || drawn === "reply" ? drawn : undefined;
+  const closed = { tools: { [DRAW_TOOL]: "off" as const }, families: {} };
+  const toolStates = draw !== undefined ? stated : stated !== undefined && stated.sections.length > 0 ? { sections: [closed, ...stated.sections] } : { sections: [{ ...closed, families: Object.fromEntries(outOfReach.map((family) => [family, "out" as const])) }] };
   const nearest = parts.reduce<DefinitionPart | undefined>((near, part) => (near === undefined || LEVEL_ORDER.indexOf(part.source.level) > LEVEL_ORDER.indexOf(near.source.level) ? part : near), undefined);
   const source = whole?.source ?? (reading.home.hash !== undefined ? { path: reading.home.path, level: reading.home.level, hash: reading.home.hash } : (nearest?.source ?? { path: reading.home.path, level: reading.home.level, hash: "" }));
   const sources = [...keys.sources(), ...keys.held()];
@@ -702,7 +707,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(toolsAs !== undefined ? { toolsAs } : {}),
-      tools: [...tools],
+      tools: draw !== undefined ? [...tools] : tools.filter((tool) => tool !== DRAW_TOOL),
       outOfReach: [...outOfReach],
       reads: [...reads],
       given: [...given],
@@ -725,6 +730,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       sources,
       keys,
       ...(toolStates !== undefined && toolStates.sections.length > 0 ? { toolStates } : {}),
+      ...(draw !== undefined ? { draw } : {}),
     },
     problems,
   };

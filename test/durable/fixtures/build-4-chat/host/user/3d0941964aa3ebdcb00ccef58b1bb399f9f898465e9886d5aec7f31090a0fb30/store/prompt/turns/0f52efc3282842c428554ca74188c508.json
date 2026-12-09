@@ -1,0 +1,34 @@
+{
+  "turns": [
+    {
+      "turn": "t0",
+      "session": "s0",
+      "folder": "sessions/s0/turns/t0/"
+    },
+    {
+      "turn": "t1",
+      "session": "s1",
+      "folder": "sessions/s1/turns/t1/"
+    },
+    {
+      "turn": "t2",
+      "session": "s1",
+      "folder": "sessions/s1/turns/t2/"
+    },
+    {
+      "turn": "t2b",
+      "session": "s1",
+      "folder": "sessions/s1/turns/t2b/"
+    },
+    {
+      "turn": "t3",
+      "session": "s2",
+      "folder": "sessions/s2/turns/t3/"
+    },
+    {
+      "turn": "t4",
+      "session": "s2",
+      "folder": "sessions/s2/turns/t4/"
+    }
+  ]
+}

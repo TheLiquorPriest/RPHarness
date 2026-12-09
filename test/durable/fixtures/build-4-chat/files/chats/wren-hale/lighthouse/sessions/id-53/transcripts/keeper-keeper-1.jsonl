@@ -1,0 +1,4 @@
+{"at":0,"type":"message","call":1,"text":"Fixture: counted three bells so far.","toolCalls":[{"id":"call_14_1","name":"todo","args":{"items":[{"text":"count the rest"}]}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"call_14_1","tool":"todo","args":{"items":[{"text":"count the rest"}]}}
+{"at":0,"type":"result","callId":"call_14_1","tool":"todo","result":{"content":[{"type":"text","text":"1 open, 0 done."}]},"clean":true}
+{"at":0,"type":"message","call":2,"text":"","toolCalls":[],"stop":"aborted"}

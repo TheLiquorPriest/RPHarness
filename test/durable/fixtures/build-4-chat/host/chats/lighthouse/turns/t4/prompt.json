@@ -1,0 +1,32 @@
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "Fixture preset: write in the second person, present tense, two paragraphs at most."
+    },
+    {
+      "role": "system",
+      "content": "Fixture card: Wren Hale keeps the lighthouse on Gannet Rock."
+    },
+    {
+      "role": "assistant",
+      "content": "The lamp turns above you; the sea is loud tonight."
+    },
+    {
+      "role": "user",
+      "content": "I climb the stairs to the lamp room."
+    },
+    {
+      "role": "assistant",
+      "content": "Wren is already up there, polishing the brass."
+    },
+    {
+      "role": "system",
+      "content": "Fixture note at depth: the storm breaks within the hour."
+    },
+    {
+      "role": "user",
+      "content": "I ask Wren whether the supply boat came."
+    }
+  ]
+}

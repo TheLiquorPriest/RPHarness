@@ -45,9 +45,9 @@ test("a session that grew under a larger window compacts on a smaller one: each 
   await play(s, ["t1", "t2", "t3", "t4"]);
   expect(s.trace.of("compacted")).toEqual([]);
 
-  // The window it is played on now leaves 26,000 tokens for a call: the newest turn kept whole, with the lead's opening block and its tools, still fits.
-  await Bun.write(join(s.dir, "files", "config.yml"), "compaction:\n  reserveTokens: 38000\n  keepTurns: 1\n");
-  limit = 64_000 - 38_000 + 16;
+  // The window it is played on now leaves 26,050 tokens for a call: the newest turn kept whole, with the lead's opening block and its tools, still fits.
+  await Bun.write(join(s.dir, "files", "config.yml"), "compaction:\n  reserveTokens: 37950\n  keepTurns: 1\n");
+  limit = 64_000 - 37_950 + 16;
   await play(s, ["t5"], "t4");
 
   expect(refused).toBe(0);

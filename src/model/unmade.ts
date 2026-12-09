@@ -19,7 +19,7 @@ export interface Unmade {
   words: string;
 }
 
-const CODES: Readonly<Record<UnmadeCode, true>> = { connection_gone: true, connection_waits: true, secrets_unread: true, no_key: true, no_signin: true, signin_unrenewed: true, signin_store: true, redirected: true };
+const CODES: Readonly<Record<UnmadeCode, true>> = { connection_gone: true, connection_waits: true, secrets_unread: true, no_key: true, no_signin: true, signin_unrenewed: true, signin_store: true, redirected: true, writes_none: true };
 
 /** The key of `env` the finding rides under: the layer's own, which no provider reads. */
 const UNMADE = "RPH_CALL_UNMADE";

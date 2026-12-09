@@ -9,10 +9,11 @@
 
 import type { SettingAdvice, SettingDef } from "../../contract";
 
-/** A setting's words on the Settings page: what it is called, and one line on what it is for. */
+/** A setting's words on the Settings page: what it is called, one line on what it is for, and, for one that takes one of some values, what each value is called where it has words of its own. */
 export interface SettingWords {
   readonly name: string;
   readonly about: string;
+  readonly values?: Readonly<Record<string, string>>;
 }
 
 /** A setting's words as its group's words file gives them: with the line for each point its entry advises at. */
@@ -114,14 +115,16 @@ function adviceOf(entry: SettingEntry, words: WrittenWords): SettingAdvice[] {
   return out;
 }
 
-/** A group's entries, by the name each is known by, each with its words from the group's words file, found by its key, and its advice. */
+/** A group's entries, by the name each is known by, each with its words from the group's words file, found by its key, and its advice. Words for a value the setting does not take are a fault of the module, found when it loads. */
 export function worded<const G extends Record<string, SettingEntry>>(entries: G, words: { readonly [N in keyof G as G[N]["key"]]: WrittenWords }): { readonly [N in keyof G]: G[N] & Worded } {
   const byKey: Readonly<Record<string, WrittenWords>> = words;
   const out: Record<string, SettingEntry & Worded> = {};
   for (const [name, entry] of Object.entries(entries)) {
     const own = byKey[entry.key]!;
     const advice = adviceOf(entry, own);
-    out[name] = frozen({ ...entry, name: own.name, about: own.about, ...(advice.length > 0 ? { advice } : {}) });
+    const taken = entry.takes.type === "oneOf" ? entry.takes.values : [];
+    for (const value of Object.keys(own.values ?? {})) if (!taken.includes(value)) throw new Error(`The setting ${entry.key} takes no value "${value}", and its words file names one.`);
+    out[name] = frozen({ ...entry, name: own.name, about: own.about, ...(own.values !== undefined ? { values: own.values } : {}), ...(advice.length > 0 ? { advice } : {}) });
   }
   return frozen(out) as { readonly [N in keyof G]: G[N] & Worded };
 }

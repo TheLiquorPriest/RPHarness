@@ -526,8 +526,9 @@ test("every listed setting has a name and a line on what it is for", () => {
 
 test("every line of each words file, but the two that open and close its list, is the line of a listed setting", async () => {
   // Each file's own text, so a line no import shows (a comment) is held to it too; the files are found by name, so one added later is as well.
-  const lineOf = (def: SettingDef) => {
-    const words = [`name: ${JSON.stringify(def.name)}`, `about: ${JSON.stringify(def.about)}`, ...(def.advice ?? []).map((advice) => `${advice.below !== undefined ? "below" : "above"}: ${JSON.stringify(advice.says)}`)];
+  const lineOf = (def: (typeof SETTINGS)[number]) => {
+    const values = def.values === undefined ? [] : [`values: { ${Object.entries(def.values).map(([value, says]) => `${value}: ${JSON.stringify(says)}`).join(", ")} }`];
+    const words = [`name: ${JSON.stringify(def.name)}`, `about: ${JSON.stringify(def.about)}`, ...(def.advice ?? []).map((advice) => `${advice.below !== undefined ? "below" : "above"}: ${JSON.stringify(advice.says)}`), ...values];
     return `  ${JSON.stringify(def.key)}: { ${words.join(", ")} },`;
   };
   const listed = new Map(SETTINGS.map((def) => [def.key, lineOf(def)]));
@@ -650,6 +651,22 @@ test("changing an entry's default changes what the tool uses; no source but the 
 
 test("for every entry of SETTINGS, its default is a value it takes", () => {
   holdsDefaults(GROUPS);
+});
+
+test("a setting that takes one of some values may name each on the Settings page, and only values it takes: when a cache is kept warm names both of its", () => {
+  expect(SETTINGS.find((def) => def.key === "calls.cacheWarmWhen")).toMatchObject({ takes: { type: "oneOf", values: ["always", "pays"] }, default: "always", values: { always: "Always", pays: "Only where it pays" } });
+  const fixture = { mode: { key: "fixture.mode", takes: { type: "oneOf", values: ["near", "far"] }, default: "near", perConnection: false, at: "fixtureMode" } } as const satisfies Record<string, SettingEntry>;
+  expect(() => worded(fixture, { "fixture.mode": { name: "Fixture mode", about: "Fixture: how far.", values: { near: "Near", wide: "Wide" } } })).toThrow('The setting fixture.mode takes no value "wide", and its words file names one.');
+  expect(worded(fixture, { "fixture.mode": { name: "Fixture mode", about: "Fixture: how far.", values: { far: "Far" } } }).mode.values).toEqual({ far: "Far" });
+});
+
+test("a classifier for rules' questions is named in the global config alone, and its bar is a likelihood from 0 to 1, 0.5 where none is set", () => {
+  const of = (key: string) => SETTINGS.find((def) => def.key === key);
+  for (const key of ["rules.classifier.connection", "rules.classifier.model", "rules.classifier.api"]) expect(of(key)).toMatchObject({ takes: { type: "text" }, default: null, orNone: true, levels: ["shipped", "global"] });
+  const bar = of("rules.classifier.bar")!;
+  expect(bar).toMatchObject({ default: 0.5 });
+  expect([1, 0, 1.5, -0.1].map((value) => checkSettingValue(bar, value).ok)).toEqual([true, true, false, false]);
+  expect(of("calls.cacheWarmMinSavingUsd")).toMatchObject({ takes: { type: "number", least: 0 }, default: 0.05 });
 });
 
 test("a chat's `limits.turn.tokensIn: ~` over a global 50,000 leaves that chat's turns with no tokens-in limit, and the global value holds for other chats", async () => {

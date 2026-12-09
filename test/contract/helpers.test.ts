@@ -8,6 +8,7 @@ import { expect, test } from "bun:test";
 import * as root from "rp-harness";
 import * as contract from "rp-harness/contract";
 import * as helpers from "rp-harness/helpers";
+import type { SettingDef } from "rp-harness/contract";
 import manifest from "../../package.json";
 
 /** Whether a value can be changed by whoever holds it: a function is a helper's code; data must be frozen through. */
@@ -27,4 +28,9 @@ test("a host finds RPH's helpers in rp-harness/helpers alone: the contract holds
   expect(Object.keys(helpers).length).toBeGreaterThan(0);
   for (const [name, value] of Object.entries(helpers)) expect({ name, pure: typeof value === "function" || frozenThrough(value) }).toEqual({ name, pure: true });
   expect(helpers.SETTINGS.length).toBeGreaterThan(0);
+});
+
+test("a setting that takes one of some values is given to a host with what each value is called, as the contract declares a setting", () => {
+  const def: SettingDef | undefined = helpers.SETTINGS.find((entry) => entry.key === "calls.cacheWarmWhen");
+  expect(def?.values).toEqual({ always: "Always", pays: "Only where it pays" });
 });

@@ -558,7 +558,7 @@ class TreeGuidance implements Guidance {
     });
   }
 
-  async toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {
+  async toolsNamed(whole?: ReadonlySet<string>): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {
     const folders = await this.#tree.folders();
     const out: { name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[] = [];
     const agents = await this.#agents();
@@ -567,6 +567,18 @@ class TreeGuidance implements Guidance {
       for (const ref of files.get("tools.yml") ?? []) {
         const read = await this.#folderFile(ref, "tools", isShared(folder));
         for (const one of read?.tools ?? []) out.push({ name: one.name, what: one.what, mapping: one.mapping, path: read?.path ?? ref.path, level: ref.level, ...(one.line !== undefined ? { line: one.line } : {}) });
+      }
+    }
+    if (whole === undefined || whole.size === 0) return out;
+    // An agent of the earlier form, one file: each of those tools its header's `tools:` names, on the line it is written on. One with a `tools.yml` of its own is told at that file, above.
+    for (const [agent, files] of agents) {
+      if (files.whole === undefined || files.own.has("tools.yml")) continue;
+      const found = await this.#whole(agent);
+      if (found?.item === undefined || found.file === undefined) continue;
+      const written = new WrittenItems(normalized(found.file.text).split("\n"), "tools", 1);
+      for (const name of found.item.tools.filter((tool) => whole.has(tool))) {
+        const line = written.find(name) ?? written.field;
+        out.push({ name, what: "tool", mapping: "tools", path: found.file.path, level: found.file.level, ...(line !== undefined ? { line } : {}) });
       }
     }
     return out;

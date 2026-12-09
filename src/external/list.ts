@@ -15,7 +15,7 @@ export async function externalList(guidance: Guidance, switches: SwitchesPort | 
   const user = guidance.scope.user;
   // A file that writes neither a command nor an address has nothing to switch on.
   const stateOf = async (kind: SwitchableKind, name: string, runs: string) => (runs === "" || switches === undefined ? "off" : await switches.state(user, { kind, name, target: runs }));
-  const [rules, manifests, mcp, hooks, named] = await Promise.all([guidance.rules(switches), guidance.manifestFiles(), guidance.mcpServers(), guidance.hooks(), guidance.toolsNamed()]);
+  const [rules, manifests, mcp, hooks, named] = await Promise.all([guidance.rules(switches), guidance.manifestFiles(), guidance.mcpServers(), guidance.hooks(), guidance.toolsNamed(new Set([CODEMODE]))]);
   // The examples are never in force, so nothing of theirs runs.
   const commands = rules.flatMap((rule): ExternalEntry[] => (rule.command !== undefined && rule.why !== "example" ? [{ kind: "rule-command", name: rule.name, runs: rule.command.runs, path: rule.path, level: rule.level, state: rule.command.state }] : []));
   const tools = await Promise.all(

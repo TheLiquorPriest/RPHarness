@@ -772,8 +772,8 @@ export interface Guidance {
   moved(): Promise<Moves>;
   /** The user's profiles, each a folder of his own level's profiles' folder, by its name (`4.01-definitions.md`, section 3.2); what is wrong in them is among `problems`. */
   profiles(): Promise<ReadonlyMap<string, ProfileFolder>>;
-  /** Each tool and family of tools a `tools.yml` names, at its file and line: what the harness checks against the tools a run is given. */
-  toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]>;
+  /** Each tool and family of tools a `tools.yml` names, at its file and line: what the harness checks against the tools a run is given. With `whole`, also each of those tools an agent's file of the earlier form (one file) names in its header's `tools:`, at that file and line. */
+  toolsNamed(whole?: ReadonlySet<string>): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]>;
   /**
    * The files pinned for an agent (`stack.pins`, both levels', the farther's first), as a run's start
    * hands them: each with what keeps it from being handed now, if anything does (not there, refused,

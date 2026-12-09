@@ -605,7 +605,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
       // A per-agent key a config file sets where it is no longer read, which the host did not carry, is a problem of that file.
-      const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(), unreadProblems(guidance, env, scope)]);
+      const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(new Set([CODEMODE])), unreadProblems(guidance, env, scope)]);
       if (leaving.length === 0 && named.length === 0) return [...found, ...unread];
       // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
       const tools = (await registryOf(scope)).registry.all();

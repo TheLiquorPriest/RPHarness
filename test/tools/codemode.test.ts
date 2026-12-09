@@ -226,3 +226,23 @@ test("an agent that names code mode where the owner has not switched it on has i
   expect(await said()).toEqual([]);
   expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map((entry) => entry.state)).toEqual(["on"]);
 }, 30_000);
+
+test("a definition written as one file that names code mode where the owner has not switched it on is told so at its own file and line, and has its entry", async () => {
+  let state: "on" | "off" | "waiting" = "waiting";
+  const s = (open = await stage({
+    files: { ".agents/scribe.md": "---\nname: scribe\ndescription: Fixture scribe.\nmodel: default\ntools:\n  - file_read\n  - codemode\n---\nFixture scribe.\n" },
+    switches: { state: async (user, thing) => (thing.kind === CODEMODE_SWITCH.kind ? state : switches("waiting").state(user, thing)) },
+    answers: [],
+  }));
+  const scope = { user: USER, chat: CHAT, session: "s1" };
+  const said = async () => (await s.harness.problems(scope)).filter((problem) => problem.message.includes("codemode"));
+  const waiting = await said();
+  expect(waiting.map((problem) => [problem.path.endsWith(".agents/scribe.md"), problem.line, problem.message])).toEqual([[true, 7, "`tools` names codemode, which runs scripts the agent writes, and it is not switched on yet. It is left out until the owner of the server switches it on."]]);
+  const listed = (await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode");
+  expect(listed.map(({ kind, name, runs, state: stands, path }) => [kind, name, runs, stands, path.endsWith(".agents/scribe.md")])).toEqual([["code-mode", "codemode", "scripts", "waiting", true]]);
+  state = "off";
+  expect((await said()).map((problem) => problem.message)).toEqual(["`tools` names codemode, which runs scripts the agent writes, and it is switched off. It is left out until the owner of the server switches it on."]);
+  state = "on";
+  expect(await said()).toEqual([]);
+  expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map((entry) => entry.state)).toEqual(["on"]);
+}, 30_000);

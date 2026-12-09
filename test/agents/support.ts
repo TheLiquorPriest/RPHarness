@@ -19,7 +19,8 @@ import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
 import { LiveHub } from "../../src/harness/live";
 import { userMessage } from "../../src/harness/prompt";
-import { agentLimits, callTerms, readSettings } from "../../src/harness/settings";
+import { runMeans } from "../../src/harness/means";
+import { callTerms, readSettings } from "../../src/harness/settings";
 import { UsageBook } from "../../src/harness/usage";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -174,9 +175,9 @@ function toolText(part: PromptPart | undefined): ToolText | undefined {
 }
 
 /** The connection a definition names, in the rig: its `model:` is the scripted model's name. */
-async function connectionOf(definition: AgentDefinition) {
-  const name = definition.model ?? "default";
-  return { choice: { user: USER, connectionId: name, model: null, ...(definition.effort !== undefined ? { effort: definition.effort } : {}) }, label: name };
+async function connectionOf(definition: Pick<AgentDefinition, "model" | "effort"> | undefined) {
+  const name = definition?.model ?? "default";
+  return { choice: { user: USER, connectionId: name, model: null, ...(definition?.effort !== undefined ? { effort: definition.effort } : {}) }, id: name, name, label: name };
 }
 
 export async function stage(options: StageOptions): Promise<Stage> {
@@ -285,7 +286,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       guidance,
       ids,
       models: source,
-      connection: connectionOf,
+      // What an agent runs on, by the one order over the stage's files, on the connection its `model:` names in the rig.
+      means: async (name, run) => ({ ...(await runMeans({ connections: { list: async () => ({ connections: [], default: null, providers: [] }) }, scope, log: env.log, guidance, settings }, name, run)), connection: await connectionOf(await guidance.definition(name, run)) }),
       hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => env.log.warn("Tools a sub-agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: [...tools] }),
       gate: gateFor,
@@ -294,9 +296,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       budget: () => budget,
       settings: () => settings.subAgents,
       perCall: () => settings.perCall,
-      terms: (definition) => callTerms(settings, definition),
-      limits: (definition) => agentLimits(settings, definition),
-      skills: (definition) => settings.agents[definition]?.skills,
+      terms: (sampling) => callTerms(settings, sampling),
       track: (entry) => {
         working.add(entry);
         return () => working.delete(entry);
@@ -334,7 +334,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       ...(leadLoop !== undefined ? { loop: leadLoop } : {}),
       agent: lead,
       trace: run,
-      terms: callTerms(settings, "lead"),
+      terms: callTerms(settings, (await runMeans({ connections: { list: async () => ({ connections: [], default: null, providers: [] }) }, scope, log: env.log, guidance, settings }, "lead", {})).sampling),
       model: model.model,
       streamFn: model.streamFn,
       connection: connection.label,

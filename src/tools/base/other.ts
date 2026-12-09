@@ -4,8 +4,8 @@
 // run), which it says it does; a skill in brief it gives whole, as it gives a listed one. `skillsIndex`
 // lists the skills in force that are listed for an agent that can load them, by name and description
 // (§5.4: only names and descriptions sit in the prompt), lays out each in brief by its brief, and gives
-// the whole text of each that is always before it. How a skill stands before an agent is its
-// definition's `skills:` and the setting `agents.<definition>.skills` (`skillStanding`). `suggest`
+// the whole text of each that is always before it. How a skill stands before an agent is its files'
+// `skills`, as read for the run it was made for (`skillStanding`). `suggest`
 // hands the user a proposed change to one of their files or to lore, with its reason; the host keeps
 // it for the user to accept, edit or dismiss, and nothing is changed by it. A file is named as the
 // agents' view has it.
@@ -51,9 +51,9 @@ export function skillLoad(deps: BaseToolsDeps): OwnTool {
     parameters: argumentsOf({ name: { type: "string" } }, ["name"], own),
     async run(args, ctx) {
       const name = (text(fieldsOf(args), "name") ?? "").trim();
-      const [words, skill, definition] = await Promise.all([wordsOf(deps.guidance), name === "" ? undefined : deps.guidance.skill(name), deps.guidance.definition(ctx.agent.definition)]);
+      const [words, skill, definition] = await Promise.all([wordsOf(deps.guidance), name === "" ? undefined : deps.guidance.skill(name), deps.guidance.definition(ctx.agent.definition, deps.runOf(ctx.agent))]);
       if (skill === undefined) return answer(words("no_skill", { name }), true);
-      const mode = skillStanding(skill.name, definition?.skills, deps.skills(ctx.agent.definition)).mode;
+      const mode = skillStanding(skill.name, definition?.skills).mode;
       // A skill that is off for this agent is not given it.
       if (mode === "off") return answer((await noticesOf(deps.guidance))("skill_off", { name: skill.name }), true);
       // A skill whose whole text already stands before the agent is not given again: it is always before it, laid out in its opening by the skills part, or a rule put it there in this run.

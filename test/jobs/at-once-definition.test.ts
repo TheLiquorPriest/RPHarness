@@ -1,5 +1,5 @@
-// Jobs at once by definition (release 1.2.2's design, section 7): `agents.<definition>.jobs.atOnce`
-// counts the jobs whose first agent is of that definition; one past it waits for a place, nothing is
+// Jobs at once by definition (release 1.2.2's design, section 7): `jobs.atOnce` in an agent's own
+// `config.yml` counts the jobs whose first agent is of that definition; one past it waits for a place, nothing is
 // refused, and it takes its place once one of them ends; a job of another definition goes past it;
 // and `jobs.atOnce` still counts every job. Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
@@ -49,8 +49,8 @@ function ended(s: Stage, count: number): Promise<void> {
 test("past its definition's count at once a job waits for a place and takes it when one ends; a job of another definition goes past it", async () => {
   const held = gate();
   const s = (open = await stage({
-    config: "jobs:\n  atOnce: 5\nagents:\n  keeper:\n    jobs: { atOnce: 1 }\n",
-    files: FILES,
+    config: "jobs:\n  atOnce: 5\n",
+    files: { ...FILES, ".agents/keeper/config.yml": "jobs:\n  atOnce: 1\n" },
     answers: byBrief({ [BELLS]: { pieces: [{ hold: held }, { text: "Seven bells." }] }, [LAMPS]: { pieces: [{ text: "Twelve lamps." }] }, [BOATS]: { pieces: [{ text: "Three boats." }] } }),
   }));
 
@@ -69,8 +69,8 @@ test("past its definition's count at once a job waits for a place and takes it w
 test("jobs at once still counts every job, whatever its definition's own count", async () => {
   const held = gate();
   const s = (open = await stage({
-    config: "jobs:\n  atOnce: 1\nagents:\n  keeper:\n    jobs: { atOnce: 3 }\n",
-    files: FILES,
+    config: "jobs:\n  atOnce: 1\n",
+    files: { ...FILES, ".agents/keeper/config.yml": "jobs:\n  atOnce: 3\n" },
     answers: byBrief({ [BELLS]: { pieces: [{ hold: held }, { text: "Seven bells." }] }, [LAMPS]: { pieces: [{ text: "Twelve lamps." }] } }),
   }));
 

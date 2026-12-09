@@ -117,18 +117,20 @@ test("with no skills: header and no setting, the skills part lays the list out b
   expect(chief).not.toContain("## The skill");
 });
 
-test("each skill stands before an agent as the setting's entry, the header's, the setting's *, the header's * and else listed say, in that order: listed in the index, always whole after it (for an agent with no skill_load too), off and when neither", async () => {
+test("each skill stands before an agent as its files' entry for it, then their *, else listed say, his own file's over the header's: listed in the index, always whole after it (for an agent with no skill_load too), off and when neither", async () => {
   const files = {
     ...FILES,
-    // The chief's header makes every skill when; the setting lists the tides by name.
+    // The chief's header makes every skill when; his own file lists the tides by name.
     ".agents/chief.md": CHIEF.replace("given:", 'skills: { "*": when }\ngiven:'),
-    // The GM's header makes both always and the rest off; the setting's entry for the tides (when) stands over the header's, and the header's knots (always) over the setting's * (listed).
+    ".agents/chief/skills.yml": 'skills:\n  fixture-tides: "listed"\n',
+    // The GM's header makes both always and the rest off; his file's entry for the tides (when) stands over the header's, and the header's knots (always) over his file's * (listed).
     ".agents/gm.md": GM.replace("tools:", 'skills: { "*": off, fixture-tides: always, fixture-knots: always }\ntools:'),
-    // The scribe holds no skill_load; its header's tides (always) stand over the setting's * (off), and the setting's * over the header's *.
+    ".agents/gm/skills.yml": 'skills:\n  fixture-tides: "when"\n  "*": "listed"\n',
+    // The scribe holds no skill_load; its header's tides (always) stand over his file's * (off), and his file's * over the header's *.
     ".agents/scribe.md": SCRIBE.replace("tools:", 'skills: { "*": always, fixture-tides: always }\ntools:'),
+    ".agents/scribe/skills.yml": 'skills:\n  "*": "off"\n',
   };
-  const config = ["agents:", "  chief:", "    skills:", "      fixture-tides: listed", "  gm:", "    skills:", "      fixture-tides: when", '      "*": listed', "  scribe:", "    skills:", '      "*": off', ""].join("\n");
-  const s = (open = await stage({ files, config, answers: ANSWERS }));
+  const s = (open = await stage({ files, answers: ANSWERS }));
   await s.turn(request("t1", { lead: "chief" }));
   const by = instructionsBy(s);
 
@@ -143,17 +145,17 @@ test("each skill stands before an agent as the setting's entry, the header's, th
   expect(by["scribe"]).toBe("Fixture scribe: write it down.\n\n## The skill fixture-tides\n\nFixture body of fixture-tides.");
 });
 
-test("a skill in brief is laid out by its brief after the list, from the header or the setting, with the load line only for an agent that holds skill_load; one with no brief is laid out by its description", async () => {
+test("a skill in brief is laid out by its brief after the list, from the header or his own file, with the load line only for an agent that holds skill_load; one with no brief is laid out by its description", async () => {
   const files = {
     ...FILES,
     ".skills/fixture-charts/SKILL.md": "---\nname: fixture-charts\ndescription: Fixture - load it when a chart is read.\nbrief: Fixture brief - the reef's charts; load them whole to plot a course.\n---\nFixture body of fixture-charts.\n",
-    // The GM's header puts the charts in brief; the setting puts the tides, which have no brief, in brief too.
+    // The GM's header puts the charts in brief; his own file puts the tides, which have no brief, in brief too.
     ".agents/gm.md": GM.replace("tools:", "skills: { fixture-charts: brief }\ntools:"),
+    ".agents/gm/skills.yml": 'skills:\n  fixture-tides: "brief"\n',
     // The scribe holds no skill_load: its brief has no load line.
     ".agents/scribe.md": SCRIBE.replace("tools:", 'skills: { "*": off, fixture-charts: brief }\ntools:'),
   };
-  const config = ["agents:", "  gm:", "    skills:", "      fixture-tides: brief", ""].join("\n");
-  const s = (open = await stage({ files, config, answers: ANSWERS }));
+  const s = (open = await stage({ files, answers: ANSWERS }));
   await s.turn(request("t1", { lead: "chief" }));
   const by = instructionsBy(s);
 

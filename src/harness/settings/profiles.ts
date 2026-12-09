@@ -5,7 +5,7 @@
 // in a chat's for that chat alone. A name no table has is no profile. A host lists, writes, copies,
 // renames and removes a profile by writing these keys in the config files, as it writes any setting.
 //
-// And the one order an agent's connection, model and effort are resolved by, field by field (a field
+// And the order of today an agent's connection, model and effort were resolved by, field by field (a field
 // left open falls to the next):
 // - connection: `agents.<definition>.connection`; the profile in force, its nearest row that names one
 //   (the definition's, its lane's, its tier's, then `*`'s); the header's `model:`; the user's default.
@@ -23,11 +23,17 @@
 // `agents.<definition>.jobs.profile` names; the session's first where both hold. Each is read at its
 // nearest row that sets the field, as the profile in force is; a field none of them sets goes to the
 // order above.
+//
+// The runtime reads none of this order now: what an agent runs on is read from its files by the one
+// order (`../runs-on.ts`), and a config file's per-agent keys, profile rows and `standing.*` are no
+// settings it reads (`GROUPS`). It stays as the comparison's reference (`../compare.ts`), read from
+// the groups as they were (`Today`).
 
 import type { Effort, RunSource } from "../../contract";
-import { EFFORTS } from "./agents";
+import { type AGENTS, EFFORTS } from "./agents";
 import { PROFILE, SELECTOR, worded } from "./entry";
-import type { Settings } from "./index";
+import type { SettingsOf } from "./index";
+import type { STANDING } from "./standing";
 import { PROFILES_WORDS } from "./profiles-words";
 
 /** The level a profile's table is read from: the user's own, for every chat. */
@@ -39,9 +45,9 @@ const OPEN = "as the profile's next row says";
 export const PROFILES = worded(
   {
     profile: { key: "profile", takes: { type: "text" }, default: null, orNone: true, none: "no profile", perConnection: false, at: "profile" },
-    connection: { key: `${ROW}.connection`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.connection` },
-    model: { key: `${ROW}.model`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.model` },
-    effort: { key: `${ROW}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.effort` },
+    connection: { key: `${ROW}.connection`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.connection`, file: { file: "profile", key: "connection" } },
+    model: { key: `${ROW}.model`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.model`, file: { file: "profile", key: "model" } },
+    effort: { key: `${ROW}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.effort`, file: { file: "profile", key: "effort" } },
   },
   PROFILES_WORDS,
 );
@@ -69,7 +75,10 @@ export interface RunConnection {
   readonly effort?: Effort;
 }
 
-type RunSettings = Pick<Settings, "agents" | "efforts" | "profile" | "profiles" | "standing">;
+/** What the order of today read: an agent's own settings, each connection's effort, the profile in force, the profiles' rows and the standing sessions' profiles. */
+type Today = SettingsOf<readonly [typeof AGENTS, typeof PROFILES, typeof STANDING]>;
+
+type RunSettings = Pick<Today, "agents" | "efforts" | "profile" | "profiles" | "standing">;
 
 /** Where an agent runs that a profile of its own may be set for: as one stretch of the standing session `key`, and as a job's first agent (`job`). */
 export interface RunAt {
@@ -78,17 +87,17 @@ export interface RunAt {
 }
 
 /** The profile `name` names, where a table by that name is there; else null. */
-function profileNamed(settings: Pick<Settings, "profiles">, name: string | undefined): string | null {
+function profileNamed(settings: Pick<Today, "profiles">, name: string | undefined): string | null {
   return name !== undefined && Object.hasOwn(settings.profiles, name) ? name : null;
 }
 
 /** The profile in force: the one `profile` names, where a table by that name is there; else null. */
-export function profileInForce(settings: Pick<Settings, "profile" | "profiles">): string | null {
+export function profileInForce(settings: Pick<Today, "profile" | "profiles">): string | null {
   return profileNamed(settings, settings.profile);
 }
 
 /** The value of `field` in the nearest row of `profile` that sets it, with that row. */
-function profiled<F extends "connection" | "model" | "effort">(settings: Pick<Settings, "profiles">, profile: string | null, definition: RunOf, field: F): Sourced<NonNullable<Settings["profiles"][string][string][F]>> | undefined {
+function profiled<F extends "connection" | "model" | "effort">(settings: Pick<Today, "profiles">, profile: string | null, definition: RunOf, field: F): Sourced<NonNullable<Today["profiles"][string][string][F]>> | undefined {
   if (profile === null) return undefined;
   const rows = settings.profiles[profile]!;
   // Nearest first: the definition's own row, its lane's, its tier's, every agent's.
@@ -102,7 +111,7 @@ function profiled<F extends "connection" | "model" | "effort">(settings: Pick<Se
 }
 
 /** The value of `field` in the profiles of where the agent runs, nearest first (its session's, then a job's first agent's), each at its nearest row that sets it. */
-function placed<F extends "connection" | "model" | "effort">(settings: RunSettings, definition: RunOf, at: RunAt | undefined, field: F): Sourced<NonNullable<Settings["profiles"][string][string][F]>> | undefined {
+function placed<F extends "connection" | "model" | "effort">(settings: RunSettings, definition: RunOf, at: RunAt | undefined, field: F): Sourced<NonNullable<Today["profiles"][string][string][F]>> | undefined {
   if (at === undefined) return undefined;
   const session = at.key !== undefined && Object.hasOwn(settings.standing, at.key) ? settings.standing[at.key]?.profile : undefined;
   const job = at.job === true ? ownOf(settings, definition)?.jobs?.profile : undefined;
@@ -110,7 +119,7 @@ function placed<F extends "connection" | "model" | "effort">(settings: RunSettin
 }
 
 /** The definition's own settings (`agents.<definition>`), where a level sets any. */
-function ownOf(settings: Pick<Settings, "agents">, definition: RunOf): Settings["agents"][string] | undefined {
+function ownOf(settings: Pick<Today, "agents">, definition: RunOf): Today["agents"][string] | undefined {
   return definition.name !== undefined && Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name] : undefined;
 }
 

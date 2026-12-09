@@ -145,11 +145,10 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       if (entered !== undefined) {
         // The skills the phase names that stand before the agent already: always before it, put there by a rule this run, or given by a phase.
         const skills = entered.skills ?? [];
-        const [definition, part] = skills.length > 0 ? await Promise.all([guidance.definition(agent.definition), guidance.part(SKILLS_PART)]) : [];
-        const choices = skills.length > 0 ? deps.skills(agent.definition) : undefined;
+        const [definition, part] = skills.length > 0 ? await Promise.all([guidance.definition(agent.definition, deps.runOf(agent)), guidance.part(SKILLS_PART)]) : [];
         const rules = deps.skillsGiven?.(agent) ?? [];
         const phased = own.runs.skillsGiven(agent);
-        const isBefore = (skill: string): boolean => (part?.format === "template" && skillStanding(skill, definition?.skills, choices).mode === "always") || rules.includes(skill) || phased.includes(skill);
+        const isBefore = (skill: string): boolean => (part?.format === "template" && skillStanding(skill, definition?.skills).mode === "always") || rules.includes(skill) || phased.includes(skill);
         const whole = await skillsWhole(guidance, skills.filter((skill) => !isBefore(skill)));
         const gave = whole.map((skill) => skill.name);
         const before = skills.filter(isBefore);

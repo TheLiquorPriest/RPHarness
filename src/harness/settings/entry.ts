@@ -37,6 +37,8 @@ export interface Landing {
   readonly noneKept?: true;
   /** The points past which the page advises (`SettingDef.advice`), each with its line in the words file. */
   readonly advise?: { readonly below?: number; readonly above?: number };
+  /** Declared for an agent's files alone (`SettingDef.file`): no config file was ever read for it, so a `~` over a mapping above it takes nothing of it back. */
+  readonly filesOnly?: true;
 }
 
 /** Where the key of a setting set per connection names its connection. */

@@ -288,6 +288,8 @@ export interface RigOptions {
   switches?: SwitchesPort;
   /** The host's own telemetry: none when not given. */
   telemetry?: TelemetryContext;
+  /** Awaited as the layer reads its texts, which a call does as it is made ready: a test holds the call there. */
+  held?: () => Promise<void>;
 }
 
 export interface Rig {
@@ -352,7 +354,10 @@ export function rig(options: RigOptions = {}): Rig {
     appName: "Harbour Tales",
     env: options.env ?? {},
     settings: (scope) => readModelSettings(files, scope, log),
-    texts: async () => ({ ...texts }),
+    texts: async () => {
+      await options.held?.();
+      return { ...texts };
+    },
     ...(options.providers ? { providers: options.providers } : {}),
     ...(options.switches ? { switches: options.switches } : {}),
     ...(options.telemetry ? { telemetry: options.telemetry } : {}),

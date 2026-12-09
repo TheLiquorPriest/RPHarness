@@ -759,6 +759,11 @@ export class Book {
   }
 
   /** One connection (null: the default); null when there is no such connection. */
+  /** Whether the book holds connection `id` now: read with nothing awaited, as a call is about to go on it. */
+  holds(id: string): boolean {
+    return this.kept?.connections.some((c) => c.id === id) === true;
+  }
+
   async connection(id: string | null): Promise<Connection | null> {
     const kept = await this.keptNow();
     const wanted = id ?? kept.default;

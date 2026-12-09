@@ -1313,9 +1313,11 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
     const out = createAssistantMessageEventStream();
     void (async () => {
       try {
-        const shape = await agentShapeOf(deps, choice);
-        if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
+        // The shape last, and confirmed against the connections as the book holds them after its last await, with nothing awaited between that and the request: a connection removed while the call was made ready is met as one removed before it.
+        let shape = await agentShapeOf(deps, choice);
+        while (!deps.book.holds(shape.connection.id)) shape = await agentShapeOf(deps, choice);
+        if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
       } catch (error) {
         endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));

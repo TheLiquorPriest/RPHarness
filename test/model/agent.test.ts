@@ -110,6 +110,34 @@ describe("a turn on the layer's model, run by an agent's runner on a seat", () =
     expect(bodyOf(r.sent[6]).thread).toEqual({ type: "create" });
   });
 
+  test("a connection removed while a call is made ready is met as one removed before it: the default stands in, with no try failed and no wait", async () => {
+    let hold: PromiseWithResolvers<void> | undefined;
+    const entered = Promise.withResolvers<void>();
+    r = rig({
+      script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))),
+      held: async () => {
+        if (hold === undefined) return;
+        entered.resolve();
+        await hold.promise;
+      },
+    });
+    const harbour = await r.layer.api.save(USER, { name: "Harbour", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    await r.layer.api.setDefault(USER, harbour.id);
+    const gull = await r.layer.api.save(USER, { name: "Gull", provider: "anthropic", auth: "key", model: "claude-opus-4-6" }, KEY);
+    const run = await seatedAgent(await r.layer.agentModel({ user: USER, connectionId: gull.id, model: null, effort: "off" }));
+    hold = Promise.withResolvers<void>();
+    const asked = run.ask([said("Where is Ilse?")]);
+    // The call is held where it is made ready; its connection is removed, and it goes on.
+    await entered.promise;
+    await r.layer.api.remove(USER, gull.id);
+    hold.resolve();
+    expect((await asked).text).toBe("At the quay.");
+    const kinds = run.recorder.records.map((record) => record.event.kind);
+    expect(kinds.filter((kind) => kind === "call_failed")).toEqual([]);
+    expect(run.recorder.records.flatMap((record) => (record.event.kind === "connection_stand_in" ? [record.event] : []))).toEqual([{ kind: "connection_stand_in", named: gull.id, used: "Harbour" }]);
+    expect(bodyOf(r.sent[0]).model).toBe("claude-sonnet-4-5");
+  });
+
   test("a call's connection is read as it stands at the time of the call: a key changed since goes with the next call", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
     const claude = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" } as const;

@@ -270,9 +270,10 @@ test("a call the turn stopped while its answer streamed is on the trace, and cou
   // The stopped call's own record holds what it spent, as its agent's does.
   const [ended] = s.trace.of("call_ended") as Of<"call_ended">[];
   expect(ended?.event.stop).toBe("aborted");
+  // What its stream last said, nothing estimated in its place, and said to be of a call cut short.
+  expect(ended?.event.cutShort).toBe(true);
   const used = (s.trace.of("agent_ended") as Of<"agent_ended">[])[0]!.event.usage;
-  expect([used.calls, used.input]).toEqual([1, 1_000]);
-  expect(used.output).toBeGreaterThan(0);
+  expect([used.calls, used.input, used.output]).toEqual([1, 1_000, 0]);
   expect(asLedger(ended!.event.usage)).toEqual(asLedger(used));
   const { conversations } = await ledgers(s);
   close(ledgerSum(conversations[0]?.usage), asLedger(used));

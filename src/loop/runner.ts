@@ -767,9 +767,10 @@ export class AgentRunner {
    * Completes a call's answer with what it spent, in pi-ai's own report, before anything reads it: Pi
    * records that report in the conversation's ledger (`pi.usage`) and every count of the harness reads
    * the same (`#spent`), so each call's spend is made once. A call stopped part-way (a rule's cut, a
-   * stop, a limit) or broken off by its provider most often has no count from its provider, which
-   * sends one at the answer's end: where something of its answer came back, what it was sent and what
-   * it wrote are estimated as every request's tokens are, and where its model is priced and its
+   * stop, a limit) carries what its stream last said, which may be less than it spent: its record says
+   * it was cut short (`call_ended.cutShort`). A call its provider broke off most often has no count
+   * from its provider, which sends one at the answer's end: where something of its answer came back,
+   * what it was sent and what it wrote are estimated as every request's tokens are, and where its model is priced and its
    * provider billed nothing, what those tokens cost is reckoned by pi-ai on the price of the model it
    * was sent to (a stand-in connection's, where one carried it). Where nothing of the answer came
    * back, nothing is estimated. A call no price is known for, and no bill, is marked unpriced. A call
@@ -781,7 +782,8 @@ export class AgentRunner {
     message.usage = usage;
     if (stint.unmade) return;
     const billed = usage.cost.totalFromProvider === true;
-    if ((message.stopReason === "aborted" || message.stopReason === "error") && message.content.length > 0) {
+    // A call the run stopped carries what its stream last said, in every book alike (`call_ended.cutShort`); one its provider broke off is estimated.
+    if (message.stopReason === "error" && message.content.length > 0) {
       const ratio = this.#ratio();
       let estimated = false;
       if (usage.input + usage.cacheRead + usage.cacheWrite === 0) {
@@ -1488,6 +1490,8 @@ export class AgentRunner {
           // Its provider read the request past the model's window and answered: the answer stands, and the trace says so.
           ...(overflow && message.stopReason === "stop" ? { pastWindow: true as const } : {}),
           ...(cutToFit ? { cutToFit: true as const } : {}),
+          // Stopped while it went: its count is what its stream last said, of a call cut short.
+          ...(message.stopReason === "aborted" && !stint.unmade ? { cutShort: true as const } : {}),
         });
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && !cutToFit) this.#judge(stint, message);
         return;

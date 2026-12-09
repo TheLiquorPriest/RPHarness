@@ -336,9 +336,10 @@ export type TraceEvent =
    * part of the work, never given back as an answer; the request is sent again smaller while its
    * tries last. `parts`: the request by part as its provider counted it (`PartSpend`), where it
    * counted the request. A call the run stopped (a stop, a limit, the time) ends `aborted`, with what
-   * it spent.
+   * its stream last said it spent, which may be less than it did: `cutShort`, so a page can say "at
+   * least".
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; pastWindow?: true; cutToFit?: true }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; pastWindow?: true; cutToFit?: true; cutShort?: true }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.

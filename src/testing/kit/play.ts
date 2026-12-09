@@ -34,6 +34,8 @@ export interface KitGives {
   windows?: true;
   /** `FilesPort.carried`, which gives the seed's carried keys (`KitSeed.carried`). */
   carried?: true;
+  /** `FilesPort.watch`, whose reports the kit waits for. */
+  watch?: true;
   /** Questions kept by the host (`ApprovalsPort.asked` answering none), and the means to set a lane's setting and a write tool of the host's on a lane to call. */
   approvals?: KitApprovals;
 }
@@ -288,6 +290,7 @@ const PORT_NAMES: Record<keyof KitGives, string> = {
   played: "`NamesPort.played`",
   windows: "`Places.windows`",
   carried: "`FilesPort.carried`",
+  watch: "`FilesPort.watch`",
   approvals: "questions the host keeps, with a lane to set and a write tool on it (`KitGives.approvals`)",
 };
 
@@ -321,8 +324,9 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
         played: env.names?.played !== undefined,
         windows: places.windows !== undefined,
         carried: env.files.carried !== undefined,
+        watch: env.files.watch !== undefined,
       };
-      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true, carried: gives.carried === true };
+      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true, carried: gives.carried === true, watch: gives.watch === true };
       expect(given).toEqual(declared);
       if (gives.line === true) expect(host.plays).toBeDefined();
     } finally {

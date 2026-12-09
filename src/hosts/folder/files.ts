@@ -12,8 +12,8 @@
 // levels and kinds, the rights, the journal and the hashes are the port's own, since Pi has none.
 
 import { createHash, type Hash } from "node:crypto";
-import { join } from "node:path";
-import type { AgentRef, FileBytesRead, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, Writer, Written } from "../../contract/index";
+import { join, relative, sep } from "node:path";
+import type { AgentRef, FileBytesRead, FileChange, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, WatchTarget, Writer, Written } from "../../contract/index";
 import { type Moves, movesOf } from "../../helpers";
 import type { HostDisk } from "../disk";
 import { readJson, sha256 } from "./disk";
@@ -393,6 +393,53 @@ export function folderFiles(site: Site, log: Log): FilesPort {
     return found(hits, { ...(large > 0 ? { large: { files: large, bytes: limits.grepBytes } } : {}), ...(cut > 0 ? { cut: { lines: cut, chars: limits.grepLine } } : {}) });
   }
 
+  /**
+   * Pi's watch over targets of the view, each target found as a read finds it (refused where a read
+   * is), and its reports told back as view paths: a path below a target by its target's path and the
+   * names below it; at a level's top, only a name the view holds there (`topView`), or held there
+   * when it was last seen and now gone. Reports are told in the order they came.
+   */
+  async function watch(scope: Scope | UserScope, targets: readonly WatchTarget[], onChange: (change: FileChange) => void) {
+    const loc = await locationOf(scope);
+    const mapped: { level: LayerLevel; rest: string[]; disk: string; recursive: boolean; exclude?: WatchTarget["exclude"]; top?: { view: TopView; seen: Set<string> } }[] = [];
+    for (const target of targets) {
+      const lookup = await locate(d, loc, target.path);
+      if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, undefined);
+      const at = lookup.at;
+      const top = at.rest.length === 0 ? await topView(d, loc, at.level) : undefined;
+      // What a level's top holds in the view as the watch begins, so that a name gone from it later is told only where the view held it.
+      const seen = new Set<string>();
+      if (top !== undefined) for (const entry of (await d.list(at.disk)) ?? []) if (entry.kind !== "symlink" && (await top(entry.name))) seen.add(entry.name);
+      mapped.push({ level: at.level, rest: at.rest, disk: at.disk, recursive: target.recursive === true, ...(target.exclude !== undefined ? { exclude: target.exclude } : {}), ...(top !== undefined ? { top: { view: top, seen } } : {}) });
+    }
+    /** A reported path of the disk as the view's path; none where the view does not hold it. */
+    const viewOf = async (path: string): Promise<string | undefined> => {
+      const target = mapped.filter((m) => path === m.disk || path.startsWith(`${m.disk}${sep}`)).sort((a, b) => b.disk.length - a.disk.length)[0];
+      if (target === undefined) return undefined;
+      const below = path === target.disk ? [] : relative(target.disk, path).split(sep);
+      const name = below[0];
+      if (target.top !== undefined && name !== undefined) {
+        const now = await d.info(join(target.disk, name));
+        if (now === undefined) {
+          if (!target.top.seen.delete(name)) return undefined;
+        } else if (now.kind !== "symlink" && (await target.top.view(name))) target.top.seen.add(name);
+        else return undefined;
+      }
+      return viewPath(target.level, [...target.rest, ...below]);
+    };
+    let told = Promise.resolve();
+    return d.watch(
+      mapped.map((m) => ({ path: m.disk, recursive: m.recursive, ...(m.exclude !== undefined ? { exclude: m.exclude } : {}) })),
+      (change) => {
+        told = told.then(async () => {
+          if (change.kind !== "paths") return onChange(change);
+          const paths = [...new Set((await Promise.all(change.paths.map(viewOf))).filter((p): p is string => p !== undefined))].sort();
+          if (paths.length > 0) onChange({ kind: "paths", paths });
+        }).catch(() => onChange({ kind: "overflow" }));
+      },
+    );
+  }
+
   return {
     async layers(scope) {
       if (!namesChat(scope)) {
@@ -454,6 +501,8 @@ export function folderFiles(site: Site, log: Log): FilesPort {
     },
 
     find,
+
+    watch,
 
     async write(scope, path, op, by) {
       const loc = await locationOf(scope);

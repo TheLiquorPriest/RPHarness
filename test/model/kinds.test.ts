@@ -1,5 +1,5 @@
 // The kinds of connection the Connections page is offered, read from pi-ai as pinned: every chat
-// provider pi-ai has, under its own name and in its order, then the two compatible servers; how
+// provider pi-ai has and every provider of classifiers alone, under its own name and in its order, then the two compatible servers; how
 // each may sign its calls, and what a key of it needs beside it, read from the provider's own key
 // setup, which asks nobody and sends nothing here. A setting a later pin of pi-ai adds fails this
 // file until the layer has words for it.
@@ -17,14 +17,15 @@ afterEach(async () => {
   r = undefined;
 });
 
-test("the providers offered are pi-ai's chat providers in pi-ai's order, then the two compatible servers, each as pi-ai says it signs and what it needs", async () => {
+test("the providers offered are pi-ai's chat providers and its providers of classifiers alone in pi-ai's order, then the two compatible servers, each as pi-ai says it signs and what it needs", async () => {
   r = rig();
   const offers = (await r.layer.api.list(USER)).providers;
-  const chat = builtinProviders().filter((p) => p.getModels().length > 0 || p.refreshModels !== undefined);
-  expect(offers.map((o) => o.id)).toEqual([...chat.map((p) => p.id), "openai-compatible", "anthropic-compatible"]);
-  expect(offers.map((o) => o.name)).toEqual([...chat.map((p) => p.name), "OpenAI-compatible", "Anthropic-compatible"]);
-  // A provider of classifiers alone is no kind of connection.
-  expect(offers.some((o) => o.id === "typesafe")).toBe(false);
+  const offered = builtinProviders().filter((p) => p.getModels().length > 0 || p.refreshModels !== undefined || (p.classify !== undefined && (p.getAllModels?.() ?? []).some((m) => m.type === "classifier")));
+  expect(offers.map((o) => o.id)).toEqual([...offered.map((p) => p.id), "openai-compatible", "anthropic-compatible"]);
+  expect(offers.map((o) => o.name)).toEqual([...offered.map((p) => p.name), "OpenAI-compatible", "Anthropic-compatible"]);
+  // A provider of classifiers alone is a kind that classifies and writes nothing; every other writes.
+  expect(offers.filter((o) => !o.writes).map((o) => o.id)).toEqual(["typesafe"]);
+  expect(offers.find((o) => o.id === "typesafe")).toMatchObject({ auth: ["key"], classifies: true, writes: false });
   const of = (id: string) => offers.find((o) => o.id === id);
   // Codex is signed in to and takes no key; Bedrock and Vertex take a key alone, their other ways being the machine's credentials.
   expect(of("openai-codex")).toMatchObject({ auth: ["signin"], settings: [] });

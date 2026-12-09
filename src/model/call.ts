@@ -335,6 +335,8 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   if (connection === null) throw new Error(choice.connectionId === null ? "There is no default connection: add one on the Connections page, or pick one for this agent." : "This call's connection is no longer there: pick another on the Connections page.");
   const kind = kindOf(connection.provider);
   if (kind === undefined) throw new Error(`The connection "${connection.name}" names a provider that isn't offered.`);
+  // A provider of classifiers alone answers rules' questions and no agent: refused by its code, which a host words.
+  if (!kind.writes) throw new UnmadeCall({ code: "writes_none", data: { connection: connection.name, provider: kind.id }, words: `The connection "${connection.name}" only classifies: it answers rules' questions and writes nothing. Pick a connection that writes for this.` });
   const id = choice.model ?? connection.model;
   if (id === undefined || id === "") throw new Error(`The connection "${connection.name}" names no model, and neither does this agent: pick one on the Connections page or in the agent's settings.`);
   const { model, limits } = modelOn(deps.pi, kind, connection, id);
@@ -729,6 +731,12 @@ function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void
 /** An answer that ended before anything of it came: the call couldn't be made, or was stopped first. */
 export function emptyAnswer(model: Model<Api>, stopReason: "error" | "aborted", words: string, at: number): AssistantMessage {
   return { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason, errorMessage: words, timestamp: at };
+}
+
+/** The answer a call ends on where it threw before it was made: one its connection could not make says why by its code too (`UnmadeCall`). */
+export function thrownAnswer(model: Model<Api>, error: unknown, aborted: boolean, at: number): AssistantMessage {
+  const made = emptyAnswer(model, aborted ? "aborted" : "error", errorWords(error), at);
+  return error instanceof UnmadeCall ? { ...made, diagnostics: [{ type: error.unmade.code, timestamp: at, details: error.unmade.data }] } : made;
 }
 
 /** Ends `out` with an answer that ended in an error or a stop. */
@@ -1309,7 +1317,7 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
         const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
         await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
       } catch (error) {
-        endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
+        endWith(out, thrownAnswer(model, error, options.signal?.aborted === true, deps.now()));
       }
     })();
     return out;

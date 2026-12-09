@@ -201,6 +201,10 @@ export interface ProviderOffer {
   embeds: boolean;
   /** It draws pictures (`ModelsApi.draw`, the tool `picture_draw`): pi's catalogue lists image models of it. */
   draws: boolean;
+  /** It answers a rule's question as a classifier (`rules.classifier.*`): pi's catalogue lists classifier models of it, and its provider classifies. */
+  classifies: boolean;
+  /** It writes: an agent runs on a connection of it. One that does not (a provider of classifiers alone) lists its classifiers as its models, is tested by a classification, and is refused where an agent's connection is asked (`writes_none`). */
+  writes: boolean;
   /** What a connection of it that signs with a key gives beside the key, in the order the page asks it. */
   settings: ProviderSetting[];
 }
@@ -242,8 +246,8 @@ export type Embedded =
   | { status: "none"; words: string }
   | { status: "failed"; words: string };
 
-/** Why a call on a connection could not be signed, or was refused a redirect: the connection is gone, its key or headers wait on the host's switches, the secrets could not be read, it has no key, its sign-in is not there, could not be renewed or kept. */
-export type UnmadeCode = "connection_gone" | "connection_waits" | "secrets_unread" | "no_key" | "no_signin" | "signin_unrenewed" | "signin_store" | "redirected";
+/** Why a call on a connection could not be signed, or was refused a redirect: the connection is gone, its key or headers wait on the host's switches, the secrets could not be read, it has no key, its sign-in is not there, could not be renewed or kept. `writes_none`: an agent's call was asked of a connection whose provider writes nothing (it only classifies). */
+export type UnmadeCode = "connection_gone" | "connection_waits" | "secrets_unread" | "no_key" | "no_signin" | "signin_unrenewed" | "signin_store" | "redirected" | "writes_none";
 
 /** A picture asked of the user's picture connection (`pictures.connection`, `pictures.model`). */
 export interface DrawAsk {
@@ -292,6 +296,29 @@ export type Drawn =
   | { status: "drawn"; connection: string; model: string; pictures: DrawnPicture[]; said?: string; usage: Usage }
   | { status: "none" }
   | { status: "failed"; failure: DrawFailure; usage?: Usage };
+
+/**
+ * Why a rule's question was not answered by the classifier named for rules' questions (`rules.classifier.*`), as a
+ * code and its data; the host words it. The question then goes to the judging model. `part`: the classifier's part,
+ * `.prompts/classifier.md`, is missing or switched off. `classifies_none`: the connection's provider classifies
+ * nothing in pi. `unknown_model`: pi's list holds no such classifier model of its provider, and `rules.classifier.api`
+ * names none of `apis`, the classifier APIs its provider declares (it names none, or `api`, one its provider does not
+ * speak). An `UnmadeCode`: the call could not be signed, or the connection is gone. `too_long`: the text judged is
+ * past the classifier's window (`window`), by the one count (`tokens`). `too_big`: it is more than the connection's
+ * whole minute takes. `failed`: the provider failed, as `kind` says, after `tries` tries, `said` its own words where
+ * it gave any. `no_answer`: it answered with no answer to the question (a refusal among them), after `tries` tries.
+ * `stopped`: the run's signal stopped it, and the question goes nowhere.
+ */
+export type ClassifyFailure =
+  | { code: "part" }
+  | { code: "classifies_none"; connection: string; provider: string }
+  | { code: "unknown_model"; connection: string; model: string; apis: string[]; api?: string }
+  | { code: UnmadeCode; connection: string }
+  | { code: "too_long"; connection: string; model: string; window: number; tokens: number }
+  | { code: "too_big"; connection: string; max: number; value: number }
+  | { code: "failed"; connection: string; model: string; kind: CallFailureKind; status?: number; said?: string; tries: number }
+  | { code: "no_answer"; connection: string; model: string; tries: number }
+  | { code: "stopped" };
 
 /**
  * Where a figure of a model came from: the user's entry; pi's catalogue as pinned; `earlier`, what an
@@ -450,8 +477,8 @@ export interface ModelsApi {
   setDefault(user: string, id: string | null): Promise<void>;
   /** One tiny call on the user's connection. */
   test(user: string, id: string, signal?: AbortSignal): Promise<ConnectionTest>;
-  /** The models a connection of the user's offers (null: his default connection): its chat models, or with `of: "picture"` the image models pi's catalogue lists for its provider. */
-  models(user: string, connection: string | null, of?: "chat" | "picture"): Promise<ModelChoice[]>;
+  /** The models a connection of the user's offers (null: his default connection): its chat models (a connection whose provider writes nothing: its classifier models); with `of: "picture"` the image models pi's catalogue lists for its provider, with `of: "classifier"` its classifier models. */
+  models(user: string, connection: string | null, of?: "chat" | "picture" | "classifier"): Promise<ModelChoice[]>;
   /** A model's limits as RPH uses them; the connection's own model when `model` is absent. */
   limits(user: string, connection: string | null, model?: string): Promise<ModelLimits>;
   /**

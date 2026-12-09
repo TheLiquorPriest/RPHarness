@@ -35,7 +35,7 @@ import { guardedLive } from "../loop/telemetry-guard";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
-import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, Usage, UserScope } from "../contract";
+import type { ConnectionTest, ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -47,6 +47,7 @@ import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } fro
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { type DrawCall, draw, kindDraws } from "./draw";
+import { classifierCannot, classify, kindClassifies } from "./classify";
 import { isRecord } from "../contract/json";
 import { builtInProviders, kindOf, kinds, offerOf } from "./kinds";
 import { reportedOf } from "./limits";
@@ -385,13 +386,39 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     }
   };
 
+  /**
+   * The test of a connection whose provider writes nothing (it only classifies): the test's text put as a question to
+   * its own model, as the classifier's part puts a rule's question, made once and kept in no cache, observed where the
+   * host keeps telemetry. It answered: the model that did. It did not: the provider's own words where it gave any, else
+   * what kept it from answering.
+   */
+  const classifierTest = async (calls: CallDeps, c: Connection, signal: AbortSignal | undefined, t0: number): Promise<ConnectionTest> => {
+    const terms = await termsOf(calls, { user: calls.user });
+    const part = terms.texts.classifier;
+    if (part === undefined) return { ok: false, ms: deps.now() - t0, error: "The classifier's part, .prompts/classifier.md, is missing or switched off: a connection that only classifies is tested by it." };
+    if (c.model === undefined || c.model === "") return { ok: false, ms: deps.now() - t0, error: `The connection "${c.name}" names no classifier model: pick one on the Connections page.` };
+    const timed = deadline(terms.settings, (ms) => `The provider didn't answer within ${ms}.`);
+    try {
+      const ended = signal === undefined ? timed.signal : AbortSignal.any([signal, timed.signal]);
+      const fields = { question: terms.texts.testPrompt, about: { text: true } };
+      const ask = { connection: c.id, model: c.model, name: part.name, instructions: part.instructions(fields), meansYes: part.meansYes, meansNo: part.meansNo, state: { [part.keys.text]: terms.texts.testPrompt } };
+      const result = await outsideRuns(calls.telemetry, "test", (span) => classify(calls, ask, { scope: { user: calls.user }, once: true, ...(span !== undefined ? { telemetry: span } : {}) }, ended));
+      if (result.status === "answered") return { ok: true, ms: deps.now() - t0, model: result.model };
+      if (timed.signal.aborted) return { ok: false, ms: deps.now() - t0, error: errorWords(timed.signal.reason) };
+      const failure = result.failure;
+      return { ok: false, ms: deps.now() - t0, error: "said" in failure && failure.said !== undefined ? failure.said : `The classifier gave no answer (${failure.code}).` };
+    } finally {
+      timed.clear();
+    }
+  };
+
   const api: ModelsApi = {
     async list(user) {
       const { book, calls } = deskOf(user);
       const chosen = await book.defaultId();
       const views = await Promise.all((await book.connections()).map((c) => viewOf(book, c, chosen)));
-      // Each kind as the page is told of it, with whether the user's pi-ai draws on it.
-      return { connections: views, default: chosen, providers: await Promise.all(kinds().map(async (k) => ({ ...(await offerOf(k)), draws: kindDraws(calls, k) }))) };
+      // Each kind as the page is told of it, with whether the user's pi-ai draws on it and classifies on it.
+      return { connections: views, default: chosen, providers: await Promise.all(kinds().map(async (k) => ({ ...(await offerOf(k)), draws: kindDraws(calls, k), classifies: kindClassifies(calls, k) }))) };
     },
     async save(user, input, key, id) {
       const { book } = deskOf(user);
@@ -405,6 +432,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     async test(user, id, signal) {
       const { calls } = deskOf(user);
       const t0 = deps.now();
+      // A connection whose provider writes nothing is tested by a classification: of the test's text, as the classifier's part puts a question.
+      const named = await calls.book.connection(id);
+      if (named !== null && kindOf(named.provider)?.writes === false) return classifierTest(calls, named, signal, t0);
       let wait: { signal: AbortSignal; clear(): void } | undefined;
       try {
         // A test has no chat in view: its terms are the levels every chat shares.
@@ -432,8 +462,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       if (c === null) throw new Error(connectionId === null ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
-      // Its kind's image models as pi's catalogue lists them: none for a provider pi draws nothing on.
+      // Its kind's image models, or its classifier models, as pi's catalogue lists them: none for a provider pi draws nothing on, or classifies nothing on. A connection whose provider writes nothing lists its classifiers as its models.
       if (of === "picture") return calls.pi.getModelsOfType("image", kind.id).map((m) => ({ id: m.id, name: m.name }));
+      if (of === "classifier" || (of === undefined && !kind.writes)) return calls.pi.getModelsOfType("classifier", kind.id).map((m) => ({ id: m.id, name: m.name }));
       if (kind.compatible === undefined) {
         // A connection by a key, and one that signs in before any sign-in is there, list the whole catalogue.
         if (c.auth !== "signin" || (await book.signin(kind.id)) === undefined) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
@@ -518,6 +549,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     serverSignIns: (user) => ({ load: (key) => deskOf(user).book.serverSignIn(key), save: (key, state) => deskOf(user).book.setServerSignIn(key, state) }),
     models: (user) => deskOf(user).calls.pi,
     draw: (ask, call, signal) => draw(deskOf(call.scope.user).calls, ask, call, signal),
+    classify: (ask, call, signal) => classify(deskOf(call.scope.user).calls, ask, call, signal),
+    classifierCannot: (user, ask) => classifierCannot(deskOf(user).calls, ask),
     async close() {
       for (const desk of desks.values()) {
         desk.signIn.close();

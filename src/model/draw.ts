@@ -81,8 +81,8 @@ export function kindDraws(deps: Pick<CallDeps, "pi">, kind: ProviderKind): boole
 }
 
 
-/** What a try's fetch saw: the status, a server not reached, a redirect refused, the wait a failed response asked for, and that response's own body. */
-interface Seen {
+/** What a try's fetch saw: the status, a server not reached, a redirect refused, the wait a failed response asked for, and that response's own body. A classifier's tries see the same (classify.ts). */
+export interface Seen {
   status?: number;
   unreached?: boolean;
   redirected?: boolean;
@@ -91,7 +91,7 @@ interface Seen {
 }
 
 /** The fetch a try goes out through: no redirect followed, and what it saw noted on `seen`; a failed response's body read and handed on whole. */
-function seeingFetch(fetch: typeof globalThis.fetch, seen: Seen, now: () => number): typeof globalThis.fetch {
+export function seeingFetch(fetch: typeof globalThis.fetch, seen: Seen, now: () => number): typeof globalThis.fetch {
   const seeing = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {

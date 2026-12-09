@@ -5,7 +5,8 @@
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
+import type { CacheLifetime, CacheMark, ClassifyFailure, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
+import type { Classified, ClassifyAsk, ClassifyCall } from "./classify";
 import type { FailureFacts } from "./failure";
 
 /**
@@ -129,4 +130,8 @@ export interface ModelSource {
   ended?(user: string, sessionId: string): void;
   /** The user's pi-ai models, in which every model `agentModel` gives is listed: what his seats' conversations find their models in. The harness's own, never handed to a host. Absent: a seat finds each as its agent's loop holds it. */
   models?(user: string): Models;
+  /** A rule's question classified on the connection and model the ask names, under the scope its call names (classify.ts): how likely yes is, or why not. Absent: nothing classifies, and every question goes to the judging model. */
+  classify?(ask: ClassifyAsk, call: ClassifyCall, signal?: AbortSignal): Promise<Classified>;
+  /** Why a question cannot be put to the classifier the ask names, its connection and its model looked up as `classify` does, before any call; none where it can. */
+  classifierCannot?(user: string, ask: Pick<ClassifyAsk, "connection" | "model" | "api">): Promise<ClassifyFailure | undefined>;
 }

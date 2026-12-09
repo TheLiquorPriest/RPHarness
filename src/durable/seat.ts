@@ -59,7 +59,9 @@ import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../lo
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
 import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type LoopCalls, type LoopHeldTool, type LoopMaker, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
-import { DurableLoop, FOUND_DETAILS, FOUND_READ } from "./loop";
+import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_READ } from "./loop";
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
 import { JOBS } from "./jobs";
@@ -113,6 +115,8 @@ interface SeatRunOptions {
   telemetry?(): Promise<SeatTelemetry | undefined>;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
   models?(): Models;
+  /** The harness's picture processor for fitting (`Images.fitting`), which fits the pictures of every call's answer to what its agent's model takes, through Pi's `fit-images`. None: pictures go as their tools gave them. */
+  pictures?: ImageProcessor;
 }
 
 /** A seat over the root session's database, which the host's `DurablePort` places: kept. */
@@ -349,6 +353,9 @@ export class Seat {
     const telemetry = await options.telemetry?.();
     const own = withCancel(BACKGROUND_CONTEXT);
     const registry = createRegistry();
+    // Pi's own fitting of an answer's pictures comes first, so that RPH's steps after a call see them fitted.
+    const fitting = options.pictures === undefined ? undefined : createFitImagesExtension(options.pictures);
+    if (fitting !== undefined) registry.install(fitting);
     const holder: { loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
     const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
     const harness = await Harness.open(
@@ -366,7 +373,7 @@ export class Seat {
           followUpMode: "all",
           afterFailedRun: "keep",
           // A conversation selects `rph` and, by its own configuration, its agent's wraps alone: never another agent's. The extension is found by its name as it is installed.
-          extensions: [defineExtension({ name: RPH })],
+          extensions: [...(fitting !== undefined ? [defineExtension({ name: fitting.name })] : []), defineExtension({ name: RPH })],
         },
         onReport: (report) => options.report(report),
         ...(readOnly ? { readOnly: true } : {}),
@@ -1165,12 +1172,13 @@ export class Seat {
             // Every result Pi writes, by its diagnostic code: what the model reads of it is the runner's, and none of Pi's words. A call of a conversation no agent of this process works on (its run ended at the open) keeps what Pi wrote, which its rebuilt work answers in the runner's words.
             afterTool: async (call, result, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
-              const code = result.diagnostics?.[0]?.code;
+              // Pi's note that it fitted the pictures ends no call: the call ran, and the runner says it in its own words.
+              const code = result.diagnostics?.find((diagnostic) => diagnostic.code !== FITTED)?.code;
               // A question of a call that ended without its answer, whatever ended it (a stop, the work's end, a restart that cut it off, its tool gone), no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
               await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
               if (loop === undefined) return undefined;
-              if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
-              return loop.after(call.id, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
+              if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+              return loop.after(call.id, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
             },
           }),
         ],

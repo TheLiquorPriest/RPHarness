@@ -120,7 +120,8 @@ export type CallBefore = { block: true } | { sleep: string[] } | { args: JsonObj
  * agent holds no tool of its name (`unavailable`), its arguments did not fit (`invalid`), the steps
  * before it blocked it (`blocked`), or its tool failed in a way the engine answered itself (`failed`).
  */
-export type CallEnding = { ran: ToolContent[]; isError: boolean } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
+/** How a call ended: its tool ran, with what it gave (`pictures`: its pictures were fitted to what the agent's model takes, how many it holds now and how many were left out), or it did not run, and why. */
+export type CallEnding = { ran: ToolContent[]; isError: boolean; pictures?: { fitted: number; left: number } } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
 
 /** What the model reads of a call, whether it failed, what the tool gave beside it, and whether the call ends the agent's work (a question, `ask_author`). */
 export interface CallAnswer {

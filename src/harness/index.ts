@@ -110,8 +110,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
+  // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
+  const images = new Images(env.log);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, env.telemetry);
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, env.telemetry, images.fitting());
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -127,8 +129,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
   const machine = new NodeExecutionEnv({ cwd: process.cwd() });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
-  // The one picture processor of the harness, found and compiled at its first use, and the model layer's draw: what `picture_draw` works with in every run.
-  const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images: new Images(env.log) };
+  // The harness's picture processor and the model layer's draw: what `picture_draw` works with in every run.
+  const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images };
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.

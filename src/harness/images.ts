@@ -76,6 +76,20 @@ export class Images {
     return this.#processor;
   }
 
+  /**
+   * A processor for fitting pictures to a model (Pi's `fitImage`, its `fit-images`), found and
+   * compiled at the first picture it fits, never before: where none is found, each picture goes as it
+   * came, as every picture is had without it.
+   */
+  fitting(): ImageProcessor {
+    return {
+      prepare: async (bytes, mimeType, limits) => {
+        const processor = await this.processor();
+        return processor === undefined ? { data: Buffer.from(bytes).toString("base64"), mimeType } : processor.prepare(bytes, mimeType, limits);
+      },
+    };
+  }
+
   /** A picture's size in pixels and the type its bytes are, read by decoding it; none where it does not decode, is of no type it decodes, or the processor was not found. */
   async check(bytes: Uint8Array): Promise<{ width: number; height: number; mimeType: string } | undefined> {
     const mimeType = typeOf(bytes);

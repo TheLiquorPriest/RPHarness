@@ -1156,7 +1156,9 @@ export class Team implements TeamWork {
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
     const at = d.trace.clock.now();
-    const laid = fixed === undefined || fixed.messages.length === 0 ? undefined : promptMessages(fixed.messages, model.model, at, fixed.mark);
+    const made = fixed === undefined || fixed.messages.length === 0 ? undefined : promptMessages(fixed.messages, model.model, at, fixed.mark);
+    const fit = fixed?.fit;
+    const laid = made === undefined || fit === undefined ? made : { ...made, messages: await fit(made.messages, model.model) };
     if (laid !== undefined && laid.pictures.length > 0) d.trace.event(ref, origin.parent, { kind: "prompt_notices", notices: [], pictures: [...laid.pictures] });
     const promptAt = new Map<AgentMessage, number>();
     const promptContext = (laid?.messages ?? []).map((message, index) => {

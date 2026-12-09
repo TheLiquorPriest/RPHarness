@@ -47,6 +47,8 @@ export class DurableLoop implements AgentLoop {
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
   /** The calls of the round under way that have begun (`tool_execution_start` given), and when each one's tool began to run. */
+  /** How many pictures each call in flight gave, by its id, until its steps after it have run. */
+  readonly #pictures = new Map<string, number>();
   readonly #begun = new Map<string, number | undefined>();
   /** Settles once a run of its work has begun in this process: a call a restart left to run again waits for it. */
   readonly #running = Promise.withResolvers<void>();
@@ -184,6 +186,9 @@ export class DurableLoop implements AgentLoop {
     const ran = await this.#calls.execute(callId, tool, args, signal);
     // A carrier that started its found tool's call waits on it, holding nothing, and runs again once it has ended.
     if (ran.parked !== undefined) return { kind: "wait", on: [ran.parked as TaskId], policy: "allSettled" };
+    // How many pictures it gave, for what is said of them once they are fitted to the model.
+    const pictures = ran.content.filter((part) => part.type === "image").length;
+    if (pictures > 0) this.#pictures.set(callId, pictures);
     // A search's tools loaded for its agent are offered to its model from its next request, as Pi offers tools a tool loads.
     const loaded = ran.load?.map((one) => one.name) ?? [];
     return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}), ...(loaded.length > 0 ? { control: { addTools: loaded } } : {}) };
@@ -203,7 +208,9 @@ export class DurableLoop implements AgentLoop {
       return { output: ended.message.content, isError: true };
     }
     this.#begin(callId, tool, args);
-    const answer = await this.#calls.after(callId, tool, args, endingOf(result, code), signal);
+    const given = this.#pictures.get(callId);
+    this.#pictures.delete(callId);
+    const answer = await this.#calls.after(callId, tool, args, endingOf(result, code, given), signal);
     const began = this.#begun.get(callId);
     const durationMs = began === undefined ? undefined : Date.now() - began;
     this.#pending.delete(callId);
@@ -574,14 +581,26 @@ function decidedOf(decided: CallBefore): Decided {
 }
 
 /** How a call ended before the steps after it, from Pi's result and the diagnostic code it ended the call with (none where its tool ran); a call Pi cut off is a failure here, its words the runner's. */
-function endingOf(result: ToolExecutionResult, code: string | undefined): CallEnding {
-  if (code === undefined) return { ran: result.output ?? [], isError: result.isError === true };
+/**
+ * How a call ended, from Pi's result and the code it ended the call with. Where Pi's `fit-images`
+ * fitted its pictures (its diagnostic `FITTED`), how many the result holds now, and how many of
+ * those it gave (`given`, where this process ran it) were left out.
+ */
+function endingOf(result: ToolExecutionResult, code: string | undefined, given?: number): CallEnding {
+  if (code === undefined) {
+    const output = result.output ?? [];
+    const fitted = result.diagnostics?.some((diagnostic) => diagnostic.code === FITTED) === true ? output.filter((part) => part.type === "image").length : undefined;
+    return { ran: output, isError: result.isError === true, ...(fitted !== undefined ? { pictures: { fitted, left: given === undefined ? 0 : Math.max(0, given - fitted) } } : {}) };
+  }
   return { not: code === "tool_unavailable" ? "unavailable" : code === "invalid_arguments" ? "invalid" : code === "blocked" ? "blocked" : "failed" };
 }
 
 /** What a found tool's call keeps of what the model read of it, with its record (`NestedToolExecutionResult.details`): the read, and the tool's own details. */
 export const FOUND_READ = "rph.read";
 export const FOUND_DETAILS = "rph.details";
+
+/** The code of the diagnostic Pi's `fit-images` says a result's pictures were fitted with: its words are Pi's, and the runner says it in its own (`pictures_fitted`). */
+export const FITTED = "image";
 
 /** The mark a call the runner's steps before it blocked is blocked with: the harness's own, never read by a model (its words are given after it). */
 const BLOCKED = "rph.blocked";

@@ -95,6 +95,8 @@ export interface RunnerTexts {
   said?(fields: { words: string }): string | undefined;
   /** Added to the answer of a call that sent arguments its tool's file leaves out (`LoopTool.leftOut`), which were dropped before it ran: the tool, and those arguments' names. */
   leftOut?(fields: { tool: string; arguments: string }): string | undefined;
+  /** Added to the answer of a call whose pictures were fitted to what its model takes (`CallEnding.pictures`): the tool, the pictures it holds now and those left out, each where above nought. */
+  picturesFitted?(fields: { tool: string; fitted?: number; left?: number }): string | undefined;
 }
 
 export interface RunnerOptions {
@@ -617,12 +619,14 @@ export class AgentRunner {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#open(stint, input.messages);
     }
-    // The tools its work holds as loaded are its own again before its first request in this process.
-    const begin = first;
-    first = async () => {
-      await this.#reload();
-      await begin();
-    };
+    // The tools its work holds as loaded are its own again before its first request in this process, where its model loads them.
+    if (this.#loads && !this.#reloaded) {
+      const begin = first;
+      first = async () => {
+        await this.#reload();
+        await begin();
+      };
+    }
     this.#asked = undefined;
     // Its own limits count per stretch of work, the run's over all of them (§13.4): a sub-agent continued has its own calls again.
     this.#budget = this.#ownBudget();
@@ -2103,8 +2107,10 @@ export class AgentRunner {
       return { content: taken.read, isError: true, terminate: false };
     }
     stint.ran.delete(id);
+    // Pictures fitted to its model are said so after what the tool gave, where its engine's own note on them would stand.
+    const fitted = ending.pictures === undefined ? undefined : this.#o.texts.picturesFitted?.({ tool: name, ...(ending.pictures.fitted > 0 ? { fitted: ending.pictures.fitted } : {}), ...(ending.pictures.left > 0 ? { left: ending.pictures.left } : {}) });
     // What the tool gave, as it reaches the steps after it (with the line for what it was handed without).
-    const ran: LoopToolResult = { ...(own as LoopToolResult), content: ending.ran };
+    const ran: LoopToolResult = { ...(own as LoopToolResult), content: fitted === undefined || fitted === "" ? ending.ran : [...ending.ran, { type: "text", text: fitted }] };
     const carrier = this.#carriers.has(name);
     const found = !carrier && stint.carried.has(id);
     let taken: { kept: LoopToolResult; read: ToolContent[] } | undefined;

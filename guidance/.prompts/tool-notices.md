@@ -75,6 +75,7 @@ not_written: {{writer}} gave no reply{{#failed}}: a call to its model failed{{/f
 not_written_floor: {{writer}} gave no reply: of its limit of {{hit.max}} on {{hit.limit}} per {{hit.per}}, {{hit.left}} was left{{#hit.is.tokens}} once its next call's prompt was counted{{/hit.is.tokens}}, less than the least room an answer is given ({{hit.floor}} tokens), so its call was not made.
 empty_answer: {{tool}} answered with nothing.
 pictures_answer: {{tool}} answered with these pictures alone.
+pictures_fitted: [The pictures in {{tool}}'s answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready.{{#fitted}} Pictures it holds now: {{fitted}}.{{/fitted}}{{#left}} Pictures left out: {{left}}.{{/left}}]
 timed_out: {{tool}} did not answer within {{seconds}} seconds, so it was stopped. It may have done its work, or not.
 answer_cut: {{tool}} answered with more than {{bytes}} bytes, the most that is read, so its answer was not read.
 not_json: {{tool}} answered with something that is not JSON{{#said}}: {{said}}{{/said}}

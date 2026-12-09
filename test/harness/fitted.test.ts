@@ -1,6 +1,8 @@
 // A picture a tool answers with is fitted to what the agent's model takes before the model reads it
-// (4.84), through the one picture processor of the harness (`Images`): a picture wider than any model
-// takes reaches the next request no wider than the limits. A picture fitted comes out the same bytes
+// (4.84), through the one picture processor of the harness (`Images`) and Pi's own fitting: a picture
+// wider than any model takes reaches the next request no wider than the limits, one that cannot be
+// made ready is left out, and the answer says so in the harness's words. A host's picture is fitted
+// the same way, one left out standing as a line in its place. A picture fitted comes out the same bytes
 // however often it is fitted, and by whichever processor of the harness's: so a host's picture
 // fitted again at each turn, or by a process started again, gives every request the same bytes, and
 // the provider's cached start holds without keeping the fitted picture anywhere (the ruling on
@@ -10,26 +12,76 @@ import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
 import type { Log } from "../../src/contract";
 import { Images } from "../../src/harness/images";
+import { LEAD_FILE } from "../lead-file";
 import { png, request, stage } from "./support";
 
 const QUIET: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_photo]\n---\nFixture keeper.\n";
 
-test.failing("a picture of a tool's answer wider than the model takes reaches the model fitted to its limits (fails today: the picture reaches it as the tool gave it; turned plain by 4.84)", async () => {
-  const wide = Buffer.from(png(2100, 1)).toString("base64");
+/** A picture of `width` by `height`, as a tool or a prompt gives one. */
+function picture(width: number, height: number) {
+  return { type: "image" as const, data: Buffer.from(png(width, height)).toString("base64"), mimeType: "image/png" };
+}
+
+/** A picture whose bytes are no picture: nothing can make it ready. */
+const BROKEN = { type: "image" as const, data: Buffer.from("Fixture: not a picture at all.").toString("base64"), mimeType: "image/png" };
+
+/** The width a PNG says it is: the first four bytes of its header, after the eight of its signature and the eight of the header's own length and type. */
+function widthOf(data: string): number {
+  return Buffer.from(data, "base64").readUInt32BE(16);
+}
+
+/** What the model reads of the keeper's one call to `lamp_photo`, whose answer is `content`. */
+async function answered(content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[]) {
   const s = await stage({
     files: { ".agents/keeper.md": KEEPER },
-    tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, { type: "image", data: wide, mimeType: "image/png" }] }) } },
+    tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content }) } },
     answers: [{ pieces: [{ call: "lamp_photo", args: {}, id: "p-1" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
   });
-  expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
-  const answered = s.model.requests[1]!.messages.find((message) => message.role === "toolResult");
-  const picture = answered?.content.find((part) => part.type === "image");
-  expect(picture?.type).toBe("image");
-  const bytes = Buffer.from(picture?.type === "image" ? picture.data : "", "base64");
-  // A PNG's width is the first four bytes of its header, after the eight of its signature and the eight of the header's own length and type.
-  expect(bytes.readUInt32BE(16)).toBeLessThanOrEqual(2000);
+  try {
+    expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+    return s.model.requests[1]!.messages.find((message) => message.role === "toolResult")?.content ?? [];
+  } finally {
+    await s.close();
+  }
+}
+
+test("a picture of a tool's answer wider than the model takes reaches the model fitted to its limits, said so after the answer", async () => {
+  const read = await answered([{ type: "text", text: "The lamp room." }, picture(2100, 1)]);
+  const fitted = read.find((part) => part.type === "image");
+  expect(fitted?.type === "image" ? widthOf(fitted.data) : 0).toBeLessThanOrEqual(2000);
+  expect(read.at(-1)).toEqual({ type: "text", text: "[The pictures in lamp_photo's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures it holds now: 1.]" });
+});
+
+test("of a tool's pictures, one that cannot be made ready is left out, and the line says how many it holds and how many were left out", async () => {
+  const two = await answered([picture(2100, 1), BROKEN, picture(2200, 1)]);
+  expect(two.filter((part) => part.type === "image")).toHaveLength(2);
+  expect(two.at(-1)).toEqual({ type: "text", text: "[The pictures in lamp_photo's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures it holds now: 2. Pictures left out: 1.]" });
+  const none = await answered([{ type: "text", text: "The lamp room." }, BROKEN, BROKEN]);
+  expect(none.filter((part) => part.type === "image")).toHaveLength(0);
+  expect(none.at(-1)).toEqual({ type: "text", text: "[The pictures in lamp_photo's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures left out: 2.]" });
+});
+
+test("a tool's pictures the model takes as they are reach it as they came, and nothing is said of them", async () => {
+  const given = picture(40, 30);
+  const read = await answered([{ type: "text", text: "The lamp room." }, given]);
+  expect(read).toEqual([{ type: "text", text: "The lamp room." }, given]);
+});
+
+test("a picture of the host's prompt is fitted to what the model takes, and one that cannot be made ready stands as its line in its place, the message's other parts as they were", async () => {
+  const s = await stage({ files: { ".agents/lead.md": LEAD_FILE }, answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
+  try {
+    const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Fixture: the lamp room, and the stair." }, picture(2100, 1), BROKEN] }];
+    expect((await s.turn(request("t1", { lead: "lead", prompt }))).outcome.status).toBe("released");
+    const sent = s.model.requests[0]!.messages.find((message) => message.role === "user" && Array.isArray(message.content) && message.content.some((part) => part.type === "text" && part.text === "Fixture: the lamp room, and the stair."));
+    const parts = sent?.role === "user" && Array.isArray(sent.content) ? sent.content : [];
+    expect(parts).toHaveLength(3);
+    expect(parts[1]?.type === "image" ? widthOf(parts[1].data) : 0).toBeLessThanOrEqual(2000);
+    expect(parts[2]).toEqual({ type: "text", text: "[A picture stood here (image/png). It could not be made ready for your model, so it was left out.]" });
+  } finally {
+    await s.close();
+  }
 });
 
 test("one picture fitted twice by two processors, and again by the first, gives the same bytes each time: past the limits one way, both ways, and within them", async () => {

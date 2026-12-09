@@ -79,7 +79,7 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}), from }, windows));
+        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}), ...(tool.replay === "safe" ? { replay: "safe" as const } : {}), from }, windows));
       }
     }
     for (const given of owner) {

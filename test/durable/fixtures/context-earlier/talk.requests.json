@@ -1,0 +1,33 @@
+[
+  {
+    "messages": [
+      [
+        "system",
+        "Fixture talker: you look after the lamp."
+      ],
+      [
+        "user",
+        "Fixture: is the lamp lit?"
+      ],
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "lamp_check was stopped before it finished. It may have done its work, or not."
+      ],
+      [
+        "user",
+        "Fixture: and ring the fog bell too."
+      ],
+      [
+        "user",
+        "Fixture: and now?"
+      ]
+    ],
+    "tools": [
+      "lamp_check"
+    ]
+  }
+]

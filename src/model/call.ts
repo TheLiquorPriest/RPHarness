@@ -91,7 +91,7 @@ import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
-import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPlace } from "./transcript";
+import { addressed, answered, compatSays, holdsAddress, inPlace, inTurns, keepsSystemInPlace } from "./transcript";
 import { declaredFor } from "./tool-changes";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
 import type { Warmer } from "./warm";
@@ -225,6 +225,8 @@ export interface CallAsk {
   cacheRetention: CacheRetention;
   /** How the marks pi-ai places are fitted as the request goes out (cache.ts): a mark at the shared front, and under `auto` the short lifetime for the mark that moves. Absent: they stand as placed. */
   marks?: MarkFit;
+  /** The agent's opening, as its requests lay it at the head of the system prompt (`CacheShape.opening`): what Bedrock's turns keep in the system where the first message's line is deleted. */
+  opening?: string;
   /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds; `when`, the settings it is judged by as they stand when it falls due (`Warmable.when`). Absent: none is made. */
   warm?: { working(): boolean; margin?: number; by?: string; when(): Promise<"off" | "always" | { least: number }> };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
@@ -425,6 +427,8 @@ interface PayloadChanges {
   prefix: boolean;
   /** The transcript holds a picture given by its web address (`PICTURE_ADDRESS`): each is sent by that address. */
   addresses: boolean;
+  /** On Bedrock's Converse, how its conversation is laid in turns (transcript.ts `inTurns`): the user's first message where it would begin with the assistant's words, read as the request goes, and the agent's opening. */
+  turns?: { first(): Promise<string | undefined>; opening: string | undefined };
 }
 
 /**
@@ -911,6 +915,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(connection.auth === "signin" && kind.id === "anthropic" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine } } : {}),
       prefix,
       addresses: holdsAddress(context.messages),
+      ...(model.api === "bedrock-converse-stream" ? { turns: { first: texts.firstMessage, opening: ask.opening } } : {}),
     };
     const watching = silenceWatch(deps, settings.silentAfter, settings.unansweredAfter, (found, waited) =>
       quiet.abort(
@@ -927,6 +932,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, its thinking budget fitted to the call's room by its shape, and its cache marks fitted. */
     const shaped = async (payload: unknown, sent: Model<Api>, how: PayloadChanges): Promise<unknown> => {
       const changed = changePayload(model.api, payload, how) ?? payload;
+      // Bedrock's conversation in turns: the notices' file is read here, for this API alone.
+      if (how.turns !== undefined && isRecord(changed)) inTurns(changed, await how.turns.first(), how.turns.opening);
       const going = (await theirs?.(changed, sent)) ?? changed;
       if (room !== undefined && fitBudget(going, room, settings.answerLeastTokens, leastThinking) === "without") withoutThinking();
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
@@ -1263,14 +1270,15 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
   if (cacheRetention === "none") return { cacheRetention };
   const front = settings.cacheFront ? cache?.front : undefined;
-  const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}) };
+  const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}), ...(cache?.opening !== undefined && cache.opening !== "" ? { opening: cache.opening } : {}) };
   const working = settings.cacheWarm ? cache?.working : undefined;
   const margin = settings.cacheWarmMargin;
   const when = async (): Promise<"off" | "always" | { least: number }> => {
     const then = await now();
     return !then.cacheWarm ? "off" : then.cacheWarmWhen === "pays" ? { least: then.cacheWarmMinSaving } : "always";
   };
-  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}), when } } : {}) };
+  // The marks are fitted on every request that asks a cache: a request that ends on a prefill is marked before it whatever else is asked.
+  return { cacheRetention, marks, ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}), when } } : {}) };
 }
 
 /**
@@ -1298,6 +1306,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
     serialTools: shape.connection.serialTools === true,
     ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings, now),
+    ...(options.cache?.opening !== undefined ? { opening: options.cache.opening } : {}),
     ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),

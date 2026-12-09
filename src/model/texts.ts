@@ -4,8 +4,10 @@
 // its place (`.prompts/system-note.md`), the text of a connection's test (`.prompts/connection-test.md`),
 // what a tool's answer with no text says (`.prompts/tool-notices.md`: `empty_answer`, and
 // `pictures_answer` for one of pictures alone), how tools offered as text, the calls to them
-// and their answers read (`.prompts/tools-as-text.md`, tools-text.ts), and how a classifier is put a
-// question, which a connection that only classifies is tested by (`.prompts/classifier.md`). They are read as each is
+// and their answers read (`.prompts/tools-as-text.md`, tools-text.ts), the user's first message
+// on an API that takes no conversation beginning with the assistant's words (`.prompts/notices.md`
+// `notice_first_message`, transcript.ts `inTurns`), and how a classifier is put a question, which a
+// connection that only classifies is tested by (`.prompts/classifier.md`). They are read as each is
 // used, at a scope's levels: an agent's chat's, or, with no chat in view, the levels every chat
 // shares; a nearer file replaces a farther one. A file switched off, empty, or one that does not
 // parse (listed with the files' problems) sends nothing in its place.
@@ -29,6 +31,8 @@ export interface ModelTexts {
   picturesAnswer: ((tool: string) => string) | undefined;
   /** The tools-as-text file filled in with one use's fields (tools-text.ts); undefined: tools offered as text go with no words. */
   toolsText: ((fields: Fields) => string) | undefined;
+  /** What stands as the user's first message on an API that takes no conversation beginning with the assistant's words (`notices.md` `notice_first_message`), read from its file when it is asked, on a request to such an API alone; undefined: the line is deleted. */
+  firstMessage(): Promise<string | undefined>;
   /** How a classifier is put a question (classify.ts `ClassifierPart`); undefined: a connection that only classifies cannot be tested. */
   classifier: ClassifierPart | undefined;
 }
@@ -57,6 +61,10 @@ export async function modelTexts(files: FilesPort, scope: Scope | UserScope): Pr
     emptyAnswer: lineOf(notices, "empty_answer"),
     picturesAnswer: lineOf(notices, "pictures_answer"),
     toolsText: tools?.format === "template" ? (fields) => tools.render(fields).text.trim() : undefined,
+    firstMessage: async () => {
+      const turnNotices = await guidance.part("notices");
+      return turnNotices?.format === "lines" && turnNotices.names.includes("notice_first_message") ? turnNotices.line("notice_first_message", {}) : undefined;
+    },
     classifier: classifierPartOf(classifier),
   };
 }

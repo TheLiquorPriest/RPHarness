@@ -9,3 +9,4 @@ export { memoryJobs } from "./jobs";
 export { type MemorySeat, memorySeat } from "./seat";
 export type { Answer, Gate, Piece, PushedPiece, RecordedOptions, RecordedRequest, Reply, ReplyUsage, RigRoute, ScriptedCall, ScriptedModel, ScriptedOptions, ScriptedSource } from "./scripted";
 export type { AgentChoice, AgentModel, ModelSource, UserChoice } from "../../model/source";
+export { createTestHarness, type TestHarnessOptions } from "../../harness/index";

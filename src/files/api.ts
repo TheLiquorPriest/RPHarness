@@ -74,6 +74,7 @@
 import type { AgentRef, BodyFields, DefinitionKeySource, DefinitionPartView, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunAs, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
 import type { FolderFileKind } from "./folder";
 import type { Moves } from "./moved";
+import type { ProfileFolder } from "./profiles";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
 import type { HookEntry } from "../external/hooks";
 import type { McpRead } from "./mcp";
@@ -734,6 +735,8 @@ export interface Guidance {
   definition(name: string, run?: RunAs): Promise<AgentDefinition | undefined>;
   /** The names that moved and what was added, as the host's file port gives them (`FilesPort.moved`). */
   moved(): Promise<Moves>;
+  /** The user's profiles, each a folder of his own level's profiles' folder, by its name (`4.01-definitions.md`, section 3.2); what is wrong in them is among `problems`. */
+  profiles(): Promise<ReadonlyMap<string, ProfileFolder>>;
   /** Each tool and family of tools a `tools.yml` names, at its file and line: what the harness checks against the tools a run is given. */
   toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]>;
   /**

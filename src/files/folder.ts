@@ -13,6 +13,7 @@
 import type { AgentWay, FileText, JsonValue, LayerLevel, SettingDef } from "../contract/index";
 import { AGENTS } from "../harness/settings/agents";
 import { CALLS } from "../harness/settings/calls";
+import { PROFILES } from "../harness/settings/profiles";
 import { checkSettingValue, valueWords } from "../harness/settings/check";
 import type { Problem } from "./api";
 import { NAME, SKILL_MODES } from "./api";
@@ -75,7 +76,9 @@ type Takes =
   /** A mapping of keys of its own (`limits`, `reply`). */
   | { readonly type: "keys"; readonly keys: Readonly<Record<string, Takes>> }
   /** Each tool's own settings, by the tool (`tools.yml`'s `settings`). */
-  | { readonly type: "own" };
+  | { readonly type: "own" }
+  /** Free text, as a profile's name is: one that is no text is said, a blank one is no value. */
+  | { readonly type: "text" };
 
 /** What a key's setting takes, by its path under `agents.<definition>` (`limits.calls`), from the declarations of the settings. */
 const DECLARED: ReadonlyMap<string, SettingDef> = new Map(
@@ -154,6 +157,12 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
 /** What a section of `config.yml` takes beside its file's keys: the profile it runs on (section 3.2), and, for a purpose, the one for the people of a table that carries much. */
 const SECTION_CONFIG: Readonly<Record<string, Takes>> = { ...CONFIG, profile: setting("jobs.profile") };
 const PURPOSE_CONFIG: Readonly<Record<string, Takes>> = { ...SECTION_CONFIG, weightyProfile: { type: "name" } };
+
+/** The keys of a profile's folder's files (`4.01-definitions.md`, section 3.2): a row's `config.yml` takes `connection`, `model` and `effort` as a profile's row takes them, and no section; `profile.yml` takes the profile's `name`. */
+export const PROFILE_FILES = {
+  config: { name: "config.yml", keys: { connection: { type: "setting", def: PROFILES.connection }, model: { type: "setting", def: PROFILES.model }, effort: { type: "setting", def: PROFILES.effort } } },
+  profile: { name: "profile.yml", keys: { name: { type: "text" } } },
+} as const satisfies Record<string, { name: string; keys: Readonly<Record<string, Takes>> }>;
 
 /** The keys at a file's top that hold its sections, each `<top>.<name>`. */
 const SECTIONS = ["as", "for", "playing", "session"] as const;
@@ -292,6 +301,11 @@ export function notAFolderFile(file: string): string {
 /** The sentence of a file kept under a name that moved, where one of the new name stands at the same level. */
 export function keptUnderOld(file: string, old: string, now: string, other: string): string {
   return `\`${file}\` is kept under ${old}, which is ${now} now, and \`${other}\` stands at the same level. This one is not read.`;
+}
+
+/** The sentence of a profile's folder that comes to the same name as another, said at the one not read. */
+export function sameName(folder: string, name: string, other: string): string {
+  return `\`${folder}\` is named ${name}, as \`${other}\` is. \`${other}\` is the one read, and this one is not.`;
 }
 
 /** What a number's setting declares it takes, as the number sentence says it: from its least to its most, either alone, or nothing. */
@@ -459,10 +473,12 @@ export function isPattern(name: string): boolean {
 /**
  * One YAML file of an agent's folder (`<kind>.yml`), read with the keys of section 2.1 exactly: its
  * general keys and each section, with every problem at its line. A name a key gives that moved is
- * read as the new one; a skill, an agent or a writer named that is none is left out and said.
+ * read as the new one; a skill, an agent or a writer named that is none is left out and said. With
+ * `alone`, a file of those keys alone and of no section, by that name (a profile's `config.yml` or
+ * `profile.yml`, `PROFILE_FILES`): a section written there is a key the file does not take.
  */
-export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: FolderReadContext): { read: FolderFile; problems: Problem[] } {
-  const name = `${kind}.yml`;
+export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: FolderReadContext, alone?: { readonly name: string; readonly keys: Readonly<Record<string, Takes>> }): { read: FolderFile; problems: Problem[] } {
+  const name = alone?.name ?? `${kind}.yml`;
   const at: At = { path: file.path, level: file.level };
   const sections = new Map<string, SectionKeys>();
   const tools: FolderFile["tools"][number][] = [];
@@ -581,6 +597,11 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
         }
         return;
       }
+      case "text":
+        if (typeof given === "string") {
+          if (given.trim() !== "") set(given.trim());
+        } else if (given !== null) say(full, WORDS.name(path, given as JsonValue));
+        return;
       case "own": {
         if (given === null) {
           into.back.set(key, { value: null, line });
@@ -613,7 +634,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
   const section = (prefix: readonly string[], given: Record<string, unknown>, takes: Readonly<Record<string, Takes>>, into: SectionKeys): void => {
     for (const [key, inner] of Object.entries(given)) {
       const full = [...prefix, key];
-      if (prefix.length === 0 && (SECTIONS as readonly string[]).includes(key)) continue;
+      if (prefix.length === 0 && alone === undefined && (SECTIONS as readonly string[]).includes(key)) continue;
       const of = takes[key];
       if (of === undefined) {
         say(full, WORDS.noKey(pathText(full), name, prefix.length === 0 ? undefined : pathText(prefix), Object.keys(takes)));
@@ -629,8 +650,8 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
 
   const general = emptySection();
   sections.set("", general);
-  section([], parsed.value, KEYS[kind], general);
-  for (const top of SECTIONS) {
+  section([], parsed.value, alone?.keys ?? KEYS[kind], general);
+  for (const top of alone === undefined ? SECTIONS : []) {
     if (!Object.hasOwn(parsed.value, top)) continue;
     const given = parsed.value[top];
     if (kind === "agent") {

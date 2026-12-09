@@ -15,8 +15,8 @@ import type { LayerLevel } from "./files";
  * An `mcp-sign-in` is an origin the sign-in to an MCP server reached at an address calls besides the
  * server's own: its `name` is the server's, its `target` the origin (`URL.origin`).
  * `code-mode` is code mode (4.96), one for each user: its `name` is `codemode`, the tool's, and its
- * `target` `pi-codemode`, the engine's name, which an update of the product leaves as it is, so that
- * what the owner allowed stays on.
+ * `target` `scripts`, which an update of the product leaves as it is, so that what the owner allowed
+ * stays on.
  */
 export type SwitchableKind = "hook" | "rule-command" | "command-tool" | "mcp-server" | "http-tool" | "mcp-sign-in" | "connection" | "code-mode";
 

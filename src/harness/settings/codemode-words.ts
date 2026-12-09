@@ -6,6 +6,6 @@ export const CODEMODE_WORDS = {
   "codemode.outputItems": { name: "Most prints of a script", about: "Calls of text(), image() and console one script may make; a script that makes more fails." },
   "codemode.outputTokens": { name: "Output of a script its agent reads", about: "Tokens of a script's output that come back to its agent; a longer output keeps its start and its end, and its middle is left out. A script's own first line may set less, never more. None: no bound but the script's own, and a long output is kept and laid as any long answer of a tool is." },
   "codemode.listedTokens": { name: "Declarations an agent is told for its scripts", about: "Tokens of declarations, of the tools that give a script data, told to an agent that holds code mode; past it the rest are named in one line with how each is read. None: every one is told." },
-  "codemode.storeValueChars": { name: "Largest value a script keeps", about: "Characters of JSON one value kept with store() may be; a script that keeps a larger one fails." },
-  "codemode.storeChars": { name: "All that scripts keep", about: "Characters of JSON, keys included, that the scripts of one conversation may keep with store(); a store past it fails." },
+  "codemode.storeValueChars": { name: "Largest value a script keeps", about: "Characters of JSON one value kept with store() may be; store() refuses a larger one in the script, which may catch it and go on." },
+  "codemode.storeChars": { name: "All that scripts keep", about: "Characters of JSON, keys included, that the scripts of one conversation may keep with store(); store() refuses a value that would pass it, in the script, which may catch it and go on." },
 };

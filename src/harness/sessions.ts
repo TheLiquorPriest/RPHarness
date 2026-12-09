@@ -183,6 +183,11 @@ function keyOf(scope: Scope): string {
 export class Sessions {
   readonly #sessions = new Map<string, SessionState>();
 
+  /** Lets go of the state of the chat's sessions a forget took: what their turns kept between them. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    for (const session of sessions) this.#sessions.delete(keyOf({ user, chat, session }));
+  }
+
   /** The session a scope names, opened when first asked for. */
   of(scope: Scope): SessionState {
     const key = keyOf(scope);

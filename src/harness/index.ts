@@ -123,8 +123,16 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
   seats.named = (user, chat) => earlierRoots(env.store, user, chat);
-  // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it.
-  const keeping = { env, listing };
+  // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.
+  const keeping = {
+    env,
+    listing,
+    inProcess: (user: string, chat: string, sessions: ReadonlySet<string>) => {
+      book.forgotten(user, chat, sessions);
+      core.sessions.forgotten(user, chat, sessions);
+      standing.forgotten(user, chat, sessions);
+    },
+  };
   seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs) });
   // The carry of a chat's earlier databases at its open is a run of its own, with no agent, told at each root from its start to its end to the host's trace and the chat's live view (`carry`).
   const carries = new Map<string, { run: string; seq: number }>();

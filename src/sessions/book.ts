@@ -411,6 +411,15 @@ export class SessionBook {
     }
   }
 
+  /** Lets go of the files read of the chat's sessions a forget took: the next read reads what is left of them, which is nothing. A holder now keeps its own copy until it lets go, and it is not kept after. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    for (const session of sessions) {
+      const key = JSON.stringify([user, chat, session]);
+      this.#files.delete(key);
+      this.#idle.delete(key);
+    }
+  }
+
   /** Every session of a user's chat whose lines a database keeps; none without a database. */
   databaseSessions(user: string, chat: string | undefined): Promise<string[]> {
     return this.#d.database?.sessions(user, chat) ?? Promise.resolve([]);

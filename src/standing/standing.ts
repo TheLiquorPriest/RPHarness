@@ -1557,6 +1557,19 @@ export class Standing implements StandingApi {
     return state !== undefined && (state.known.has(key) || state.leads.has(key));
   }
 
+  /** Lets go of what this process holds of the chat's standing sessions a forget took (`sessions`, by their own ids): their records, their leads, what names them. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    const state = this.#chats.get(chatKey(user, chat));
+    if (state === undefined) return;
+    for (const [key, one] of state.sessions) {
+      if (!sessions.has(one.session)) continue;
+      state.sessions.delete(key);
+      state.leads.delete(key);
+      state.named.delete(key);
+      state.known.delete(key);
+    }
+  }
+
   // ---------------------------------------------------------------- the registry
 
   #chat(user: string, chat: string): ChatState {

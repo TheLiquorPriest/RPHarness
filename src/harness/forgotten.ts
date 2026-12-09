@@ -23,10 +23,12 @@ export interface Taken {
   jobs: ReadonlySet<string>;
 }
 
-/** What reaching the host's keeping needs. */
+/** What reaching the host's keeping needs, and what this process keeps of a session in memory to let go of. */
 export interface Keeping {
   env: Pick<Environment, "store" | "events">;
   listing: SessionListing;
+  /** Lets go of every copy this process keeps of the taken sessions: their files read, their state between turns, a standing session's record; the next read finds nothing of them. */
+  inProcess?: (user: string, chat: string, sessions: ReadonlySet<string>) => void;
 }
 
 /**
@@ -72,6 +74,7 @@ export async function heldOutside(keeping: Keeping, user: string, chat: string, 
 
 /** Takes out of the host's store what it keeps for the taken sessions and jobs, then tells the host, so that it takes out what it was told of them. */
 export async function takeOutside(keeping: Keeping, user: string, chat: string, taken: Taken): Promise<void> {
+  keeping.inProcess?.(user, chat, taken.sessions);
   await inStore(keeping, user, chat, taken, false);
   await keeping.env.events.forgotten?.({ user, chat }, { sessions: [...taken.sessions], jobs: [...taken.jobs] });
 }

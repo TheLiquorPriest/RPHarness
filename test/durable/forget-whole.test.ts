@@ -1,8 +1,9 @@
 // A forget leaves nothing of the session behind (task 4.112). A scene's session whose every kind of
 // record in its chat's database holds words no other session holds (a line of it and of a session
 // whose root it is, what was carried of its lines, its lead's work, a talk thread's agent's, a job's,
-// a run apart from any call, its input and its answer written as they came, a turn's batches, a
-// picture's path) is forgotten, and so is a standing session with its records (its index, a stretch,
+// a run apart from any call, its input and its answer written as they came, the tool it offered,
+// the question its call kept and its row of the same call in a row, a turn's batches, a picture's
+// path) is forgotten, and so is a standing session with its records (its index, a stretch,
 // an inbox item, a window and the text it keeps); some of each written over more than once, as a run
 // leaves them. Then the chat's database's file and its log, read as bytes, hold those words nowhere,
 // while the chat's other sessions read as before, a text a window of theirs shares with the forgotten
@@ -25,7 +26,11 @@ import { BunSqliteDatabase } from "../../src/durable/sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "../../src/durable/standing";
 import { PICTURES, TURNS, turnKey } from "../../src/durable/turns";
 import { entriesOf } from "../../src/durable/view";
-import { rigAgent, user } from "../loop/support";
+import type { ToolGate } from "../../src/loop";
+import { RunTrace } from "../../src/loop";
+import { ASKED, QUESTION } from "../../src/loop/questions";
+import { FakeClock } from "../../src/testing/rig";
+import { rigAgent, said, terms, tool, TraceRecorder, user } from "../loop/support";
 
 const context = BACKGROUND_CONTEXT;
 const USER = "u-1";
@@ -38,7 +43,7 @@ let seats: Seats | undefined;
 
 /** Words of one record of one session, held by no other. */
 const words = (session: string, what: string): string => `Fixture-${session}-${what}-words`;
-const KINDS = ["line", "sub-line", "carried-line", "lead", "talk", "job", "side-input", "side-answer", "batch", "picture", "item", "window-text", "handed"] as const;
+const KINDS = ["line", "sub-line", "carried-line", "lead", "talk", "job", "side-input", "side-answer", "tools", "question", "repeats", "batch", "picture", "item", "window-text", "handed"] as const;
 
 const sha = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
@@ -56,10 +61,20 @@ async function scene(seat: Seat, session: string, sub: string): Promise<void> {
   await wrote(seat, session, "rph.input", { text: words(session, "lead") });
   await wrote(seat, `talk:${session}:keeper`, "rph.input", { text: words(session, "talk") });
   await wrote(seat, `job:${session}-job`, "rph.input", { text: words(session, "job") });
-  // A run apart from any call (a writer's), its answer stored as it came, piece by piece.
+  // A run apart from any call (a writer's), its answer stored as it came, piece by piece; first a call of a tool it offers (kept by its conversation), whose steps before it keep a question on the call's task, as one the user is asked, and whose run keeps its row of the same call in a row.
   const agent = { id: `${session}-writer`, definition: "writer" };
   const loop = await seat.teamLoops(session).own(agent);
-  const rig = await rigAgent(agent, [{ pieces: [{ text: words(session, "side-answer").slice(0, 12) }, { text: words(session, "side-answer").slice(12) }] }], { loop });
+  const ledger = tool("ledger", async () => said("Fixture: noted."), { description: words(session, "tools") });
+  const gate: ToolGate = {
+    before: async (call) => {
+      await call.pass?.keep(`${ASKED}:${QUESTION}`, { ask: { id: call.pass.question(QUESTION), text: words(session, "question") }, scope: { user: USER, chat: CHAT, session } });
+      return { remind: [] };
+    },
+    after: async (_call, result) => ({ result, remind: [] }),
+  };
+  const trace = new RunTrace(new TraceRecorder(), { user: USER, chat: CHAT, session, turn: "t1" }, `run-${session}`, new FakeClock());
+  const answers = [{ pieces: [{ call: "ledger", args: { note: words(session, "repeats") }, id: `${session}-c1` }] }, { pieces: [{ text: words(session, "side-answer").slice(0, 12) }, { text: words(session, "side-answer").slice(12) }] }];
+  const rig = await rigAgent(agent, answers, { loop, tools: [ledger], gate, trace, terms: { ...terms, repeats: 5 } });
   expect(await rig.runner.start({ messages: [user(words(session, "side-input"))] }).done).toMatchObject({ status: "done" });
   // A turn's batches and pictures, each written over as the turn goes.
   for (const n of [1, 2, 3]) {
@@ -223,7 +238,8 @@ if (process.env.FORGET_KILL_CHILD !== undefined) {
     await seats.close();
     expect(heldOf(bytesOf(file), "s1")).toEqual([]);
     expect(heldOf(bytesOf(file), "st-gm")).toEqual([]);
-    expect(heldOf(bytesOf(file), "s2")).toEqual([...KINDS].filter((what) => !["item", "window-text", "handed"].includes(what)));
+    // A question is kept on its call's task only while the call waits: once the call ended, only the room the forget gave back held it, the other session's too.
+    expect(heldOf(bytesOf(file), "s2")).toEqual([...KINDS].filter((what) => !["item", "window-text", "handed", "question"].includes(what)));
     expect(bytesOf(file).includes("Fixture shared text of two windows.")).toBe(true);
   }, 30_000);
 

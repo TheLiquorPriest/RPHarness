@@ -43,8 +43,8 @@ export interface AgentLoop {
    * carrier's call while this process lasts, and with the call's own record after a restart).
    */
   found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall>;
-  /** Where the loop's count of the same call in a row (`limits.repeats`) is kept for `agent` of `run`, so a restart finds it as it stood. */
-  repeats(run: string, agent: string): RepeatsKept;
+  /** Where the loop's count of the same call in a row (`limits.repeats`) is kept for `agent` of `run` of `session`, so a restart finds it as it stood, and a forget of the session takes it. */
+  repeats(session: string, run: string, agent: string): RepeatsKept;
   /**
    * The tools its requests offer, each as a request declares it, as the engine under it resolves
    * them (a seat's loop: Pi, with each tool as its agent holds it): what the runner's opening declares

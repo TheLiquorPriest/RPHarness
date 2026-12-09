@@ -1767,7 +1767,7 @@ export class AgentRunner {
    */
   async #countAnswer(stint: Stint, answer: string, calls: readonly ToolCall[]): Promise<void> {
     const most = this.#o.limits?.toolsPerAnswer;
-    const kept = this.#o.terms.repeats === undefined ? undefined : this.#pi.repeats(this.#o.trace.run, this.agent.id);
+    const kept = this.#o.terms.repeats === undefined ? undefined : this.#pi.repeats(this.#o.trace.scope.session, this.#o.trace.run, this.agent.id);
     const row = await kept?.read();
     const writes = this.#o.gate?.writes?.() ?? 0;
     if (row !== undefined && !this.#rowRead) this.#last = row.after === undefined ? undefined : { ...row.after, writes };
@@ -1807,7 +1807,7 @@ export class AgentRunner {
   /** Keeps a write of the run by `callId` where the loop counts the same call in a row: one of `tool` that ran without failing, or that a restart cut off. */
   async #wrote(callId: string, tool: string): Promise<void> {
     if (this.#o.terms.repeats === undefined || this.#o.gate?.writing?.(tool) !== true) return;
-    await this.#pi.repeats(this.#o.trace.run, this.agent.id).wrote(callId);
+    await this.#pi.repeats(this.#o.trace.scope.session, this.#o.trace.run, this.agent.id).wrote(callId);
   }
 
   /**

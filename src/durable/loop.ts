@@ -228,8 +228,8 @@ export class DurableLoop implements AgentLoop {
     return this.#seat.found(this, callId, tool, args);
   }
 
-  repeats(run: string, agent: string): RepeatsKept {
-    return this.#seat.repeats(run, agent);
+  repeats(session: string, run: string, agent: string): RepeatsKept {
+    return this.#seat.repeats(session, run, agent);
   }
 
   /** Before a found tool's call nested under the carrier's call `parent` (Pi's `beforeTool`): the runner's steps before it, under the carrier's call. */

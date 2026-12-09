@@ -38,7 +38,7 @@ import { defineDocFamily, type ConversationId, type Cursor, type JsonObject, typ
 import type { CompactView, ForgetView, Log, SeatUnkept } from "../contract";
 import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
 import { JOBS } from "./jobs";
-import { KEYS, type Seat } from "./seat";
+import { KEYS, REPEATS, type Seat, TOOLS } from "./seat";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES, TURNS } from "./turns";
 
@@ -135,10 +135,14 @@ function strings(value: unknown): string[] {
 }
 
 /** Every record of the chat's database kept for `session` or for a turn of it, at its address, live or retired: what a forget takes out beside its conversations. */
-async function recordsOf(seat: Seat, session: string, keys: readonly string[], owners: Owners, carried: boolean): Promise<SessionDocumentAddress[]> {
+async function recordsOf(seat: Seat, session: string, keys: readonly string[], conversations: readonly ConversationId[], owners: Owners, carried: boolean): Promise<SessionDocumentAddress[]> {
   const out: SessionDocumentAddress[] = keys.map((key) => ({ kind: KEYS.definition.kind, key }));
   const root = (one: string): string => owners.roots.get(one) ?? one;
-  for (const kind of [TURNS.definition.kind, PICTURES.definition.kind]) {
+  // The tools its conversations offered, by each one's id. The questions its calls waited on are memos of the calls' tasks, which go with their conversations.
+  const mine = new Set(conversations.map(String));
+  for (const key of await seat.keysOf(TOOLS.definition.kind, true)) if (mine.has(key)) out.push({ kind: TOOLS.definition.kind, key });
+  // Its turns' batches and pictures, and its runs' rows of the same call, by `<session>:<turn or run>`.
+  for (const kind of [TURNS.definition.kind, PICTURES.definition.kind, REPEATS.definition.kind]) {
     for (const key of await seat.keysOf(kind, true)) {
       const at = key.indexOf(":");
       if (at > 0 && root(key.slice(0, at)) === session) out.push({ kind, key });
@@ -240,7 +244,7 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   const carried = await seat.harness.snapshot(CARRIED, session, seat.own);
   // Its earlier database carried: the record that it was forgotten takes the place of the carry's. One not carried keeps its record (its path and why), and is tried again.
   const earlier = typeof carried?.["path"] === "string" && carried["carried"] !== undefined ? { path: carried["path"], bytes: Number(carried["bytes"]), mtime: Number(carried["mtime"]) } : undefined;
-  const documents = await recordsOf(seat, session, keys, options.owners, earlier !== undefined);
+  const documents = await recordsOf(seat, session, keys, mine.map((one) => one.id), options.owners, earlier !== undefined);
   if (mine.length === 0 && documents.length === 0) return { session, refused: "none", earlier: options.earlier, ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return { session, refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };

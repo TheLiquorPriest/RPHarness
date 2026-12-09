@@ -23,7 +23,7 @@ export interface FileToolsDeps {
   written?(scope: RunScope, by: { id: string; definition: string }, done: Written): Promise<void>;
 }
 
-function refusal(words: Words, refused: Refused) {
+export function refusal(words: Words, refused: Refused) {
   return answer(words(`refused_${refused.reason}`, { path: refused.path, writable: refused.writable }), true);
 }
 
@@ -51,7 +51,7 @@ export function keptReaches(places: Places, path: string): boolean {
  * of a hit a find gives, which may be an unreached folder itself (that it is there), never what it
  * holds. None where the host narrows nothing.
  */
-async function reachOf(files: FilesPort, ctx: ToolCtx): Promise<{ reaches(path: string): boolean; shows(path: string): boolean; refused(path: string): Refused } | undefined> {
+export async function reachOf(files: FilesPort, ctx: ToolCtx): Promise<{ reaches(path: string): boolean; shows(path: string): boolean; refused(path: string): Refused } | undefined> {
   if (ctx.scope.chat === undefined) return undefined;
   const places = await files.places(ctx.scope, ctx.agent);
   const unreached = places.unreached ?? [];
@@ -220,8 +220,8 @@ function stoppedLines(words: Words, by: "list" | "glob" | "grep", stopped: FindS
   return lines.filter((line): line is string => line !== undefined);
 }
 
-/** What each change is answered with when it went through. */
-const DONE: Record<FileOp["op"], string> = { write: "wrote", append: "appended", edit: "edited", delete: "deleted" };
+/** What each change is answered with when it went through: a write of bytes, which no agent asks of this tool, as the whole write it is. */
+const DONE: Record<FileOp["op"], string> = { write: "wrote", bytes: "wrote", append: "appended", edit: "edited", delete: "deleted" };
 /** What each reason a change could not apply is answered with. */
 const UNAPPLIED = { missing: "no_file", folder: "not_file", "no-match": "no_match", several: "several" } as const;
 

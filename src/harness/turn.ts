@@ -45,6 +45,7 @@ import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, mat
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
+import type { PictureMeans } from "../tools/picture";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
@@ -75,7 +76,7 @@ import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
-import { folderBatches, type TurnBatches, turnBatches } from "../durable/turns";
+import { folderBatches, type ReplyPicture, type TurnBatches, turnBatches, type TurnPictures, turnPictures } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
@@ -252,6 +253,8 @@ export interface TurnCore {
   ids(): string;
   /** The models agents run on: the model layer's, or scripted ones. */
   models: ModelSource;
+  /** What `picture_draw` draws and reads pictures with: the model layer's draw and the harness's one picture processor. */
+  pictures: PictureMeans;
   /** The connections, to find the one a definition names. */
   connections: ModelsApi;
   hub: LiveHub;
@@ -474,6 +477,10 @@ export class Turn {
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
   #owed: string | undefined;
   #released: { text: string; form: ReleaseForm; parts?: string[] } | undefined;
+  /** The pictures drawn in this turn to go with the reply (`Release.pictures`), in the order they were drawn, each with the agent that drew it; on a seat, as a run that ended unfinished left them where this one goes on with it. */
+  #pictures: ReplyPicture[] = [];
+  /** Where the list is kept on the turn's seat; none in memory. */
+  #picturesKept: TurnPictures | undefined;
   /** The judging model of the `question:` rules, once the turn's rules are loaded. */
   #judges: Judges | undefined;
   /** The facts the turn's rules test, which the briefing names too. */
@@ -568,6 +575,10 @@ export class Turn {
           await this.#views?.written(path);
           return files.read(scope, path, range);
         },
+        readBytes: async (scope, path, span) => {
+          await this.#views?.written(path);
+          return files.readBytes(scope, path, span);
+        },
       },
     };
   }
@@ -596,7 +607,7 @@ export class Turn {
         await this.#views?.written(path);
       },
       team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names },
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
       prompt: async () => this.#prompt,
@@ -660,6 +671,7 @@ export class Turn {
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
     }
     await this.#batches?.settled();
+    await this.#picturesKept?.settled();
     await this.#runs?.close();
     this.#seat?.release();
     // Its own version of each scratch file the session carries becomes the standing one, as its work.
@@ -955,11 +967,18 @@ export class Turn {
     // The turn's `task` batches, kept as each ends: in the session's database where its seat keeps it, else (a seat in memory) in the turn's folder; a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
+    // The pictures for its reply, kept on its seat alone, given back to a run that goes on with the turn.
+    if (this.#seat !== undefined) {
+      this.#picturesKept = await turnPictures(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+      this.#pictures = [...this.#picturesKept.pictures];
+    }
     // One count of the agents the turn's runs start (`limits.turn.agents`), which its own team shares with the team of each piece tagged with it while its run is open, and one line of its own team's places (`limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
     const standing = this.#c.standing;
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
     const teamDeps: TeamDeps = {
       env: this.#env,
+      // A dropped agent's pictures do not go with the reply; their files stay.
+      dropped: (agent) => this.#unsend(agent.id),
       trace: this.#trace,
       guidance,
       ids: () => this.#c.ids(),
@@ -1711,6 +1730,7 @@ export class Turn {
       guidance,
       texts,
       settings: this.#settings,
+      pictures: this.#c.pictures,
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
@@ -1718,7 +1738,7 @@ export class Turn {
       todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       team,
       jobs: this.#c.jobs,
       ids: () => this.#c.ids(),
@@ -2135,6 +2155,22 @@ export class Turn {
     this.#tell(this.#c.env.events.intent(this.scope, read.text));
   }
 
+  /** A picture drawn to go with the reply: it goes, where the reply is not out yet. */
+  #withReply(path: string, agent: string): boolean {
+    if (this.#released !== undefined) return false;
+    this.#pictures.push({ path, agent });
+    this.#picturesKept?.keep(this.#pictures);
+    return true;
+  }
+
+  /** An agent's writes were dropped: its pictures no longer go with the reply. Their files are the harness's, and stay. */
+  #unsend(agent: string): void {
+    const left = this.#pictures.filter((picture) => picture.agent !== agent);
+    if (left.length === this.#pictures.length) return;
+    this.#pictures = left;
+    this.#picturesKept?.keep(left);
+  }
+
   /**
    * The reply went out: the sink is finished, the host and the trace are told at once, the reply is
    * kept in the turn's folder, and each question rule on the reply is put now, in every form (§5.4).
@@ -2145,7 +2181,7 @@ export class Turn {
     this.#draft?.out();
     this.#released = { text, form, ...(parts !== undefined ? { parts } : {}) };
     this.#keep?.sink.finish({ ...this.#budget.used });
-    const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length };
+    const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length, ...(this.#pictures.length > 0 ? { pictures: this.#pictures.map((picture) => picture.path) } : {}) };
     this.#trace.event(by, this.#parents.get(by.id), { kind: "released", release });
     this.#tell(env.events.released(this.scope, release));
     const turn = this.#places?.turn;
@@ -2813,6 +2849,10 @@ export class Turn {
       case "call_fallback":
         if (event.to !== undefined) this.#fellBack.add(agent);
         this.#say("refused", { ...this.#named(record.agent), ...(event.to !== undefined ? { fallback: event.to.connection } : {}) });
+        return;
+      case "picture_failed":
+        // A picture's try made again: said with what broke it, the wait and the try it goes on to, as a call's.
+        if (event.retried) this.#say("picture_retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
         return;
       case "call_ended":
         this.#thinking?.ended(record.agent, event.call);

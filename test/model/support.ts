@@ -263,6 +263,7 @@ export function configFiles(configs: Configs): FilesPort {
       const lines = text.split("\n").length;
       return { status: "read", path, level: path === GLOBAL_CONFIG ? "global" : "chat", kind: "yours", text, start: 1, end: lines, lines, bytes: Buffer.byteLength(text), hash: new Bun.CryptoHasher("sha256").update(text).digest("hex"), modified: 0 };
     },
+    readBytes: elsewhere,
     places: elsewhere,
     find: elsewhere,
     write: elsewhere,

@@ -1041,10 +1041,11 @@ export class AgentRunner {
    * to fit and wrote nothing: the answer leaves the transcript, and the run's point is asked about the
    * request again, with the provider's words (none for a cut). Where it puts something in place, the
    * call goes out again on it, as many times in a row as the run's setting says; else the work ends
-   * on the provider's answer. The run is told at every resend, once room is made (`call_failed`, made
-   * again); where the provider asked for a wait (`CallFailure.asked`), it is waited then, before the
-   * call goes out, as a retry waits it, and the record says how long (`wait`). Gives the work that
-   * sends it again.
+   * on the provider's answer. The run is told at every resend (`call_failed`, made again). Where the
+   * provider asked for a wait (`CallFailure.asked`), it is told at once, with the wait (`wait`), and
+   * the wait is made as a retry makes it before anything is sent to that provider, a call to make
+   * room included; then room is made. Where none was asked, room is made first and the run is told
+   * once it is. Gives the work that sends it again.
    */
   async #resend(stint: Stint, failure: CallFailure): Promise<(() => Promise<void>) | undefined> {
     const point = this.#o.point;
@@ -1052,11 +1053,16 @@ export class AgentRunner {
     if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
     stint.resent += 1;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-    if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
     const terms = this.#o.terms.retry;
     const wait = terms !== undefined ? askedWaitOf(terms, failure.asked) : undefined;
-    this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}) });
-    if (wait !== undefined && !(await this.#pause(stint, wait))) return undefined;
+    const tell = () => this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}) });
+    // A wait asked for is told and made first: nothing goes to the provider inside it. Where room then cannot be made, the work ends as the provider answered, the line said all the same.
+    if (wait !== undefined) {
+      tell();
+      if (!(await this.#pause(stint, wait))) return undefined;
+    }
+    if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
+    if (wait === undefined) tell();
     // A first call has nothing of the agent's own to go on from.
     return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
   }
@@ -1274,6 +1280,8 @@ export class AgentRunner {
         const overflow = !stint.unmade && (told !== undefined ? told.overflow === true : isContextOverflow(message, model.contextWindow > 0 ? model.contextWindow : undefined));
         // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words.
         const cutToFit = overflow && message.stopReason === "length";
+        // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`DurableLoop`).
+        if (cutToFit) this.#pi.state.messages = this.#pi.state.messages.filter((one) => one !== message);
         // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
         if (!cutToFit && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
           this.#counted = { messages: stint.callSent, tokens: used.input };

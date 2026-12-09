@@ -67,3 +67,22 @@ test("after its work went on the connection for refusals, the compaction counts 
   expect(fellBack / plain).toBeGreaterThan(1.8);
   expect(fellBack / plain).toBeLessThan(2.4);
 });
+
+test("a refusal as too long that asks for a wait: the player is told at once, and nothing goes to the provider, the summary's call included, until the wait is over", async () => {
+  const WAIT = { pieces: [], end: { error: "prompt is too long: 33037 tokens > 32000 maximum. Please try again in 6s." } };
+  const s = (open = await stage({ config: KEEP_TWO, answers: [played(1), played(2), played(3), WAIT, said("Fixture summary: the tide was checked."), played(4)] }));
+  await play(s, ["t1", "t2", "t3"]);
+  const turned = s.turn(turn("t4", { parent: "t3" }));
+  await s.trace.seen(() => s.trace.of("call_failed").length > 0 || s.model.requests.length > 4);
+  await s.clock.idle();
+  expect(s.trace.of("call_failed").map((record) => [record.event.failure, record.event.retried, record.event.wait])).toEqual([["too-long", true, 6_000]]);
+  // Told, waiting: the summary is not asked for yet.
+  expect(s.model.requests).toHaveLength(4);
+  s.clock.advance(6_000);
+  const { outcome } = await turned;
+  expect(outcome).toMatchObject({ status: "released", reply: "Reply 4." });
+  const [, , , refused, summary] = s.model.requests;
+  expect(material(summary!)).toContain("Intent 1.");
+  expect(summary!.at - refused!.at).toBeGreaterThanOrEqual(6_000);
+  expect(s.trace.of("compacted")).toHaveLength(1);
+});

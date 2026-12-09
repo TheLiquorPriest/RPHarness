@@ -14,7 +14,6 @@ import { createAssistantMessageEventStream, normalizeContext, type Api, type Ass
 import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
-import { wroteNothing } from "./view";
 
 /** One call of the round under way, as it ended: its result message, and whether it asked to end the work. */
 interface Ended {
@@ -104,8 +103,8 @@ export class DurableLoop implements AgentLoop {
 
   /**
    * Whether the answer its last call ended in, whole, is no longer in its work: the runner took it
-   * out to send its request again (an answer its provider cut to fit and wrote nothing in). pi
-   * durable's context still ends in it, so a run that goes on writes a start after it (`Seat.run`).
+   * out (an answer its provider cut to fit and wrote nothing in). pi durable's context still ends in
+   * it, so a run that goes on writes a start after it (`Seat.run`).
    */
   get answerTakenOut(): boolean {
     return this.#answer !== undefined && !this.#messages.includes(this.#answer);
@@ -316,13 +315,12 @@ export class DurableLoop implements AgentLoop {
       const message: AssistantMessage = Object.assign(await response.result(), { thinkingLevel });
       if (!started) this.#emit({ type: "message_start", message: { ...message } });
       this.#streaming = false;
-      // An answer that wrote nothing before its length (`wroteNothing`: a request its provider cut to fit) is no part of the work, here as in every record of it.
-      const nothing = wroteNothing(message);
-      if (!nothing) this.#messages.push(message);
+      this.#messages.push(message);
       this.#added.push(message);
       this.#emit({ type: "message_end", message });
       this.#answer = message.stopReason !== "error" && message.stopReason !== "aborted" ? message : undefined;
-      if (this.#answer !== undefined && !nothing) this.#seat.answered(this, message);
+      // The runner took an answer cut to fit out of the work as it ended (its verdict, with the model's window): no record of the work holds it.
+      if (this.#answer !== undefined && this.#messages.includes(message)) this.#seat.answered(this, message);
       // An answer that failed or was stopped ends the work, after the runner's `finishTurn`, as in pi-agent-core's loop.
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added });

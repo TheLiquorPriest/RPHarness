@@ -453,3 +453,19 @@ test("the player is told at every resend that a request is sent again smaller, w
     open = undefined;
   }
 });
+
+test("on a seat, an answer that stopped at its length with its words, from a provider that reports no usage, stays in the work: live, and after a restart", async () => {
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-unreported" };
+  const WORDS = "Fixture: forty crates of rope, and the tar is";
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/keeper.md": CUT_KEEPER },
+    answers: [{ pieces: [{ text: WORDS }], end: "length", usage: { input: 0, output: 0 } }, { pieces: [{ text: "Fixture: stacked by the gate." }] }, { pieces: [{ text: "Fixture: none moved." }] }],
+  }));
+  await s.harness.talk!(THREAD, "keeper", "Fixture: count the crates.", new WatchedSink());
+  await s.harness.talk!(THREAD, "keeper", "Fixture: and the tar?", new WatchedSink());
+  expect(all(s.model.requests[1]!)).toContain(WORDS);
+  const again = await s.restart(true);
+  await again.talk!(THREAD, "keeper", "Fixture: and now?", new WatchedSink());
+  expect(all(s.model.requests[2]!)).toContain(WORDS);
+});

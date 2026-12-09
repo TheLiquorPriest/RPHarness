@@ -68,11 +68,12 @@ test("a result rebuilt from the database leaves out the diagnostics pi durable r
   }
 });
 
-test("an answer that stopped at its length with nothing written, kept by pi durable before any record of the work, is no part of the work rebuilt from the database", () => {
+test("an answer that stopped at its length with nothing written, kept by pi durable before any record of the work, is no part of the work rebuilt from the database; one that holds words is, though its provider reported no output", () => {
   const usage = (output: number) => ({ input: 64_000, output, cacheRead: 0, cacheWrite: 0, totalTokens: 64_000 + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
   const input = { id: 1, kind: "rph.input", model: [{ role: "user", content: "Fixture: count the crates.", timestamp: 0 }] } as unknown as EntryRecord;
   const cut = { id: 2, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
-  const said = { id: 3, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Fixture: forty crates." }], stopReason: "length", usage: usage(9) }] } as unknown as EntryRecord;
+  const said = { id: 3, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Fixture: forty crates." }], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
+  const thought = { id: 4, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "thinking", thinking: "Fixture: count again." }], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
   expect(rebuilt([input, cut]).map((message) => message.role)).toEqual(["user"]);
-  expect(natural([input, cut, said]).map(({ item }) => item.e)).toEqual([1, 3]);
+  expect(natural([input, cut, said, thought]).map(({ item }) => item.e)).toEqual([1, 3, 4]);
 });

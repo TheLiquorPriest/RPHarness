@@ -96,8 +96,14 @@ export interface JobAsk {
   call: DelegateCall;
   by?: AgentRef;
   parent?: ParentCall;
-  /** For a job an agent of another job started: that job's limits (`PreparedJob.limits`), which this one's calls and tokens count against too, so a chain of jobs spends no more than the first one may. */
-  over?: Budget;
+  /**
+   * For a job an agent of another job started: that job's limits while its run is under way
+   * (`PreparedJob.bound`), asked at each count and each check, whichever run of it that is (one gone
+   * on with after a restart, or carried on by the owner), so a chain of jobs spends no more than the
+   * first one may. Its calls and tokens count against them too; while that run is not under way they
+   * count into none of it.
+   */
+  over?: () => Budget | undefined;
   /** What the user's agents have spent in the last 24 hours, every agent's and his jobs' alone, as it stands each time it is asked: the daily caps this job's calls are held to. */
   spend: DaySpend;
   /** Limits of its own from the start. The owner's own start (none names an agent) gives his word for this job: each stands in place of the settings', looser or tighter. An agent's start only makes each tighter than the settings', never looser. */
@@ -170,6 +176,8 @@ export interface PreparedJob {
   trace: RunTrace;
   /** Its limits: what its own agents spend counts here, with what the pieces its words woke spend while it runs and what the jobs its agents start spend (`JobAsk.over`); what it reports is its own agents' alone. */
   limits: Budget;
+  /** Its limits while its run is under way, what a job one of its agents started counts into (`JobAsk.over`); none while it is not. None: its agents start no job (a tag check). */
+  bound?(): Budget | undefined;
   /** What all of the user's jobs have spent today, held to this job's `jobs.tokensPerDay`: a call of any of its agents past it is not made. */
   day: Budget;
   /** What the agents found nobody to give them: the names in the job's `attach` that nobody could find. */
@@ -343,9 +351,10 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       : new Budget(
           "job",
           { ...(calls !== undefined ? { calls } : {}), ...(tokensIn !== undefined ? { tokensIn } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokens !== undefined ? { tokens } : {}) },
-          ask.over ?? day,
+          day,
           {
             cachedWeight: settings.cachedWeight,
+            ...(ask.over !== undefined ? { under: ask.over } : {}),
             ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}),
             ended: () => {
               if (running) heard?.spent({ ...ownSpent }, { ...bounds.used });
@@ -771,6 +780,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       return true;
     },
     resumed: seated?.resumed === true,
+    bound: () => (running ? bounds : undefined),
     ...(session !== undefined ? { key: session.key } : {}),
     async run(signal, hearing) {
       const startedAt = env.clock.now();

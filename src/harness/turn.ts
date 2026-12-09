@@ -819,6 +819,14 @@ export class Turn {
     // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
     // A continue is the same turn, extended (§10.10): a turn the file holds already is not begun again, and its work goes on from the turn's newest entry.
     this.#file = file;
+    // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the file is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
+    // Its limits go on from what they held when the turn's earlier runs ended (a mark written before the two were kept apart held one), with what the pieces count into them since the turn was open besides; its own count, what it reports, from what its own agents had spent.
+    const earlier = file.log.spent(scope.turn);
+    this.#earlier = earlier;
+    const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
+    if (counts !== undefined) this.#limits.carry({ used: counts.usage, rounds: counts.rounds });
+    const weighed = { cachedWeight: settings.cachedWeight };
+    this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
     const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(file, req.resume, settings);
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
@@ -870,16 +878,10 @@ export class Turn {
     this.#thinking = shows.thinking === undefined ? undefined : new ThinkingFeed({ sink: { thinking: (piece) => shows.thinking?.(piece) }, shown: settings.thinking, lead: this.#lead.id, open: () => !this.#desk.released });
     this.#keep.start();
     this.#say("started");
-    // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what
-    // its earlier runs spent, and its time from theirs; a limit spent already ends it at once.
-    const earlier = file.log.spent(scope.turn);
-    this.#earlier = earlier;
     const day = await this.#c.usage.spend(scope.user);
-    const weighed = { cachedWeight: settings.cachedWeight };
-    // Its limits count what its own agents spend and what the pieces tagged with it spend while its run is open; its own count, what it reports, its own agents' alone. Each goes on from what it held when the turn's earlier runs ended (a mark written before the two were kept apart held one), the limits from what the pieces counted into them since the turn was open besides.
-    const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
-    this.#limits.hold(counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), { ...weighed, ...(counts !== undefined ? { earlier: { used: counts.usage, rounds: counts.rounds } } : {}) });
-    this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
+    // Its limits count what its own agents spend and what the pieces tagged with it spend while its run is open; its own count, what it reports, its own agents' alone.
+    this.#limits.hold(counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), weighed);
+    // Its time goes on from its earlier runs': a limit they spent already ends it at once.
     if (time !== undefined) {
       const left = time - (earlier?.ms ?? 0);
       if (left <= 0) this.#outOfTime(time);

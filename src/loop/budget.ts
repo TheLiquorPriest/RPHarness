@@ -102,15 +102,18 @@ export class Budget {
    * Its limits, the budget it counts into and the weight of a cached token, where they are read only
    * after it may have begun to count (a turn's, made with the turn, which the pieces tagged with it
    * count into as soon as it is open, and given its limits as its run reads them): what it has counted
-   * stands, and what the runs it goes on from counted (`earlier`) is added to it.
+   * stands.
    */
-  hold(max: Readonly<Partial<Record<Counted, number>>>, over: Budget | undefined, count: Pick<BudgetCount, "cachedWeight"> & { earlier?: { used: Usage; rounds: number } }): void {
+  hold(max: Readonly<Partial<Record<Counted, number>>>, over: Budget | undefined, count: Pick<BudgetCount, "cachedWeight">): void {
     this.#max = max;
     this.#over = over;
     this.#cachedWeight = count.cachedWeight ?? 1;
-    if (count.earlier === undefined) return;
-    addUsage(this.used, count.earlier.used);
-    this.#rounds += count.earlier.rounds;
+  }
+
+  /** What the runs it goes on from counted, added to what it has counted: a turn's, as soon as its earlier runs' marks are read. */
+  carry(earlier: { used: Usage; rounds: number }): void {
+    addUsage(this.used, earlier.used);
+    this.#rounds += earlier.rounds;
   }
 
   /** The answers that called tools counted here. */

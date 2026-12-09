@@ -19,6 +19,12 @@
 // the reply's room moved on the requests whose room the window bounds, and no other byte of any
 // request.
 //
+// Four of the records of a turn of calls answered every way a call is (4.84) were made again with the
+// one count too, `tools-anthropic`, `tools-anthropic-capable`, `tools-openai` and `tools-google`: the
+// run's ratio is learned on the characters the one count counts, so the door's line's size of an
+// answer read 11 tokens where it read 12, in requests 1 to 11 of each, and no other byte of any
+// request moved.
+//
 // Four cases set numbers of thinking tokens (`calls.thinkingBudgets`, and a connection's own over
 // it) on a model that thinks to a number, on Anthropic's API and on Google's: each request carries the
 // number as set, one under Anthropic's least among them. Every other case sets none, and its requests

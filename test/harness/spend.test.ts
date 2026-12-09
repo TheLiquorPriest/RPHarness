@@ -318,8 +318,8 @@ test("one call its provider billed and one reckoned on its price leave no count 
   // The billed call's parts are the bill's: with the answer's share, laid as pi-ai's prices lay it, they add up to what was billed.
   const [first] = s.trace.of("call_ended") as Of<"call_ended">[];
   const cost = billed!.cost!;
-  const answerShare = (cost.output * cost.total) / (cost.input + cost.output + cost.cacheRead + cost.cacheWrite);
-  expect((first!.event.parts ?? []).reduce((n, part) => n + (part.cost ?? 0), 0) + answerShare).toBeCloseTo(cost.total, 12);
+  expect(first!.event.answerCost).toBeDefined();
+  expect((first!.event.parts ?? []).reduce((n, part) => n + (part.cost ?? 0), 0) + (first!.event.answerCost ?? 0)).toBeCloseTo(cost.total, 12);
   const run = await s.harness.usage.run(USER, s.trace.records[0]!.run);
   expect(run?.total.cost?.totalFromProvider).toBeUndefined();
   const { conversations } = await ledgers(s);
@@ -448,6 +448,24 @@ test("a call a stand-in carried for a connection that went is filed under the st
     ["Gull", "claude-opus-4-6", 1],
     ["Harbour", "claude-sonnet-4-6", 1],
   ]);
+});
+
+test("a call whose provider reported no usage counts what it said, nothing, with the harness's estimate beside it in its record, its run and the day", async () => {
+  const s = await staged((_who, n) => streamed(chatStream(n === 1 ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: TODO.name, arguments: JSON.stringify(TODO.input) } }] }), chunk({}, "tool_calls")] : [chunk({ role: "assistant", content: "<reply>Seven gulls.</reply>" }), { ...chunk({}, "stop"), usage: { prompt_tokens: 1_000, completion_tokens: 10, total_tokens: 1_010 } }])));
+  await connect(s, { name: "Harbour", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-7b" });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const [silent, counted] = (s.trace.of("call_ended") as Of<"call_ended">[]).map((record) => record.event.usage);
+  expect([silent?.input, silent?.output]).toEqual([0, 0]);
+  expect(silent?.estimated?.calls).toBe(1);
+  expect(silent?.estimated?.input).toBeGreaterThan(0);
+  expect(silent?.estimated?.output).toBeGreaterThan(0);
+  expect(counted?.estimated).toBeUndefined();
+  // The run's and the day's sums are what the providers said; the estimate goes beside them, a restart between.
+  await s.restart(true);
+  const run = await s.harness.usage.run(USER, s.trace.records[0]!.run);
+  expect([run?.total.calls, run?.total.input, run?.total.estimated]).toEqual([2, 1_000, silent!.estimated]);
+  const day = await s.harness.usage.day(USER);
+  expect([day.calls, day.input, day.estimated]).toEqual([2, 1_000, silent!.estimated]);
 });
 
 test("a kept run keeps its pictures' output tokens", async () => {
@@ -582,6 +600,8 @@ test("each call's request is given by part as its provider counted it: the parts
     const sum = (pick: (part: NonNullable<typeof parts>[number]) => number): number => (parts ?? []).reduce((n, part) => n + pick(part), 0);
     expect([sum((part) => part.tokens), sum((part) => part.cacheRead), sum((part) => part.cacheWrite)]).toEqual([usage.input, usage.cacheRead, usage.cacheWrite]);
     expect(sum((part) => part.cost ?? 0)).toBeCloseTo((usage.cost?.input ?? 0) + (usage.cost?.cacheRead ?? 0) + (usage.cost?.cacheWrite ?? 0), 12);
+    // With the answer's share they add up to what the call cost.
+    expect(sum((part) => part.cost ?? 0) + (record.event.answerCost ?? 0)).toBeCloseTo(usage.cost?.total ?? 0, 12);
     // The cache is a prefix: the opening is the first part read.
     expect(parts?.[0]?.part === "opening" || parts?.[0]?.part === "tools").toBe(true);
   }

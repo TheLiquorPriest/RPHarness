@@ -41,7 +41,11 @@ test("the chat's count of agents at work at once holds across its runs: pieces w
       return chief === 1 ? { pieces: [{ call: "say", args: { to: "@watch", text: "Fixture words: watch the shore." }, id: "s-1" }] } : { pieces: [{ text: "<reply>Fixture reply: the watch is set.</reply>" }] };
     }),
   });
-  const reachedModel = (name: string) => s.trace.seen((record) => record.agent?.key === name && record.event.kind === "call_started");
+  // A call reaches the model through pi-ai's models a few turns after it starts: the model has it once its script was asked.
+  const reachedModel = async (name: string): Promise<void> => {
+    await s.trace.seen((record) => record.agent?.key === name && record.event.kind === "call_started");
+    await s.model.received((r) => whose(r).includes(`Fixture ${name}:`));
+  };
 
   // A turn's lead wakes the watch and does not wait on it.
   const turn = s.turn(request("t1", { lead: "chief" }));

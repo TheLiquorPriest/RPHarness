@@ -239,3 +239,38 @@ test("a job's time running out reaches a piece its words woke while it is at wor
   expect(await ended(s, "keeper")).toEqual({ status: "limit", limit: expect.objectContaining({ limit: "time", per: "job" }) });
   expect(await over(s, id)).toMatchObject({ limit: { limit: "time", per: "job" } });
 });
+
+test("a job whose piece spent most of its limit, carried on with one call more, is held to what is left: its limits go on from what they counted, its report from its own agents' spend", async () => {
+  const round = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say, lamp_check"), ".agents/keeper.md": standing("keeper", "lamp_check") },
+    tools: TOOLS,
+    answers: by(
+      {
+        scout: [
+          call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"),
+          { pieces: [{ hold: round }, { call: "lamp_check", args: {}, id: "c-1" }] },
+          call("lamp_check", {}, "c-2"),
+          call("lamp_check", {}, "c-3"),
+          words("Fixture scout: never said."),
+        ],
+        keeper: [call("lamp_check", {}, "k-1"), words("Fixture keeper: the lamp is trimmed.")],
+      },
+      asked,
+    ),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.", { calls: 4 });
+  // The job's two calls and its piece's two make its four: its next is not made.
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  round.open();
+  expect(await over(s, id)).toMatchObject({ limit: { limit: "calls", per: "job", max: 4, value: 4 }, usage: { calls: 2 }, counted: { calls: 4 } });
+
+  const carried = await s.harness.jobs.carryOn(USER, id, { calls: 1 });
+  expect(carried).toMatchObject({ id });
+  await s.trace.seen(() => s.trace.of("job").filter((record) => record.event.job.id === id && record.event.job.state === "done").length >= 2);
+
+  // One call more of its five: the next is not made.
+  expect(await s.harness.jobs.get(USER, id)).toMatchObject({ state: "done", limit: { limit: "calls", per: "job", max: 5, value: 5 }, usage: { calls: 3 }, counted: { calls: 5 } });
+  expect(asked.filter((r) => whom(r) === "scout")).toHaveLength(3);
+});

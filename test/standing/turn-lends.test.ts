@@ -1,20 +1,24 @@
 // While a turn's run is open, it goes on giving each piece of a standing session's work tagged with it
 // what it gave the pieces it ran as its guests (the patch's design, 4.44's rulings): one line and one
 // version of each window of the chat, whichever run writes it, and its one reply draft through the
-// window `reply`; the chat's thinking and progress lines; its count of agents and its handles; its
-// limits, across a continue too, and what is left under them; a part of its draft by name, its views
-// of the prompt once written, and its rules' memory; its pause and its time, for a piece the user's
-// words woke under it as well. After its run has ended, a piece tagged with it works on its own: what
-// it says wakes another session, which works and ends; one that begins after a run that ended on a
-// stop or on its time does not work; and nothing a piece of its writer that stands was laid reaches
-// the turn. A write to its reply after the reply went out writes nothing, whoever makes it and
-// whenever. The user's words into a window name the session and turn they are said in. Every name
-// and text is invented.
+// window `reply`; the chat's thinking and progress lines, its team's and a request sent again smaller
+// among them; its count of agents and its handles; its limits, across a continue too, and what is
+// left under them; whether the chat is in play; its facts; a part of its draft by name, its views of
+// the prompt once written, and its rules' memory; the session's cache, where lore a piece read whole
+// and the scene's map it wrote are kept as the turn's work; its pause and its time, for a piece the
+// user's words woke under it as well. After its run has ended, a piece tagged with it works on its
+// own: what it says wakes another session, which works and ends; one that begins after a run that
+// ended on a stop or on its time does not work where the turn's own work woke it, and works where the
+// owner's words did; and nothing a piece of its writer that stands was laid reaches the turn. A write
+// to its reply after the reply went out writes nothing, whoever makes it and whenever. The user's
+// words into a window name the session and turn they are said in. Every name and text is invented.
 import { expect, test } from "bun:test";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FilesPort, PromptMessage, RawBlock, ThinkingPiece } from "../../src/contract";
+import { keptLoreFile } from "../../src/helpers";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
+import { LEDGER, LEDGER_PATH, PLACE, TOO_LONG } from "../harness/door-support";
 import { CHARACTER, CHAT, type HostToolFixture, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { all, ended as toolEnds, whose } from "./support";
 
@@ -456,8 +460,29 @@ test("a piece at work across a continue of its turn: what it spends before the c
   expect((await s.turn(request("t1", { lead: "chief", resume: { more: { calls: 1 } } }))).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 3, value: 3 } });
 });
 
+/** The keeper's pieces tagged with `turn`, once none is at work, each by its status; none where none began. */
+async function piecesOf(s: Stage, turn: string): Promise<string[]> {
+  let pieces: string[] = [];
+  for (let tries = 0; tries < 100 && (pieces.length === 0 || pieces.includes("working")); tries += 1) {
+    await s.clock.idle();
+    pieces = (await s.harness.sessions.stretches(USER, CHAT, turn)).map((one) => one.status);
+  }
+  return pieces;
+}
+
+/** Ends t1's run as `end` says: stopped, at its time's limit (60 seconds), or with its reply released, its lead's held call let go. */
+async function endT1(s: Stage, end: "stopped" | "limit" | "released", turn: Promise<{ outcome: { status: string } }>, stop: AbortController, lead: { open(): void }): Promise<void> {
+  if (end === "stopped") stop.abort();
+  if (end === "limit") {
+    await s.clock.idle();
+    s.clock.advance(60_000);
+  }
+  lead.open();
+  expect((await turn).outcome.status).toBe(end);
+}
+
 for (const end of ["stopped", "limit", "released"] as const) {
-  test(`a piece tagged with a turn whose run ended ${end === "stopped" ? "on a stop" : end === "limit" ? "on its time" : "with its reply released"}, that begins after it, ${end === "released" ? "works as any piece does" : "does not work: it ends as that run did, with no request"}`, async () => {
+  test(`the owner's words said under a turn while its run is open, which wait for a busy session, wake a piece that works once that run has ended ${end === "stopped" ? "on a stop" : end === "limit" ? "on its time" : "with its reply released"}`, async () => {
     const first = gate();
     const lead = gate();
     const asked: RecordedRequest[] = [];
@@ -479,22 +504,64 @@ for (const end of ["stopped", "limit", "released"] as const) {
     await calling(s, "chief", 3);
     // The user's words under t1 wait for the keeper's next piece.
     expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the second lamp.")).toBe("inbox");
-    if (end === "stopped") stop.abort();
-    if (end === "limit") {
-      await s.clock.idle();
-      s.clock.advance(60_000);
-    }
-    lead.open();
-    expect((await turn).outcome.status).toBe(end);
+    await endT1(s, end, turn, stop, lead);
 
     first.open();
-    let pieces: string[] = [];
-    for (let tries = 0; tries < 100 && (pieces.length === 0 || pieces.includes("working")); tries += 1) {
-      await s.clock.idle();
-      pieces = (await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one) => one.status);
-    }
-    expect(pieces).toEqual([end === "released" ? "done" : end]);
-    expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(end === "released" ? 2 : 1);
+    expect(await piecesOf(s, "t1")).toEqual(["done"]);
+    expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(2);
+  });
+}
+
+for (const end of ["stopped", "limit"] as const) {
+  test(`the owner's words said after a turn's run ended ${end === "stopped" ? "on a stop" : "on its time"}, under that turn, wake a session, and its piece works`, async () => {
+    const lead = gate();
+    const asked: RecordedRequest[] = [];
+    const s = await stage({
+      ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
+      files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper") },
+      answers: by({ chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: never sent.</reply>" }] }], keeper: [words("Fixture keeper: the door is barred.")] }, asked),
+    });
+    const stop = new AbortController();
+    const turn = s.turn(request("t1", { lead: "chief" }), new WatchedSink(s.clock), stop.signal);
+    await calling(s, "chief");
+    await endT1(s, end, turn, stop, lead);
+
+    // Between turns: the chat's newest turn is still t1, so the words are tagged with it.
+    expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: bar the door now.")).toBe("woken");
+
+    expect(await piecesOf(s, "t1")).toEqual(["done"]);
+    expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
+    expect((await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "keeper")).toMatchObject({ waiting: { words: 0 } });
+  });
+}
+
+for (const end of ["stopped", "limit"] as const) {
+  test(`the words of a turn's own work, which wait for a busy session, are held to how its run ended ${end === "stopped" ? "on a stop: no piece takes them, and they wait" : "on its time: their piece ends at that limit with no request"}`, async () => {
+    const first = gate();
+    const lead = gate();
+    const asked: RecordedRequest[] = [];
+    const s = await stage({
+      ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
+      files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
+      answers: by(
+        {
+          chief: [say("@keeper", "Fixture words: trim the first lamp.", false, "s-0"), reply("Fixture reply: the first lamp."), say("@keeper", "Fixture words: trim the second lamp.", false, "s-1"), { pieces: [{ hold: lead }, { text: "<reply>Fixture reply: never sent.</reply>" }] }],
+          keeper: [{ pieces: [{ hold: first }, { text: "Fixture keeper: the first lamp is trimmed." }] }, words("Fixture keeper: never said.")],
+        },
+        asked,
+      ),
+    });
+    expect((await s.turn(request("t0", { lead: "chief" }))).outcome.status).toBe("released");
+    const stop = new AbortController();
+    const turn = s.turn(request("t1", { lead: "chief" }), new WatchedSink(s.clock), stop.signal);
+    // t1's lead's words wait for the keeper, at work on t0's piece.
+    await calling(s, "chief", 4);
+    await endT1(s, end, turn, stop, lead);
+
+    first.open();
+    expect(await piecesOf(s, "t1")).toEqual(end === "stopped" ? [] : ["limit"]);
+    expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
+    if (end === "stopped") expect((await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "keeper")).toMatchObject({ waiting: { words: 1 } });
   });
 }
 
@@ -635,4 +702,122 @@ test("while the turn's run is open, a rule's memory is the turn's in each piece 
   expect(s.trace.of("rule_fired").filter((record) => record.event.firing.rule === "keeper-note").map((record) => record.event.firing.agent.key)).toEqual(["keeper"]);
   lead.open();
   expect((await turn).outcome.status).toBe("released");
+});
+
+test("while the turn's run is open, a piece whose request is longer than its model takes is said in the turn's lines to be sent again smaller, as the turn's own agents are", async () => {
+  const s = await stage({
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "file_read"), [`${PLACE}ledger.md`]: LEDGER },
+    answers: by({
+      chief: [say("@keeper", "Fixture words: read the harbor ledger.", true, "s-1"), reply("Fixture reply: the ledger is read.")],
+      keeper: [call("file_read", { path: LEDGER_PATH, whole: true }, "k-1"), TOO_LONG(70_000), words("Fixture keeper: rope and tar.")],
+    }),
+  });
+  const { outcome, sink } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome.status).toBe("released");
+  expect(sink.lines.map((line) => line.line).filter((line) => line.startsWith("A request of "))).toEqual(["A request of keeper was longer than its model takes. Making room in it and sending it again."]);
+});
+
+test("while the turn's run is open, a piece tagged with it is told the chat is in play where the turn began within the long lifetime of the session's turn before", async () => {
+  const HOUR = 3_600_000;
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    cacheLong: HOUR,
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
+    tools: TOOLS,
+    answers: by({ chief: [reply("Fixture reply: the first lamp."), say("@keeper", "Fixture words: trim the lamp.", true, "s-1"), reply("Fixture reply: the second lamp.")], keeper: [words("Fixture keeper: the lamp is trimmed.")] }, asked),
+  });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  s.clock.advance(HOUR - 1);
+  expect((await s.turn(request("t2", { lead: "chief", parent: "t1" }))).outcome.status).toBe("released");
+  expect(asked.filter((r) => whom(r) === "keeper").map((r) => r.options.cache?.inPlay)).toEqual([true]);
+});
+
+test("while the turn's run is open, a piece tagged with it reads the turn's facts: a rule of its agent on the reply the turn still owes fires", async () => {
+  const s = await stage({
+    files: {
+      ".agents/chief.md": chief("say"),
+      ".agents/keeper.md": standing("keeper"),
+      ".rules/owed.md": "---\ndescription: Fixture - the player is still owed a reply.\nagents: [keeper]\nfact: reply.owed > 0\nat: run-start\n---\nFixture rule: the player still waits.\n",
+    },
+    answers: by({ chief: [say("@keeper", "Fixture words: trim the lamp.", true, "s-1"), reply("Fixture reply: the lamp is trimmed.")], keeper: [words("Fixture keeper: the lamp is trimmed.")] }),
+  });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(s.trace.of("rule_fired").filter((record) => record.event.firing.rule === "owed").map((record) => [record.event.firing.agent.key, record.event.firing.fact])).toEqual([["keeper", { name: "reply.owed", value: { count: 1 } }]]);
+});
+
+test("while the turn's run is open, what a piece tagged with it has its helpers do is in the turn's progress lines", async () => {
+  const progress = "---\ndescription: Fixture progress lines.\nformat: lines\n---\ndelegate: Asking {{name}}.\n";
+  const s = await stage({
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "delegate"), ".agents/scribe.md": SCRIBE, ".prompts/progress.md": progress },
+    answers: by({
+      chief: [say("@keeper", "Fixture words: count the lamps.", true, "s-1"), reply("Fixture reply: the lamps are counted.")],
+      keeper: [call("delegate", { agent: "scribe", brief: "Fixture brief: count the lamps." }, "d-1"), words("Fixture keeper: three lamps.")],
+      scribe: [words("Fixture scribe: three.")],
+    }),
+  });
+  const { outcome, sink } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome.status).toBe("released");
+  expect(sink.lines.map((line) => line.line)).toEqual(["Asking scribe."]);
+});
+
+test("while the turn's run is open, a lore entry a piece tagged with it reads whole is kept in the session's cache as the turn's work", async () => {
+  const BELL = "Fixture lore: the drowned bell lies under the harbour and rings in storms.";
+  const writes: string[] = [];
+  const s = await stage({
+    filesPort: (inner) => ({
+      layers: (scope) => inner.layers(scope),
+      places: (scope, agent) => inner.places(scope, agent),
+      find: (scope, query) => inner.find(scope, query),
+      read: (scope, path, range) => inner.read(scope, path, range),
+      write: (scope, path, op, by) => {
+        if (path.startsWith("sessions/s1/cache/lore-")) writes.push(path);
+        return inner.write(scope, path, op, by);
+      },
+    }),
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "lore_read") },
+    answers: by({
+      chief: [say("@keeper", "Fixture words: read of the bell.", true, "s-1"), reply("Fixture reply: the bell is known.")],
+      keeper: [call("lore_read", { ids: ["bell"] }, "l-1"), words("Fixture keeper: it rings in storms.")],
+    }),
+  });
+  const folder = join(s.dir, "host", "lore");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: BELL }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(s, "keeper", "lore_read").join("\n")).toContain(BELL);
+  expect(writes).toEqual([`sessions/s1/cache/${keptLoreFile("bell", BELL)}`]);
+});
+
+test("while the turn's run is open, the map of the prompt a piece tagged with it writes is kept as the scene's copy in the session's cache, as the turn's work", async () => {
+  const persona = "Fixture persona: Mara is a salvage diver who will not go below the third rope.";
+  const prompt: PromptMessage[] = [
+    { role: "system", content: "Fixture preset: two paragraphs at most." },
+    { role: "system", content: persona },
+    { role: "user", content: "I check the rope before the dive." },
+  ];
+  const blocks: RawBlock[] = [{ name: "Persona", type: "persona_description", role: "system", text: persona, kind: "persona" }];
+  const writes: string[] = [];
+  const s = await stage({
+    filesPort: (inner) => ({
+      layers: (scope) => inner.layers(scope),
+      places: (scope, agent) => inner.places(scope, agent),
+      find: (scope, query) => inner.find(scope, query),
+      read: (scope, path, range) => inner.read(scope, path, range),
+      write: (scope, path, op, by) => {
+        if (path.startsWith("sessions/s1/cache/")) writes.push(path);
+        return inner.write(scope, path, op, by);
+      },
+    }),
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "prompt_map_write") },
+    answers: by({
+      chief: [say("@keeper", "Fixture words: map the prompt.", true, "s-1"), reply("Fixture reply: the prompt is mapped.")],
+      keeper: [call("prompt_map_write", { slices: [{ marker: "persona", kind: "persona", line: "Who the player's character is.", behaviour: "fixed", parts: ["Persona"] }] }, "m-1"), words("Fixture keeper: mapped.")],
+    }),
+  });
+  const req = request("t1", { lead: "chief", prompt });
+  await s.host.givePrompt(req.scope, { messages: prompt, blocks });
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  expect(s.trace.of("tool_ended").filter((record) => record.agent?.key === "keeper" && record.event.tool === "prompt_map_write").map((record) => record.event.result.error === true)).toEqual([false]);
+  expect(writes.filter((path) => path.startsWith("sessions/s1/cache/prompt-map"))).toHaveLength(1);
 });

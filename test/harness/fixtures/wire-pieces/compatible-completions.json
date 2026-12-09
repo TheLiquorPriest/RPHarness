@@ -1,0 +1,40 @@
+[
+  {
+    "url": "http://127.0.0.1:8080/v1/chat/completions",
+    "method": "POST",
+    "headers": {
+      "accept": "application/json",
+      "authorization": "Bearer none",
+      "content-type": "application/json",
+      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "x-stainless-arch": "<arch>",
+      "x-stainless-lang": "js",
+      "x-stainless-os": "<os>",
+      "x-stainless-package-version": "7.59.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "<node-version>",
+      "x-stainless-timeout": "2147483"
+    },
+    "body": "{\"model\":\"fixture-model\",\"messages\":[{\"role\":\"system\",\"content\":\"Fixture keeper: you keep the lamp.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"## Said to you since you last worked\\n\\n### From the player, at 1970-01-01T00:00:00.000Z\\n\\nFixture words one: light the lamp.\"}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"store\":false}"
+  },
+  {
+    "url": "http://127.0.0.1:8080/v1/chat/completions",
+    "method": "POST",
+    "headers": {
+      "accept": "application/json",
+      "authorization": "Bearer none",
+      "content-type": "application/json",
+      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "x-stainless-arch": "<arch>",
+      "x-stainless-lang": "js",
+      "x-stainless-os": "<os>",
+      "x-stainless-package-version": "7.59.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "<node-version>",
+      "x-stainless-timeout": "2147483"
+    },
+    "body": "{\"model\":\"fixture-model\",\"messages\":[{\"role\":\"system\",\"content\":\"Fixture keeper: you keep the lamp.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"## Said to you since you last worked\\n\\n### From the player, at 1970-01-01T00:00:00.000Z\\n\\nFixture words one: light the lamp.\"}]},{\"role\":\"assistant\",\"content\":\"Fixture keeper: done 1.\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"## Said to you since you last worked\\n\\n### From the player, at 1970-01-01T00:00:00.000Z\\n\\nFixture words two: trim the wick.\\n\\n### From the player, at 1970-01-01T00:00:00.000Z\\n\\nFixture words three: wind the clock.\\n\\n## What reached you without asking anything\\n\\n### From the player, at 1970-01-01T00:00:00.000Z\\n\\nFixture note: the oil was delivered at noon.\"}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true},\"store\":false}"
+  }
+]

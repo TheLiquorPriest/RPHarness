@@ -7,7 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { DurablePort, Log, RunScope, Scope } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
@@ -24,12 +24,12 @@ afterEach(async () => {
 });
 
 /** Whether any of `messages` is an answer with nothing in it. */
-function emptyIn(messages: readonly AgentMessage[]): boolean {
+function emptyIn(messages: readonly Message[]): boolean {
   return messages.some((message) => "role" in message && message.role === "assistant" && message.content.every((part) => (part.type === "text" ? part.text === "" : part.type === "thinking" ? part.thinking === "" : false)));
 }
 
 /** Each message as `role:text`, the system's left out. */
-function said(messages: readonly AgentMessage[]): string[] {
+function said(messages: readonly Message[]): string[] {
   return messages.flatMap((message) => ("role" in message && message.role !== "system" ? [`${message.role}:${textOf(message as never)}`] : []));
 }
 

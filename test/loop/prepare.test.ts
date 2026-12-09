@@ -7,7 +7,6 @@
 // part of it, may make calls of its own under the run's limits and stop, and is asked again when
 // the provider refuses a call as too long. Everything here is invented.
 import { describe, expect, test } from "bun:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { type AgentOutcome, Budget, RunTrace } from "../../src/loop";
@@ -20,7 +19,7 @@ const OPENING = "Fixture lead: you tell the story of the harbour at Saltmere.";
 const look = tool("look", async () => said("Fixture: the quay is empty."));
 
 /** The run's fixed context, as a lead's is laid out: the prompt's frame, the prompt, what the session carries, the briefing. */
-const BLOCKS: AgentMessage[] = [
+const BLOCKS: Message[] = [
   { role: "system", content: "Fixture frame: the chat's own prompt follows.", timestamp: 1_000 },
   { role: "user", content: "Fixture prompt: the player asks what moves on the quay.", timestamp: 1_000 },
   { role: "system", content: "Fixture carried: two earlier turns, as they were.", timestamp: 1_000 },
@@ -35,7 +34,7 @@ function fiveCalls(): Reply[] {
 }
 
 /** A request's messages copied as JSON, as the scripted model keeps what it receives. */
-function asSent(messages: readonly AgentMessage[]): unknown {
+function asSent(messages: readonly Message[]): unknown {
   return JSON.parse(JSON.stringify(messages));
 }
 

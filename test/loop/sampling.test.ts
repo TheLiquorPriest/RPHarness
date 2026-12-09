@@ -1,6 +1,6 @@
 // Claim f (§18.1 row 0.2, §13.3 "sampling per call"): the lead's call carries a preset's sampling,
 // set per request: decided for each call as it is made, and in the provider's request as given.
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import type { Model } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { describe, expect, test } from "bun:test";

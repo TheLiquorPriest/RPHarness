@@ -2,7 +2,7 @@
 // waited for its connection, or refused before it was sent) was no call: the work's usage, the budget
 // above it and its trace count none, so a job cancelled before it ran reports no call. It is given
 // back where it was counted as it began, though what its budget counts into changed in between.
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import { type AssistantMessage, createAssistantMessageEventStream, type Model, type Api } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import { Budget } from "../../src/loop/budget";

@@ -3,7 +3,7 @@
 // run takes that verdict, whatever the words it is handed then say; an answer no layer told of is
 // judged by the run on its own words. Every text is invented.
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import { type AssistantMessageEventStream, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { type FailureFacts, withFacts } from "../../src/model/failure";
 import { rigAgent, scriptedModel, user } from "./support";

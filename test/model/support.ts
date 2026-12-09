@@ -4,7 +4,6 @@
 // the rig's own (`USER`), unless a test puts another beside him.
 
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import type { ConnectionsDoc, FilesPort, JsonValue, Layer, Log, ModelsPort, SecretsDoc, Switchable, SwitchesPort, SwitchState, UserScope } from "../../src/contract";
@@ -25,7 +24,7 @@ export async function call(agent: AgentModel, messages: Message[], options: Simp
 export interface SeatedAgent {
   runner: AgentRunner;
   recorder: TraceRecorder;
-  ask(messages: AgentMessage[]): Promise<AgentOutcome>;
+  ask(messages: Message[]): Promise<AgentOutcome>;
 }
 
 export async function seatedAgent(agent: AgentModel, options: { instructions?: string; tools?: LoopTool[]; context?: Message[]; session?: string } = {}): Promise<SeatedAgent> {

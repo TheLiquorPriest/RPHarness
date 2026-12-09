@@ -9,8 +9,7 @@
 // as it came. A turn keeps what it fitted (`PictureFits`) for its own life, so each agent of the turn
 // that is handed the prompt gets the same bytes from one fit; nothing is kept past the turn, and the
 // same picture fits to the same bytes at every turn.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, ImageContent, Model, SystemMessage, TextContent, UserMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, SystemMessage, TextContent, UserMessage, Message } from "@earendil-works/pi-ai";
 import { type FittedImage, fitImage } from "@earendil-works/pi-durable/images/fit";
 import { imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { PromptMessage, PromptPart } from "../contract";
@@ -64,9 +63,9 @@ function picture(part: Extract<PromptPart, { type: "image" }>): ImageContent {
  * no place to go, and each such message is named, by its place in the prompt, with how many
  * pictures it held, for the host to hear.
  */
-export function promptMessages(prompt: readonly PromptMessage[], model: Model<Api>, at: number, mark?: RoleMark): { messages: AgentMessage[]; pictures: { message: number; count: number }[] } {
+export function promptMessages(prompt: readonly PromptMessage[], model: Model<Api>, at: number, mark?: RoleMark): { messages: Message[]; pictures: { message: number; count: number }[] } {
   const pictures: { message: number; count: number }[] = [];
-  const messages = prompt.map((message, index): AgentMessage => {
+  const messages = prompt.map((message, index): Message => {
     const { role, content } = message;
     if (role === "user") return { role: "user", content: typeof content === "string" ? content : content.map((part) => (part.type === "text" ? { type: "text" as const, text: part.text } : picture(part))), timestamp: at };
     if (role === "tool") {
@@ -83,7 +82,7 @@ export function promptMessages(prompt: readonly PromptMessage[], model: Model<Ap
 }
 
 /** Fits a prompt's pictures to what an agent's model takes (`fitPrompt`): the messages as they were where none is fitted. */
-export type PictureFit = (messages: readonly AgentMessage[], model: Model<Api>) => Promise<AgentMessage[]>;
+export type PictureFit = (messages: readonly Message[], model: Model<Api>) => Promise<Message[]>;
 
 /** The fits of a turn's pictures: by a picture's data, then by the limits and type it was fitted to. */
 export type PictureFits = Map<string, Map<string, Promise<FittedImage>>>;
@@ -95,7 +94,7 @@ export type PictureFits = Map<string, Map<string, Promise<FittedImage>>>;
  * none of whose pictures changed is the same message. A picture `kept` holds a fit of, to the same
  * limits, is given that fit; one it does not is fitted and kept there.
  */
-export async function fitPrompt(messages: readonly AgentMessage[], model: Model<Api>, processor: ImageProcessor, leftOut: (type: string) => string | undefined, kept: PictureFits = new Map()): Promise<AgentMessage[]> {
+export async function fitPrompt(messages: readonly Message[], model: Model<Api>, processor: ImageProcessor, leftOut: (type: string) => string | undefined, kept: PictureFits = new Map()): Promise<Message[]> {
   const limits = imageLimits(model);
   return Promise.all(
     messages.map(async (message) => {

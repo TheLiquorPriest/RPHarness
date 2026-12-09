@@ -273,6 +273,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     });
   };
   const answering = new Set<Promise<unknown>>();
+  /** The turns that go on with their earlier run, each until it has ended: a new turn of the session waits for it. */
+  const resumes = new Map<Turn, Promise<unknown>>();
   // A change of a session made on the host's word, outside any agent's work, is a run of its own,
   // numbered 1, with no agent (S-1), told to the host's trace and the chat's live view as it happens.
   const told = (scope: Scope, change: SessionChange): void => {
@@ -341,6 +343,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         sink.error(error);
         return { status: "failed", released: false, error, usage: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reply: "" };
       }
+      // A new turn asked while a turn of its session goes on with its earlier run waits for it to end, then is answered: as two turns of one session asked at once are both answered, so are these, the run that turn goes on with taken up whole, never let go by this one.
+      const before = req.resume !== undefined ? [] : [...resumes].filter(([other]) => sameSession(other.scope, req.scope)).map(([, going]) => going.catch(() => undefined));
       const turn = new Turn(core, req, sink);
       heads.set(chatKey(req.scope.user, req.scope.chat), { session: req.scope.session, turn: req.scope.turn });
       const key = turnKey(req.scope);
@@ -348,12 +352,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       // The connections are read again first, so a hand edit made since holds from this turn's first
       // call. What the read has to say goes to the log, never to an agent: the layer writes each line
       // there once, through the `log` it was given. The turn is already registered, so it can be left.
-      const answered = Promise.all([layer.turnStarting(req.scope.user), hub.holds.ready(req.scope.user)]).then(() => turn.answer(signal));
+      const answered = Promise.all([layer.turnStarting(req.scope.user), hub.holds.ready(req.scope.user), ...before]).then(() => turn.answer(signal));
       answering.add(answered);
+      if (req.resume !== undefined) resumes.set(turn, answered);
       try {
         return await answered;
       } finally {
         answering.delete(answered);
+        resumes.delete(turn);
         if (turns.get(key) === turn) turns.delete(key);
       }
     },

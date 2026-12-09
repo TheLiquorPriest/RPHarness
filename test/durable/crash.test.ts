@@ -282,4 +282,25 @@ if (process.env.CRASH_CHILD !== undefined) {
       await s.close();
     }
   });
+
+  test("a resume of a turn whose run a crash left parked, and a new turn of its session asked at the same moment, are both answered, as two turns of one session asked at once are: the resume takes the run up whole, the new turn is answered once it has ended, nothing is let go and nothing then waits", async () => {
+    const s = await after(await crashed("turn"), { answers: Array(4).fill({ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }) });
+    try {
+      // Asked of the harness in this order, in one go: the resume first, the new turn while it has yet to reach the run. (The new turn first refuses the resume, as a resume asked while a turn of its session works is refused.)
+      const one = request("t1", { lead: "keeper", resume: {} });
+      const two = request("t2", { lead: "keeper", parent: "t1", carry: "continuing" });
+      await s.host.givePrompt(one.scope, { messages: one.prompt });
+      await s.host.givePrompt(two.scope, { messages: two.prompt });
+      const resumed = s.harness.answer(one, new WatchedSink(), new AbortController().signal);
+      const next = s.harness.answer(two, new WatchedSink(), new AbortController().signal);
+      expect(await settles(Promise.all([resumed, next]))).toBe(true);
+      expect(await resumed).toMatchObject({ status: "released", resumed: { after: "restart" } });
+      expect((await next).status).toBe("released");
+      expect(s.logged.filter((line) => line.message === LET_GO)).toEqual([]);
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+      expect(await settles(s.harness.close())).toBe(true);
+    } finally {
+      await s.close();
+    }
+  });
 }

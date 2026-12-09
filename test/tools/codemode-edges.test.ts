@@ -1,0 +1,207 @@
+// Code mode at its edges (4.96), in whole turns of the folder host: a script that spins is ended at
+// once by a stop of its turn, of its job, and by the harness's close, while another chat's turn goes on
+// as fast as without it; its time, its memory and its output are held to the user's settings; it reaches
+// nothing but its agent's tools (no file system, socket or environment, no tool its agent does not
+// hold); a call that needs the player's word waits for it; and a picture is drawn only for an agent
+// that may draw, on the connection named for pictures, counted, traced and kept as the agent's own.
+// Every name, text and picture is invented.
+import { afterEach, expect, test } from "bun:test";
+import type { Message } from "@earendil-works/pi-ai";
+import type { ApprovalsPort, SwitchesPort, TraceRecord } from "../../src/contract";
+import { CHAT, png, request, said, type Stage, stage, USER, WatchedSink } from "../harness/support";
+import { jobOf } from "../jobs/support";
+import { anthropicStream, anthropicTurn } from "../model/support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+const ON: SwitchesPort = { state: async () => "on" };
+const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [codemode, world_apply]\ngiven: [prompt:*]\n---\nFixture lead: you run the turn.\n";
+const SPIN = "while (true) {}";
+const WORLD = { world_apply: { tier: "write" as const, lane: "engine", description: "Fixture: records a change.", run: async () => said("recorded") } };
+
+/** The text of the last message of a request: what the agent was handed after its call. */
+function lastResult(messages: readonly Message[]): string {
+  const last = messages.at(-1);
+  return last?.role === "toolResult" ? last.content.map((part) => (part.type === "text" ? part.text : "")).join("") : "";
+}
+
+/** A stage whose lead calls code mode with `code` at its first call and replies at every other. */
+async function scripted(code: string, more: Partial<Parameters<typeof stage>[0]> = {}): Promise<Stage> {
+  return (open = await stage({
+    files: { ".agents/lead.md": LEAD },
+    switches: ON,
+    tools: WORLD,
+    answers: [{ pieces: [{ call: "codemode", args: { code }, id: "cm-1" }] }, { pieces: [{ text: "<reply>Fixture.</reply>" }] }, { pieces: [{ text: "<reply>Fixture.</reply>" }] }, { pieces: [{ text: "<reply>Fixture.</reply>" }] }],
+    ...more,
+  }));
+}
+
+/** Whether a record is the start of the call `cm-1`: its script runs from then. */
+const scriptStarted = (record: TraceRecord): boolean => record.event.kind === "tool_started" && record.event.callId === "cm-1";
+
+/** How long a turn of another chat of the same harness takes, ms. */
+async function otherTurn(s: Stage, session: string): Promise<number> {
+  const from = performance.now();
+  const { outcome } = await s.turn(request("t1", { lead: "lead", scope: { user: USER, chat: CHAT, session, turn: "t1" } }));
+  expect(outcome.status).toBe("released");
+  return performance.now() - from;
+}
+
+test("a spinning script runs until a stop of its turn ends it at once; while it spins the trace shows it running and another session's turn answers as fast as without it", async () => {
+  const s = await scripted(SPIN);
+  const stop = new AbortController();
+  const turn = s.turn(request("t1", { lead: "lead" }), new WatchedSink(s.clock), stop.signal);
+  await s.trace.seen(scriptStarted);
+  // Running: started, not ended, and still so a while on.
+  await Bun.sleep(300);
+  expect(s.trace.of("tool_ended").filter((record) => record.event.callId === "cm-1")).toEqual([]);
+  const during = await otherTurn(s, "s2");
+  const from = performance.now();
+  stop.abort();
+  const { outcome } = await turn;
+  const ended = performance.now() - from;
+  expect(outcome.status).toBe("stopped");
+  expect(ended).toBeLessThan(1_000);
+  const after = await otherTurn(s, "s3");
+  expect(during).toBeLessThan(Math.max(3 * after, after + 500));
+}, 30_000);
+
+test("a spinning script is ended at once by a stop of its job", async () => {
+  const s = (open = await stage({
+    files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [codemode]\n---\nFixture keeper: you count.\n" },
+    switches: ON,
+    answers: [{ pieces: [{ call: "codemode", args: { code: SPIN }, id: "cm-1" }] }],
+  }));
+  const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: "Count the bells." }));
+  await s.trace.seen(scriptStarted);
+  const from = performance.now();
+  await s.harness.jobs!.cancel(USER, job.id);
+  await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.id === job.id && record.event.job.state === "cancelled"));
+  expect(performance.now() - from).toBeLessThan(1_000);
+}, 30_000);
+
+test("a spinning script is ended by the harness's close, which ends", async () => {
+  const s = await scripted(SPIN);
+  const turn = s.turn(request("t1", { lead: "lead" }));
+  await s.trace.seen(scriptStarted);
+  const from = performance.now();
+  await s.harness.close();
+  await turn;
+  expect(performance.now() - from).toBeLessThan(2_000);
+  open = undefined;
+}, 30_000);
+
+test("a script is ended at the user's time for scripts, and fails past his memory and output, in the shipped words, the harness going on", async () => {
+  let s = await scripted(SPIN, { config: "codemode:\n  scriptSeconds: 1\n" });
+  const from = performance.now();
+  await s.turn(request("t1", { lead: "lead" }));
+  expect(performance.now() - from).toBeGreaterThanOrEqual(900);
+  expect(lastResult(s.model.requests[1]?.messages ?? [])).toMatch(/^The script failed after 1\.\d seconds\.\nOutput:\nThe script threw:\nThe script did not finish in time\. It was ended after \d+ ms\.\n\nIt had called no tool\.$/);
+  await s.close();
+
+  s = await scripted("const kept = []; while (true) kept.push(new Array(1e6).fill(1));", { config: "codemode:\n  heapBytes: 16777216\n" });
+  await s.turn(request("t1", { lead: "lead" }));
+  expect(lastResult(s.model.requests[1]?.messages ?? [])).toContain("The script threw:\nInternalError: out of memory");
+  // The harness goes on: the next turn is answered.
+  expect((await s.turn(request("t2", { lead: "lead" }))).outcome.status).toBe("released");
+  await s.close();
+
+  s = await scripted('text("a".repeat(5000));', { config: "codemode:\n  outputChars: 1000\n" });
+  await s.turn(request("t1", { lead: "lead" }));
+  expect(lastResult(s.model.requests[1]?.messages ?? [])).toContain("The script printed more than 1000 characters, or made more than 100000 calls of text(), image() and console.");
+}, 30_000);
+
+test("a script reaches no file system, socket, timer, module or environment, nor a tool its agent does not hold, and a call that needs the player's word waits for it", async () => {
+  // The script asks for a module by import, which the sandbox must refuse: the boundary under test, inside the script's own text.
+  const probe = [
+    "const kinds = [typeof require, typeof process, typeof fetch, typeof setTimeout, typeof WebAssembly, typeof Bun, typeof Deno].join(\",\");",
+    "let imported; try { await import(\"node:fs\"); imported = \"imported\"; } catch { imported = \"refused\"; }",
+    "let unheld; try { await tools.lamp_check({}); unheld = \"called\"; } catch (error) { unheld = error.message; }",
+    "const wrote = await tools.world_apply({});",
+    "text(`${kinds} | ${imported} | ${unheld} | ${wrote}`);",
+  ].join("\n");
+  const asked: string[] = [];
+  const approvals: ApprovalsPort = { permission: async () => "confirm", asked: async (_scope, ask) => (asked.push(`${ask.tool}:${ask.lane}`), { go: true }), settled: async () => undefined };
+  const lamp: string[] = [];
+  const s = await scripted(probe, { approvals, tools: { ...WORLD, lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => (lamp.push("ran"), said("lit")) } } });
+  await s.turn(request("t1", { lead: "lead" }));
+  const output = lastResult(s.model.requests[1]?.messages ?? []);
+  expect(output).toMatch(/^The script finished after [\d.]+ seconds\.\nOutput:\nundefined,undefined,undefined,undefined,undefined,undefined,undefined \| refused \| tools\.lamp_check does not exist\. .* \| recorded$/);
+  expect(lamp).toEqual([]);
+  expect(s.trace.of("tool_started").filter((record) => record.event.tool === "lamp_check")).toEqual([]);
+  expect(asked).toEqual(["world_apply:engine"]);
+}, 30_000);
+
+const CLAUDE = { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" } as const;
+const EASEL = { name: "Easel", provider: "openrouter", auth: "key", model: "openai/gpt-4o" } as const;
+const FLUX = "black-forest-labs/flux.2-pro";
+const PICTURE = png(64, 48);
+const B64 = Buffer.from(PICTURE).toString("base64");
+const DRAWS = 'const [model] = await models.getAvailableOfType("image");\nlet said;\ntry { const drawn = await models.generateImages(model, { input: [{ type: "text", text: "the harbour at dusk" }] }); image(drawn.output[0]); said = drawn.stopReason; } catch (error) { said = error.message; }\ntext(said);';
+
+/** A painter folder holding code mode, with the right to draw where `right` is given. */
+function painter(right: "yes" | undefined): Record<string, string> {
+  return {
+    ".agents/painter/agent.yml": 'description: "Fixture painter."\n',
+    ".agents/painter/config.yml": 'connection: "default"\n',
+    ".agents/painter/tools.yml": 'tools:\n  codemode: "held"\n',
+    ...(right !== undefined ? { ".agents/painter/permissions.yml": `draw: "${right}"\n` } : {}),
+    ".agents/painter/system-prompt.md": "Fixture painter: you do what you are asked to.\n",
+  };
+}
+
+/** Anthropic answers the painter (a script at its first call, a reply after); OpenRouter draws `PICTURE` at a billed cost. */
+async function drawing(right: "yes" | undefined): Promise<{ s: Stage; chats: Record<string, unknown>[]; images: Record<string, unknown>[] }> {
+  const chats: Record<string, unknown>[] = [];
+  const images: Record<string, unknown>[] = [];
+  const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const sent = new Request(input, init);
+    const body = JSON.parse(await sent.text()) as Record<string, unknown>;
+    if (sent.url.includes("openrouter.ai")) {
+      images.push(body);
+      return new Response(JSON.stringify({ data: [{ b64_json: B64, media_type: "image/png" }], usage: { prompt_tokens: 12, completion_tokens: 1024, completion_tokens_details: { image_tokens: 1024 }, cost: 0.03 } }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    chats.push(body);
+    const events = chats.length === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "codemode", input: { code: DRAWS } } }) : anthropicTurn({ text: "<reply>Fixture.</reply>" });
+    return new Response(anthropicStream(events), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const s = (open = await stage({ fetch: Object.assign(fetch, { preconnect: (): void => undefined }), answers: [], switches: ON, files: painter(right), config: `pictures:\n  connection: Easel\n  model: ${FLUX}\n` }));
+  const claude = await s.harness.models.save(USER, CLAUDE, "sk-ant-api03-fixture-0123456789abcdef");
+  await s.harness.models.setDefault(USER, claude.id);
+  await s.harness.models.save(USER, EASEL, "sk-or-fixture-easel-0123456789");
+  return { s, chats, images };
+}
+
+test("a script draws only for an agent that may draw: on the connection named for pictures, counted, traced and kept as its own call, and shown to it", async () => {
+  const { s, chats, images } = await drawing("yes");
+  const { outcome } = await s.turn(request("t1", { lead: "painter" }));
+  expect(outcome.status).toBe("released");
+  expect(images).toHaveLength(1);
+  expect(images[0]).toMatchObject({ model: FLUX, prompt: "the harbour at dusk" });
+  const [drawn] = s.trace.of("picture_drawn");
+  expect(drawn?.event).toMatchObject({ connection: "Easel", model: FLUX, pictures: 1 });
+  const callId = drawn?.event.kind === "picture_drawn" ? drawn.event.callId : "";
+  expect(callId).toMatch(/^toolu_1\/c\d+$/);
+  const [kept] = s.trace.of("picture_kept");
+  const path = kept?.event.kind === "picture_kept" ? (kept.event.kept[0]?.path ?? "") : "";
+  const read = await s.env.files.readBytes(request("t1").scope, path);
+  expect(read.status === "bytes" ? [...read.data] : read).toEqual([...PICTURE]);
+  // Counted once, as the agent's: the two chat calls and the drawing.
+  expect(outcome.usage.calls).toBe(3);
+  expect(outcome.usage.cost?.total).toBeGreaterThanOrEqual(0.03);
+  // What the script showed reaches the painter, and what it said after.
+  const answer = JSON.stringify(chats[1]);
+  expect(answer).toContain(B64);
+  expect(answer).toContain("stop");
+}, 30_000);
+
+test("a script of an agent that may not draw draws nothing and is told so", async () => {
+  const { s, chats, images } = await drawing(undefined);
+  await s.turn(request("t1", { lead: "painter" }));
+  expect(images).toHaveLength(0);
+  expect(JSON.stringify(chats[1])).toContain("A script of yours cannot draw. You do not hold the right to draw, or the user has named no connection for pictures.");
+}, 30_000);

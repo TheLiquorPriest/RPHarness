@@ -71,7 +71,14 @@ function newestSummary(log: SessionLog, path: readonly SessionEntry[]): Compacte
   return undefined;
 }
 
-/** The turns a summary leaves as they were: those on the path from the first it kept (or the attempt shown again in its place). With no summary, every one. */
+/**
+ * The turns a summary leaves as they were: those on the path from the first it kept (or the attempt
+ * shown again in its place), and those before it that no summary standing on the path stood for,
+ * as when an earlier build's lines, carried after the summary was written, were joined before it:
+ * a summary that never saw a turn does not take its place. A summary written before the turns it
+ * stood for were kept with it (no `turns`) stands for every turn before the first it kept. With no
+ * summary, every one.
+ */
 function unsummarized(log: SessionLog, turns: readonly PathTurn[], path: readonly SessionEntry[], compacted: CompactedEntry | undefined): PathTurn[] {
   if (compacted === undefined) return [...turns];
   const kept = log.inPlaceOf(compacted.kept);
@@ -79,7 +86,18 @@ function unsummarized(log: SessionLog, turns: readonly PathTurn[], path: readonl
   // The turn it kept first is not on this path: the turn the summary was written for, before its own entry.
   if (start < 0) return [];
   const after = new Set(path.slice(start).map((entry) => entry.id));
-  return turns.filter((turn) => after.has(turn.entry.id));
+  // What the summaries on the path up to this one stood for: the turns each names, and every entry before the first kept by one that names none.
+  const stood = new Set<string>();
+  let wholeTo = -1;
+  const upTo = path.indexOf(compacted);
+  for (const entry of upTo < 0 ? path : path.slice(0, upTo + 1)) {
+    if (entry.type !== "compacted" || !summaryStands(log, entry)) continue;
+    if (entry.turns === undefined) wholeTo = Math.max(wholeTo, path.findIndex((step) => step.id === log.inPlaceOf(entry.kept)));
+    else for (const name of entry.turns) stood.add(name);
+  }
+  if (upTo < 0 && compacted.turns === undefined) wholeTo = Math.max(wholeTo, start);
+  else if (upTo < 0) for (const name of compacted.turns!) stood.add(name);
+  return turns.filter((turn) => after.has(turn.entry.id) || (!stood.has(turn.entry.turn) && path.indexOf(turn.entry) >= wholeTo));
 }
 
 /** How much of a call's answer a session carries: the most characters, and nothing for the whole. */

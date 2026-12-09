@@ -26,14 +26,16 @@
 // The runs' cases hold the requests of each kind of run that moved onto a seat after the lead's
 // (4.82): an agent started by `task` or by `delegate`, a judge, a tag check, a compaction's save
 // and summary, and a helper a standing session's stretch starts by `task`, each on four kinds of
-// connection. Their record was made at `bbbde18`, where the judge, the tag check and the compaction
-// still ran on pi-agent-core's `Agent`; the stretch's helper's at `fbd7462`, once a standing
-// session's records stamped the host's clock (before, its inbox's heading carried the machine's
-// time), where the helper still ran on `Agent`. It is never made again for them.
+// connection. Their record was committed in `1f2626d`, made from the code of `bbbde18`, where the
+// judge, the tag check and the compaction still ran on pi-agent-core's `Agent`; the stretch's
+// helper's was committed in `38ebda3`, made from the code of `fbd7462`, once a standing session's
+// records stamped the host's clock (before, its inbox's heading carried the machine's time), where
+// the helper still ran on `Agent`. It is never made again for them.
 //
-// A fork a standing session's stretch asks for by `task` is held too, its record made at `02dc0a5`,
-// the first line where it answers: before, such a fork waited on its caller for good and sent no
-// request, so no earlier request of it could exist. It is never made again either.
+// A fork a standing session's stretch asks for by `task` is held too, its record committed in
+// `54afc49`, made from the code of `02dc0a5`, the first line where it answers: before, such a fork
+// waited on its caller for good and sent no request, so no earlier request of it could exist. It is
+// never made again either.
 //
 // What a request carries of the machine it runs on (its platform, its architecture, the runtime's
 // version, which some clients put in their headers) is written in the record as a name in angle

@@ -12,7 +12,9 @@
 // listed, a named kind's whole catalogue), read when asked, and a compatible server's list is
 // fetched through `refreshModels` as pi-ai refreshes a dynamic provider. Its auth is pi-ai's
 // `ApiKeyAuth`, resolved at each call from the user's documents (book.ts); a call it cannot sign
-// carries what it found to its stream (unmade.ts).
+// carries what it found to its stream (unmade.ts). Its models of every type (`getAllModels`) are its
+// chat models and its kind's image models as pi's catalogue lists them, and it draws
+// (`generateImages`) on pi-ai's own provider of its kind, as it streams (draw.ts).
 import type { Api, AssistantMessageEventStream, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
@@ -21,6 +23,7 @@ import type { CallDeps, ConnectionCall, Given } from "./call";
 import { providerIdOf } from "./book";
 import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, shapeOf, termsOf } from "./call";
 import type { ProviderKind } from "./kinds";
+import { drawsOn } from "./draw";
 import { unmadeAuth, unmadeIn } from "./unmade";
 import { errorWords } from "./words";
 
@@ -143,6 +146,9 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     name: connection.name,
     auth: { apiKey: { name: connection.name, resolve: ({ signal }) => resolve(signal) } },
     getModels: modelsOf,
+    // Its kind's image models as pi's catalogue lists them, on this connection: at its address where it gives one and its kind takes one (`draw.ts`).
+    getAllModels: () => [...modelsOf(), ...deps.pi.getModelsOfType("image", kind.id).map((m) => ({ ...m, provider: id, baseUrl: kind.ownAddress === true ? m.baseUrl : (connection.baseUrl ?? m.baseUrl) }))],
+    generateImages: drawsOn(deps, connection, kind, given),
     ...(kind.needsBaseUrl
       ? {
           refreshModelsAuth: "configured" as const,

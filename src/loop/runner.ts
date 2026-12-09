@@ -38,7 +38,7 @@ import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
-import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room } from "./budget";
+import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
 import { PlaceLine } from "./line";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
@@ -758,7 +758,7 @@ export class AgentRunner {
    */
   #spent(stint: Stint, message: AssistantMessage): Usage {
     const priced = stint.price !== undefined && !stint.unmade;
-    const used = usageOf(message, priced);
+    const used = usageOf(message.usage, priced);
     if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
     const ratio = this.#ratio();
     let estimated = false;
@@ -2078,14 +2078,6 @@ function ownSizes(message: Message, as: MadePart | undefined): PartSize[] {
     case "user":
       return [{ part: as ?? "brief", chars: contentText(message.content).length }];
   }
-}
-
-/** A call's tokens as the contract counts them, what was sent including what the cache read and wrote; and where it is priced, or its provider billed it, what it cost as pi-ai reckoned it. */
-function usageOf(message: AssistantMessage, priced: boolean): Usage {
-  const { input, output, cacheRead, cacheWrite, reasoning, cost } = message.usage;
-  const billed = cost.totalFromProvider === true;
-  const costs = priced || billed ? { cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } } : {};
-  return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}), ...costs };
 }
 
 /** What a call's tokens (the contract's count: what was sent holds what the cache read and wrote) cost at `price`, by pi-ai's own reckoning (which reads a model's price alone). */

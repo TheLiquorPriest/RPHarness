@@ -7,6 +7,7 @@
 // connections, keys and sign-ins are never listed, used or changed for another.
 
 import type { Effort, Scope, Usage, UserScope } from "./common";
+import type { CallFailureKind } from "./trace";
 import type { JsonObject, JsonValue } from "./json";
 import type { PromptMessage } from "./prompt";
 
@@ -184,6 +185,8 @@ export interface ProviderOffer {
   needsBaseUrl: boolean;
   /** It makes embeddings (`ModelsApi.embed`), for a connection of it that signs with a key or with nothing: one signed in makes none. */
   embeds: boolean;
+  /** It draws pictures (`ModelsApi.draw`, the tool `picture_draw`): pi's catalogue lists image models of it. */
+  draws: boolean;
 }
 
 /** The Connections page's list. */
@@ -213,6 +216,56 @@ export type Embedded =
   | { status: "embedded"; connection: string; model: string; vectors: number[][] }
   | { status: "none"; words: string }
   | { status: "failed"; words: string };
+
+/** Why a call on a connection could not be signed, or was refused a redirect: the connection is gone, its key or headers wait on the host's switches, the secrets could not be read, it has no key, its sign-in is not there, could not be renewed or kept. */
+export type UnmadeCode = "connection_gone" | "connection_waits" | "secrets_unread" | "no_key" | "no_signin" | "signin_unrenewed" | "signin_store" | "redirected";
+
+/** A picture asked of the user's picture connection (`pictures.connection`, `pictures.model`). */
+export interface DrawAsk {
+  prompt: string;
+  /** Pictures to draw from, in order: an edit, a variation, a likeness. */
+  from?: readonly { data: Uint8Array; mimeType: string }[];
+  /** Sent to the provider unchanged ("16:9"); absent: `pictures.aspectRatio`, else the model's own. */
+  aspectRatio?: string;
+}
+
+/** A picture as drawn: its bytes, the type they are, and its size in pixels where it could be read. */
+export interface DrawnPicture {
+  data: Uint8Array;
+  mimeType: string;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Why no picture came, as a code and its data; the host words it. `connection_gone`: the connection
+ * named for pictures is not among his. `draws_none`: its provider draws no pictures in pi. `unknown_model`:
+ * pi's list holds no such image model of its provider and `pictures.api` names none of `apis`, the image
+ * APIs its provider declares, which could be named. `takes_no_pictures`: pictures to draw from were given
+ * to a model that takes none. An `UnmadeCode`: the call could not be signed. `too_big`: the prompt is
+ * more than the connection's whole minute takes. `failed`: the provider failed, as `kind` says, after
+ * `tries` tries, `said` its own words where it gave any. `no_picture`: it answered with no picture,
+ * `said` the model's own text where it wrote any. `stopped`: the caller's signal stopped it.
+ */
+export type DrawFailure =
+  | { code: "draws_none"; connection: string; provider: string }
+  | { code: "unknown_model"; connection: string; model: string; apis: string[] }
+  | { code: "takes_no_pictures"; connection: string; model: string }
+  | { code: UnmadeCode; connection: string }
+  | { code: "too_big"; connection: string; max: number; value: number }
+  | { code: "failed"; connection: string; model: string; kind: CallFailureKind; status?: number; said?: string; tries: number }
+  | { code: "no_picture"; connection: string; model: string; said?: string; tries: number }
+  | { code: "stopped" };
+
+/**
+ * Pictures drawn on the user's picture connection (`ModelsApi.draw`). `none`: no connection or no model is
+ * named for pictures, so nothing was drawn or spent. `failed`: why none came. `said`: text the model wrote
+ * beside its pictures. `usage` is what the call cost, its failed tries included, where anything was spent.
+ */
+export type Drawn =
+  | { status: "drawn"; connection: string; model: string; pictures: DrawnPicture[]; said?: string; usage: Usage }
+  | { status: "none" }
+  | { status: "failed"; failure: DrawFailure; usage?: Usage };
 
 /**
  * Where a figure of a model came from: the user's entry; pi's catalogue as pinned; `earlier`, what an
@@ -362,8 +415,8 @@ export interface ModelsApi {
   setDefault(user: string, id: string | null): Promise<void>;
   /** One tiny call on the user's connection. */
   test(user: string, id: string, signal?: AbortSignal): Promise<ConnectionTest>;
-  /** The models a connection of the user's offers (null: his default connection). */
-  models(user: string, connection: string | null): Promise<ModelChoice[]>;
+  /** The models a connection of the user's offers (null: his default connection): its chat models, or with `of: "picture"` the image models pi's catalogue lists for its provider. */
+  models(user: string, connection: string | null, of?: "chat" | "picture"): Promise<ModelChoice[]>;
   /** A model's limits as RPH uses them; the connection's own model when `model` is absent. */
   limits(user: string, connection: string | null, model?: string): Promise<ModelLimits>;
   /**
@@ -381,6 +434,13 @@ export interface ModelsApi {
    * place, the provider wait, a call that met nothing or 429 or 5xx made again, its connection's throttle.
    */
   embed(user: string, texts: readonly string[], signal?: AbortSignal): Promise<Embedded>;
+  /**
+   * Draws on the user's picture connection (`pictures.connection`, `pictures.model`, at the levels every
+   * chat shares): one call of pi-ai's, held to the connection's throttle, signed as every call on it is,
+   * each try waited on no longer than `pictures.waitSeconds`, made again as a failed call is. Nothing is
+   * kept: the host keeps what it is given, and its cost is the host's to count.
+   */
+  draw(user: string, ask: DrawAsk, signal?: AbortSignal): Promise<Drawn>;
   /** The user's sign-ins: their tokens are his alone. */
   signIn(user: string): SignInApi;
   /** Passes a request through to the user's connection and streams the answer to `sink`. Resolves after `finish` or `error`. */

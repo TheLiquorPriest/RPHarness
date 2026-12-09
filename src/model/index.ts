@@ -9,8 +9,8 @@
 //   call is shaped from the agent's connection as it stands at the time of the call;
 // - the host's way in (the contract's `ModelsApi`): the connections as the Connections page keeps
 //   them, a connection's test call and its models, each model's limits, the sign-ins to Anthropic
-//   and OpenAI, requests passed through, and the vectors of texts for a host's search by meaning
-//   (embed.ts), each for the user it names;
+//   and OpenAI, requests passed through, the vectors of texts for a host's search by meaning
+//   (embed.ts), and pictures drawn on the connection for pictures (draw.ts), each for the user it names;
 // - the end of an agent session's prompt cache (`ended`), the user's session alone;
 // - a turn's start (`turnStarting`): the user's connections are read again through the host, so that
 //   a hand edit made since holds from the turn's first call.
@@ -41,6 +41,7 @@ import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsO
 import { type ConnectionProvider, type Listed, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
+import { draw, kindDraws } from "./draw";
 import { isRecord } from "../contract/json";
 import { KINDS, builtInProviders, kindOf } from "./kinds";
 import { reportedOf } from "./limits";
@@ -326,10 +327,10 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
 
   const api: ModelsApi = {
     async list(user) {
-      const { book } = deskOf(user);
+      const { book, calls } = deskOf(user);
       const chosen = await book.defaultId();
       const views = await Promise.all((await book.connections()).map((c) => viewOf(book, c, chosen)));
-      return { connections: views, default: chosen, providers: KINDS.map((k) => ({ id: k.id, name: k.name, auth: [...k.auth], apis: [...k.apis], needsBaseUrl: k.needsBaseUrl, embeds: k.embeddings !== undefined })) };
+      return { connections: views, default: chosen, providers: KINDS.map((k) => ({ id: k.id, name: k.name, auth: [...k.auth], apis: [...k.apis], needsBaseUrl: k.needsBaseUrl, embeds: k.embeddings !== undefined, draws: kindDraws(calls, k) })) };
     },
     async save(user, input, key, id) {
       const { book } = deskOf(user);
@@ -362,13 +363,15 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         wait?.clear();
       }
     },
-    async models(user, connectionId) {
+    async models(user, connectionId, of) {
       const desk = deskOf(user);
       const { book, calls } = desk;
       const c = await book.connection(connectionId);
       if (c === null) throw new Error(connectionId === null ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
+      // Its kind's image models as pi's catalogue lists them: none for a provider pi draws nothing on.
+      if (of === "picture") return calls.pi.getModelsOfType("image", kind.id).map((m) => ({ id: m.id, name: m.name }));
       if (!kind.needsBaseUrl) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
       // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
       const id = providerIdOf(c.id);
@@ -392,6 +395,16 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken);
     },
     embed: (user, texts, signal) => embed(deskOf(user).calls, texts, signal),
+    // A host's own picture has no chat in view: its settings are the levels every chat shares, and each try that failed is said in the log, with its facts.
+    draw: (user, ask, signal) =>
+      draw(deskOf(user).calls, ask, {
+        scope: { user },
+        told: (event) => {
+          if (event.kind !== "try_failed") return;
+          const { kind: _kind, usage: _usage, ...facts } = event;
+          deps.log("A try at drawing a picture failed.", facts);
+        },
+      }, signal),
     signIn: (user) => deskOf(user).signIn,
     pass: (user, request, sink, signal) => passRequest(deskOf(user).calls, request, sink, signal),
     toolSecrets: (user) => deskOf(user).book.toolSecretNames(),

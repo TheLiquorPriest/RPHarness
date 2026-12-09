@@ -189,8 +189,30 @@ export async function carriedFields(input: CarriedInput): Promise<Fields | undef
   const opened = tree.opensWith?.summary ?? path.findLast((entry) => entry.type === "opened")?.summary;
   if (carry === "nothing") return fieldsOf(carry, opened, undefined, []);
   const compacted = input.compacted ?? newestSummary(tree, path);
-  const turns = unsummarized(tree, turnsOn(tree, path), path, compacted);
-  return fieldsOf(carry, opened, compacted?.summary, carry === "continuing" ? continuing(turns, input.results) : await records(input, turns));
+  const all = turnsOn(tree, path);
+  const turns = unsummarized(tree, all, path, compacted);
+  const laid = carry === "continuing" ? continuing(turns, input.results) : await records(input, turns);
+  const among = summedAmong(all, turns, compacted);
+  if (among === undefined) return fieldsOf(carry, opened, compacted?.summary, laid);
+  // A summary made of later turns while earlier ones could not be read stands where the turns it sums up stood, the earlier turns before it.
+  const at = laid.findIndex((entry) => typeof entry["n"] === "number" && entry["n"] > among.last);
+  return fieldsOf(carry, opened, undefined, at < 0 ? [...laid, among.entry] : [...laid.slice(0, at), among.entry, ...laid.slice(at)]);
+}
+
+/**
+ * The entry a summary takes among the turns (`{summed, from, to?}`), where carried turns come before
+ * the turns it sums up that it does not: undefined where every carried turn follows it, or it names
+ * no turn of its own.
+ */
+function summedAmong(all: readonly PathTurn[], turns: readonly PathTurn[], compacted: CompactedEntry | undefined): { entry: JsonObject; last: number } | undefined {
+  if (compacted?.turns === undefined || !said(compacted.summary)) return undefined;
+  const names = new Set(compacted.turns);
+  const summed = all.filter((turn) => names.has(turn.entry.turn));
+  if (summed.length === 0) return undefined;
+  const from = summed[0]!.n;
+  const to = summed.at(-1)!.n;
+  if (!turns.some((turn) => turn.n < from)) return undefined;
+  return { entry: { summed: compacted.summary, from, ...(to !== from ? { to } : {}) }, last: to };
 }
 
 /** What the records a block of the records mode carries weigh, by the model layer's estimate: each record's text, and not the summary they follow. */

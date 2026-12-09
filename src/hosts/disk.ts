@@ -85,7 +85,7 @@ export interface HostDisk {
   folder(path: string, mode?: number): Promise<void>;
   /** Sets what is at a path to `mode`, whatever it was (Pi's `setMode`). */
   mode(path: string, mode: number): Promise<void>;
-  /** Replaces a file whole (making it, and the folders above it): a reader meets the old file or the new one, never half of either. It is made with `mode`, `0o644` where none is given (less the process's mask), whatever mode the file it replaces had. In the file's turn (`one`, `Place`). */
+  /** Replaces a file whole (making it, and the folders above it): a reader meets the old file or the new one, never half of either. It is made with the mode asked (`0o644` where none is), less the process's mask, as the line made it, whatever mode the file it replaces had. In the file's turn (`one`, `Place`). */
   replace(path: string, data: string | Uint8Array, mode?: number): Promise<void>;
   /** Adds to a file's end, making it and the folders above it. In the file's turn (`one`, `Place`). */
   append(path: string, data: string | Uint8Array): Promise<void>;
@@ -249,6 +249,7 @@ export function hostDisk(env: ExecutionEnv, options: HostDiskOptions): HostDisk 
       const folder = dirname(path);
       const temp = join(folder, `.${randomUUID()}.tmp`);
       try {
+        // The mode asked, less the process's mask, as the line made it: under a mask of 022 a file asked 0o644 is 0644, and one asked 0o600 is 0600.
         getOrThrow(await env.writeFile(temp, data, context, { mode: mode ?? 0o644 }));
         getOrThrow(await env.flushFile(temp, context));
         getOrThrow(await env.renameFile(temp, path, context));

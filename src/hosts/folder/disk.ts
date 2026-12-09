@@ -26,7 +26,7 @@ export async function readJson(disk: HostDisk, path: string): Promise<unknown> {
   }
 }
 
-/** Writes a value as JSON, whole (`HostDisk.replace`): a reader meets the old file or the new one, never half of either. `mode` is the file's (0o600 for a secret; 0o644 where none is given). */
+/** Writes a value as JSON, whole (`HostDisk.replace`): a reader meets the old file or the new one, never half of either. `mode` is the one asked (0o600 for a secret; 0o644 where none is), less the process's mask. */
 export async function writeJson(disk: HostDisk, path: string, value: unknown, mode?: number): Promise<void> {
   await disk.replace(path, `${JSON.stringify(value, null, 2)}\n`, mode);
 }

@@ -726,10 +726,10 @@ export interface LiveApi {
   running(user: string): RunView[];
   /** Sends every item of the runs that match, as it happens. The returned function stops it. */
   subscribe(filter: LiveFilter, listener: (item: LiveItem) => void): () => void;
-  /** Holds the user's run, every agent of it at its next call (C-19). False: he has no such run going on, or it was held already by his pause. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
-  pause(user: string, run: string): boolean;
-  /** Lets his pause of the run go; false where there was none. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
-  letGo(user: string, run: string): boolean;
+  /** Holds the user's run, every agent of it at its next call (C-19). False: he has no such run going on, or it was held already by his pause. Settles once the pause is kept where it outlasts a restart (a job's run's). Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
+  pause(user: string, run: string): Promise<boolean>;
+  /** Lets his pause of the run go; false where there was none. Settles once a pause kept past a restart is gone. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
+  letGo(user: string, run: string): Promise<boolean>;
   /** Says something to the run's main agent, which hears it at its next call as the owner's words and the trace shows it (C-19); false: he has no such run, or the words are empty. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   say(user: string, run: string, words: string): boolean;
   /**
@@ -747,10 +747,10 @@ export interface LiveApi {
    * names a session); settles once they are stored. Owner's presses only.
    */
   tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean; session?: string; turn?: string }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
-  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
-  pauseSession(user: string, chat: string, key: string): boolean;
-  /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
-  letGoSession(user: string, chat: string, key: string): boolean;
+  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Settles once the hold is kept past a restart. Owner's presses only. */
+  pauseSession(user: string, chat: string, key: string): Promise<boolean>;
+  /** Lets his hold of one standing session go; false where there was none. Settles once the hold kept past a restart is gone. Owner's presses only. */
+  letGoSession(user: string, chat: string, key: string): Promise<boolean>;
   /**
    * Stops the stretch of one session under way, and what it started; and its piece that a restart or a
    * close left parked in its database, opening the database where no seat of this process has it open.

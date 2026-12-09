@@ -230,13 +230,13 @@ test("while the turn's run is open, a piece the user's words woke under it is he
   expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the lamp.")).toBe("woken");
   await calling(s, "keeper");
   const run = turnRun(s, "t1");
-  expect(s.harness.live.pause(USER, run)).toBe(true);
+  expect(await s.harness.live.pause(USER, run)).toBe(true);
 
   held.open();
   await s.trace.seen((record) => record.agent?.key === "keeper" && record.event.kind === "paused");
   expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
 
-  expect(s.harness.live.letGo(USER, run)).toBe(true);
+  expect(await s.harness.live.letGo(USER, run)).toBe(true);
   expect(await ended(s, "keeper")).toEqual({ status: "done" });
   lead.open();
   expect((await turn).outcome.status).toBe("released");

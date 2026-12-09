@@ -98,10 +98,10 @@ export class LiveHub implements LiveApi {
     }
   }
 
-  /** Keeps a pause in the store, or lets it go there, after any write of the same before. */
-  #keep(user: string, key: string, paused: boolean): void {
+  /** Keeps a pause in the store, or lets it go there, after any write of the same before: settles once it is kept or gone (or could not be, which is logged). */
+  #keep(user: string, key: string, paused: boolean): Promise<void> {
     const store = this.#store;
-    if (store === undefined) return;
+    if (store === undefined) return Promise.resolve();
     const written = (this.#writes.get(key) ?? Promise.resolve())
       .then(() => (paused ? store.set({ user }, key, { paused: true }) : store.delete({ user }, key)))
       .catch((error: unknown) => this.#log?.warn("The owner's pause could not be kept in the store; a restart may let it go.", { key, error: error instanceof Error ? error.message : String(error) }));
@@ -109,11 +109,17 @@ export class LiveHub implements LiveApi {
     void written.finally(() => {
       if (this.#writes.get(key) === written) this.#writes.delete(key);
     });
+    return written;
   }
 
-  /** A job ended for good (done, failed, cancelled, off the path): a pause of its run kept in the store goes. */
-  forgetJob(user: string, run: string): void {
-    this.#keep(user, runHoldKey(run), false);
+  /** Settles once every pause told so far is kept or gone: what a close waits for, so nothing is written after it. */
+  async settled(): Promise<void> {
+    while (this.#writes.size > 0) await Promise.all(this.#writes.values());
+  }
+
+  /** A job ended (done, failed, cancelled, interrupted, off the path): a pause of its run kept in the store goes, settled once it is gone. */
+  forgetJob(user: string, run: string): Promise<void> {
+    return this.#keep(user, runHoldKey(run), false);
   }
 
   /** The chat's standing sessions and shared windows, made after the hub (they hold its `holds`): until then, the owner's words reach none. */
@@ -168,16 +174,16 @@ export class LiveHub implements LiveApi {
     return this.holds.of(run);
   }
 
-  pause(user: string, run: string): boolean {
+  async pause(user: string, run: string): Promise<boolean> {
     const paused = this.#owns(user, run) && this.holds.add(run, "paused");
-    // A job's run keeps its id past a restart: its pause is kept for the run that goes on.
-    if (paused && this.#runs.get(run)?.what === "job") this.#keep(user, runHoldKey(run), true);
+    // A job's run keeps its id past a restart: its pause is kept for the run that goes on, and the press answers once it is.
+    if (paused && this.#runs.get(run)?.what === "job") await this.#keep(user, runHoldKey(run), true);
     return paused;
   }
 
-  letGo(user: string, run: string): boolean {
+  async letGo(user: string, run: string): Promise<boolean> {
     const freed = this.#owns(user, run) && this.holds.drop(run, "paused");
-    if (freed) this.#keep(user, runHoldKey(run), false);
+    if (freed) await this.#keep(user, runHoldKey(run), false);
     return freed;
   }
 
@@ -200,15 +206,15 @@ export class LiveHub implements LiveApi {
     return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
   }
 
-  pauseSession(user: string, chat: string, key: string): boolean {
+  async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
     const paused = this.#live?.standing.pause(user, chat, key) ?? false;
-    if (paused) this.#keep(user, sessionHoldKey(chat, key), true);
+    if (paused) await this.#keep(user, sessionHoldKey(chat, key), true);
     return paused;
   }
 
-  letGoSession(user: string, chat: string, key: string): boolean {
+  async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
     const freed = this.#live?.standing.letGo(user, chat, key) ?? false;
-    if (freed) this.#keep(user, sessionHoldKey(chat, key), false);
+    if (freed) await this.#keep(user, sessionHoldKey(chat, key), false);
     return freed;
   }
 

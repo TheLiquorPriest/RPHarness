@@ -163,7 +163,7 @@ async function child(name: Case, dir: string): Promise<void> {
     case "paused":
       // Words that do not wake make the session known to the owner's hand; he holds it; his words then begin a piece, which waits before its first request.
       await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture note: the oil is low.", { wake: false });
-      if (!s.harness.live.pauseSession(USER, CHAT, "keeper")) throw new Error("The keeper could not be held.");
+      if (!(await s.harness.live.pauseSession(USER, CHAT, "keeper"))) throw new Error("The keeper could not be held.");
       await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the wick.");
       await s.trace.seen(of("keeper", "paused"));
       return ready();
@@ -316,7 +316,7 @@ if (process.env.WAITS_CHILD !== undefined) {
       await s.trace.seen((record) => of("keeper", "paused")(record) || of("keeper", "agent_ended")(record));
       expect(asked.keeper).toHaveLength(0);
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([expect.objectContaining({ what: "stretch", agent: expect.objectContaining({ key: "keeper" }), wait: { on: "hold", reason: "paused" } })]);
-      expect(s.harness.live.letGoSession(USER, CHAT, "keeper")).toBe(true);
+      expect(await s.harness.live.letGoSession(USER, CHAT, "keeper")).toBe(true);
       await s.trace.seen(of("keeper", "agent_ended"));
       expect(asked.keeper).toHaveLength(1);
     } finally {

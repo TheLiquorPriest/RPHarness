@@ -890,10 +890,11 @@ export class Jobs implements JobsApi, JobsWork {
   /** Keeps the job's view under its user, after its writes before; resolves once kept, or once it could not be (logged). */
   #keep(view: JobView): Promise<unknown> {
     const { store, log } = this.#core.env;
-    // A job that will not go on again lets go of the owner's pause of it kept past a restart.
-    if (view.state === "done" || view.state === "off-path") this.#core.hub.forgetJob(view.scope.user, view.id);
+    // A job that ended (done, failed, cancelled, interrupted, off the path) lets go of the owner's pause of it kept past a restart: one gone on with later is not held by it.
+    const forgot = UNDER_WAY.includes(view.state) ? undefined : this.#core.hub.forgetJob(view.scope.user, view.id);
     const write = (this.#writes.get(view.id) ?? Promise.resolve())
       .then(() => store.jobs.set(view.scope, view))
+      .then(() => forgot)
       .catch((error: unknown) => log.error("A job could not be kept.", { job: view.id, error: errorWords(error) }));
     this.#writes.set(view.id, write);
     this.#pend(write, "A job could not be kept.", view.id);

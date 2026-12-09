@@ -151,14 +151,14 @@ test("the turn's pause holds a piece tagged with it before its next request, and
   const turn = s.turn(request("t1", { lead: "chief" }));
   await calling(s, "keeper");
   const run = turnRun(s, "t1");
-  expect(s.harness.live.pause(USER, run)).toBe(true);
+  expect(await s.harness.live.pause(USER, run)).toBe(true);
 
   held.open();
   // Held before its second request: the request is not made.
   await s.trace.seen((record) => record.agent?.key === "keeper" && record.event.kind === "paused");
   expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
 
-  expect(s.harness.live.letGo(USER, run)).toBe(true);
+  expect(await s.harness.live.letGo(USER, run)).toBe(true);
   expect(await ended(s, "keeper")).toEqual({ status: "done" });
   expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(2);
   lead.open();

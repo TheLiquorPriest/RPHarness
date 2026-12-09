@@ -140,14 +140,14 @@ describe("jobs the owner switches off or holds", () => {
     const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
     await s.trace.seen((record) => record.run === job.id && record.event.kind === "call_started");
 
-    s.harness.live.pause(USER, job.id);
+    await s.harness.live.pause(USER, job.id);
     s.clock.advance(120_000);
     first.open();
     await s.trace.seen((record) => record.run === job.id && record.event.kind === "paused");
     expect((await s.harness.jobs!.get(USER, job.id))?.state).toBe("running");
 
     // Let go, it has its ten seconds still; its second call needs sixty.
-    s.harness.live.letGo(USER, job.id);
+    await s.harness.live.letGo(USER, job.id);
     await s.trace.seen((record) => record.run === job.id && record.event.kind === "call_started" && record.event.call === 2);
     s.clock.advance(9_000);
     expect((await s.harness.jobs!.get(USER, job.id))?.state).toBe("running");

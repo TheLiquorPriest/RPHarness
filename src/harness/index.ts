@@ -603,6 +603,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await book.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.
       await seats.close();
+      // The owner's pauses and lettings go, kept as he pressed them.
+      await hub.settled();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

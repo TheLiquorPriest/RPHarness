@@ -213,13 +213,13 @@ test("a job's pause holds a piece its words woke before its next request, and it
   });
   const id = await started(s, "scout", "Fixture brief: send word to the keeper.");
   await calling(s, "keeper");
-  expect(s.harness.live.pause(USER, id)).toBe(true);
+  expect(await s.harness.live.pause(USER, id)).toBe(true);
 
   held.open();
   await s.trace.seen((record) => record.agent?.key === "keeper" && record.event.kind === "paused");
   expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
 
-  expect(s.harness.live.letGo(USER, id)).toBe(true);
+  expect(await s.harness.live.letGo(USER, id)).toBe(true);
   expect(await ended(s, "keeper")).toEqual({ status: "done" });
   expect(await over(s, id)).toMatchObject({ state: "done" });
 });

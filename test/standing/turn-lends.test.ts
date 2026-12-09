@@ -565,6 +565,47 @@ for (const end of ["stopped", "limit"] as const) {
   });
 }
 
+for (const end of ["stopped", "limit"] as const) {
+  for (const first of ["owner", "lead"] as const) {
+    test(`the owner's words beside the turn's own, both waiting for a busy session, wake a piece that works and takes both once the turn's run has ended ${end === "stopped" ? "on a stop" : "on its time"}: the owner's said ${first === "owner" ? "before" : "after"} the lead's`, async () => {
+      const busy = gate();
+      const saying = gate();
+      const lead = gate();
+      const asked: RecordedRequest[] = [];
+      const s = await stage({
+        ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
+        files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
+        answers: by(
+          {
+            chief: [{ pieces: [{ hold: saying }, { call: "say", args: { to: "@keeper", text: "Fixture words: trim the lamp.", wait: false } as never, id: "s-1" }] }, { pieces: [{ hold: lead }, { text: "<reply>Fixture reply: never sent.</reply>" }] }],
+            keeper: [{ pieces: [{ hold: busy }, { text: "Fixture keeper: the first watch is kept." }] }, words("Fixture keeper: the lamp is trimmed and the door barred.")],
+          },
+          asked,
+        ),
+      });
+      // The keeper is busy with the owner's words said before any turn.
+      expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: keep the first watch.")).toBe("woken");
+      await calling(s, "keeper");
+      const stop = new AbortController();
+      const turn = s.turn(request("t1", { lead: "chief" }), new WatchedSink(s.clock), stop.signal);
+      await calling(s, "chief");
+      const owner = () => s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: bar the door.");
+      if (first === "owner") expect(await owner()).toBe("inbox");
+      saying.open();
+      await calling(s, "chief", 2);
+      if (first === "lead") expect(await owner()).toBe("inbox");
+      await endT1(s, end, turn, stop, lead);
+
+      busy.open();
+      expect(await piecesOf(s, "t1")).toEqual(["done"]);
+      const keeper = asked.filter((r) => whom(r) === "keeper");
+      expect(keeper).toHaveLength(2);
+      for (const text of ["Fixture words: trim the lamp.", "Fixture words: bar the door."]) expect(all(keeper[1]!)).toContain(text);
+      expect((await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "keeper")).toMatchObject({ waiting: { words: 0 } });
+    });
+  }
+}
+
 test("once the turn's run has ended, nothing a piece of its writer that stands was laid reaches the turn: what it writes after shows nowhere, and no reply of the turn goes out", async () => {
   const lead = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [write_reply]\nwriter: scribe\n---\nFixture chief: you run the turn.\n";
   const late = gate();
@@ -820,4 +861,26 @@ test("while the turn's run is open, the map of the prompt a piece tagged with it
   expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
   expect(s.trace.of("tool_ended").filter((record) => record.agent?.key === "keeper" && record.event.tool === "prompt_map_write").map((record) => record.event.result.error === true)).toEqual([false]);
   expect(writes.filter((path) => path.startsWith("sessions/s1/cache/prompt-map"))).toHaveLength(1);
+});
+
+/** A host's sink that breaks at the first progress line it is given. */
+class BrokenSink extends WatchedSink {
+  override progress(_line: string): void {
+    throw new Error("Fixture: the host's sink broke.");
+  }
+}
+
+test("a run of a turn that breaks before it has read its limits marks what the turn spent with its earlier runs' counts in it: the turn's next run counts on from all of it", async () => {
+  const s = await stage({
+    config: "limits:\n  turn:\n    calls: 3\n",
+    files: { ".agents/chief.md": chief("lamp_check") },
+    tools: TOOLS,
+    answers: by({ chief: [call("lamp_check", {}, "c-1"), reply("Fixture reply: the first lamp."), call("lamp_check", {}, "c-2"), call("lamp_check", {}, "c-3"), reply("Fixture reply: never sent.")] }),
+  });
+  // Its first run makes two calls.
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", usage: { calls: 2 } });
+  // A continue whose host's sink breaks at its first line, before the run has read its limits.
+  expect((await s.turn(request("t1", { lead: "chief", kind: "continue" }), new BrokenSink(s.clock))).outcome.status).toBe("failed");
+  // The next continue counts on from the turn's two calls: it makes one, the turn's third, and is at its limit.
+  expect((await s.turn(request("t1", { lead: "chief", kind: "continue" }))).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 3, value: 3 } });
 });

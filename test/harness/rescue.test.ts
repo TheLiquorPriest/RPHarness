@@ -472,8 +472,9 @@ test("on a seat, an answer that stopped at its length with its words, from a pro
   expect(all(s.model.requests[2]!)).toContain(WORDS);
 });
 
-const HARBOUR = { type: "image" as const, data: "aGFyYm91cg==", mimeType: "image/png" };
-const TIDE = { type: "image" as const, data: "dGlkZQ==", mimeType: "image/png" };
+// Two pictures of one pixel each, of different colours: a picture's file is read back as a picture only where its bytes are one.
+const HARBOUR = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", mimeType: "image/png" };
+const TIDE = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", mimeType: "image/png" };
 const CAPTION = "Fixture chart caption: the tide at the bar. ".repeat(12).slice(0, 480);
 /** A refusal as too long by a count `scale` times the harness's of the request. */
 const refusedBy = (scale: number) => (req: RecordedRequest): Reply => TOO_LONG(Math.ceil(promptTokens(req.messages, 3.2, 1372) * scale));

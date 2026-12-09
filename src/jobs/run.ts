@@ -644,7 +644,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
   const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken);
   const tools: OwnTool[] = [
-    fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
+    fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     fileWrite({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     todo({ lists: todos, words, text: own.get("todo"), changed: (agent, items) => trace.event(agent, undefined, { kind: "todo", items: [...items] }) }),

@@ -252,6 +252,12 @@ export interface PieceBond {
   timeUp(): LimitHit | undefined;
 }
 
+/** How a turn's run ended, for the pieces tagged with its turn that begin after it: stopped, or at its time's limit (`timeUp`), or neither. */
+export interface TurnEnd {
+  stopped: boolean;
+  timeUp?: LimitHit;
+}
+
 /** A cause as its run holds it: settled once every stretch it caused, through every session those woke, has ended with no waking words of it left waiting. */
 export interface CauseHandle {
   readonly ids: CauseIds;
@@ -344,6 +350,8 @@ export interface StandingApi {
   away(user: string, chat: string, agent: AgentRef): (() => Promise<void>) | undefined;
   /** A turn's own time ran out: every stretch tagged with its turn still at work, but one a job's words woke, ends at that limit. */
   limit(scope: Scope, hit: LimitHit): void;
+  /** A turn's run has ended, as `end` says: a piece tagged with its turn that begins after it, but one a job's words woke, does not work where it was stopped, and ends at its time's limit where its time ran out, until a later run of the turn is open. */
+  turnEnded(scope: Scope, end: TurnEnd): void;
   /** The maker of a session's stretches kept warm (`MadeStretch.warmAfter`) keeps them warm no more: true where a stretch of it is at work, whose end then ends its session with the model layer; false where none is, and the maker ends it now. */
   cold(user: string, chat: string, key: SessionKey): boolean;
   views(user: string, chat: string): Promise<StandingView[]>;

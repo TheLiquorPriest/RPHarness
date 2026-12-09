@@ -3,7 +3,8 @@
 // starter's too; for the run of a piece of a session's work, the turn it is tagged with while that
 // turn's own run is open; and for every job, what all of the user's jobs spent in the user's day. A turn's
 // counts run across its runs (its first, a continue, a run that settles: READINGS N-22) where its
-// maker hands the new run's budget what the earlier ones spent (`BudgetCount.used`, `rounds`).
+// maker hands the new run's budget what the earlier ones spent (`BudgetCount.used`, `rounds`; the
+// turn's limits, made with the turn, as they are given their limits: `Budget.hold`).
 // Limits are the only thing code holds an agent to: a budget says which limits are reached and how
 // much room the next answer has left, and the runner holds the work to that.
 import type { AgentRef, FactValue, LimitHit, Usage } from "../contract";
@@ -73,10 +74,10 @@ export type Room = { room: number | undefined } | { hit: LimitHit };
 export class Budget {
   readonly per: LimitHit["per"];
   readonly used: Usage;
-  readonly #max: Readonly<Partial<Record<Counted, number>>>;
+  #max: Readonly<Partial<Record<Counted, number>>>;
   /** The budget whatever is counted here counts against too, and whose limits hold here as well. */
-  readonly #over: Budget | undefined;
-  readonly #cachedWeight: number;
+  #over: Budget | undefined;
+  #cachedWeight: number;
   readonly #spent: (() => Usage) | undefined;
   readonly #under: (() => Budget | undefined) | undefined;
   #rounds: number;
@@ -91,6 +92,21 @@ export class Budget {
     this.#spent = count.spent;
     this.#under = count.under;
     this.#cachedWeight = count.cachedWeight ?? 1;
+  }
+
+  /**
+   * Its limits, the budget it counts into and the weight of a cached token, where they are read only
+   * after it may have begun to count (a turn's, made with the turn, which the pieces tagged with it
+   * count into as soon as it is open, and given its limits as its run reads them): what it has counted
+   * stands, and what the runs it goes on from counted (`earlier`) is added to it.
+   */
+  hold(max: Readonly<Partial<Record<Counted, number>>>, over: Budget | undefined, count: Pick<BudgetCount, "cachedWeight"> & { earlier?: { used: Usage; rounds: number } }): void {
+    this.#max = max;
+    this.#over = over;
+    this.#cachedWeight = count.cachedWeight ?? 1;
+    if (count.earlier === undefined) return;
+    addUsage(this.used, count.earlier.used);
+    this.#rounds += count.earlier.rounds;
   }
 
   /** The answers that called tools counted here. */

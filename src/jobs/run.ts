@@ -90,7 +90,7 @@ export interface JobAsk {
   call: DelegateCall;
   by?: AgentRef;
   parent?: ParentCall;
-  /** For a job an agent of another job started: that job's budget, which this one's calls and tokens count against too, so a chain of jobs spends no more than the first one may. */
+  /** For a job an agent of another job started: that job's limits (`PreparedJob.limits`), which this one's calls and tokens count against too, so a chain of jobs spends no more than the first one may. */
   over?: Budget;
   /** What the user's agents have spent in the last 24 hours, every agent's and his jobs' alone, as it stands each time it is asked: the daily caps this job's calls are held to. */
   spend: DaySpend;
@@ -153,13 +153,14 @@ export interface JobHooked {
   blocked: { hook: string; reason: string };
 }
 
-/** A job's run, made and ready: the settings and connection its limits are read from, its trace, what its agents spend, and the user's day, held to its settings. */
+/** A job's run, made and ready: the settings and connection its limits are read from, its trace, what its agents spend against its limits, and the user's day, held to its settings. */
 export interface PreparedJob {
   settings: Settings;
   connection: { id: string | null; name: string | null };
   agent: AgentRef;
   trace: RunTrace;
-  budget: Budget;
+  /** Its limits: what its own agents spend counts here, with what the pieces its words woke spend while it runs and what the jobs its agents start spend (`JobAsk.over`); what it reports is its own agents' alone. */
+  limits: Budget;
   /** What all of the user's jobs have spent today, held to this job's `jobs.tokensPerDay`: a call of any of its agents past it is not made. */
   day: Budget;
   /** What the agents found nobody to give them: the names in the job's `attach` that nobody could find. */
@@ -257,8 +258,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     facts: createFacts(env.facts, (_scope, agent) => {
       const open = todos.get(agent.id).filter((item) => !item.done);
       const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
-      // What is left under its own limits and its run's, the turn's among them while a stretch's run is bound to it.
-      const left = leftFact(runner?.left() ?? {}, budget.left());
+      // What is left under its own limits and its run's: a job's limits, or, for a stretch's own run, the turn's or the job's it is bound to while that run is open.
+      const left = leftFact(runner?.left() ?? {}, bounds.left());
       // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
       const size = runner?.windowSize();
       return {
@@ -321,15 +322,22 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const day = new Budget("day", settings.jobs.tokensPerDay !== undefined ? { tokens: settings.jobs.tokensPerDay } : {}, everyAgent, { spent: ask.spend.jobs, cachedWeight: settings.cachedWeight });
   // Its own `tokens` count a cached re-read at the weight the day's job tokens do, so the two limits on a job's tokens mean the same; tokens in and out count in full, as the run limits they tighten.
   // A stretch's own run is no job: it is held to its agents' definitions' limits and every agent's day, and to the limits of the run that binds it while that run is open (the job whose words woke it, else the turn it is tagged with).
-  const budget =
+  // A job's limits count what its own agents spend, what the pieces its words woke spend while it runs, and what the jobs its agents start spend; what it reports is its own agents' alone, counted into its limits, as a turn keeps the two. Each goes on from what the run it carries on reported.
+  const limits =
     piece !== undefined
-      ? new Budget("job", {}, everyAgent, { cachedWeight: settings.cachedWeight, under: () => bond()?.limits })
+      ? undefined
       : new Budget(
           "job",
           { ...(calls !== undefined ? { calls } : {}), ...(tokensIn !== undefined ? { tokensIn } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokens !== undefined ? { tokens } : {}) },
           ask.over ?? day,
           { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}) },
         );
+  const budget =
+    limits === undefined
+      ? new Budget("job", {}, everyAgent, { cachedWeight: settings.cachedWeight, under: () => bond()?.limits })
+      : new Budget("job", {}, limits, { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}) });
+  /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
+  const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
   let registry: Registry | undefined;
   /** Who a run's writes are told to, from the moment it runs. */
@@ -611,7 +619,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       schemaShown: settings.schemaShown,
     }),
     windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
-    windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, text: own.get(WINDOW_WRITE) }),
+    windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's.
   registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words));
@@ -631,7 +639,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     team: stretchTeam,
     ...(standing !== undefined && chat !== undefined ? { places: () => standing.chatPlaces(scope.user, chat, settings.chat.agentsAtOnce) } : {}),
     // A job's run binds the pieces its words wake while it is under way (they are its work), and a stretch of its own session waits in the chat's line with its time held.
-    ...(ask.talk === undefined && piece === undefined ? { lined, bond: () => (running ? { run: ask.id, limits: budget, stopped: () => halt.signal.aborted, timeUp: () => timeUp } : undefined) } : {}),
+    ...(ask.talk === undefined && piece === undefined ? { lined, bond: () => (running ? { run: ask.id, limits: bounds, stopped: () => halt.signal.aborted, timeUp: () => timeUp } : undefined) } : {}),
   };
   if (piece !== undefined) {
     // A stretch's own run: the stretch, which the standing sessions begin, trace and end, is its work; it is over once the stretch is.
@@ -718,7 +726,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     connection: { id: connection.id, name: connection.name },
     agent: ref,
     trace,
-    budget,
+    limits: bounds,
     day,
     missing: [...(first?.missing ?? [])],
     tell: (text, as) => first?.runner.tell(text, as) ?? false,

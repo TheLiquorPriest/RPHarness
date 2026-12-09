@@ -153,7 +153,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
     connection: { id: connection.id, name: connection.name },
     agent: ref,
     trace,
-    budget,
+    limits: budget,
     day,
     missing: [],
     // A tag check's turns run in memory: it holds nothing to let go, and nothing of it goes on after RPH stops.

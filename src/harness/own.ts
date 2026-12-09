@@ -138,7 +138,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
       ...(d.shared !== undefined ? { shared: d.shared } : {}),
       ...(d.member !== undefined ? { member: d.member } : {}),
     }),
-    windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), text: texts.get(WINDOW_WRITE) }),
+    windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), notices: d.words, text: texts.get(WINDOW_WRITE) }),
   ];
 }
 

@@ -35,7 +35,7 @@ import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagRepl
 import { SILENCE_MOST_MS } from "../reply/progress";
 import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
-import { isPartName, type PartEdit, readDraft, WHOLE_PART } from "../reply/draft";
+import { isPartName, type PartEdit, RELEASED_FILE, readDraft, WHOLE_PART } from "../reply/draft";
 import { SwitchedReply } from "../reply/switched";
 import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, type Unreadable } from "../sessions/book";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
@@ -81,8 +81,6 @@ import type { Standing } from "../standing/standing";
 import type { ReplyWindow, SharedWindows } from "../windows/api";
 import { openWindows, type ProcessWindows } from "../windows/open";
 
-/** Where the released reply is kept, inside the turn's `output/` folder (§5.3). */
-export const RELEASED_FILE = "output/reply.md";
 /** What the lead was told at its run's start, in the turn's folder (§5.3). */
 const BRIEFING_FILE = "briefing.md";
 /** Where a lead with no seat keeps its thinking, a line for each of its messages, inside the turn's folder: what a run that goes on with the turn puts back. */
@@ -397,9 +395,11 @@ export class Turn {
   /**
    * The turn's limits (`limits.turn.*`, the day's): what its own agents spend counts here, and so does
    * what each piece of a session's work tagged with the turn spends while the turn's run is open
-   * (`limits`), so the turn's limits hold for those pieces too.
+   * (`limits`), so the turn's limits hold for those pieces too. One budget from the turn's making: a
+   * piece counts into it from the moment the turn is open, before its run has read its limits, which
+   * it is given then (`Budget.hold`).
    */
-  #limits = new Budget("turn", {});
+  readonly #limits = new Budget("turn", {});
   /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */
@@ -516,6 +516,9 @@ export class Turn {
   #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
   readonly #halt = new AbortController();
+  /** What a piece tagged with the turn holds of it, cut once the turn's run has ended (`#letGo`), so that nothing a piece holds reaches the turn after: the turn, for its writer's warm read, and the channels its writer's stretches were laid. */
+  readonly #tie: { turn?: Turn } = { turn: this };
+  readonly #lentChannels = new Set<SwitchedReply>();
   #timer: unknown;
   /** The turn's own time ran out, at this limit: nothing of the turn starts after it (§10.11). */
   #timeUp: LimitHit | undefined;
@@ -560,12 +563,9 @@ export class Turn {
   }
 
   #lend(): OpenTurn {
-    const turn = this;
     return {
       run: this.run,
-      get limits(): Budget {
-        return turn.#limits;
-      },
+      limits: this.#limits,
       stopped: () => this.#stopped,
       timeUp: () => this.#timeUp,
       shown: (record) => this.#shown(record),
@@ -623,8 +623,10 @@ export class Turn {
     this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
-    // Its run is over for the pieces tagged with it: what they spent from here is their own alone.
+    // Its run is over for the pieces tagged with it: what they spent from here is their own alone; one that begins after is held to how it ended; and nothing they hold reaches the turn.
     this.#open = false;
+    this.#c.standing.turnEnded(this.scope, { stopped: this.#stopped, ...(this.#timeUp !== undefined ? { timeUp: this.#timeUp } : {}) });
+    this.#letGo();
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22). Its own agents' is what it reports; what its limits held counts the pieces tagged with it while its runs were open besides.
     const begun = this.#file?.log.turn(this.scope.turn);
     if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
@@ -676,6 +678,27 @@ export class Turn {
   /** Whether the turn's writer is kept warm between its stretches: while the reply is not released and the turn is neither stopped nor over. */
   #warmBetween(): boolean {
     return !this.#desk.released && !this.#ended() && !this.#played;
+  }
+
+  /** Whether a stretch of the writer that stands is kept warm after it: its last this turn, between its `write_reply` calls, while the turn keeps its writer warm. */
+  #warmFor(agent: AgentRef): boolean {
+    const writer = this.#standingWriter;
+    return writer !== undefined && writer.stretch === agent.id && writer.writing === undefined && this.#warmBetween();
+  }
+
+  /** The warm read a stretch of the writer that stands is laid: the turn's while its run is open, and no once it has ended. Made here, where nothing but what the turn lends is in reach. */
+  static #warmRead(tie: { turn?: Turn }): (agent: AgentRef) => boolean {
+    return (agent) => {
+      const turn = tie.turn;
+      return turn !== undefined && turn.#warmFor(agent);
+    };
+  }
+
+  /** The turn's run has ended: what its writer's stretches were laid writes nowhere from here, and its warm read answers no; nothing a piece holds reaches the turn. */
+  #letGo(): void {
+    for (const channel of this.#lentChannels) channel.to = new SilentReply();
+    this.#lentChannels.clear();
+    this.#tie.turn = undefined;
   }
 
   /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it; where a piece of it is at work, as that piece ends. */
@@ -820,9 +843,9 @@ export class Turn {
     this.#earlier = earlier;
     const day = await this.#c.usage.spend(scope.user);
     const weighed = { cachedWeight: settings.cachedWeight };
-    // Its limits count what its own agents spend and what the pieces tagged with it spend while its run is open; its own count, what it reports, its own agents' alone. Each goes on from what it held when the turn's earlier runs ended (a mark written before the two were kept apart held one).
+    // Its limits count what its own agents spend and what the pieces tagged with it spend while its run is open; its own count, what it reports, its own agents' alone. Each goes on from what it held when the turn's earlier runs ended (a mark written before the two were kept apart held one), the limits from what the pieces counted into them since the turn was open besides.
     const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
-    this.#limits = new Budget("turn", counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), { ...weighed, ...(counts !== undefined ? { used: { ...counts.usage }, rounds: counts.rounds } : {}) });
+    this.#limits.hold(counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), { ...weighed, ...(counts !== undefined ? { earlier: { used: counts.usage, rounds: counts.rounds } } : {}) });
     this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     if (time !== undefined) {
       const left = time - (earlier?.ms ?? 0);
@@ -2030,6 +2053,7 @@ export class Turn {
   #release(text: string, form: ReleaseForm, by: AgentRef, path?: string, parts?: string[]): void {
     const { env } = this.#c;
     this.#desk.out();
+    this.#draft?.out();
     this.#released = { text, form, ...(parts !== undefined ? { parts } : {}) };
     this.#keep?.sink.finish({ ...this.#budget.used });
     const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length };
@@ -2273,8 +2297,9 @@ export class Turn {
     const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
     const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
     writer.session = input.session;
-    // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is.
-    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: (agent) => writer.stretch === agent.id && writer.writing === undefined && this.#warmBetween() };
+    this.#lentChannels.add(writing.channel);
+    // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is, while the turn's run is open.
+    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: Turn.#warmRead(this.#tie) };
   }
 
   /** The writer's stretch, made: its agent writes the part; live, its text goes to the player as it is written, as the turn's writer's does. */
@@ -2283,6 +2308,8 @@ export class Turn {
     writer.stretch = ref.id;
     if (!writing.live || writing.shown !== undefined) return;
     const check = await this.#releaseCheck(ref, "narrator-live");
+    // The turn's run ended while its check was read: its channel was let go, and stays so.
+    if (!this.#lentChannels.has(writing.channel)) return;
     const shown = new MessageReply({
       sink: this.#keep?.sink ?? this.#sink,
       stream: true,

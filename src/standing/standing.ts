@@ -30,6 +30,7 @@
 // end recorded, and the close waits for everything begun here that no caller waits for (a session's
 // stretches, each stretch's run to its end, an answer given back, words kept): nothing of it
 // writes after the close.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
@@ -39,9 +40,17 @@ import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
-import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, OwnerWords, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam } from "./api";
+import type { LoopToolResult } from "../loop/types";
+import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd } from "./api";
 import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
+
+/**
+ * The async context of no run, as this module is loaded: a session's stretches begin in it, so a
+ * piece of work, a run of its own, carries nothing of what was current where its waking words were
+ * said (the tool call of the waker's that said them, which a seat keeps its own beneath).
+ */
+const NO_RUN = AsyncLocalStorage.snapshot();
 
 /** A run of its own for a stretch, whoever woke it (`run_started {run: "stretch"}`), which the standing sessions end with its `run_ended` once the stretch has ended. */
 export interface OwnerRun extends CauseRun {
@@ -247,6 +256,8 @@ interface ChatState {
   readonly met: Map<string, number>;
   /** Every session key this process has met in the chat (spoken to, or listed), held or not: what the owner may pause. */
   readonly known: Set<SessionKey>;
+  /** Each turn of the chat whose latest run ended stopped or at its time's limit, as it ended: what a piece tagged with it that begins after is held to, until a later run of the turn is open (`turnEnded`). */
+  readonly over: Map<string, TurnEnd>;
   places?: PlaceLine;
 }
 
@@ -796,28 +807,29 @@ export class Standing implements StandingApi {
 
   // ---------------------------------------------------------------- stretches
 
-  /** Begins the session's stretches one after another while waking words wait for it. */
+  /** Begins the session's stretches one after another while waking words wait for it, outside whatever run said them (`NO_RUN`): their work, and the close's wait for it. */
   #pump(chat: ChatState, session: Session): void {
     if (session.stretch !== undefined || session.pumping) return;
     session.pumping = true;
-    this.#hold(
-      (async () => {
-        try {
-          for (;;) {
-            if (this.#closed) return;
-            const pick = this.#pick(session);
-            if (pick === undefined) return;
-            await this.#stretch(chat, session, pick);
-          }
-        } catch (error) {
-          this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
-        } finally {
-          session.pumping = false;
-          this.#rest(chat, session);
-          this.#pulse();
-        }
-      })(),
-    );
+    NO_RUN(() => this.#hold(this.#stretches(chat, session)));
+  }
+
+  /** The session's stretches, one after another, while waking words wait for it. */
+  async #stretches(chat: ChatState, session: Session): Promise<void> {
+    try {
+      for (;;) {
+        if (this.#closed) return;
+        const pick = this.#pick(session);
+        if (pick === undefined) return;
+        await this.#stretch(chat, session, pick);
+      }
+    } catch (error) {
+      this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+    } finally {
+      session.pumping = false;
+      this.#rest(chat, session);
+      this.#pulse();
+    }
   }
 
   /**
@@ -930,17 +942,16 @@ export class Standing implements StandingApi {
         window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), keep: (kept) => record.keepWindow(stretch.id, kept) },
         ...(waker !== undefined && !("owner" in waker.from) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
       };
-      // What the run that woke it lays besides (the turn's writer that stands is laid the turn's prompt), and is told once its agent is made.
-      const laid = wakerCause?.run.lay?.(session.key, start);
-      const made = await team.make(laid?.input ?? start);
+      const made = await this.#make(team, wakerCause, session.key, start);
       if (!("runner" in made)) {
-        words = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-        await record.end(stretch.id, "failed", { usage: emptyUsage(), words, ...(words !== "" ? { error: words } : {}) });
+        // Its agent could not be made: why is its failure's cause, on its record and in its run's outcome; it said nothing, and whoever waits on it is told it failed.
+        const why = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+        if (why !== "") failure = why;
+        await record.end(stretch.id, "failed", { usage: emptyUsage(), words, ...(failure !== undefined ? { error: failure } : {}) });
         ended = "failed";
-        if (own !== undefined) outcome = { status: "failed", released: false, usage: emptyUsage() };
+        if (own !== undefined) outcome = { status: "failed", released: false, error: { code: "failed", ...(failure !== undefined ? { detail: failure } : {}) }, usage: emptyUsage() };
         return;
       }
-      await laid?.made?.(made.ref);
       stretch.ref = made.ref;
       stretch.runner = made.runner;
       warm = made.warmAfter === true;
@@ -950,8 +961,9 @@ export class Standing implements StandingApi {
         for (const event of chat.untold.get(item.id) ?? []) trace?.host(event);
         chat.untold.delete(item.id);
       }
-      // It does not work where the run that binds it (the job whose words woke it, else its turn), while that run is open, was stopped before its agent's first request.
-      if (own?.bound()?.stopped() === true) this.#stopStretch(stretch);
+      // It does not work where the run that binds it was stopped before its agent's first request: the job whose words woke it, or its turn, while that run is open; once its turn's run has ended, where that run ended on a stop.
+      const byJob = wakerCause?.run.ids.job !== undefined;
+      if (own !== undefined && this.#binding(chat, own, turn, byJob)?.stopped === true) this.#stopStretch(stretch);
       const usage = emptyUsage();
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
       const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
@@ -968,8 +980,8 @@ export class Standing implements StandingApi {
         });
         for (const item of items) trace?.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
         stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
-        // Nor where that run's time ran out by then: it ends at that limit before its first request.
-        const hit = own?.bound()?.timeUp();
+        // Nor where that run's time ran out by then, or its turn's run ended at its time's limit: it ends at that limit before its first request.
+        const hit = own === undefined ? undefined : this.#binding(chat, own, turn, byJob)?.timeUp;
         if (hit !== undefined) made.runner.limit(hit);
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
@@ -990,11 +1002,12 @@ export class Standing implements StandingApi {
         endedWithIt = true;
       }
     } catch (error) {
-      words = errorText(error);
-      this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });
-      if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words, error: words }).catch(() => undefined);
+      // A failure's cause goes on its record, in its run's outcome and in the log; never in its words, which go back to whoever spoke to it.
+      failure = errorText(error);
+      this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
+      if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words, error: failure }).catch(() => undefined);
       status = "failed";
-      if (own !== undefined) outcome ??= { status: "failed", released: false, usage: emptyUsage() };
+      if (own !== undefined) outcome ??= { status: "failed", released: false, error: { code: "failed", detail: failure }, usage: emptyUsage() };
     } finally {
       await team?.over().catch((error: unknown) => this.#d.log.warn("A standing session's stretch's helpers did not end cleanly.", { key: session.key, stretch: stretch.id, error: errorText(error) }));
       stretch.place?.end();
@@ -1033,6 +1046,31 @@ export class Standing implements StandingApi {
     const kept = stretch.took.filter((item) => !again.has(item.id));
     stretch.took.splice(0, stretch.took.length, ...kept);
     for (const id of [...stretch.callers.keys()]) if (!kept.some((item) => speakerId(item.from) === id)) stretch.callers.delete(id);
+  }
+
+  /**
+   * A stretch's agent, made with what the run that woke it lays besides (the turn's writer that stands
+   * is laid the turn's prompt, and where its text goes), and that run told once it is made. What was
+   * laid is let go here: the stretch's own frame holds nothing of the run that laid it.
+   */
+  async #make(team: StretchTeam, cause: CauseState | undefined, key: SessionKey, start: StretchInput): Promise<MadeStretch | LoopToolResult> {
+    const laid = cause?.run.lay?.(key, start);
+    const made = await team.make(laid?.input ?? start);
+    if ("runner" in made) await laid?.made?.(made.ref);
+    return made;
+  }
+
+  /**
+   * What holds a stretch run by a run of its own as it begins: while the run that binds it is open (the
+   * job whose words woke it, else the turn it is tagged with), whether that run was stopped and the
+   * limit its time reached; once its turn's run has ended, how that run ended, where it ended stopped
+   * or at its time's limit (`turnEnded`). None for one a job's words woke once the job's run is over.
+   */
+  #binding(chat: ChatState, own: OwnerRun, turn: string, byJob: boolean): TurnEnd | undefined {
+    const bond = own.bound();
+    if (bond === undefined) return byJob ? undefined : chat.over.get(turn);
+    const timeUp = bond.timeUp();
+    return { stopped: bond.stopped(), ...(timeUp !== undefined ? { timeUp } : {}) };
   }
 
   /** The run of its own a stretch ran in is over with it: its `run_ended`, then its end. What the stretch's words woke is no work of this run's, and goes on. */
@@ -1118,6 +1156,13 @@ export class Standing implements StandingApi {
 
   limit(scope: Scope, hit: LimitHit): void {
     for (const stretch of this.#tagged(scope)) stretch.runner?.limit(hit);
+  }
+
+  turnEnded(scope: Scope, end: TurnEnd): void {
+    if (scope.turn === undefined) return;
+    const chat = this.#chat(scope.user, scope.chat);
+    if (end.stopped || end.timeUp !== undefined) chat.over.set(scope.turn, end);
+    else chat.over.delete(scope.turn);
   }
 
   cold(user: string, chat: string, key: SessionKey): boolean {
@@ -1456,7 +1501,7 @@ export class Standing implements StandingApi {
     const key = chatKey(user, chat);
     let state = this.#chats.get(key);
     if (state === undefined) {
-      state = { user, chat, sessions: new Map(), leads: new Map(), helpers: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set() };
+      state = { user, chat, sessions: new Map(), leads: new Map(), helpers: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set(), over: new Map() };
       this.#chats.set(key, state);
     }
     return state;

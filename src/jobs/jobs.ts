@@ -190,7 +190,7 @@ export class Jobs implements JobsApi, JobsWork {
         parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
         ...(limits !== undefined ? { limits } : {}),
         ...(call.repeats !== undefined ? { repeats: call.repeats } : {}),
-        ...(starter !== undefined ? { over: starter.prepared.budget } : {}),
+        ...(starter !== undefined ? { over: starter.prepared.limits } : {}),
       });
     } catch (error) {
       run.started -= 1;

@@ -23,8 +23,8 @@ export interface WindowMember {
 
 export type SaidLine = SharedWindowView["conversation"][number];
 
-/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). */
-export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member";
+/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). `released`: a part of the window `reply` written or mended after the turn's reply went out, answered as `reply_edit` answers it. */
+export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member" | "released";
 
 export type WindowAnswer = { ok: SharedWindowView } | { refused: WindowRefusal; window: string; part?: string; owner?: string; times?: number; who?: string; near?: string[] };
 

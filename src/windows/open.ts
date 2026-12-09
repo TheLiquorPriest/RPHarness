@@ -21,7 +21,7 @@
 // the chat is read when the first of those runs opens them. Each run's view of them traces and keeps
 // its own changes.
 import type { AgentRef, Clock, FilesPort, JsonObject, Log, Places, Scope, SharedWindowView, TraceEvent } from "../contract/index";
-import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft } from "../reply/draft";
+import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft, readReleased } from "../reply/draft";
 import type { LineOf } from "../standing/api";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
 import { changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
@@ -111,7 +111,9 @@ export class ProcessWindows {
 /**
  * The windows of a session on one turn's line (or on none), as the runs that reach them so share
  * them: where each is kept, each one's members as last read, the turn's reply draft, and the
- * changes of the draft under way. It holds what the files are reached by, and nothing of any run.
+ * changes of the draft under way. It holds what the files are reached by, and nothing of any run:
+ * the places of its folders are read once, as it is made, and nothing of the run that made it is
+ * kept for them.
  */
 class WindowsState {
   readonly where = new Map<string, Where>();
@@ -120,12 +122,11 @@ class WindowsState {
   readonly files: FilesPort;
   readonly scope: Scope;
   readonly turn: string | undefined;
-  readonly #places: () => Promise<Places>;
   readonly #line: LineOf;
   readonly #log: Log;
   readonly #clock: Clock;
   readonly #process: ProcessWindows;
-  #bases: Promise<Bases | undefined> | undefined;
+  readonly #bases: Promise<Bases | undefined>;
   readonly ready: Promise<void>;
   draft: ReplyDraft | undefined;
   /** The draft read back from the turn's folder, for a run that reaches the draft before the turn has made it (or after every run that held it let it go). */
@@ -137,22 +138,21 @@ class WindowsState {
     this.files = deps.files;
     this.scope = deps.scope;
     this.turn = deps.turn;
-    this.#places = deps.places;
     this.#line = deps.line;
     this.#log = deps.log;
     this.#clock = deps.trace.clock;
     this.#process = process;
-    this.ready = this.index();
-  }
-
-  folders(): Promise<Bases | undefined> {
-    this.#bases ??= this.#places().then(
+    this.#bases = deps.places().then(
       (places): Bases => ({ ...(this.turn !== undefined ? { turn: `${this.turn}windows/` } : {}), scene: `${places.session}windows/`, chat: places.windows ?? `${places.session}windows/` }),
       (error: unknown) => {
         this.#log.warn("The places of the shared windows could not be read; there are none this run.", { error: error instanceof Error ? error.message : String(error) });
         return undefined;
       },
     );
+    this.ready = this.index();
+  }
+
+  folders(): Promise<Bases | undefined> {
     return this.#bases;
   }
 
@@ -408,6 +408,8 @@ class Opened implements SharedWindows {
   /** A part of the reply written or mended through its window: by the turn's one draft, as `reply_edit` mends it, the writer shown it at its next call. */
   async #writeReply(by: AgentRef, part: string, change: PartEdit, reason: string | undefined): Promise<WindowAnswer> {
     const draft = await this.#draftNow();
+    // The reply went out: a write of a part is a second reply, and nothing is written.
+    if (draft.released) return { refused: "released", window: REPLY, part };
     const fresh = await this.#fresh(REPLY);
     const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() });
     if (view === undefined) return { refused: "no_window", window: REPLY };
@@ -520,8 +522,9 @@ class Opened implements SharedWindows {
       state.draft ??= state.makeDraft(this.#d.draft ?? []);
       return Promise.resolve(state.draft);
     }
-    state.drafting ??= readDraft(this.#d.files, this.#d.scope, turn).then((read) => {
+    state.drafting ??= Promise.all([readDraft(this.#d.files, this.#d.scope, turn), readReleased(this.#d.files, this.#d.scope, turn)]).then(([read, released]) => {
       state.draft ??= state.makeDraft(read);
+      if (released) state.draft.out();
       return state.draft;
     });
     return state.drafting;

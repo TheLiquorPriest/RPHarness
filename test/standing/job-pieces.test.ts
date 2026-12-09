@@ -3,12 +3,15 @@
 // on what it woke; its time does not run while it waits in that line, for its own session's piece as
 // for its first agent; and a piece its words woke is its work, held to its limits, its pause, its time
 // and its stop, while the open turn that piece is tagged with does not count it. What the job reports
-// it spent is its own agents' alone: the piece reports its own through its own run. Every name and
+// it spent is its own agents' alone: the piece reports its own through its own run. What its limits
+// counted is kept on its record as each call counted into them ends, the piece's too, and a job gone
+// on with, after its limit or after a restart cut it off, counts its limits on from it. Every name and
 // text is invented.
 import { expect, test } from "bun:test";
 import type { JobView } from "../../src/contract";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
 import { CHAT, type HostToolFixture, request, type Stage, stage, USER } from "../harness/support";
+import { userHarness } from "../jobs/support";
 import { whose } from "./support";
 
 function chief(tools: string): string {
@@ -273,4 +276,69 @@ test("a job whose piece spent most of its limit, carried on with one call more, 
   // One call more of its five: the next is not made.
   expect(await s.harness.jobs.get(USER, id)).toMatchObject({ state: "done", limit: { limit: "calls", per: "job", max: 5, value: 5 }, usage: { calls: 3 }, counted: { calls: 5 } });
   expect(asked.filter((r) => whom(r) === "scout")).toHaveLength(3);
+});
+
+test("a job that waits while a piece its words woke works, cut off by a restart after a call of the piece's ended, has that call in what its record says its limits counted", async () => {
+  const held = gate();
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
+    tools: TOOLS,
+    answers: by({
+      scout: [{ pieces: [{ call: "say", args: { to: "@keeper", text: "Fixture words: trim the lamp.", wait: true } as never, id: "s-1" }], usage: { input: 100, output: 10 } }, words("Fixture scout: the lamp is trimmed.")],
+      keeper: [{ pieces: [{ call: "lamp_check", args: {} as never, id: "k-1" }], usage: { input: 200, output: 20 } }, { pieces: [{ hold: held }, { text: "Fixture keeper: the lamp is trimmed." }] }],
+    }),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.");
+  // The keeper's first call has ended and its second is under way, while the job's agent waits on its answer.
+  await calling(s, "keeper", 2);
+  await s.harness.jobs.list({ user: USER });
+
+  const { harness } = userHarness(s, {});
+  try {
+    expect(await harness.jobs.get(USER, id)).toMatchObject({ state: "interrupted", usage: { calls: 1, input: 100, output: 10 }, counted: { calls: 2, input: 300, output: 30 } });
+  } finally {
+    held.open();
+    await harness.close();
+  }
+});
+
+test("a job a restart cut off after a piece its words woke had spent, gone on with after the restart, counts its limits on from what they had counted", async () => {
+  const round = gate();
+  const first = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: { ".agents/scout.md": scout("say, lamp_check"), ".agents/keeper.md": standing("keeper", "lamp_check") },
+    tools: TOOLS,
+    answers: by(
+      {
+        scout: [
+          call("say", { to: "@keeper", text: "Fixture words: trim the lamp.", wait: false }, "s-1"),
+          { pieces: [{ hold: round }, { text: "Fixture scout: never said." }] },
+          call("lamp_check", {}, "c-1"),
+          call("lamp_check", {}, "c-2"),
+          call("lamp_check", {}, "c-3"),
+          words("Fixture scout: never said."),
+        ],
+        keeper: [{ pieces: [{ hold: first }, { call: "lamp_check", args: {} as never, id: "k-1" }] }, words("Fixture keeper: the lamp is trimmed.")],
+      },
+      asked,
+    ),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.", { calls: 5 });
+  // Its own second call is under way before its piece's calls end: its limits count its two and the piece's two.
+  await s.trace.seen(() => s.trace.of("call_started").filter((record) => record.agent?.definition === "scout").length >= 2);
+  first.open();
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  await s.harness.jobs.list({ user: USER });
+  expect(await s.harness.jobs.get(USER, id)).toMatchObject({ state: "running", counted: { calls: 4 } });
+
+  await s.restart(true);
+  const before = asked.length;
+  // The user's first call finds it under way in its database: it goes on, its limits from the four they had counted.
+  await s.harness.jobs.list({ user: USER });
+  await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.id === id && OVER[record.event.job.state] === true));
+
+  expect(await s.harness.jobs.get(USER, id)).toMatchObject({ state: "done", limit: { limit: "calls", per: "job", max: 5, value: 5 } });
+  expect(asked.slice(before).filter((r) => whom(r) === "scout")).toHaveLength(1);
 });

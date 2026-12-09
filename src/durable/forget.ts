@@ -156,21 +156,35 @@ function rootOfKey(key: string, owners: Owners): string | undefined {
   return root(key);
 }
 
-/** Every keyed conversation of the chat's database that stands: its key, its id, and its root session. */
+/**
+ * Every keyed conversation of the chat's database that stands: its key, its id, and its root
+ * session. A helper is its starter's: a conversation another owns (a helper's, a helper's helper, a
+ * fork's, a kept agent's) belongs to the session of the conversation at the top of its owners,
+ * whatever run's session its own key names (a standing session's helper is keyed under the run that
+ * woke it).
+ */
 async function keyed(seat: Seat, owners: Owners): Promise<{ key: string; id: ConversationId; session: string | undefined }[]> {
-  const out: { key: string; id: ConversationId; session: string | undefined }[] = [];
+  const found: { key: string; id: ConversationId }[] = [];
   for (const key of await seat.keysOf(KEYS.definition.kind)) {
     const id = await seat.find(key, seat.own);
-    if (id !== undefined) out.push({ key, id, session: rootOfKey(key, owners) });
+    if (id !== undefined) found.push({ key, id });
   }
-  return out;
+  const owner = await ownersOfConversations(seat);
+  const keyOf = new Map(found.map((one) => [one.id, one.key]));
+  return found.map(({ key, id }) => {
+    let top = id;
+    const seen = new Set<ConversationId>();
+    while (owner.has(top) && !seen.has(top)) {
+      seen.add(top);
+      top = owner.get(top)!;
+    }
+    const topKey = keyOf.get(top) ?? key;
+    return { key, id, session: rootOfKey(topKey, owners) };
+  });
 }
 
-/** The chat's sessions at work in its database: those whose conversations, or a conversation owned beneath one, have a task not ended or a submission queued. */
-async function atWork(seat: Seat, conversations: readonly { id: ConversationId; session: string | undefined }[]): Promise<{ any: boolean; sessions: string[] }> {
-  const inspected = await seat.harness.inspect(seat.own);
-  const live = [...inspected.tasks.filter((task) => task.record.state.status !== "terminal").map((task) => task.record.conversationId), ...inspected.submissions.map((submission) => submission.conversationId)];
-  if (live.length === 0) return { any: false, sessions: [] };
+/** The conversation that owns each owned conversation of the chat's database. */
+async function ownersOfConversations(seat: Seat): Promise<Map<ConversationId, ConversationId>> {
   const owner = new Map<ConversationId, ConversationId>();
   let cursor: Cursor | undefined;
   for (;;) {
@@ -179,6 +193,31 @@ async function atWork(seat: Seat, conversations: readonly { id: ConversationId; 
     if (page.next === undefined) break;
     cursor = page.next;
   }
+  return owner;
+}
+
+/** `roots` and every conversation owned beneath one of them, however deep. */
+async function ownedBeneath(seat: Seat, roots: readonly ConversationId[]): Promise<ConversationId[]> {
+  const owner = await ownersOfConversations(seat);
+  const taken = new Set(roots);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [id, by] of owner) {
+      if (taken.has(by) && !taken.has(id)) {
+        taken.add(id);
+        grew = true;
+      }
+    }
+  }
+  return [...taken];
+}
+
+/** The chat's sessions at work in its database: those whose conversations, or a conversation owned beneath one, have a task not ended or a submission queued. */
+async function atWork(seat: Seat, conversations: readonly { id: ConversationId; session: string | undefined }[]): Promise<{ any: boolean; sessions: string[] }> {
+  const inspected = await seat.harness.inspect(seat.own);
+  const live = [...inspected.tasks.filter((task) => task.record.state.status !== "terminal").map((task) => task.record.conversationId), ...inspected.submissions.map((submission) => submission.conversationId)];
+  if (live.length === 0) return { any: false, sessions: [] };
+  const owner = await ownersOfConversations(seat);
   const sessionOf = new Map(conversations.map((one) => [one.id, one.session]));
   const sessions = new Set<string>();
   for (let id of live) {
@@ -386,7 +425,8 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   if (mine.length === 0 && documents.length === 0 && earlier.length === 0 && !options.outsideHolds) return { session, refused: "none", earlier: paths, ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return working(session, [...options.working, ...work.sessions], options.owners);
-  const ids = mine.map((one) => one.id);
+  // And every conversation they own, however deep, keyed or not: a helper's, a helper's helper, a fork's, a kept agent's.
+  const ids = await ownedBeneath(seat, mine.map((one) => one.id));
   let footprint = { conversations: 0, entries: 0, bytes: 0 };
   if (ids.length > 0 || documents.length > 0) {
     const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);

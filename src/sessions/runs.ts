@@ -57,6 +57,8 @@ export interface RunSessionsDeps {
 /** One agent's run that is a session of its own: its file, held while the run goes on. */
 interface Opened {
   scope: RunScope;
+  /** The root session its lines are kept under: a standing session's own; a helper's, its starter's, however deep; else the run's. */
+  root: string;
   held: Promise<HeldFile>;
   /** A talk's thread, or a standing session: its run's end leaves it open. */
   open?: true;
@@ -157,7 +159,7 @@ export class RunSessions {
     const began = asked.stretch;
     if (began !== undefined) {
       // A standing session is a root of its own: its lines are kept in its own database.
-      const opened: Opened = { scope: own, held: this.#d.book.hold(own), open: true, stretch: { id: began.id, turn: began.turn, last: null } };
+      const opened: Opened = { scope: own, root: own.session, held: this.#d.book.hold(own), open: true, stretch: { id: began.id, turn: began.turn, last: null } };
       this.#opened.set(agent.id, opened);
       this.#on(opened, (file) => {
         file.begin({ kind: "standing", parent: asked.parent, agent: agent.definition, key: began.key, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) });
@@ -167,8 +169,10 @@ export class RunSessions {
       });
       return;
     }
-    // Its lines are kept with its run's root session, where a database keeps them: the turn's session, or a job's own.
-    const opened: Opened = { scope: own, held: this.#d.book.hold(own, this.#d.scope.session), ...(asked.kind === "talk" ? { open: true as const } : {}) };
+    // Its lines are kept with its starter's root session, where a database keeps them: a helper is its starter's, so a standing session's helper is that session's; else the run's, the turn's session or a job's own.
+    const starter = "agent" in asked.parent ? this.#opened.get(asked.parent.agent) : undefined;
+    const root = starter?.root ?? this.#d.scope.session;
+    const opened: Opened = { scope: own, root, held: this.#d.book.hold(own, root), ...(asked.kind === "talk" ? { open: true as const } : {}) };
     this.#opened.set(agent.id, opened);
     this.#on(opened, (file) => {
       file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) });

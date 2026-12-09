@@ -294,6 +294,8 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
         models: catalogOf(deps, await reachOf(deps, guidance, ctx.agent.definition)),
         ...(terms.scriptMs !== undefined ? { timeoutMs: terms.scriptMs } : {}),
         maxOutputTokens: terms.outputTokens ?? null,
+        // What ended a failed script, and the calls it made, before its output: the agent reads them first, and a long output's cut keeps them.
+        failureFirst: true,
         maxConcurrentModelCalls: terms.modelCallsAtOnce,
         searchLimit: deps.searchHits,
         charsPerToken: deps.ratioOf(ctx.agent),

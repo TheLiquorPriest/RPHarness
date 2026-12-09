@@ -143,6 +143,34 @@ test("a script's own first line may set less than the user's time and output, ne
   expect(await printed("", "codemode:\n  outputTokens: null\n")).toContain("a".repeat(10000));
 }, 60_000);
 
+test("a failed script's answer says what ended it and the calls it made before its output: the agent reads them in a cut answer, and finds them at the start of a long one", async () => {
+  const CODE = 'await tools.world_apply({}); while (true) console.log("tide ".repeat(40));';
+  /** The answer the agent read, and the whole answer as the call ended with it, under `config`. */
+  const failed = async (config: string): Promise<{ read: string; whole: string }> => {
+    const s = await scripted(CODE, { config });
+    await s.turn(request("t1", { lead: "lead" }));
+    // The whole answer, where it is kept: at the path its call's end names.
+    const kept = s.trace.of("tool_ended").find((record) => record.event.callId === "cm-1")?.event.result.kept;
+    const whole = kept === undefined ? "" : ((await s.env.files.read({ user: USER, chat: CHAT, session: "s1" }, kept)) as { text?: string }).text ?? "";
+    const read = lastResult(s.model.requests[1]?.messages ?? []);
+    await s.close();
+    return { read, whole };
+  };
+  const before = (text: string) => {
+    const tide = text.indexOf("tide");
+    expect(text.indexOf("The script printed more than")).toBeGreaterThan(-1);
+    expect(text.indexOf("The script printed more than")).toBeLessThan(tide);
+    expect(text.indexOf("world_apply (ok)")).toBeGreaterThan(-1);
+    expect(text.indexOf("world_apply (ok)")).toBeLessThan(tide);
+  };
+  // Cut to the user's output for scripts: what the agent reads holds them.
+  before((await failed("codemode:\n  outputItems: 5000\n  outputTokens: 300\n")).read);
+  // Whole, and laid as any long answer: they stand at its start, and its outline names them first.
+  const { read, whole } = await failed("codemode:\n  outputItems: 5000\n");
+  before(whole);
+  expect(read).toMatch(/\[line 1: The script failed after [\d.]+ seconds\. \(\d+\)\]\n\[line \d+: What ended it: \(\d+\)\]\n\[line \d+: Calls it had made before it failed/);
+}, 30_000);
+
 test("a script reaches no file system, socket, timer, module or environment, nor a tool its agent does not hold, and a call that needs the player's word waits for it", async () => {
   // The script asks for a module by import, which the sandbox must refuse: the boundary under test, inside the script's own text.
   const probe = [

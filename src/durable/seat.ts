@@ -1752,9 +1752,15 @@ export class Seat {
             },
             // Every result Pi writes, by its diagnostic code: what the model reads of it is the runner's, and none of Pi's words. A call of a conversation no agent of this process works on (its run ended at the open) keeps what Pi wrote, which its rebuilt work answers in the runner's words.
             afterTool: async (call, result, api, hookContext) => {
-              const loop = this.#loops.get(api.conversationId);
               // Pi's note that it fitted the pictures ends no call: the call ran, and the runner says it in its own words.
               const code = result.diagnostics?.find((diagnostic) => diagnostic.code !== FITTED)?.code;
+              // A call nested under another (a script's, a found tool's) that a restart cut is answered as the open's scheduler reaches it, before the run it is part of is taken up; its answer goes to its parent's call, never through the rebuilt work, so it waits for its agent's loop and a run of it here, as its `beforeTool` does, and is answered in the runner's words for a call cut off.
+              const cut = call.parent !== undefined && (code === "interrupted" || code === "restart_limit");
+              let loop = this.#loops.get(api.conversationId);
+              if (loop === undefined && cut) {
+                loop = await this.#loopFor(api.conversationId, hookContext);
+                await awaitWithContext(loop.begun(), hookContext);
+              }
               // A question of a call that ended without its answer, whatever ended it (a stop, the work's end, a restart that cut it off, its tool gone), no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
               // One of a run no loop of this process works on was ended by the owner's stop of it (a parked run he stopped, or one he stopped while a close left it), or by the open, which takes its question down as ended.
               await this.#takeDown(api, hookContext, loop?.takenDown() ?? (this.#stopping.has(api.conversationId) || this.#stoppedAtOpen.has(api.conversationId) ? "stopped" : "ended"));

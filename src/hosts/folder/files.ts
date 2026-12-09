@@ -6,14 +6,17 @@
 // keeps in an agent's own folder under its `cache/` (a whole its line points at), written as that
 // agent, which is not the turn's. A scope that names only the user sees the shipped and global levels
 // alone, and writes nowhere.
+//
+// Built on Pi: every read, listing, write, whole replacement, removal and turn of a file's changes is
+// a call of Pi's environment through the site's disk (`HostDisk`, `src/hosts/disk.ts`); the view, the
+// levels and kinds, the rights, the journal and the hashes are the port's own, since Pi has none.
 
 import { createHash, type Hash } from "node:crypto";
-import { appendFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AgentRef, FileBytesRead, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, Writer, Written } from "../../contract/index";
 import { type Moves, movesOf } from "../../helpers";
-import type { Serial } from "./disk";
-import { codeOf, readJson, sha256, writeWhole } from "./disk";
+import type { HostDisk } from "../disk";
+import { readJson, sha256 } from "./disk";
 import { carriedDoc, type JournalLine, movedDoc } from "./shape";
 import type { Site } from "./site";
 import type { Located, TopView, TreeLocation } from "./view";
@@ -38,6 +41,11 @@ function runOf(scope: RunScope | UserScope): RunScope | undefined {
 const OWN_KEPT = "cache/";
 
 const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+/** Bytes as UTF-8 text, a byte-order mark kept and what is no UTF-8 read as U+FFFD, as Node reads a file. */
+function textOf(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+}
 
 /** Bytes as the text they are, where they are UTF-8; undefined where they are not. */
 function utf8Of(bytes: Uint8Array): string | undefined {
@@ -79,40 +87,36 @@ interface Walked {
   rest: string[];
   folder: boolean;
   disk: string;
+  /** A file's size in bytes, as its listing gave it. */
+  bytes: number;
 }
 
 /** Everything below a folder, `depth` folders deep, in the order of their paths: no links, nothing but files and folders, and at a level's top only what `top` says is part of the view. */
-async function* walk(level: LayerLevel, rest: readonly string[], disk: string, depth: number, top: TopView): AsyncGenerator<Walked> {
-  let found;
-  try {
-    found = await readdir(disk, { withFileTypes: true });
-  } catch (error) {
-    const code = codeOf(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return;
-    throw error;
-  }
-  const entries: { name: string; folder: boolean }[] = [];
-  for (const d of found) {
-    if (d.isSymbolicLink() || !(d.isDirectory() || d.isFile())) continue;
-    if (rest.length === 0 && !(await top(d.name))) continue;
-    entries.push({ name: d.name, folder: d.isDirectory() });
+async function* walk(d: HostDisk, level: LayerLevel, rest: readonly string[], disk: string, depth: number, top: TopView): AsyncGenerator<Walked> {
+  const found = await d.list(disk);
+  if (found === undefined) return;
+  const entries: { name: string; folder: boolean; bytes: number }[] = [];
+  for (const e of found) {
+    if (e.kind === "symlink") continue;
+    if (rest.length === 0 && !(await top(e.name))) continue;
+    entries.push({ name: e.name, folder: e.kind === "directory", bytes: e.size });
   }
   entries.sort(byPath);
   for (const e of entries) {
     const below = [...rest, e.name];
     const at = join(disk, e.name);
-    yield { rest: below, folder: e.folder, disk: at };
-    if (e.folder && depth > 1) yield* walk(level, below, at, depth - 1, top);
+    yield { rest: below, folder: e.folder, disk: at, bytes: e.bytes };
+    if (e.folder && depth > 1) yield* walk(d, level, below, at, depth - 1, top);
   }
 }
 
 /** The files at or below a found path, in the order of their paths. */
-async function* filesAt(at: Located, top: TopView): AsyncGenerator<Walked> {
+async function* filesAt(d: HostDisk, at: Located, top: TopView): AsyncGenerator<Walked> {
   if (at.is === "file") {
-    yield { rest: at.rest, folder: false, disk: at.disk };
+    yield { rest: at.rest, folder: false, disk: at.disk, bytes: at.size ?? 0 };
     return;
   }
-  for await (const e of walk(at.level, at.rest, at.disk, Number.POSITIVE_INFINITY, top)) if (!e.folder) yield e;
+  for await (const e of walk(d, at.level, at.rest, at.disk, Number.POSITIVE_INFINITY, top)) if (!e.folder) yield e;
 }
 
 /** A file's path below the folder a find looked under; a file found itself is its own name. */
@@ -120,8 +124,8 @@ function below(at: Located, rest: readonly string[]): string {
   return at.is === "file" ? (rest.at(-1) ?? "") : rest.slice(at.rest.length).join("/");
 }
 
-async function fileHit(level: LayerLevel, rest: string[], disk: string): Promise<FileHit> {
-  return { path: viewPath(level, rest), type: "file", level, kind: kindOf(level, rest), bytes: (await stat(disk)).size };
+function fileHit(level: LayerLevel, rest: string[], bytes: number): FileHit {
+  return { path: viewPath(level, rest), type: "file", level, kind: kindOf(level, rest), bytes };
 }
 
 /** How often `old` appears in `text`, without overlaps. */
@@ -146,23 +150,23 @@ interface Running {
 type RunningHashes = Map<string, Running>;
 
 /** Keeps a file's running hash as a change left it. */
-async function keepRunning(running: RunningHashes, disk: string, hash: Hash): Promise<void> {
-  const info = await stat(disk);
-  running.set(disk, { hash, size: info.size, modified: info.mtimeMs });
+async function keepRunning(d: HostDisk, running: RunningHashes, disk: string, hash: Hash): Promise<void> {
+  const info = await d.info(disk);
+  if (info === undefined) running.delete(disk);
+  else running.set(disk, { hash, size: info.size, modified: info.mtimeMs });
 }
 
 /** Appends to a file that is there by its running hash, reading it only when something else changed it since. */
-async function appendRunning(at: Located, text: string, running: RunningHashes): Promise<Written> {
-  const info = await stat(at.disk);
+async function appendRunning(d: HostDisk, at: Located, text: string, running: RunningHashes): Promise<Written> {
   let kept = running.get(at.disk);
-  if (kept === undefined || kept.size !== info.size || kept.modified !== info.mtimeMs) {
-    const data = await readFile(at.disk);
-    kept = { hash: createHash("sha256").update(data), size: data.byteLength, modified: info.mtimeMs };
+  if (kept === undefined || kept.size !== at.size || kept.modified !== at.modified) {
+    const data = (await d.bytes(at.disk)) ?? new Uint8Array();
+    kept = { hash: createHash("sha256").update(data), size: data.byteLength, modified: at.modified ?? 0 };
   }
   const before = kept.hash.copy().digest("hex");
   const next = kept.hash.copy().update(text, "utf8");
-  await appendFile(at.disk, text, "utf8");
-  await keepRunning(running, at.disk, next);
+  await d.append(at.disk, text);
+  await keepRunning(d, running, at.disk, next);
   return { status: "written", path: at.path, kind: at.kind, op: "append", bytes: kept.size + Buffer.byteLength(text, "utf8"), hash: next.copy().digest("hex"), before };
 }
 
@@ -172,10 +176,10 @@ async function appendRunning(at: Located, text: string, running: RunningHashes):
  * it) runs on the file's running hash instead of reading it, and gives no old bytes. A text change
  * reads the file as UTF-8; a write of bytes keeps them exactly as given.
  */
-async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: boolean): Promise<{ result: Written | Unapplied; old: Uint8Array | null }> {
+async function apply(d: HostDisk, at: Located, op: FileOp, running: RunningHashes, keepOld: boolean): Promise<{ result: Written | Unapplied; old: Uint8Array | null }> {
   if (at.is === "folder") return { result: { status: "unapplied", path: at.path, reason: "folder" }, old: null };
-  if (op.op === "append" && at.is === "file" && !keepOld) return { result: await appendRunning(at, op.text, running), old: null };
-  const old = at.is === "file" ? await readFile(at.disk) : null;
+  if (op.op === "append" && at.is === "file" && !keepOld) return { result: await appendRunning(d, at, op.text, running), old: null };
+  const old = at.is === "file" ? ((await d.bytes(at.disk)) ?? null) : null;
   let after: string | Uint8Array | null;
   switch (op.op) {
     case "write":
@@ -185,10 +189,10 @@ async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: b
       after = op.data;
       break;
     case "append":
-      after = (old?.toString("utf8") ?? "") + op.text;
+      after = (old === null ? "" : textOf(old)) + op.text;
       break;
     case "edit": {
-      const text = old?.toString("utf8") ?? null;
+      const text = old === null ? null : textOf(old);
       if (text === null) return { result: { status: "unapplied", path: at.path, reason: "missing" }, old };
       const matches = op.old === "" ? 0 : occurrences(text, op.old);
       if (matches === 0) return { result: { status: "unapplied", path: at.path, reason: "no-match" }, old };
@@ -201,12 +205,12 @@ async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: b
       after = null;
       break;
   }
-  if (after === null) await rm(at.disk);
-  else if (op.op === "append" && old !== null) await appendFile(at.disk, op.text, "utf8");
-  else await writeWhole(at.disk, after);
+  if (after === null) await d.remove(at.disk);
+  else if (op.op === "append" && old !== null) await d.append(at.disk, op.text);
+  else await d.replace(at.disk, after);
   const hash = after === null ? undefined : typeof after === "string" ? createHash("sha256").update(after, "utf8") : createHash("sha256").update(after);
   if (hash === undefined) running.delete(at.disk);
-  else await keepRunning(running, at.disk, hash);
+  else await keepRunning(d, running, at.disk, hash);
   const result: Written = {
     status: "written",
     path: at.path,
@@ -230,8 +234,9 @@ interface MovedKept {
 /** No name moved: the table where there is no `host/moved.json`, or none that can be read as one. */
 const NO_TABLE: Pick<MovedKept, "table" | "moves"> = { table: {}, moves: movesOf(undefined) };
 
-/** The file port. `serial` runs one change at a time per file, shared with whatever else changes the tree's files (dropping an agent's writes), so two changes to one file both land. `log`: where a host file of its own it cannot read is said. */
-export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
+/** The file port, on the site's disk: each file's changes take their turns (`HostDisk.one`), shared with whatever else changes the tree's files (dropping an agent's writes), so two changes to one file both land. `log`: where a host file of its own it cannot read is said. */
+export function folderFiles(site: Site, log: Log): FilesPort {
+  const d = site.disk;
   const running: RunningHashes = new Map();
   const movedFile = join(site.host, "moved.json");
   let movedKept: MovedKept | undefined;
@@ -265,16 +270,20 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
   async function movedNow(): Promise<Pick<MovedKept, "table" | "moves">> {
     let info;
     try {
-      info = await stat(movedFile);
+      info = await d.info(movedFile);
     } catch (error) {
       movedKept = undefined;
-      if (codeOf(error) !== "ENOENT") cannotRead(error);
+      cannotRead(error);
+      return NO_TABLE;
+    }
+    if (info === undefined) {
+      movedKept = undefined;
       return NO_TABLE;
     }
     if (movedKept !== undefined && movedKept.size === info.size && movedKept.modified === info.mtimeMs) return movedKept;
     let table: Moved = {};
     try {
-      const value = await readJson(movedFile);
+      const value = await readJson(d, movedFile);
       table = value === undefined ? {} : movedDoc(movedFile, value);
       movedSaid = undefined;
     } catch (error) {
@@ -296,7 +305,7 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
     if (formerly.length === 0) return places;
     const loc = await site.location(run);
     const stands = async (folder: string): Promise<boolean> => {
-      const found = await locate(loc, folder);
+      const found = await locate(d, loc, folder);
       return found.ok && found.at.is === "folder";
     };
     if (await stands(places.own)) return places;
@@ -316,14 +325,14 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
 
   async function find(scope: Scope | UserScope, query: FileQuery): Promise<Found | Refused> {
     const loc = await locationOf(scope);
-    const lookup = await locate(loc, query.path ?? "");
+    const lookup = await locate(d, loc, query.path ?? "");
     if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, undefined);
     const at = lookup.at;
     const limits = await hostLimits(site);
     const limit = query.limit ?? limits.findLimit;
     const hits: FileHit[] = [];
     if (at.is === "none" || limit <= 0) return { status: "found", hits };
-    const top = await topView(loc, at.level);
+    const top = await topView(d, loc, at.level);
     // One hit past the limit is looked for, so that a find stopped at its limit knows that more were there and says so.
     const room = limit + 1;
     const found = (all: FileHit[], stopped: FindStopped = {}): Found => {
@@ -333,10 +342,10 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
     };
 
     if (query.by === "list") {
-      if (at.is === "file") return found([await fileHit(at.level, at.rest, at.disk)]);
-      for await (const e of walk(at.level, at.rest, at.disk, query.depth ?? limits.listDepth, top)) {
+      if (at.is === "file") return found([fileHit(at.level, at.rest, at.size ?? 0)]);
+      for await (const e of walk(d, at.level, at.rest, at.disk, query.depth ?? limits.listDepth, top)) {
         if (hits.length >= room) break;
-        hits.push(e.folder ? { path: viewPath(at.level, e.rest), type: "folder", level: at.level, kind: kindOf(at.level, e.rest) } : await fileHit(at.level, e.rest, e.disk));
+        hits.push(e.folder ? { path: viewPath(at.level, e.rest), type: "folder", level: at.level, kind: kindOf(at.level, e.rest) } : fileHit(at.level, e.rest, e.bytes));
       }
       // The root shows where the other levels are mounted; listing a mount shows what is in it.
       if (at.level === "chat" && at.rest.length === 0) {
@@ -348,9 +357,9 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
 
     if (query.by === "glob") {
       const glob = new Bun.Glob(query.pattern);
-      for await (const f of filesAt(at, top)) {
+      for await (const f of filesAt(d, at, top)) {
         if (hits.length >= room) break;
-        if (glob.match(below(at, f.rest))) hits.push(await fileHit(at.level, f.rest, f.disk));
+        if (glob.match(below(at, f.rest))) hits.push(fileHit(at.level, f.rest, f.bytes));
       }
       return found(hits);
     }
@@ -360,17 +369,17 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
     /** The files over the grep's size that it passed over, and the hits whose line it cut. */
     let large = 0;
     const cutLines = new Set<FileHit>();
-    for await (const f of filesAt(at, top)) {
+    for await (const f of filesAt(d, at, top)) {
       if (hits.length >= room) break;
       if (only !== undefined && !only.match(below(at, f.rest))) continue;
-      const bytes = (await stat(f.disk)).size;
-      if (bytes > limits.grepBytes) {
+      if (f.bytes > limits.grepBytes) {
         large += 1;
         continue;
       }
-      const data = await readFile(f.disk);
-      if (data.includes(0)) continue;
-      const lines = data.toString("utf8").split("\n");
+      const data = await d.bytes(f.disk);
+      if (data === undefined || data.includes(0)) continue;
+      const bytes = data.byteLength;
+      const lines = textOf(data).split("\n");
       if (lines.at(-1) === "") lines.pop();
       for (const [i, line] of lines.entries()) {
         if (hits.length >= room) break;
@@ -408,7 +417,7 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
     async carried(scope) {
       site.serves(scope);
       try {
-        const value = await readJson(carriedFile);
+        const value = await readJson(d, carriedFile);
         carriedSaid = undefined;
         return value === undefined ? [] : carriedDoc(carriedFile, value);
       } catch (error) {
@@ -420,41 +429,44 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
     },
 
     async read(scope, path, range): Promise<FileRead> {
-      const lookup = await locate(await locationOf(scope), path);
+      const lookup = await locate(d, await locationOf(scope), path);
       if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, undefined);
       const at = lookup.at;
       if (at.is === "none") return { status: "missing", path: at.path };
       if (at.is === "folder") return { status: "missing", path: at.path, folder: true };
-      const [data, info] = await Promise.all([readFile(at.disk), stat(at.disk)]);
-      const part = cut(data.toString("utf8"), range);
-      return { status: "read", path: at.path, level: at.level, kind: at.kind, text: part.text, start: part.start, end: part.end, lines: part.lines, bytes: data.byteLength, hash: sha256(data), modified: info.mtimeMs };
+      // Its time as it was found; its bytes as they are read.
+      const data = await d.bytes(at.disk);
+      if (data === undefined) return { status: "missing", path: at.path };
+      const part = cut(textOf(data), range);
+      return { status: "read", path: at.path, level: at.level, kind: at.kind, text: part.text, start: part.start, end: part.end, lines: part.lines, bytes: data.byteLength, hash: sha256(data), modified: at.modified ?? 0 };
     },
 
     async readBytes(scope, path, span): Promise<FileBytesRead> {
-      const lookup = await locate(await locationOf(scope), path);
+      const lookup = await locate(d, await locationOf(scope), path);
       if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, undefined);
       const at = lookup.at;
       if (at.is === "none") return { status: "missing", path: at.path };
       if (at.is === "folder") return { status: "missing", path: at.path, folder: true };
-      const [data, info] = await Promise.all([readFile(at.disk), stat(at.disk)]);
+      const data = await d.bytes(at.disk);
+      if (data === undefined) return { status: "missing", path: at.path };
       const part = span === undefined ? data : data.subarray(span.offset, span.offset + span.length);
-      return { status: "bytes", path: at.path, level: at.level, kind: at.kind, data: new Uint8Array(part), size: data.byteLength, hash: sha256(data), modified: info.mtimeMs };
+      return { status: "bytes", path: at.path, level: at.level, kind: at.kind, data: new Uint8Array(part), size: data.byteLength, hash: sha256(data), modified: at.modified ?? 0 };
     },
 
     find,
 
     async write(scope, path, op, by) {
       const loc = await locationOf(scope);
-      const lookup = await locate(loc, path);
+      const lookup = await locate(d, loc, path);
       if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, by);
       // The owner's own press writes the global level's config file, and, with a chat in view, the chat's; nothing else.
       if (by === "owner") {
         const configs = folderLayers().flatMap((layer) => (layer.config !== undefined && (layer.level === "global" || (layer.level === "chat" && namesChat(scope))) ? [`${layer.mount}${layer.config}`] : []));
         if (!configs.includes(lookup.at.path)) return refusal(scope, lookup.at.path, lookup.at.level === "chat" ? "yours" : "mounted", by);
-        return serial.run(lookup.at.disk, async () => {
-          const again = await locate(loc, path);
+        return d.one(lookup.at.disk, async () => {
+          const again = await locate(d, loc, path);
           if (!again.ok) return refusal(scope, again.path, again.reason, by);
-          return (await apply(again.at, op, running, false)).result;
+          return (await apply(d, again.at, op, running, false)).result;
         });
       }
       // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
@@ -463,20 +475,18 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
       const places = await placesFor(run, by === "harness" ? undefined : by);
       const reason = refusalFor(lookup.at, writableFor(places, by));
       if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
-      return serial.run(lookup.at.disk, async () => {
+      return d.one(lookup.at.disk, async () => {
         // Found again in this file's turn, so a write that waited sees what the one before it left.
-        const again = await locate(loc, path);
+        const again = await locate(d, loc, path);
         if (!again.ok) return refusal(scope, again.path, again.reason, by);
         // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. What RPH keeps in the agent's own folder under its `cache/`, written as that agent, is not the turn's: a drop or a swipe never takes away a whole a line points at.
         const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(`${places.own}${OWN_KEPT}`));
-        const { result, old } = await apply(again.at, op, running, journaled);
+        const { result, old } = await apply(d, again.at, op, running, journaled);
         if (result.status === "written" && journaled && typeof by === "object" && run.turn !== undefined) {
           // The bytes before, as text where they are UTF-8 and in base64 where they are not, so that putting them back gives them as they were.
           const text = old === null ? null : utf8Of(old);
           const line: JournalLine = old === null || text !== undefined ? { agent: by, path: result.path, before: text ?? null, after: result.hash } : { agent: by, path: result.path, before: Buffer.from(old).toString("base64"), base64: true, after: result.hash };
-          const journal = journalPath(site, run.chat, run.turn);
-          await mkdir(dirname(journal), { recursive: true });
-          await appendFile(journal, `${JSON.stringify(line)}\n`, "utf8");
+          await d.append(journalPath(site, run.chat, run.turn), `${JSON.stringify(line)}\n`);
         }
         return result;
       });

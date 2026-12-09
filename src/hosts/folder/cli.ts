@@ -26,7 +26,6 @@
 // so a job a cut-off process left under way is kept as interrupted, and says so; and before it ends
 // it waits for the jobs it left running, which an interrupt leaves to be resumed.
 
-import { access, appendFile, cp, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { ChatRole, ConnectionView, Harness, JobLimits, JobView, JobRefusal, PromptMessage, ReplySink, Scope, SwitchableKind, SwitchState } from "../../contract/index";
@@ -37,8 +36,9 @@ import { readSettings } from "../../harness/settings/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
 import { placeOfConnection } from "../../model/book";
 import { questionFile } from "./approvals";
-import { readJson, readLines, readText, writeJson, writeWhole } from "./disk";
-import { createFolderHost, type FolderHost } from "./index";
+import type { HostDisk } from "../disk";
+import { readJson, readLines, writeJson } from "./disk";
+import { createFolderHost, folderDisk, type FolderHost } from "./index";
 import type { GivenMessage } from "./shape";
 import { chatRecord, storedMessage } from "./shape";
 import { Site } from "./site";
@@ -143,7 +143,7 @@ class Played {
     this.character = character;
     this.host = host;
     this.flags = flags;
-    this.site = new Site(dir, user);
+    this.site = new Site(dir, user, host.disk);
     // A Confirm says what it waits on, and how to answer it, as it starts to wait; its answer, written beside it, reaches the harness through the host.
     const approvals = host.approvals;
     this.harness = createHarness({
@@ -175,7 +175,7 @@ class Played {
 
   async messages(): Promise<Line[]> {
     const path = this.messagesPath;
-    return (await readLines(path)).map((raw, i) => {
+    return (await readLines(this.site.disk, path)).map((raw, i) => {
       const m = storedMessage(`${path} line ${i + 1}`, raw);
       const turn = isRecord(raw) && typeof raw.turn === "string" ? raw.turn : undefined;
       return { ...m, ...(turn !== undefined ? { turn } : {}) };
@@ -183,7 +183,7 @@ class Played {
   }
 
   async keep(line: Line): Promise<void> {
-    await appendFile(this.messagesPath, `${JSON.stringify(line)}\n`, "utf8");
+    await this.site.disk.append(this.messagesPath, `${JSON.stringify(line)}\n`);
   }
 
   /** The scene's session: the newest open one of the chat's, or a new one where none is open. */
@@ -233,7 +233,7 @@ class Played {
     const turn = shortId("t");
     const scope = { ...(await this.scope()), turn };
     const parent = lines.findLast((m) => m.turn !== undefined)?.turn ?? null;
-    const system = await readText(join(this.records, "system.md"));
+    const system = await this.site.disk.text(join(this.records, "system.md"));
     const given: GivenMessage[] = [
       ...(system !== undefined && system.trim() !== "" ? [{ role: "system" as const, content: system, kind: "other" as const }] : []),
       ...lines.flatMap((m, index): GivenMessage[] => (m.hidden ? [] : [{ role: m.role, content: m.text, name: m.name, kind: "history", source: { id: m.id, index } }])),
@@ -302,25 +302,25 @@ class Played {
 }
 
 /** The chat a command acts on: `--chat`, or the one chat the host keeps. */
-async function chatOf(dir: string, flags: Map<string, string>): Promise<string> {
+async function chatOf(disk: HostDisk, dir: string, flags: Map<string, string>): Promise<string> {
   const named = flags.get("chat");
   if (named !== undefined) return named;
-  const chats = (await readdir(join(dir, "host", "chats"), { withFileTypes: true }).catch(() => [])).filter((d) => d.isDirectory()).map((d) => d.name);
+  const chats = ((await disk.list(join(dir, "host", "chats")).catch(() => undefined)) ?? []).filter((d) => d.kind === "directory").map((d) => d.name);
   if (chats.length === 1 && chats[0] !== undefined) return chats[0];
   throw new Usage(chats.length === 0 ? `${dir} holds no chat: make host/chats/<chat>/chat.json.` : `Name the chat with --chat: ${chats.join(", ")}.`);
 }
 
 /** The user a command acts for: `--user`, or the chat's, or the one the host keeps records for. */
-async function userOf(dir: string, chat: string, flags: Map<string, string>): Promise<{ user: string; character: string }> {
+async function userOf(disk: HostDisk, dir: string, chat: string, flags: Map<string, string>): Promise<{ user: string; character: string }> {
   const path = join(dir, "host", "chats", chat, "chat.json");
-  const raw = await readJson(path);
+  const raw = await readJson(disk, path);
   if (raw === undefined) throw new Usage(`${path} is not there.`);
   const record = chatRecord(path, raw);
   const named = flags.get("user") ?? record.user;
   if (named !== undefined) return { user: named, character: record.character };
   const kept: string[] = [];
-  for (const d of await readdir(join(dir, "host", "user"), { withFileTypes: true }).catch(() => [])) {
-    const file = await readJson(join(dir, "host", "user", d.name, "user.json"));
+  for (const d of (await disk.list(join(dir, "host", "user")).catch(() => undefined)) ?? []) {
+    const file = await readJson(disk, join(dir, "host", "user", d.name, "user.json"));
     if (isRecord(file) && typeof file.user === "string") kept.push(file.user);
   }
   if (kept.length === 1 && kept[0] !== undefined) return { user: kept[0], character: record.character };
@@ -438,8 +438,8 @@ async function answer(p: Played, args: readonly string[]): Promise<void> {
   const [call, word, ...reason] = args;
   if (call === undefined) {
     for (const base of bases) {
-      for (const name of (await readdir(join(base, "asks")).catch(() => [])).filter((n) => n.endsWith(".json"))) {
-        const ask = await readJson(join(base, "asks", name));
+      for (const name of ((await p.site.disk.list(join(base, "asks")).catch(() => undefined)) ?? []).map((d) => d.name).filter((n) => n.endsWith(".json"))) {
+        const ask = await readJson(p.site.disk, join(base, "asks", name));
         if (isRecord(ask)) out(`${String(ask.id)}  ${String(ask.tool)} on ${String(ask.lane)}: ${JSON.stringify(ask.args)}`);
       }
     }
@@ -448,11 +448,23 @@ async function answer(p: Played, args: readonly string[]): Promise<void> {
   if (word !== "yes" && word !== "no") throw new Usage("answer <id> yes|no [reason]");
   // The question's files are kept under a digest of its id; the process that keeps it reads the answer and hands it on.
   for (const base of bases) {
-    if ((await readJson(join(base, "asks", `${questionFile(call)}.json`))) === undefined) continue;
-    await writeJson(join(base, "answers", `${questionFile(call)}.json`), word === "yes" ? { go: true } : { go: false, ...(reason.length > 0 ? { reason: reason.join(" ") } : {}) });
+    if ((await readJson(p.site.disk, join(base, "asks", `${questionFile(call)}.json`))) === undefined) continue;
+    await writeJson(p.site.disk, join(base, "answers", `${questionFile(call)}.json`), word === "yes" ? { go: true } : { go: false, ...(reason.length > 0 ? { reason: reason.join(" ") } : {}) });
     return out(`Answered ${call}: ${word}.`);
   }
   throw new Usage(`No question ${call} waits.`);
+}
+
+/** Copies a folder's files and folders into another, each file written whole; a link is not followed, and not copied. */
+async function copyTree(disk: HostDisk, from: string, to: string): Promise<void> {
+  await disk.folder(to);
+  for (const entry of (await disk.list(from)) ?? []) {
+    if (entry.kind === "directory") await copyTree(disk, join(from, entry.name), join(to, entry.name));
+    else if (entry.kind === "file") {
+      const data = await disk.bytes(join(from, entry.name));
+      if (data !== undefined) await disk.replace(join(to, entry.name), data);
+    }
+  }
 }
 
 async function stdinText(): Promise<string> {
@@ -464,19 +476,20 @@ async function run(argv: readonly string[]): Promise<number> {
   const { positional, flags } = parseArgs(argv);
   const [dir, command, ...args] = positional;
   if (dir === undefined || command === undefined) throw new Usage(USAGE);
-  const chat = await chatOf(dir, flags);
-  const { user, character } = await userOf(dir, chat, flags);
+  const disk = await folderDisk(dir);
+  const chat = await chatOf(disk, dir, flags);
+  const { user, character } = await userOf(disk, dir, chat, flags);
   // A folder that has no shipped level yet is given RPH's own shipped files as it (remove `files/defaults/` to take a newer RPH's), and the chat its own folder.
   const shipped = join(dir, "files", "defaults");
-  if (!(await access(shipped).then(() => true, () => false))) {
-    await cp(SHIPPED_GUIDANCE, shipped, { recursive: true });
+  if ((await disk.info(shipped)) === undefined) {
+    await copyTree(disk, SHIPPED_GUIDANCE, shipped);
     err(`RPH's shipped files are laid in ${shipped}.`);
   }
-  await mkdir(join(dir, "files", "chats", character, chat), { recursive: true });
+  await disk.folder(join(dir, "files", "chats", character, chat));
   const manifest = flags.get("manifest");
   // A command that only looks opens every session's database to read alone: beside a running app it is refused there (`seat_held`) rather than taking the app's work over, and it writes nothing.
   const looks = (command === "sessions" && (args[0] ?? "list") === "list") || command === "waiting" || command === "connections";
-  const host = await createFolderHost({ dir, user, ...(manifest !== undefined ? { manifest } : {}), ...(looks ? { durable: "read" as const } : {}) });
+  const host = await createFolderHost({ dir, user, env: disk.env, ...(manifest !== undefined ? { manifest } : {}), ...(looks ? { durable: "read" as const } : {}) });
   const p = new Played(dir, user, chat, character, host, flags);
   let interrupts = 0;
   process.on("SIGINT", () => {
@@ -501,7 +514,7 @@ async function run(argv: readonly string[]): Promise<number> {
         const last = lines.at(-1);
         if (last === undefined) throw new Usage("The chat has no message to answer.");
         if (last.role === "assistant" && last.turn !== undefined) {
-          await writeWhole(p.messagesPath, lines.slice(0, -1).map((m) => `${JSON.stringify(m)}\n`).join(""));
+          await p.site.disk.replace(p.messagesPath, lines.slice(0, -1).map((m) => `${JSON.stringify(m)}\n`).join(""));
           const left = { ...(await p.scope()), turn: last.turn };
           await p.harness.turnLeft(left);
           await p.host.turnLeft(left);

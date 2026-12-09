@@ -4,10 +4,10 @@
 // as a page: the records a page does not return are not opened. Another user's folder is never
 // reached: a scope of a user the host does not serve is refused, as at every other port.
 
-import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { JobPage, JobQuery, JobRecords, JobView, JsonValue, UserScope } from "../../contract/index";
-import { codeOf, readJson, Serial, writeJson } from "./disk";
+import type { HostDisk } from "../disk";
+import { readJson, writeJson } from "./disk";
 import type { Site } from "./site";
 
 /** The digits a start's time is written in: more than any clock counts to. */
@@ -26,45 +26,41 @@ function checked(id: string): string {
 }
 
 /** The stems of the records in a folder, the latest started first. */
-async function stems(folder: string): Promise<string[]> {
-  try {
-    return (await readdir(folder))
-      .filter((name) => name.endsWith(SUFFIX) && name.includes("~"))
-      .map((name) => name.slice(0, -SUFFIX.length))
-      .sort()
-      .reverse();
-  } catch (error) {
-    if (codeOf(error) === "ENOENT") return [];
-    throw error;
-  }
+async function stems(disk: HostDisk, folder: string): Promise<string[]> {
+  return ((await disk.list(folder)) ?? [])
+    .map((entry) => entry.name)
+    .filter((name) => name.endsWith(SUFFIX) && name.includes("~"))
+    .map((name) => name.slice(0, -SUFFIX.length))
+    .sort()
+    .reverse();
 }
 
-async function read(folder: string, stem: string): Promise<JobView | undefined> {
-  return (await readJson(join(folder, `${stem}${SUFFIX}`))) as JobView | undefined;
+async function read(disk: HostDisk, folder: string, stem: string): Promise<JobView | undefined> {
+  return (await readJson(disk, join(folder, `${stem}${SUFFIX}`))) as JobView | undefined;
 }
 
 export function folderJobs(site: Site): JobRecords {
-  const serial = new Serial();
+  const disk = site.disk;
   const folderOf = async (scope: UserScope): Promise<string> => join(await site.userFolder(scope), "jobs");
 
   return {
     async get(scope, id) {
       const folder = await folderOf(scope);
       const wanted = `~${checked(id)}`;
-      const stem = (await stems(folder)).find((s) => s.endsWith(wanted));
-      return stem === undefined ? undefined : read(folder, stem);
+      const stem = (await stems(disk, folder)).find((s) => s.endsWith(wanted));
+      return stem === undefined ? undefined : read(disk, folder, stem);
     },
 
     async set(scope, job) {
       const folder = await folderOf(scope);
       checked(job.id);
       const file = join(folder, `${stemOf(job)}${SUFFIX}`);
-      await serial.run(file, () => writeJson(file, job as unknown as JsonValue));
+      await disk.one(file, () => writeJson(disk, file, job as unknown as JsonValue));
     },
 
     async list(scope, query: JobQuery): Promise<JobPage> {
       const folder = await folderOf(scope);
-      const all = await stems(folder);
+      const all = await stems(disk, folder);
       const { cursor } = query;
       const from = cursor === undefined ? 0 : all.findIndex((s) => s < cursor);
       const jobs: JobView[] = [];
@@ -76,7 +72,7 @@ export function folderJobs(site: Site): JobRecords {
           break;
         }
         last = stem;
-        const job = await read(folder, stem);
+        const job = await read(disk, folder, stem);
         if (job === undefined) continue;
         if (query.chat !== undefined && job.scope.chat !== query.chat) continue;
         if (query.states !== undefined && !query.states.includes(job.state)) continue;
@@ -88,10 +84,10 @@ export function folderJobs(site: Site): JobRecords {
     async prune(scope, before) {
       const folder = await folderOf(scope);
       let removed = 0;
-      for (const stem of await stems(folder)) {
+      for (const stem of await stems(disk, folder)) {
         if (Number(stem.slice(0, stem.indexOf("~"))) >= before) continue;
         const file = join(folder, `${stem}${SUFFIX}`);
-        await serial.run(file, () => rm(file, { force: true }));
+        await disk.one(file, () => disk.remove(file, true));
         removed += 1;
       }
       return removed;

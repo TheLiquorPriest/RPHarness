@@ -68,7 +68,7 @@ export function folderTools(site: Site, files: FilesPort, manifestPath: string, 
 
   /** The manifest's tools that this host can run, each once, in the manifest's order. */
   async function listed(scope: RunScope): Promise<KeptTool[]> {
-    const value = await readJson(manifestPath);
+    const value = await readJson(site.disk, manifestPath);
     if (value === undefined) return [];
     const out: KeptTool[] = [];
     for (const t of manifest(manifestPath, value)) {
@@ -99,13 +99,13 @@ export function folderTools(site: Site, files: FilesPort, manifestPath: string, 
     async all(scope) {
       site.check(scope);
       const path = keptPath(scope);
-      const kept = await readJson(path);
+      const kept = await readJson(site.disk, path);
       if (kept !== undefined) {
         if (!isRecord(kept) || !Array.isArray(kept.tools)) throw new Error(`${path} is not a session's list of tools.`);
         return (kept.tools as KeptTool[]).map(bind);
       }
       const tools = await listed(scope);
-      await writeJson(path, { tools });
+      await writeJson(site.disk, path, { tools });
       return tools.map(bind);
     },
   };

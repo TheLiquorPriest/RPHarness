@@ -6,11 +6,9 @@
 // file after the agent's last write; such a file is kept, and the record says so.
 
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { Clock, RunScope, Scope, TurnEvents } from "../../contract/index";
-import type { Serial } from "./disk";
-import { readLines, sha256, writeWhole } from "./disk";
+import { readLines, sha256 } from "./disk";
 import { journalPath } from "./files";
 import type { JournalLine } from "./shape";
 import { journalLine } from "./shape";
@@ -22,11 +20,9 @@ export function eventsPath(site: Site, scope: RunScope): string {
   return join(site.recordsOf(scope), "events.jsonl");
 }
 
-export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): TurnEvents {
+export function folderEvents(site: Site, clock: Clock): TurnEvents {
   async function keep(scope: RunScope, kind: string, fields: Record<string, unknown>): Promise<void> {
-    const path = eventsPath(site, scope);
-    await mkdir(dirname(path), { recursive: true });
-    await appendFile(path, `${JSON.stringify({ at: clock.now(), scope, kind, ...fields })}\n`, "utf8");
+    await site.disk.append(eventsPath(site, scope), `${JSON.stringify({ at: clock.now(), scope, kind, ...fields })}\n`);
   }
 
   return {
@@ -44,7 +40,7 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): Turn
 
     async dropStaged(scope, agent) {
       site.check(scope);
-      const { restored, kept } = scope.turn === undefined ? { restored: [], kept: [] } : await putBack(site, fileSerial, scope, scope.turn, (line) => line.agent.id === agent.id);
+      const { restored, kept } = scope.turn === undefined ? { restored: [], kept: [] } : await putBack(site, scope, scope.turn, (line) => line.agent.id === agent.id);
       await keep(scope, "dropStaged", { agent, restored, kept });
     },
 
@@ -71,12 +67,12 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): Turn
  * Puts back what the journal of a turn says agents wrote there, of the writes `which` picks: each
  * file as it was before the first of them, unless someone changed it after the last, when it is kept.
  */
-export async function putBack(site: Site, fileSerial: Serial, scope: Scope, turn: string, which: (line: JournalLine) => boolean): Promise<{ restored: string[]; kept: string[] }> {
+export async function putBack(site: Site, scope: Scope, turn: string, which: (line: JournalLine) => boolean): Promise<{ restored: string[]; kept: string[] }> {
   const restored: string[] = [];
   const kept: string[] = [];
   const journal = journalPath(site, scope.chat, turn);
   const writes = new Map<string, { before: string | Uint8Array | null; after: string | null }>();
-  for (const [i, raw] of (await readLines(journal)).entries()) {
+  for (const [i, raw] of (await readLines(site.disk, journal)).entries()) {
     const line = journalLine(`${journal} line ${i + 1}`, raw);
     if (!which(line)) continue;
     const seen = writes.get(line.path);
@@ -86,17 +82,18 @@ export async function putBack(site: Site, fileSerial: Serial, scope: Scope, turn
   }
   const loc = await site.location(scope);
   for (const [path, w] of writes) {
-    const lookup = await locate(loc, path);
+    const lookup = await locate(site.disk, loc, path);
     if (!lookup.ok) {
       kept.push(path);
       continue;
     }
     const at = lookup.at;
-    const done = await fileSerial.run(at.disk, async () => {
-      const now = at.is === "file" ? sha256(await readFile(at.disk)) : null;
+    const done = await site.disk.one(at.disk, async () => {
+      const data = at.is === "file" ? await site.disk.bytes(at.disk) : undefined;
+      const now = data === undefined ? null : sha256(data);
       if (now !== w.after) return false;
-      if (w.before === null) await rm(at.disk, { force: true });
-      else await writeWhole(at.disk, w.before);
+      if (w.before === null) await site.disk.remove(at.disk, true);
+      else await site.disk.replace(at.disk, w.before);
       return true;
     });
     (done ? restored : kept).push(path);

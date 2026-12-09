@@ -12,6 +12,7 @@
 
 import { join } from "node:path";
 import type { RunScope, Scope, UserScope } from "../../contract/index";
+import type { HostDisk } from "../disk";
 import { readJson, safeId, sha256, writeJson } from "./disk";
 import type { ChatRecord } from "./shape";
 import { chatRecord } from "./shape";
@@ -27,10 +28,13 @@ export class Site {
   readonly users: readonly string[];
   /** The first of them: whom the host's command line acts for when it names no one. */
   readonly user: string;
+  /** Where every port of this host does its work on the disk: Pi's environment (`HostDisk`). */
+  readonly disk: HostDisk;
   /** Per user, settles once his folder holds his name, written the first time the folder is used and checked against it every time this host is made. */
   readonly #named = new Map<string, Promise<void>>();
 
-  constructor(dir: string, users: string | readonly string[]) {
+  constructor(dir: string, users: string | readonly string[], disk: HostDisk) {
+    this.disk = disk;
     this.dir = dir;
     this.files = join(dir, "files");
     this.host = join(dir, "host");
@@ -78,8 +82,8 @@ export class Site {
 
   async #keepName(folder: string, user: string): Promise<void> {
     const file = join(folder, "user.json");
-    const found = (await readJson(file)) as { user?: unknown } | undefined;
-    if (found === undefined) await writeJson(file, { user });
+    const found = (await readJson(this.disk, file)) as { user?: unknown } | undefined;
+    if (found === undefined) await writeJson(this.disk, file, { user });
     else if (found.user !== user) throw new Error(`The folder ${folder} is kept for the user ${JSON.stringify(found.user)}, not for ${JSON.stringify(user)}.`);
   }
 
@@ -103,7 +107,7 @@ export class Site {
   async chat(scope: Scope): Promise<ChatRecord> {
     this.check(scope);
     const path = join(this.chatRecords(scope.chat), "chat.json");
-    const value = await readJson(path);
+    const value = await readJson(this.disk, path);
     if (value === undefined) throw new Error(`The folder host has no chat ${JSON.stringify(scope.chat)}: ${path} is not there.`);
     const record = chatRecord(path, value);
     if (record.user !== undefined && record.user !== scope.user) throw new Error(`The chat ${JSON.stringify(scope.chat)} is ${JSON.stringify(record.user)}'s, not ${JSON.stringify(scope.user)}'s.`);

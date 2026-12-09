@@ -15,7 +15,7 @@ export function folderChat(site: Site): ChatPort {
   async function load(scope: Scope): Promise<{ chat: ChatRecord; messages: StoredMessage[] }> {
     const chat = await site.chat(scope);
     const path = join(site.chatRecords(scope.chat), "messages.jsonl");
-    const messages = (await readLines(path)).map((line, i) => storedMessage(`${path} line ${i + 1}`, line));
+    const messages = (await readLines(site.disk, path)).map((line, i) => storedMessage(`${path} line ${i + 1}`, line));
     return { chat, messages };
   }
 

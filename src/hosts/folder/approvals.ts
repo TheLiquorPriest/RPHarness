@@ -11,7 +11,6 @@
 // question settled (answered, or taken down) is removed with its answer. A question told again (a
 // restart) is the one question, and is looked for again.
 
-import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { ApprovalAnswer, ApprovalsPort, Harness, LanePermission, Log, RunScope } from "../../contract/index";
 import { isRecord } from "../../contract/json";
@@ -52,10 +51,10 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
   const look = async (base: string, user: string, id: string): Promise<void> => {
     const answered = join(base, "answers", `${questionFile(id)}.json`);
     while (looking.has(id)) {
-      const raw: unknown = await readJson(answered);
+      const raw: unknown = await readJson(site.disk, answered);
       if (isRecord(raw) && typeof raw.go === "boolean" && deliver !== undefined) {
         const said: ApprovalAnswer = raw.go ? { go: true } : { go: false, ...(typeof raw.reason === "string" && raw.reason.trim() !== "" ? { reason: raw.reason } : {}) };
-        await rm(answered, { force: true });
+        await site.disk.remove(answered, true);
         const delivered = await deliver.approvals.answer(user, id, said).catch((error: unknown) => {
           log.warn("An answer to a question could not be handed to the harness.", { question: id, error: error instanceof Error ? error.message : String(error) });
           return undefined;
@@ -73,7 +72,7 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
 
     async permission(scope, lane) {
       asksBase(site, scope);
-      const raw: unknown = await readJson(join(site.host, "permissions.json"));
+      const raw: unknown = await readJson(site.disk, join(site.host, "permissions.json"));
       if (!isRecord(raw)) return "auto";
       for (const key of scope.chat === undefined ? ["*"] : [scope.chat, "*"]) {
         const lanes = raw[key];
@@ -86,8 +85,8 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
 
     async asked(scope, ask) {
       const base = asksBase(site, scope);
-      await mkdir(join(base, "answers"), { recursive: true });
-      await writeJson(join(base, "asks", `${questionFile(ask.id)}.json`), ask);
+      await site.disk.folder(join(base, "answers"));
+      await writeJson(site.disk, join(base, "asks", `${questionFile(ask.id)}.json`), ask);
       if (!looking.has(ask.id)) {
         looking.add(ask.id);
         void look(base, scope.user, ask.id);
@@ -98,8 +97,8 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
     async settled(scope, id, _how) {
       const base = asksBase(site, scope);
       looking.delete(id);
-      await rm(join(base, "asks", `${questionFile(id)}.json`), { force: true });
-      await rm(join(base, "answers", `${questionFile(id)}.json`), { force: true });
+      await site.disk.remove(join(base, "asks", `${questionFile(id)}.json`), true);
+      await site.disk.remove(join(base, "answers", `${questionFile(id)}.json`), true);
     },
   };
 }

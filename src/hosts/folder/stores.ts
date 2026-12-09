@@ -6,11 +6,11 @@
 //
 // Each is searched by words as the chat and the lore are (words.ts), under the host's own limits.
 
-import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Scope, SearchHit, Searcher, StoresPort } from "../../contract/index";
 import { hostLimits } from "./config";
-import { codeOf, safeId } from "./disk";
+import type { HostDisk } from "../disk";
+import { safeId } from "./disk";
 import type { Site } from "./site";
 import { match, snippetOf, termsOf } from "./words";
 
@@ -24,25 +24,14 @@ interface Entry {
 }
 
 /** The folders under `dir`, by name; none where it is not there. */
-async function folders(dir: string): Promise<string[]> {
-  try {
-    return (await readdir(dir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name).sort();
-  } catch (error) {
-    if (codeOf(error) === "ENOENT") return [];
-    throw error;
-  }
+async function folders(disk: HostDisk, dir: string): Promise<string[]> {
+  return ((await disk.list(dir)) ?? []).filter((d) => d.kind === "directory").map((d) => d.name).sort();
 }
 
 /** The entries of one folder, in their names' order. */
-async function entriesOf(dir: string): Promise<Entry[]> {
-  let names: string[];
-  try {
-    names = (await readdir(dir)).filter((n) => /\.(md|txt)$/.test(n) && !n.startsWith(`${ABOUT}.`)).sort();
-  } catch (error) {
-    if (codeOf(error) === "ENOENT") return [];
-    throw error;
-  }
-  return Promise.all(names.map(async (n) => ({ name: n.replace(/\.(md|txt)$/, ""), text: await readFile(join(dir, n), "utf8") })));
+async function entriesOf(disk: HostDisk, dir: string): Promise<Entry[]> {
+  const names = ((await disk.list(dir)) ?? []).map((d) => d.name).filter((n) => /\.(md|txt)$/.test(n) && !n.startsWith(`${ABOUT}.`)).sort();
+  return Promise.all(names.map(async (n) => ({ name: n.replace(/\.(md|txt)$/, ""), text: (await disk.text(join(dir, n))) ?? "" })));
 }
 
 /** The entries of folders that hold the words, best first, each a hit whose ref is `<folder>/<entry>`. */
@@ -52,7 +41,7 @@ async function searched(site: Site, base: string, names: readonly string[], word
   const limits = await hostLimits(site);
   const found: { hit: SearchHit; score: number }[] = [];
   for (const folder of names) {
-    for (const e of await entriesOf(join(base, folder))) {
+    for (const e of await entriesOf(site.disk, join(base, folder))) {
       const inText = match(e.text, terms);
       const score = terms.filter((t) => e.name.toLowerCase().includes(t) || e.text.toLowerCase().includes(t)).length;
       if (score === 0) continue;
@@ -71,8 +60,8 @@ export function folderStores(site: Site): StoresPort {
     async list(scope: Scope) {
       site.check(scope);
       return Promise.all(
-        (await folders(base)).map(async (name) => {
-          const about = await readFile(join(base, name, `${ABOUT}.md`), "utf8").catch(() => readFile(join(base, name, `${ABOUT}.txt`), "utf8").catch(() => ""));
+        (await folders(site.disk, base)).map(async (name) => {
+          const about = (await site.disk.text(join(base, name, `${ABOUT}.md`)).catch(() => undefined)) ?? (await site.disk.text(join(base, name, `${ABOUT}.txt`)).catch(() => undefined)) ?? "";
           return { name, line: about.split("\n").find((l) => l.trim() !== "")?.trim() ?? name };
         }),
       );
@@ -80,7 +69,7 @@ export function folderStores(site: Site): StoresPort {
 
     async search(scope, query) {
       site.check(scope);
-      const all = await folders(base);
+      const all = await folders(site.disk, base);
       return searched(site, base, query.stores === undefined ? all : all.filter((n) => query.stores?.includes(n)), query.text, query.limit);
     },
 
@@ -88,7 +77,7 @@ export function folderStores(site: Site): StoresPort {
       site.check(scope);
       const [store, name, ...rest] = ref.split("/");
       if (store === undefined || name === undefined || rest.length > 0) return undefined;
-      const found = (await entriesOf(join(base, safeId("store", store)))).find((e) => e.name === name);
+      const found = (await entriesOf(site.disk, join(base, safeId("store", store)))).find((e) => e.name === name);
       return found === undefined ? undefined : { ref, store, title: found.name, text: found.text };
     },
   };
@@ -97,7 +86,7 @@ export function folderStores(site: Site): StoresPort {
 /** A searcher for each folder of `host/records/` (state, story), named by it, as the host is made. */
 export async function folderSearchers(site: Site): Promise<Searcher[]> {
   const base = join(site.host, "records");
-  return (await folders(base)).map((name) => ({
+  return (await folders(site.disk, base)).map((name) => ({
     name,
     async search(scope, query) {
       site.check(scope);

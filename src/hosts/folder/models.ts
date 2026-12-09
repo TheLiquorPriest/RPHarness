@@ -4,31 +4,30 @@
 // a file only its owner may read in a folder only its owner may enter (§16). A scope of a user the host
 // does not serve is refused, as at every other port. Each document is written whole, one write at a time.
 
-import { chmod, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { ModelsPort, UserScope } from "../../contract/index";
-import { readJson, Serial, writeJson } from "./disk";
+import { readJson, writeJson } from "./disk";
 import type { Site } from "./site";
 
 export function folderModels(site: Site): ModelsPort {
-  const serial = new Serial();
+  const disk = site.disk;
   const connectionsOf = async (scope: UserScope): Promise<string> => join(await site.userFolder(scope), "models", "connections.json");
   const secretsFolderOf = async (scope: UserScope): Promise<string> => join(await site.userFolder(scope), "secrets");
 
   return {
-    loadConnections: async (scope) => (await readJson(await connectionsOf(scope))) ?? null,
+    loadConnections: async (scope) => (await readJson(site.disk, await connectionsOf(scope))) ?? null,
     saveConnections: async (scope, doc) => {
       const file = await connectionsOf(scope);
-      await serial.run(file, () => writeJson(file, doc));
+      await disk.one(file, () => writeJson(disk, file, doc));
     },
-    loadSecrets: async (scope) => (await readJson(join(await secretsFolderOf(scope), "secrets.json"))) ?? null,
+    loadSecrets: async (scope) => (await readJson(site.disk, join(await secretsFolderOf(scope), "secrets.json"))) ?? null,
     saveSecrets: async (scope, doc) => {
       const folder = await secretsFolderOf(scope);
       const file = join(folder, "secrets.json");
-      await serial.run(file, async () => {
-        await mkdir(folder, { recursive: true, mode: 0o700 });
-        await chmod(folder, 0o700);
-        await writeJson(file, doc, 0o600);
+      // The folder is made only its owner may enter, and the file only he may read, each from its making on (a file written whole is a new file each time).
+      await disk.one(file, async () => {
+        await disk.folder(folder, 0o700);
+        await writeJson(disk, file, doc, 0o600);
       });
     },
   };

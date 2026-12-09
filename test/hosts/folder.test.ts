@@ -18,6 +18,16 @@ runContractKit("folder host", folderKitFactory, FOLDER_GIVES);
 const scope = KIT_SEED.scope;
 const agentA: AgentRef = { id: "kit-a", definition: "character", parent: "kit-lead" };
 const agentB: AgentRef = { id: "kit-b", definition: "gm", parent: "kit-lead" };
+/** Whether the disk the tests run on ignores case in names: a file made under one spelling is found under another. */
+const IGNORES_CASE = await (async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-case-"));
+  try {
+    await writeFile(join(dir, "Case"), "");
+    return await stat(join(dir, "case")).then(() => true, () => false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+})();
 
 describe("folder host", () => {
   let place: string;
@@ -110,6 +120,18 @@ describe("folder host", () => {
     // Dropping again finds nothing more to put back.
     await host.events.dropStaged(scope, agentA);
     expect(await host.files.read(scope, threads)).toMatchObject({ text: seeded });
+  });
+
+  // Where the disk tells case apart the two spellings are two files, and there is nothing to hold.
+  const twoSpellings = "two agents' edits of one file under two spellings of its name both land, on a disk that ignores case";
+  test.skipIf(!IGNORES_CASE)(IGNORES_CASE ? twoSpellings : `${twoSpellings} (skipped: this disk tells case apart)`, async () => {
+    await host.files.write(scope, "persistent-workspace/Tally.md", { op: "write", text: "one\ntwo\n" }, agentA);
+    const edits = await Promise.all([
+      host.files.write(scope, "persistent-workspace/Tally.md", { op: "edit", old: "one", new: "ONE" }, agentA),
+      host.files.write(scope, "persistent-workspace/tally.md", { op: "edit", old: "two", new: "TWO" }, agentB),
+    ]);
+    expect(edits.map((e) => e.status)).toEqual(["written", "written"]);
+    expect(await readFile(join(chatDir(), "persistent-workspace", "Tally.md"), "utf8")).toBe("ONE\nTWO\n");
   });
 
   test("the tools listed when a session begins hold for it, across a new host; a new session sees the manifest as it is", async () => {

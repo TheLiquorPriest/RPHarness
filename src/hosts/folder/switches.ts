@@ -38,7 +38,7 @@ function entries(value: unknown): SwitchEntry[] {
 
 /** The file as it stands; an empty one where there is none. */
 export async function readSwitches(site: Site): Promise<SwitchesFile> {
-  const raw: unknown = await readJson(switchesPath(site));
+  const raw: unknown = await readJson(site.disk, switchesPath(site));
   return { on: entries(isRecord(raw) ? raw.on : undefined), off: entries(isRecord(raw) ? raw.off : undefined) };
 }
 
@@ -50,7 +50,7 @@ export async function setSwitch(site: Site, user: string, thing: Switchable, sta
   const off = file.off.filter((e) => !same(e));
   if (state === "on") on.push({ kind: thing.kind, name: thing.name, target: thing.target, user });
   else off.push({ kind: thing.kind, name: thing.name });
-  await writeJson(switchesPath(site), { on, off });
+  await writeJson(site.disk, switchesPath(site), { on, off });
 }
 
 export function folderSwitches(site: Site): SwitchesPort {

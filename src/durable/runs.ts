@@ -118,16 +118,13 @@ export class RunRecords {
     return this.#chained(key, () => this.#write(owner, key, []));
   }
 
-  /** The owner's holds changed: each of the user's lists is written again with them laid over it, settled once kept. */
-  async holdsChanged(user: string): Promise<void> {
-    for (const key of await this.#store.list({ user }, `${RUNS}/`)) {
-      const owner = ownerOf(user, key.slice(`${RUNS}/`.length));
-      if (owner === undefined) continue;
-      await this.#chained(key, async () => {
-        const kept = await this.#store.get({ user }, key);
-        if (Array.isArray(kept) && kept.length > 0) await this.#write(owner, key, kept as unknown as RunEntry[]);
-      });
-    }
+  /** The owner's holds changed on the root session `owner`'s database: its list is written again with them laid over it, settled once kept. */
+  async holdsChanged(owner: SeatOwner): Promise<void> {
+    const key = runsKey(owner);
+    await this.#chained(key, async () => {
+      const kept = await this.#store.get({ user: owner.user }, key);
+      if (Array.isArray(kept) && kept.length > 0) await this.#write(owner, key, kept as unknown as RunEntry[]);
+    });
   }
 
   /**

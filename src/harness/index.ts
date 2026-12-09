@@ -250,7 +250,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   hub.connect({
     standing,
     waiting: async (user, chat) => (await seats.records?.waiting(user, chat, (owner) => seats.live(owner))) ?? [],
-    holdsChanged: async (user) => seats.records?.holdsChanged(user),
+    holdsChanged: async (user, at) => seats.records?.holdsChanged({ user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: "standing" in at ? (records?.sessionOf(at.standing) ?? at.standing) : at.session }),
     windows: async (user, chat, at = {}) => {
       for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && (at.session === undefined || turn.scope.session === at.session) && turn.windows !== undefined) return turn.windows;
       const scope = await ownerAt(user, chat, at);

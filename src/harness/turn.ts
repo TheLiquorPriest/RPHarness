@@ -18,8 +18,7 @@
 import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, Model, ThinkingContent } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ThinkingContent, Message } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
@@ -1305,12 +1304,12 @@ export class Turn {
     const ratio = leadRatio();
     const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states);
     const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0], (name) => leavesOf(guidance.as(this.#lead.definition), name)));
-    const messages: AgentMessage[] = [];
+    const messages: Message[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
     const sent: SentItem[] = (opening.items ?? []).map(({ name, chars }) => ({ name, tokens: charsTokens(chars, ratio), from: "opening" }));
     // The prompt's messages by their places in it, for each request's parts.
-    const promptAt = new Map<AgentMessage, number>();
+    const promptAt = new Map<Message, number>();
     // A request that carries no prompt (a run that writes nothing into the chat) is given no frame introducing one.
     if (opening.given.some((ref) => ref.startsWith("prompt:*")) && req.prompt.length > 0) {
       const framing = joined([template(frame)?.render().text ?? ""]);
@@ -1331,7 +1330,7 @@ export class Turn {
     // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole, counted at the lead's ratio. The message it is carried in follows the turn's prompt, which is new each turn, so a cut that moves with the ratio moves nothing the provider's cache holds.
     const results = { charsPerToken: ratio, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
     const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, results, ...(typeof record === "string" ? { record } : {}) };
-    let carryMessage: AgentMessage | undefined;
+    let carryMessage: Message | undefined;
     let carriedNow: Fields | undefined;
     if (opening.given.includes("session:carry") && layout !== undefined) {
       carriedNow = await carriedFields(carry);
@@ -1343,7 +1342,7 @@ export class Turn {
         sent.push({ name: "session:carry", tokens: tokensOf(text, ratio), from: "definition" });
       }
     }
-    let briefingMessage: AgentMessage | undefined;
+    let briefingMessage: Message | undefined;
     if (opening.given.includes("briefing")) {
       const text = await this.#briefing(guidance, definition, template(contract), template(briefing), opening, due.map((fired) => fired.text), places);
       if (text !== undefined) {
@@ -1358,7 +1357,7 @@ export class Turn {
     // whole now, at each run's start (R-174): after the briefing, outside the cached front.
     const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log))];
     let givenFound: readonly HandedText[] = [];
-    let givenMessage: AgentMessage | undefined;
+    let givenMessage: Message | undefined;
     if (wanted.length > 0) {
       // Given at hand where the lead holds `window`; a slice of the prompt it holds already is that thing, and is not laid again.
       const atHand = opening.tools.includes("window") ? { slices, holds: (thing: string) => promptAt.size > 0 && (this.#prompt?.slices.some((one) => `prompt:${one.marker}` === thing) ?? false) } : undefined;
@@ -1585,7 +1584,7 @@ export class Turn {
     const conversation = await seat.conversation(scope.session, this.#waits(seat));
     this.#conversation = conversation;
     let loop: WorkMaker;
-    let first: AgentMessage[] = [];
+    let first: Message[] = [];
     if (resuming === undefined || req.resume === undefined) {
       // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
       if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run left parked by a restart was ended: a new turn of its session began, and its work so far is kept.", { session: scope.session, turn: scope.turn });
@@ -1782,7 +1781,7 @@ export class Turn {
    * lead goes on from the break under `continue-after-break`, its channel going on from that text.
    * Told to the trace (`resumed`) and the chat (`resuming`). Gives the lead's loop and its first messages.
    */
-  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat; conversation: ConversationId; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop: WorkMaker; messages: AgentMessage[] }> {
+  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat; conversation: ConversationId; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop: WorkMaker; messages: Message[] }> {
     const unfinished = (tool: string): string | undefined => this.#texts.unfinished?.({ tool });
     const { seat, conversation } = d;
     // Its work comes back whole only from a seat that keeps it.
@@ -1831,7 +1830,7 @@ export class Turn {
       ...(draft.length > 0 ? { [from === "shown" ? "draftKept" : "draft"]: { parts: draft } } : {}),
     });
     const now = this.#c.env.clock.now();
-    const after: AgentMessage[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];
+    const after: Message[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];
     if (from === "shown" && d.channel.goOn !== undefined) {
       d.channel.goOn(shown);
       const goOn = this.#texts.continueAfterBreak?.({ shown: d.channel.tail(), ...d.channel.marks }) ?? "";
@@ -1883,7 +1882,7 @@ export class Turn {
    * (`cache/delegated.jsonl`, the newest line for a call): where each stands in the work, and what
    * started it.
    */
-  async #cutDelegates(work: readonly AgentMessage[], unfinished: (tool: string) => string | undefined): Promise<{ at: number; started: Delegated }[]> {
+  async #cutDelegates(work: readonly Message[], unfinished: (tool: string) => string | undefined): Promise<{ at: number; started: Delegated }[]> {
     const turn = this.#places?.turn;
     const cut = work.flatMap((message, at) => (message.role === "toolResult" && message.toolName === "delegate" && holdsCutOff([message], unfinished) ? [{ at, callId: message.toolCallId }] : []));
     if (cut.length === 0 || turn === undefined || this.#team === undefined) return [];
@@ -1901,7 +1900,7 @@ export class Turn {
    * session's file kept it (`Team.goOn`), all at once; the work with each one's answer, once it ends,
    * in place of its call's cut-off answer. One that cannot be made again leaves its call cut off.
    */
-  async #delegatesGoOn(work: readonly AgentMessage[], going: readonly { at: number; started: Delegated }[], unfinished: (tool: string) => string | undefined): Promise<AgentMessage[]> {
+  async #delegatesGoOn(work: readonly Message[], going: readonly { at: number; started: Delegated }[], unfinished: (tool: string) => string | undefined): Promise<Message[]> {
     const team = this.#team;
     const out = [...work];
     if (team === undefined) return out;
@@ -2326,7 +2325,7 @@ export class Turn {
    * alone, and to word for the agent if it will; RPH says nothing of them to any agent.
    */
   /** The prompt's messages with their pictures fitted to what `model` takes (`fitPrompt`), one that cannot be made ready standing as its line of `.prompts/notices.md`. */
-  async #fitPictures(messages: readonly AgentMessage[], model: Model<Api>): Promise<AgentMessage[]> {
+  async #fitPictures(messages: readonly Message[], model: Model<Api>): Promise<Message[]> {
     const words = lines(await this.#guidance?.part("notices"));
     return fitPrompt(messages, model, this.#c.pictures.images.fitting(this.#c.env.clock, () => this.#settings.model.pictureFit), (type) => words?.line("notice_picture_left_out", { type }), this.#fits);
   }
@@ -2649,7 +2648,7 @@ export class Turn {
     const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
     const last = req.prompt.at(-1);
     const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
-    const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), fit: (laid: readonly AgentMessage[], model: Model<Api>) => this.#fitPictures(laid, model), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
+    const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), fit: (laid: readonly Message[], model: Model<Api>) => this.#fitPictures(laid, model), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
     const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
     writer.session = input.session;
     this.#lentChannels.add(writing.channel);
@@ -2687,7 +2686,7 @@ export class Turn {
    * over the brief and the items attached to it, and its runner, whose channel each stretch sets.
    * Its session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11).
    */
-  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: AgentMessage; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: AgentMessage[]; given: string[]; sent: SentItem[] } | { tooLarge: { size: number; room: number; ratio: number } }> {
+  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: Message; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: Message[]; given: string[]; sent: SentItem[] } | { tooLarge: { size: number; room: number; ratio: number } }> {
     const { env } = this.#c;
     const req = this.#req;
     const name = definition.name;
@@ -2704,7 +2703,7 @@ export class Turn {
     const model = await this.#c.models.agentModel(connection.choice);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
     const at = env.clock.now();
-    const messages: AgentMessage[] = [];
+    const messages: Message[] = [];
     // What it is handed, by name, as its start record names it: only what its request holds; and each with its size and who chose it.
     const given: string[] = [];
     const sent: SentItem[] = [];
@@ -2716,7 +2715,7 @@ export class Turn {
     const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0], definition.toolStates);
     const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
-    const promptAt = new Map<AgentMessage, number>();
+    const promptAt = new Map<Message, number>();
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
     const prefilled = givesPrompt && req.prefill !== undefined && req.prefill !== "";
     if (givesPrompt) {

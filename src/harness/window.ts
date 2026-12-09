@@ -12,7 +12,7 @@
 // goes back to one. A standing session's stretch keeps its window in its session's record instead, and
 // starts from what that kept. Every word is a file's: the lines of `.prompts/window.md`, the layout of
 // `.prompts/window-kept.md`, and what others changed in a shared window, `.prompts/window-changed.md`.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";
 import { marksOff } from "../agents/attachments";
@@ -53,10 +53,10 @@ export interface LoreText {
 
 /** What a lead's builder placed: the prompt's messages and slices, what the session carries, the briefing and the items given by name. */
 export interface LeadPlaced {
-  prompt?: { turn: TurnPrompt; at: ReadonlyMap<AgentMessage, number>; lore: readonly LoreText[] };
-  carry?: AgentMessage;
-  briefing?: { message: AgentMessage; blocks: readonly ContextBlock[] };
-  given?: { message: AgentMessage; found: readonly HandedText[] };
+  prompt?: { turn: TurnPrompt; at: ReadonlyMap<Message, number>; lore: readonly LoreText[] };
+  carry?: Message;
+  briefing?: { message: Message; blocks: readonly ContextBlock[] };
+  given?: { message: Message; found: readonly HandedText[] };
 }
 
 /** What a builder placed, as the window takes it. */
@@ -105,7 +105,7 @@ export function leadPlaced(of: LeadPlaced): Placed {
   const things: PlacedThing[] = [];
   const prompt = of.prompt;
   if (prompt !== undefined) {
-    const messages = new Map<number, AgentMessage>();
+    const messages = new Map<number, Message>();
     for (const [message, index] of prompt.at) messages.set(index, message);
     // Where each host message's text starts in the message the request carries (a tool's is marked).
     const base = new Map<number, number>();
@@ -178,7 +178,7 @@ export interface HandedText extends NamedText {
 }
 
 /** The items given by name in a message that holds them (a lead's given part, a sub-agent's brief, a stretch's input), each a thing of the window. */
-export function givenThings(message: AgentMessage, found: readonly HandedText[], homes: PlacedHome[], part: "given" | "brief"): PlacedThing[] {
+export function givenThings(message: Message, found: readonly HandedText[], homes: PlacedHome[], part: "given" | "brief"): PlacedThing[] {
   homes.push({ message, part });
   const byName = new Map(found.map((item) => [item.name, item] as const));
   return foundIn(textOf(message), found).map((at) => {
@@ -200,7 +200,7 @@ export function givenThings(message: AgentMessage, found: readonly HandedText[],
 }
 
 /** What a sub-agent's or a job's agent's builder placed: its brief, and the items given by name in it. */
-export function briefPlaced(brief: AgentMessage, found: readonly HandedText[]): Placed {
+export function briefPlaced(brief: Message, found: readonly HandedText[]): Placed {
   const homes: PlacedHome[] = [];
   const things = givenThings(brief, found, homes, "brief");
   return { homes, things };

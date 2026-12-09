@@ -48,7 +48,7 @@
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import { defineDocFamily, type Conversation, type ConversationId, type Cursor, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import { isEmptyAnswer } from "../loop/types";
@@ -457,7 +457,7 @@ function isObject(value: unknown): value is { [key: string]: unknown } {
 }
 
 /** A piece of an agent's work as the carry writes it: messages of the work, or a message given to it that no request carried. */
-type WorkPiece = { work: AgentMessage[] } | { queued: EntryRecord };
+type WorkPiece = { work: Message[] } | { queued: EntryRecord };
 
 /**
  * An agent's work as its conversation rebuilds it (`rebuilt`: the last record of its work, then the
@@ -483,9 +483,9 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, readi
     }
     if (fresh !== undefined) break;
   }
-  let work: AgentMessage[] = [];
+  let work: Message[] = [];
   let bytes = 0;
-  const take = (message: AgentMessage): AgentMessage[] | undefined => {
+  const take = (message: Message): Message[] | undefined => {
     work.push(message);
     bytes += sizeOf(message);
     if (bytes < bound) return undefined;
@@ -498,7 +498,7 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, readi
   const items = view !== undefined && isObject(view.data) && Array.isArray(view.data["items"]) ? (view.data["items"] as Item[]) : [];
   let named: EntryRecord | undefined;
   for (const item of items) {
-    let message: AgentMessage | undefined;
+    let message: Message | undefined;
     if ("m" in item) message = item.m;
     else {
       if (named?.id !== item.e) named = await seat.harness.commit((tx) => tx.entry(item.e as EntryRecord["id"]), context);

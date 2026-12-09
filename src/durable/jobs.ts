@@ -17,7 +17,7 @@
 // Every step here runs under the seat's own context (`Seat.own`): a job's steps on its seat (finding
 // it after a restart, making or stopping its task, waiting for its end) are its own, asked by no
 // caller that could stop waiting for them; the job's run is stopped by its task's abort.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
 import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
@@ -247,7 +247,7 @@ export interface SeatedJob {
    * run's first agent's work as its own conversation holds it, thinking and all, which this run's
    * fresh conversation starts from. None where no earlier conversation is kept, or it could not be read.
    */
-  earlier?: AgentMessage[];
+  earlier?: Message[];
   /** What the open of its chat's database could not carry of the chat's earlier databases, once: the run tells it on its trace (`HeldSeat.untold`). */
   untold(): Uncarried[];
   /** The run begins: its task's phase holds from now. */
@@ -341,7 +341,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let task: number;
     let conversation: number;
     let loop: WorkMaker;
-    let priorWork: AgentMessage[] | undefined;
+    let priorWork: Message[] | undefined;
     let carried: StoredBatch[] = found?.batches ?? [];
     if (found !== undefined) {
       ({ task, conversation } = found);

@@ -6,7 +6,6 @@
 // ledger says carried only of what the request holds whole, let go only where its line stands, and
 // inside or gone only where its line does not; and what an answer says each change spares is what
 // the trace's record of it says. Every text is invented; the words are fixtures.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import type { JsonObject } from "../../src/contract";
@@ -100,7 +99,7 @@ function compaction(seed: number): RequestPoint {
       });
       if (ends.length === 0) return undefined;
       const end = ends[Math.floor(rand() * ends.length)]!;
-      return [{ from: request.context.to, to: request.context.to + end, messages: [{ role: "user", content: "Fixture summary of the older work.", timestamp: 0 } as AgentMessage] }];
+      return [{ from: request.context.to, to: request.context.to + end, messages: [{ role: "user", content: "Fixture summary of the older work.", timestamp: 0 } as Message] }];
     },
   };
 }
@@ -117,7 +116,7 @@ async function play(seed: number, compacting: boolean) {
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, "run-1", clock);
-  const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
+  const brief = { role: "user", content: BRIEF, timestamp: 0 } as Message;
   const span = (text: string): [number, number] => [BRIEF.indexOf(text), BRIEF.indexOf(text) + text.length];
   const things: PlacedThing[] = [
     { name: "given:brief", kind: "given", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] },

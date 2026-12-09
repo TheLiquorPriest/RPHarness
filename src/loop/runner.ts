@@ -38,7 +38,8 @@
 // arguments cut short by the length limit, a call its hook blocked, a tool or the gate that threw),
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
-import type { AgentEvent, AgentMessage, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../model/source";
+import type { AgentEvent, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision } from "./types";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
@@ -72,12 +73,12 @@ export function openingBlock(instructions: string | undefined, tools: readonly L
  * for one already made); a start that goes on from earlier work is weighed as its first request is
  * about to go (`WorkOptions.room`).
  */
-export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): number {
+export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly Message[], charsPerToken: number): number {
   return requestOf(openingBlock(o.instructions, o.tools ?? []), o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
 }
 
 /** A first request's tokens, from its parts as a runner lays them. */
-function requestOf(opening: SystemMessage | undefined, context: readonly AgentMessage[], start: readonly AgentMessage[], prefill: AgentMessage | undefined, charsPerToken: number, pictureTokens: number): number {
+function requestOf(opening: SystemMessage | undefined, context: readonly Message[], start: readonly Message[], prefill: Message | undefined, charsPerToken: number, pictureTokens: number): number {
   const request = [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])];
   return requestTokens(request as Message[], charsPerToken, pictureTokens);
 }
@@ -155,7 +156,7 @@ export interface RunnerOptions {
    */
   cacheSession?: string;
   /** The effort each request is made with, where its settings give none. */
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: ModelThinkingLevel;
   /** The level its effort is set to (its definition's, a setting's or its connection's), which its model is sent, or the nearest it has (`thinkingLevel`) where it has none so high: for the record. */
   effortSet?: Effort;
   /** Its instructions, as its definition and the files it reads give them: with its tools, the opening block every request carries first. */
@@ -166,13 +167,13 @@ export interface RunnerOptions {
    * sub-agent's or a job's brief. The same for every request of its work, but where the run's point
    * puts something in place of part of it.
    */
-  context?: AgentMessage[];
+  context?: Message[];
   /**
    * A prefilled start the model goes on from (§10.2), laid after the agent's own work in each request
    * of a stretch that holds no answer of the model's yet, and kept in neither its transcript nor its
    * fixed context: a standing writer's, whose session keeps no turn's prompt.
    */
-  prefill?: AgentMessage;
+  prefill?: Message;
   tools?: LoopTool[];
   /** Whether a tool it does not hold is within its reach through `tool_use`, by its name: a call of it by name is answered so. None: no name is. */
   reachable?(name: string): boolean;
@@ -216,7 +217,7 @@ export interface RunnerOptions {
    * changed since it was handed it, 4.103): a message that goes into its work after all its work so
    * far, so that the start of its requests does not move; none where nothing is.
    */
-  again?(): Promise<AgentMessage | undefined>;
+  again?(): Promise<Message | undefined>;
   /** A judging model's run (§5.4): the question rule it answers and the agent whose message it judges, which its start record names. */
   judges?: { rule: string; agent: string };
   /** What its calls are for, which its start record names and its run's usage is split by (`agent_started.operation`); none in a runner made bare. */
@@ -276,16 +277,16 @@ export interface ForkSource {
   /** What the agent was made with: its model, its instructions, its tools and the rest, which make a fork's opening block the same. */
   options: RunnerOptions;
   /** Its run's fixed context, as the run's point last left it. */
-  context: AgentMessage[];
+  context: Message[];
   /** Its own work up to and with the answer that made the call. */
-  work: AgentMessage[];
+  work: Message[];
   /** Every call that answer made, by its id and tool, in order: a fork's request answers each, as a provider needs every call answered. */
   calls: { id: string; tool: string }[];
 }
 
 export type WorkInput =
   /** Messages a run's first work starts from, as its own: each request carries them after the run's fixed context. None where that context is all the agent is given. */
-  | { messages: AgentMessage[] }
+  | { messages: Message[] }
   /** A message for an agent that stopped: the answer to its question when it asked one, else a message of its own. */
   | { message: string }
   /** The work goes on from its transcript as it stands, a run of its loop already under way included: a seat's agent after its storage was opened again. */
@@ -324,7 +325,7 @@ export interface StartRoom {
    * staying). None: the start adds nothing (a helper gone on with starts from its work as its
    * session kept it).
    */
-  added?: "start" | readonly AgentMessage[];
+  added?: "start" | readonly Message[];
 }
 
 export interface Work {
@@ -536,7 +537,7 @@ export class AgentRunner {
   /** Its opening declares the tools as its loop's engine resolves them. */
   #declared = false;
   /** The run's fixed context (`RunnerOptions.context`), as the run's point last left it. */
-  readonly #context: AgentMessage[];
+  readonly #context: Message[];
   /** What `changed` last said: the same is not told twice. */
   #told = "";
   /** The settings decided for the request being prepared, which its call goes out with. */
@@ -602,10 +603,8 @@ export class AgentRunner {
     // hook (`#prepare`), never through pi's state: pi's transcript holds only the agent's own work, and
     // pi declares no tool into it.
     const made: LoopOptions = {
-      initialState: {
-        model: options.model,
-        ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
-      },
+      model: options.model,
+      ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
       prepareRequest: () => this.#prepare(),
       failedAttempt: (earlier) => this.#failedAttempt(earlier),
       restarted: (partial) => this.#restarted(partial),
@@ -693,7 +692,7 @@ export class AgentRunner {
   }
 
   /** Its own work as it stands: pi's transcript, which holds neither the opening block nor the run's fixed context. */
-  get transcript(): readonly AgentMessage[] {
+  get transcript(): readonly Message[] {
     return this.#pi.state.messages;
   }
 
@@ -718,7 +717,7 @@ export class AgentRunner {
    * prefilled start. What a writer's later part, which nothing sums up, is checked against before it
    * is started.
    */
-  startTokens(start: readonly AgentMessage[]): number {
+  startTokens(start: readonly Message[]): number {
     return requestOf(this.#opening, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
   }
 
@@ -857,7 +856,7 @@ export class AgentRunner {
   }
 
   /** A stretch's first call: what starts it, then the text of each rule due at a run's start (`at: run-start`), each as a rule's message. */
-  async #open(stint: Stint, messages: AgentMessage[]): Promise<void> {
+  async #open(stint: Stint, messages: Message[]): Promise<void> {
     const due = (await this.#o.runStart?.due({ agent: this.agent, call: this.#calls })) ?? [];
     if (stint.halt !== undefined) return;
     for (const fired of due) this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "remind" } });
@@ -1283,7 +1282,7 @@ export class AgentRunner {
   }
 
   /** The request as it would go now: the opening block, the run's fixed context, then the agent's own work. */
-  #request(): AgentMessage[] {
+  #request(): Message[] {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
   }
 
@@ -1298,7 +1297,7 @@ export class AgentRunner {
   }
 
   /** The request with the prefilled start after it, while the stretch under way holds no answer of the model's: what the model's first answer of the stretch goes on from. */
-  #prefilled(stint: Stint | undefined, messages: AgentMessage[]): AgentMessage[] {
+  #prefilled(stint: Stint | undefined, messages: Message[]): Message[] {
     const prefill = this.#o.prefill;
     if (prefill === undefined || stint === undefined || this.#pi.state.messages.slice(stint.from).some((message) => message.role === "assistant")) return messages;
     return [...messages, prefill];
@@ -1343,7 +1342,7 @@ export class AgentRunner {
    * the request, crosses from the fixed context into the agent's own work, overlaps another, or parts
    * a tool call from its result puts nothing in place: the work fails on it.
    */
-  #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly AgentMessage[], from: number, to: number): void {
+  #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly Message[], from: number, to: number): void {
     // From the end of the request back: of two that begin together (an empty fixed context's span, and one of the work after it), the one that reaches further first.
     const ordered = [...spans].sort((a, b) => b.from - a.from || b.to - a.to);
     let end = messages.length;
@@ -1356,7 +1355,7 @@ export class AgentRunner {
     }
     const work = this.#pi.state.messages.slice();
     // What a span puts in place that the request did not hold stands for the agent's older work, unless whoever made it marked it otherwise.
-    const held = new Set<AgentMessage>(messages);
+    const held = new Set<Message>(messages);
     for (const span of ordered) {
       if (span.to <= to) {
         this.#context.splice(span.from - from, span.to - span.from, ...span.messages);
@@ -1463,10 +1462,10 @@ export class AgentRunner {
   }
 
   /** What its loop's conversation was last configured to (`#configure`). */
-  #configured: { provider: string; id: string; level: ThinkingLevel | null } | undefined;
+  #configured: { provider: string; id: string; level: ModelThinkingLevel | null } | undefined;
 
   /** Configures its loop's conversation to `model` at `level`, where it is not configured so already: no change, no write. */
-  #configure(model: Model<Api>, level: ThinkingLevel | null): Promise<void> {
+  #configure(model: Model<Api>, level: ModelThinkingLevel | null): Promise<void> {
     const was = this.#configured;
     if (was !== undefined && was.provider === model.provider && was.id === model.id && was.level === level) return Promise.resolve();
     this.#configured = { provider: model.provider, id: model.id, level };
@@ -1485,7 +1484,7 @@ export class AgentRunner {
     const on = this.#on;
     const setting = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: on.model.id });
     let model = setting?.model;
-    let level: ThinkingLevel | null = setting?.effort ?? levelOf(on.thinkingLevel, on.effortSet);
+    let level: ModelThinkingLevel | null = setting?.effort ?? levelOf(on.thinkingLevel, on.effortSet);
     if (model === undefined) {
       let next: NextModel | undefined;
       try {
@@ -3177,7 +3176,7 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
 }
 
 /** Whether putting something in place of `messages` from `from` up to `to` would part a tool call from its result. */
-function partsCall(messages: readonly AgentMessage[], from: number, to: number): boolean {
+function partsCall(messages: readonly Message[], from: number, to: number): boolean {
   const calls = new Set<string>();
   for (const message of messages.slice(from, to)) {
     if (message.role === "assistant") for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
@@ -3204,7 +3203,7 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
 }
 
 /** The level an agent's conversation is configured to: the one its calls are sent at, or none (the provider's own default) where nothing was set and nothing is sent. */
-function levelOf(sent: ThinkingLevel | undefined, set: Effort | ModelThinkingLevel | undefined): ThinkingLevel | null {
+function levelOf(sent: ModelThinkingLevel | undefined, set: Effort | ModelThinkingLevel | undefined): ModelThinkingLevel | null {
   const level = sent ?? "off";
   return set === undefined && level === "off" ? null : level;
 }

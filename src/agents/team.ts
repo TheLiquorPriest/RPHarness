@@ -31,7 +31,6 @@
 // team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
 // whoever woke it, and waits.
 import { createHash } from "node:crypto";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
@@ -333,7 +332,7 @@ interface Made {
   /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
   handed?: { text: string; items: HandedItems };
   /** A stretch's: its input as its first message, what it is handed in it things of its window (`MadeStretch.input`). */
-  input?: (text: string) => Promise<AgentMessage>;
+  input?: (text: string) => Promise<Message>;
 }
 
 /** Who an agent is made for: the agent whose call starts it, and the call its work hangs under; neither for a job the user started. */
@@ -386,7 +385,7 @@ export interface FirstAgent {
   /** Its model's limits: what a start of it that goes on from earlier work is weighed against as its first request is about to go (`room`). */
   limits: ModelLimits;
   /** A talk's agent's first message after the user's, where what its opening block is made from changed since the thread's last message (`guidance_changed`). */
-  told?: AgentMessage;
+  told?: Message;
 }
 
 /**
@@ -616,7 +615,7 @@ const FILE_READ = "file_read";
 const FILES_FAMILY = "files";
 
 /** A call of the answer a fork starts from, answered with `text`. */
-function answeredCall(id: string, tool: string, text: string, at: number): AgentMessage {
+function answeredCall(id: string, tool: string, text: string, at: number): Message {
   const result: ToolResultMessage = { role: "toolResult", toolCallId: id, toolName: tool, content: [{ type: "text", text }], isError: false, timestamp: at };
   return result;
 }
@@ -734,7 +733,7 @@ export class Team implements TeamWork {
    * None where it cannot be made again (its definition or model is gone), or the run was stopped
    * before it could start: the call stays cut off.
    */
-  async goOn(call: DelegateCall, was: { id: string; session: string }, by: AgentRef, parent: ParentCall, signal: AbortSignal, work: (model: Made["model"]) => Promise<AgentMessage[]>): Promise<LoopToolResult | undefined> {
+  async goOn(call: DelegateCall, was: { id: string; session: string }, by: AgentRef, parent: ParentCall, signal: AbortSignal, work: (model: Made["model"]) => Promise<Message[]>): Promise<LoopToolResult | undefined> {
     const loaded = await this.#load(by.definition);
     this.#started += 1;
     const hands = await this.#hands(by);
@@ -1058,7 +1057,7 @@ export class Team implements TeamWork {
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "talk", undefined, made.laidAt);
-    let told: AgentMessage | undefined;
+    let told: Message | undefined;
     const { block } = seen;
     if (opened !== undefined && block !== undefined) {
       const change = opened.last === undefined ? undefined : guidanceChange(opened.last, block);
@@ -1186,7 +1185,7 @@ export class Team implements TeamWork {
     const fit = fixed?.fit;
     const laid = made === undefined || fit === undefined ? made : { ...made, messages: await fit(made.messages, model.model) };
     if (laid !== undefined && laid.pictures.length > 0) d.trace.event(ref, origin.parent, { kind: "prompt_notices", notices: [], pictures: [...laid.pictures] });
-    const promptAt = new Map<AgentMessage, number>();
+    const promptAt = new Map<Message, number>();
     const promptContext = (laid?.messages ?? []).map((message, index) => {
       promptAt.set(message, index);
       return placed(message, "prompt");
@@ -1288,8 +1287,8 @@ export class Team implements TeamWork {
     const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, ratio(), terms.pictureTokens) + tokensOf(fixed?.prefill ?? "", ratio()), from: "definition" }));
     const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ thing, hash }) => [thing, hash])) } } : {};
     // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line.
-    const input = async (text: string): Promise<AgentMessage> => {
-      const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: d.trace.clock.now() } as AgentMessage, "brief");
+    const input = async (text: string): Promise<Message> => {
+      const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: d.trace.clock.now() } as Message, "brief");
       if (agentWindow === undefined || blocks.length === 0) return message;
       const homes: PlacedHome[] = [];
       agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
@@ -2185,7 +2184,7 @@ export class Team implements TeamWork {
   async #continuing(member: Member, text: string, atHand: readonly HandedText[] | undefined): Promise<WorkInput> {
     const window = this.#d.windows?.of(member.ref);
     if (window === undefined || atHand === undefined || atHand.length === 0 || member.runner.asking) return { message: text };
-    const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
+    const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: this.#d.trace.clock.now() } as Message, "brief");
     const homes: PlacedHome[] = [];
     window.place(homes, givenThings(message, atHand, homes, "brief").map((thing) => ({ ...thing, replaces: true as const })));
     return { messages: [await window.lay(message)] };

@@ -22,7 +22,7 @@
 // under the cache lifetime its connection's and `calls.cacheRetention`, in the model layer.
 // The order of today stays in `settings/profiles.ts`, the comparison's reference alone.
 //
-// Pi has no levels, no sections by run and no profiles (pi-agent-core takes one model and one
+// Pi has no levels, no sections by run and no profiles (a conversation is configured to one model and one
 // thinking level, pi durable's stored choices stand over its host's settings): the order is the
 // product's own. What it resolves is handed to Pi as before, through the model layer.
 

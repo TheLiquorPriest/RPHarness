@@ -54,7 +54,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
 import { AssistantEntry, MemoryStorage, recordUsage, UserEntry, type Cursor, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
@@ -364,7 +363,7 @@ interface Call {
  */
 const CALLS = new AsyncLocalStorage<Call>();
 
-function isMessage(message: AgentMessage): message is Message {
+function isMessage(message: Message): message is Message {
   if (!("role" in message)) return false;
   const role: unknown = message.role;
   return role === "user" || role === "assistant" || role === "toolResult" || role === "system";
@@ -390,7 +389,7 @@ export class Seat {
   /** Each message of a seat's work by its place among the entries, once its entry is found. */
   readonly #items = new WeakMap<object, { e: number; i: number }>();
   /** Each loop's messages written as its input, and its answers that ended whole, in order, not yet found among the entries. */
-  readonly #unfound = new WeakMap<SeatWork, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
+  readonly #unfound = new WeakMap<SeatWork, { inputs: Message[]; answers: Message[]; results: Map<string, Message> }>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
   /** The questions this process told its host, at their first pass here: a wake tells none again. */
@@ -739,10 +738,10 @@ export class Seat {
    * its run is, asked as each run of it begins, where a restart may leave it to be taken up (a turn's,
    * a piece's, a talk's, a job's first agent's); kept, so a host is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<WorkMaker> {
-    let view: AgentMessage[];
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<WorkMaker> {
+    let view: Message[];
     let record: Record;
-    let queued: AgentMessage[] = [];
+    let queued: Message[] = [];
     if (start.fresh) {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
@@ -780,7 +779,7 @@ export class Seat {
    * each message known by its place among the entries, without an answer that failed or was cut off
    * (the call it was is made again): what a run that goes back to a point cuts, and begins a fresh loop from.
    */
-  async work(conversation: ConversationId, context: Context): Promise<AgentMessage[]> {
+  async work(conversation: ConversationId, context: Context): Promise<Message[]> {
     return (await this.#rebuild(conversation, context)).view.filter((message) => message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted"));
   }
 
@@ -790,7 +789,7 @@ export class Seat {
    * record and copies none. An item whose entry is not among `entries` fails with its place, since
    * entries are never removed: the record that names it is read as it is, never shortened.
    */
-  byReference(entries: readonly EntryRecord[], items: readonly Item[]): AgentMessage[] {
+  byReference(entries: readonly EntryRecord[], items: readonly Item[]): Message[] {
     const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
     // An answer stopped before anything of it came, which a record written before the runner settled its work may name, is no part of the work.
     return items.flatMap((item) => {
@@ -805,7 +804,7 @@ export class Seat {
   }
 
   /** The work the conversation holds, the record it was read from, and what was given to it that went into no request. */
-  async #rebuild(conversation: ConversationId, context: Context): Promise<{ view: AgentMessage[]; record: Record; queued: AgentMessage[] }> {
+  async #rebuild(conversation: ConversationId, context: Context): Promise<{ view: Message[]; record: Record; queued: Message[] }> {
     const entries = await entriesOf(await this.#conversation(conversation, context), context);
     const view = rebuilt(entries);
     // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
@@ -834,7 +833,7 @@ export class Seat {
    * it leaves it to go into the work after the storage is opened again, as it was given. One that
    * cannot be stored is reported, and is still given.
    */
-  queue(loop: SeatWork, message: AgentMessage, as: Joins): void {
+  queue(loop: SeatWork, message: Message, as: Joins): void {
     const id = crypto.randomUUID();
     this.#given.set(message, id);
     const before = this.#queued.get(loop.conversation) ?? Promise.resolve();
@@ -862,7 +861,7 @@ export class Seat {
    * the next run of it takes it first (`unplaced`). Settles once it is stored; `context` bounds the
    * wait, and the message is stored under the seat's own whoever stops waiting.
    */
-  async give(conversation: ConversationId, message: AgentMessage, context: Context): Promise<void> {
+  async give(conversation: ConversationId, message: Message, context: Context): Promise<void> {
     const before = this.#queued.get(conversation) ?? Promise.resolve();
     const stored = before.then(async () => {
       const handle = await this.#conversation(conversation, this.own);
@@ -942,7 +941,7 @@ export class Seat {
    * that call: it sees the caller's entries up to that answer without a copy of them. With the
    * caller's work up to and with that answer, which it starts from. None outside a seat's tool call.
    */
-  async fork(callId: string): Promise<{ conversation: ConversationId; work: AgentMessage[] } | undefined> {
+  async fork(callId: string): Promise<{ conversation: ConversationId; work: Message[] } | undefined> {
     const call = this.#call();
     if (call === undefined) return undefined;
     const caller = call.loop;
@@ -1124,7 +1123,7 @@ export class Seat {
    * the runner that asked never waits on it past a stop (its stretch ends at the stop), and what the
    * run did is recorded once it has ended.
    */
-  async run(loop: SeatWork, messages: AgentMessage[] | undefined, given = false): Promise<void> {
+  async run(loop: SeatWork, messages: Message[] | undefined, given = false): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
     await this.#ready.get(loop);
@@ -1264,7 +1263,7 @@ export class Seat {
    * Writes a record of a loop's work where it is not the entries' own order (`view.ts`); with
    * `start`, the work a fresh agent begins from, always, so that it begins from its own.
    */
-  async record(loop: SeatWork, start?: readonly AgentMessage[]): Promise<void> {
+  async record(loop: SeatWork, start?: readonly Message[]): Promise<void> {
     // Under the seat's own context: the record of an agent's work is written whoever stopped waiting for it.
     const context = this.own;
     const record = this.#records.get(loop);
@@ -1315,7 +1314,7 @@ export class Seat {
   }
 
   /** Notes an answer of a loop's that ended whole: pi durable keeps it as an entry, which a record finds it by. */
-  answered(loop: SeatWork, message: AgentMessage): void {
+  answered(loop: SeatWork, message: Message): void {
     this.#unfound.get(loop)?.answers.push(message);
   }
 
@@ -1353,7 +1352,7 @@ export class Seat {
    * own extension (`#wrapsOf`), exactly those and in its definition's order; a fresh loop's work
    * begins with a record of what it starts from (`fresh`). Under the seat's own context: its run waits on it.
    */
-  async #prepare(loop: SeatWork, fresh: readonly AgentMessage[] | undefined): Promise<void> {
+  async #prepare(loop: SeatWork, fresh: readonly Message[] | undefined): Promise<void> {
     const context = this.own;
     let added = false;
     for (const tool of loop.tools) {

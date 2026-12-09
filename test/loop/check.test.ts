@@ -4,7 +4,7 @@
 // model is then told, in the file's words: each argument that did not fit, or that what it sent was
 // not JSON at all, with the text it wrote. Twenty-two shapes of arguments, each answered as the line
 // answered it, word for word. Everything here is invented.
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import { type AssistantMessage, type AssistantMessageEventStream, createAssistantMessageEventStream, type Model, parseToolCallArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, test } from "bun:test";
 import { AgentRunner, type LoopTool, RunTrace } from "../../src/loop";

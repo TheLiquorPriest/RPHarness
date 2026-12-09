@@ -47,8 +47,10 @@ export interface JobView {
   startedBy: AgentRef | "user";
   started: number;
   ended?: number;
-  /** What it has spent so far, kept at the end of each of its calls, so an interrupted job shows what it spent. */
+  /** What it has spent so far, its own agents' alone, kept at the end of each of its calls, so an interrupted job shows what it spent. */
   usage: Usage;
+  /** What its limits had counted when it was last kept: its own agents' spend, with what the pieces its words woke and the jobs its agents started spent. A job gone on with counts its limits on from it. Absent from a record an earlier build kept, where `usage` stands for it. */
+  counted?: Usage;
   /** What its agent last wrote, kept as it writes: its report once it ended, or for an interrupted job what it had done. */
   report?: string;
   /** For a job that ended at one of the user's limits (§10.11): which. It ends with what it has. */
@@ -664,14 +666,19 @@ export interface PartsApi {
 /** A run going on now. */
 export interface RunView {
   run: string;
+  /** Where it works; a piece's run names the turn it is tagged with (`turn`), so a host finds a turn's pieces among the runs whose scope names that turn. */
   scope: RunScope;
-  /** A turn's run, a job's, a talk's, or a stretch of a standing session the owner's words woke (`stretch`). */
+  /**
+   * A turn's run, a job's, a talk's, or a piece of a standing session's work (`stretch`): every piece
+   * is a run of its own, whoever woke it (the turn's lead, a job, a talk, another piece or the owner's
+   * words), but the piece of the session a job's agent stands for, which is that job's run.
+   */
   what: "turn" | "job" | "talk" | "stretch";
   agents: AgentRef[];
   started: number;
   /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks. */
   held: boolean;
-  /** The standing sessions whose stretches count to this run, at work now; empty where none. */
+  /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
 }
 
@@ -707,12 +714,15 @@ export interface LiveApi {
    * session: into its inbox, waking it unless `wake` is false, before it at its next request where
    * `urgent` and it is at work; between turns they are recorded under the chat's newest turn, so a
    * swipe of that reply takes them back. Into a window: a line of its conversation, and to its owner
-   * and writer sessions as payloads unless `wake`. Answers what became of them (`at-work`: heard at
-   * its next request; `inbox`: taken at its next stretch; `woken`: a stretch begun; `window`: said
-   * into the window), false where `to` names no standing session and no window; settles once they
-   * are stored. Owner's presses only.
+   * and writer sessions as payloads unless `wake`. `session` and `turn` say where they are said, in
+   * place of the chat's head: in that session (whose windows are found), recorded under that turn,
+   * and the stretch they wake tagged with it; also in a process that has played no turn of the chat.
+   * Answers what became of them (`at-work`: heard at its next request; `inbox`: taken at its next
+   * stretch; `woken`: a stretch begun; `window`: said into the window), false where `to` names no
+   * standing session and no window (no window is found where neither `session` nor the chat's head
+   * names a session); settles once they are stored. Owner's presses only.
    */
-  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
+  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean; session?: string; turn?: string }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
   /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
   pauseSession(user: string, chat: string, key: string): boolean;
   /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
@@ -1273,9 +1283,11 @@ export interface Harness {
   /**
    * Answers one turn. The reply goes to `sink` as it is written, ending at release with `finish`;
    * the lead's run may go on after (§10.9), and a kept sub-agent past it (§13.4). `TurnEvents.ended`
-   * is told once the lead's run is over; resolves once every agent of the turn has ended, and every
-   * stretch of a standing session the turn caused, through the sessions those woke. The signal
-   * stops every agent of the turn and those stretches.
+   * is told once the lead's run is over; resolves once every agent of the turn has ended. Each piece
+   * of a standing session's work its words wake is a run of its own, tagged with the turn
+   * (`StretchBegan.turn`), which may work on after the turn's run has ended and is not waited for.
+   * The signal stops every agent of the turn and, while its run is open, every piece tagged with it
+   * but one a job's words woke.
    */
   answer(req: TurnRequest, sink: ReplySink, signal: AbortSignal): Promise<TurnOutcome>;
   /**

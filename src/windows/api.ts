@@ -9,6 +9,7 @@ import type { Moves } from "../files/moved";
 import type { RunTrace } from "../loop/trace";
 import type { PartEdit, ReplyDraft } from "../reply/draft";
 import type { LineOf, SessionKey } from "../standing/api";
+import type { ProcessWindows } from "./open";
 
 export type WindowLife = SharedWindowView["life"];
 
@@ -23,8 +24,8 @@ export interface WindowMember {
 
 export type SaidLine = SharedWindowView["conversation"][number];
 
-/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). */
-export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member";
+/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). `released`: a part of the window `reply` written or mended after the turn's reply went out, answered as `reply_edit` answers it. */
+export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member" | "released";
 
 export type WindowAnswer = { ok: SharedWindowView } | { refused: WindowRefusal; window: string; part?: string; owner?: string; times?: number; who?: string; near?: string[] };
 
@@ -63,6 +64,8 @@ export interface SharedWindows {
   writes(agent: AgentRef): Promise<string[]>;
   since(name: string, seen: number): Promise<WindowChange[]>;
   reply(): ReplyWindow;
+  /** Settles once every change of the turn's reply draft under way, and of its window's record, has, whichever run made it. */
+  settled(): Promise<void>;
 }
 
 /** The reply draft's public members (`ReplyDraft`), unchanged, so the reply tools, `readDraft` and the desk read it as they read the draft. */
@@ -79,6 +82,8 @@ export interface OpenWindowsDeps {
   track(write: Promise<unknown>): void;
   log: Log;
   draft?: readonly { name: string; order: number; text: string }[];
+  /** The process's shared windows (made once a harness): one line of changes for each window's folder, and one state of a session's windows on one turn's line, whichever run reaches them. None: these windows have their own. */
+  inProcess?: ProcessWindows;
   /** The names that moved, as whoever opens the windows read them (`FilesPort.moved`): a call that names a window by an old name is read as the new. None: no name moved. */
   moves?: Moves;
 }

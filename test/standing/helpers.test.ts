@@ -71,6 +71,6 @@ test("a standing session's piece woken by a say that waits starts its helper by 
 
 test("a standing session's piece woken by a say that waits starts both its helpers by task, and their answers reach the session", () => tasked(true));
 
-test.failing("a standing session's piece woken by a say that did not wait starts its helper by delegate, and the helper's answer reaches the session (fails today: the helper's invocation has ended)", () => delegated(false));
+test("a standing session's piece woken by a say that did not wait starts its helper by delegate, and the helper's answer reaches the session", () => delegated(false));
 
-test.failing("a standing session's piece woken by a say that did not wait starts both its helpers by task, and their answers reach the session (fails today: the helpers' invocation has ended, so none starts)", () => tasked(false));
+test("a standing session's piece woken by a say that did not wait starts both its helpers by task, and their answers reach the session", () => tasked(false));

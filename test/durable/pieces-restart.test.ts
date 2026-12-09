@@ -12,7 +12,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Answer, RecordedRequest } from "../../src/testing/rig";
-import { CHAT, type HostToolFixture, request, stageAt, USER } from "../harness/support";
+import { CHAT, type HostToolFixture, request, type Stage, stageAt, USER } from "../harness/support";
 import { all, whose } from "../standing/support";
 
 const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say, window]\n---\nFixture chief: you run the turn.\n";
@@ -80,7 +80,8 @@ if (process.env.PIECES_CHILD !== undefined) {
     return dir;
   }
 
-  test.failing("a restart with three pieces open at once, one with a helper at work: each piece is found on its own session's seat from its own work and goes on to its end at the next words to it, said before any turn of the new process, and the helper goes on from its own work on its session's seat and its answer reaches its session (fails today: the chat's session is not known until a turn is played, so the host refuses the words on the empty id; and the helper was the turn's, and the restart ended it)", async () => {
+  /** The folder a crash left, where the next words to each session are said straight after the restart, before any turn of this process, as the product says them, and each one's piece is run to its end. */
+  async function wentOn(): Promise<{ s: Stage; asked: Record<Whom, RecordedRequest[]> }> {
     const dir = await crashed();
     const asked: Record<Whom, RecordedRequest[]> = { chief: [], gm: [], watch: [], keeper: [], scribe: [] };
     const answer: Answer = (r) => {
@@ -91,12 +92,20 @@ if (process.env.PIECES_CHILD !== undefined) {
     };
     const s = await stageAt(dir, { durable: true, files: FILES, tools: { lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: LIT }] }) } }, answers: Array(16).fill(answer) });
     try {
-      // The next words to each session are said straight after the restart, before any turn of this process, as the product says them.
       for (const key of ["gm", "watch", "keeper"] as const) {
         expect(await s.harness.live.tell(USER, CHAT, `@${key}`, "Fixture words: go on.")).toBe("woken");
         await s.trace.seen((record) => record.event.kind === "agent_ended" && record.agent?.key === key);
       }
+    } catch (error) {
+      await s.close();
+      throw error;
+    }
+    return { s, asked };
+  }
 
+  test("a restart with three pieces open at once, one with a helper at work: each piece is found on its own session's seat from its own work and goes on to its end at the next words to it, said before any turn of the new process", async () => {
+    const { s, asked } = await wentOn();
+    try {
       // Each piece went on from its own work, on its own seat, and from no other's.
       for (const key of ["gm", "watch", "keeper"] as const) {
         expect(asked[key].length).toBeGreaterThan(0);
@@ -104,13 +113,20 @@ if (process.env.PIECES_CHILD !== undefined) {
         expect(first).toContain(BEFORE[key]);
         for (const other of ["gm", "watch", "keeper", "scribe"] as const) if (other !== key) expect(first).not.toContain(BEFORE[other]);
       }
-      // The helper went on from its own work, and its answer reached the GM.
-      expect(asked.scribe.length).toBeGreaterThan(0);
-      expect(all(asked.scribe[0]!)).toContain(BEFORE.scribe);
-      expect(asked.gm.some((r) => all(r).includes(SCRIBE_DONE))).toBe(true);
       // Each piece is at its end.
       const views = await s.harness.sessions.standing(USER, CHAT);
       for (const key of ["gm", "watch", "keeper"]) expect(views.find((view) => view.key === key)).toMatchObject({ state: "idle", last: { status: "done" } });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test.failing("a restart with a piece's helper at work: the helper goes on from its own work on its session's seat, and its answer reaches its session (fails today: a piece's helper runs in memory in the piece's own run, and the restart ended it)", async () => {
+    const { s, asked } = await wentOn();
+    try {
+      expect(asked.scribe.length).toBeGreaterThan(0);
+      expect(all(asked.scribe[0]!)).toContain(BEFORE.scribe);
+      expect(asked.gm.some((r) => all(r).includes(SCRIBE_DONE))).toBe(true);
     } finally {
       await s.close();
     }

@@ -3,8 +3,8 @@
 // may be cut off by a crash before it ends, whether a job cut off by a restart goes on by itself, how
 // often a piece of an answer being written is stored, and SQLite's own pacing and safety. Bounds of
 // the process: one database holds the work of many chats' agents in turn, so only the shipped and
-// global levels set them. A turn cut off by a restart is ended when its database is opened again:
-// no host can take a turn up yet, so there is no setting for it until there is.
+// global levels set them. A turn's run a restart cut off is ended when its database is opened again,
+// and the turn is kept to be gone on with at the user's press where `resume.turns` is on.
 
 import { worded } from "./entry";
 import { DURABLE_WORDS } from "./durable-words";

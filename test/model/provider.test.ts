@@ -138,3 +138,14 @@ test("a key goes to its connection's own address, or to the one its own sign-in 
   expect(answer.errorMessage).toBeUndefined();
   expect(r.sent.slice(1).map((s) => [new URL(s.url).host, s.headers["x-api-key"]])).toEqual([["api.anthropic.com", "sk-ant-api03-fixture-0123456789abcdef"]]);
 });
+
+test("the model an agent is given is its connection's provider's, in the user's models, which list it though its server never did, and still after the connection is saved again", async () => {
+  r = rig({ script: () => json({ data: [{ id: "served-model" }] }) });
+  const fields = { name: "Harbour", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" } as const;
+  const saved = await r.layer.api.save(USER, fields);
+  const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: "unlisted-model", effort: "off" });
+  expect([agent.model.provider, agent.model.id]).toEqual([providerIdOf(saved.id), "unlisted-model"]);
+  expect(r.layer.models(USER).getModel(providerIdOf(saved.id), "unlisted-model")).toMatchObject({ provider: providerIdOf(saved.id), id: "unlisted-model", api: agent.model.api });
+  await r.layer.api.save(USER, { ...fields, id: saved.id, baseUrl: "http://127.0.0.1:9090/v1" });
+  expect(r.layer.models(USER).getModel(providerIdOf(saved.id), "unlisted-model")?.baseUrl).toBe("http://127.0.0.1:9090/v1");
+});

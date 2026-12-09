@@ -32,6 +32,12 @@ export interface AgentLoop {
   steer(message: AgentMessage): void;
   followUp(message: AgentMessage): void;
   abort(): void;
+  /**
+   * The model its agent runs on, as the user's pi-ai models list it (`AgentModel.model`), and the level
+   * its calls are sent at (null: the provider's own default): what its conversation is configured to,
+   * from its next request (a seat's). Settled once it is.
+   */
+  configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
 }
 
 /**

@@ -262,6 +262,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const switchedOn = async (thing: Switchable): Promise<boolean> => deps.switches !== undefined && (await deps.switches.state(user, thing)) === "on";
     /** Each connection's provider as set, by the connection's id, with the connection it was set for (provider.ts). */
     const set = new Map<string, string>();
+    /** The models agents were made on that each connection's provider lists beside its own, by the connection's id: a provider made again lists them still. */
+    const named = new Map<string, Set<string>>();
     // His connections' providers follow his connections: set when one is new, replaced when it changed, deleted when it went.
     const changed = (connections: readonly Connection[]): void => {
       const now = new Set<string>();
@@ -274,11 +276,14 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         const as = JSON.stringify(bare);
         if (set.get(c.id) === as) continue;
         set.set(c.id, as);
-        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal)));
+        let names = named.get(c.id);
+        if (names === undefined) named.set(c.id, (names = new Set()));
+        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal), names));
       }
       for (const id of set.keys()) {
         if (now.has(id)) continue;
         set.delete(id);
+        named.delete(id);
         pi.deleteProvider(providerIdOf(id));
       }
     };
@@ -475,8 +480,11 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const desk = deskOf(choice.user);
       // An agent whose connection is gone is made on the default's, as its calls go (`agentShapeOf`).
       const shape = await agentShapeOf(desk.calls, choice);
-      const model: Model<Api> = { ...shape.model };
-      const cacheLong = getPromptCacheTtlMs(model, { cacheRetention: "long" });
+      const cacheLong = getPromptCacheTtlMs(shape.model, { cacheRetention: "long" });
+      // The model as the user's pi-ai models list it, under its connection's provider (provider.ts), which is made to list it where it did not: what a seat's conversation is configured to and pi durable finds it by.
+      const id = providerIdOf(shape.connection.id);
+      (desk.calls.pi.getProvider(id) as ConnectionProvider | undefined)?.lists(shape.model.id);
+      const model: Model<Api> = { ...shape.model, provider: id };
       // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands.
       return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: streamFunction(desk.calls, { ...choice }), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
     },

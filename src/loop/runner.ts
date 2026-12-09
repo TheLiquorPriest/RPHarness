@@ -484,6 +484,9 @@ export class AgentRunner {
     };
     this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }));
     this.#pi.subscribe((event) => this.#onEvent(event));
+    // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
+    // A configuration that failed fails the run that waits on it, with its cause.
+    this.#pi.configure(options.model, configuredLevel(this.#on)).catch(() => undefined);
   }
 
   /** What is left under its own limits on calls, tool rounds and tokens (the fact `limits.left`): none where it has none. */
@@ -1031,6 +1034,8 @@ export class AgentRunner {
     }
     this.#on = found;
     this.#count.connection = found.connection;
+    // Its conversation is configured to the connection it moved to before the call goes again.
+    await this.#pi.configure(found.model, configuredLevel(found));
     this.#emit(stint, { kind: "call_fallback", call: this.#calls, failure: failure.kind, from, to: { connection: found.connection, model: found.model.id } });
     return true;
   }
@@ -2209,4 +2214,10 @@ function partsCall(messages: readonly AgentMessage[], from: number, to: number):
     if (message.role === "assistant") for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
   }
   return messages.some((message, at) => message.role === "toolResult" && calls.has(message.toolCallId) !== (at >= from && at < to));
+}
+
+/** The level an agent's conversation is configured to: the one its calls are sent at, or none (the provider's own default) where nothing was set and nothing is sent. */
+function configuredLevel(on: RunsOn): ThinkingLevel | null {
+  const level = on.thinkingLevel ?? "off";
+  return on.effortSet === undefined && level === "off" ? null : level;
 }

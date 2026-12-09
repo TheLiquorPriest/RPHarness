@@ -10,8 +10,9 @@
 // ignore the signal, so a test can show who holds back what a stopped model goes on sending.
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, AssistantMessageEventStream, CacheRetention, JsonObject, Message, Model, SimpleStreamOptions, TextContent, ThinkingContent, Tool, ToolCall, ToolChoice, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, CacheRetention, JsonObject, Message, Model, Models, SimpleStreamOptions, TextContent, ThinkingContent, Tool, ToolCall, ToolChoice, Usage } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
+import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import type { ModelLimits } from "../../contract";
 import type { AgentModel, CacheShape, LayerOptions, ModelSource, UserChoice } from "../../model/source";
 import { FakeClock } from "./clock";
@@ -370,8 +371,10 @@ export interface ScriptedSource extends ModelSource {
  */
 export function scriptedSource(models: Readonly<Record<string, ScriptedModel>>, user: string): ScriptedSource {
   const asked: UserChoice[] = [];
+  const listed = rigModels(Object.values(models));
   return {
     asked,
+    models: () => listed,
     async agentModel(choice: UserChoice) {
       asked.push(choice);
       if (choice.user !== user) throw new Error(`The scripted models are made for the user ${JSON.stringify(user)}, and this choice names ${JSON.stringify(choice.user)}.`);
@@ -381,4 +384,28 @@ export function scriptedSource(models: Readonly<Record<string, ScriptedModel>>, 
       return found.agentModel(choice.effort === undefined || choice.effort === "inherit" || choice.effort === "auto" ? "off" : choice.effort);
     },
   };
+}
+
+/**
+ * The rig's provider on pi-ai (`rig`), listing scripted models, in a pi-ai `Models` of its own: what a
+ * seat's conversations of a scripted source find their models in. Its calls are made by each agent's
+ * loop, with its scripted model's stream: one made through the provider itself ends at once, failed.
+ */
+export function rigModels(scripted: readonly ScriptedModel[]): Models {
+  const listed = createModels();
+  const made = (model: Model<Api>): AssistantMessageEventStream => {
+    const out = createAssistantMessageEventStream();
+    out.push({ type: "error", reason: "error", error: { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: usageOf(undefined), stopReason: "error", errorMessage: "A scripted model answers only through its agent's loop.", timestamp: Date.now() } });
+    return out;
+  };
+  listed.setProvider(
+    createProvider({
+      id: "rig",
+      name: "Rig",
+      auth: { apiKey: { name: "Rig", resolve: async () => ({ auth: {} }) } },
+      models: scripted.map((one) => one.model),
+      api: { stream: (model) => made(model), streamSimple: (model) => made(model) },
+    }),
+  );
+  return listed;
 }

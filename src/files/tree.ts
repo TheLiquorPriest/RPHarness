@@ -112,11 +112,12 @@ export function writtenKey(entry: string, layers: readonly Layer[]): string {
   return s;
 }
 
-/** An item's key with a definition's or a skill's name that moved read as the new one (`agents/<old>` as `agents/<new>`). */
+/** An item's key with a definition's or a skill's name that moved read as the new one (`agents/<old>` as `agents/<new>`), and so a definition's own wording (`rules/<old>/<name>` as `rules/<new>/<name>`). */
 export function movedKey(key: string, moves: Moves): string {
   if (key.startsWith("agents/")) return `agents/${moves.definition(key.slice("agents/".length))}`;
   if (key.startsWith("skills/")) return `skills/${moves.skill(key.slice("skills/".length))}`;
-  return key;
+  const own = /^(prompts|tools|rules)\/([^/]+)\/(.+)$/.exec(key);
+  return own === null ? key : `${own[1]}/${moves.definition(own[2] ?? "")}/${own[3]}`;
 }
 
 /** Where a listing looks at one level, as a path in the agents' view; undefined when the level holds no such folder. */
@@ -219,8 +220,15 @@ export class Tree {
 
   async #list(listing: Listing): Promise<Listed> {
     const [layers, moves] = await Promise.all([this.layers(), this.moves()]);
-    // A definition's or a skill's file kept under a name that moved is the new one's.
-    const renamed = (name: string): string => (listing === "agents" ? moves.definition(name) : listing === "skills" ? moves.skill(name) : name);
+    // A definition's or a skill's file kept under a name that moved is the new one's, and so is a definition's own wording (`<kind>/<definition>/<name>.md`).
+    const renamed = (name: string): string => {
+      if (listing === "agents") return moves.definition(name);
+      if (listing === "skills") return moves.skill(name);
+      const slash = WORDED.includes(listing) ? name.indexOf("/") : -1;
+      return slash < 0 ? name : `${moves.definition(name.slice(0, slash))}${name.slice(slash)}`;
+    };
+    // The name a file is kept under, as the sentence of one kept under a name that moved says it: a definition's own wording by its definition's.
+    const keptAs = (name: string): string => (WORDED.includes(listing) ? (name.split("/")[0] ?? name) : name);
     const perLevel = await Promise.all(
       layers.map(async (layer): Promise<LevelRef[]> => {
         const path = base(layer, listing);
@@ -261,7 +269,7 @@ export class Tree {
           if (one.written === now) return true;
           const other = refs.find((two) => two.written === now && (two.folder ?? two.ref.name) === now && (one.folder === undefined ? two.folder === undefined : two.folder !== undefined && two.ref.name === one.ref.name));
           if (other === undefined) return true;
-          this.problems.push({ path: one.ref.path, level: layer.level, message: keptUnderOld(one.ref.path, one.written, now, other.ref.path) });
+          this.problems.push({ path: one.ref.path, level: layer.level, message: keptUnderOld(one.ref.path, keptAs(one.written), keptAs(now), other.ref.path) });
           return false;
         });
         if (listing !== "manifests" || MANIFEST_LEVELS.includes(layer.level)) return kept;

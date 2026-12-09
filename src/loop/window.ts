@@ -46,8 +46,8 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
-import type { SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
-import { laidOut, roleIn, whoOf } from "../windows/kept";
+import type { MemberRole, SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
+import { laidOut, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
 import type { RunTrace } from "./trace";
 import type { Described, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
@@ -149,8 +149,8 @@ export interface WindowDeps {
   keep?(kept: KeptWindow): void;
   /** A message the window put in place of one its builder placed: marks the copy as the original was marked (`requests.ts` `placed`). */
   copied?(from: AgentMessage, to: AgentMessage): void;
-  /** The run's shared windows, which `open` opens into the window and whose changes it shows. None: none opens. */
-  shared?: Pick<SharedWindows, "read" | "since">;
+  /** The run's shared windows, which `open` opens into the window and whose changes it shows, each laid out by the role they give the agent. None: none opens. */
+  shared?: Pick<SharedWindows, "read" | "since" | "role">;
 }
 
 /** One row of the ledger: a thing, what it is, its size, its age in calls, and where it stands. */
@@ -207,13 +207,13 @@ export interface Asked {
 
 /**
  * A change waiting for the next request; one made again after a restart is `quiet` (it was told when it was made), and a thing brought back after the work then goes `after` the results of the call its message stood after.
- * A shared window opened (`open`, as it was read, with the newest change it was then shown) or closed; one held open before a restart (`reopen`), read again at the next request.
+ * A shared window opened (`open`, as it was read, with the role it gave the agent and the newest change it was then shown) or closed; one held open before a restart (`reopen`), read again at the next request.
  */
 type Change =
   | { op: "let_go"; name: string; note?: string; quiet?: true }
   | { op: "bring_back"; name: string; quiet?: true; after?: string }
   | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true }
-  | { op: "open"; name: string; view: SharedWindowView; seen: number; quiet?: true }
+  | { op: "open"; name: string; view: SharedWindowView; role: MemberRole | undefined; seen: number; quiet?: true }
   | { op: "reopen"; name: string; seen: number }
   | { op: "close"; name: string; life: WindowLife };
 
@@ -530,7 +530,7 @@ export class Window {
     if (!("ok" in read)) return read;
     const seen = Math.max(0, ...(await shared.since(name, 0)).map((change) => change.to));
     this.#queued = this.#queued.filter((change) => !((change.op === "open" || change.op === "reopen" || change.op === "close") && change.name === name));
-    this.#queued.push({ op: "open", name, view: read.ok, seen });
+    this.#queued.push({ op: "open", name, view: read.ok, role: shared.role(this.#d.agent, name), seen });
     return read;
   }
 
@@ -743,8 +743,9 @@ export class Window {
     for (const change of this.#queued) {
       if (change.op !== "reopen") resolved.push(change);
       else {
-        const read = await this.#d.shared?.read(this.#d.agent, change.name);
-        if (read !== undefined && "ok" in read) resolved.push({ op: "open", name: change.name, view: read.ok, seen: change.seen, quiet: true });
+        const shared = this.#d.shared;
+        const read = await shared?.read(this.#d.agent, change.name);
+        if (shared !== undefined && read !== undefined && "ok" in read) resolved.push({ op: "open", name: change.name, view: read.ok, role: shared.role(this.#d.agent, change.name), seen: change.seen, quiet: true });
       }
     }
     this.#queued = resolved;
@@ -1861,7 +1862,7 @@ export class Window {
   #openIn(change: Extract<Change, { op: "open" }>, scene: Scene, words: WindowWords): Done[] {
     this.#drop(change.name, scene);
     const { view } = change;
-    const laid = laidOut(view, roleIn(view.members, this.#d.agent), (fields) => words.kept(fields));
+    const laid = laidOut(view, change.role, (fields) => words.kept(fields));
     const message = madeAs({ role: "user", content: laid.text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
     const home: Home = { placed: message, current: message, part: "brief", things: [], made: "open", window: change.name };
     const since = this.#last?.call ?? 0;

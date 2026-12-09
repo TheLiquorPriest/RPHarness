@@ -256,6 +256,7 @@ const WORDS = {
   sharedKey: (key: string) => `\`${key}\` is read from an agent's own folder alone, since it says which shared folders are that agent's. Here it is left out.`,
   nothing: (mapping: string, name: string, what: string) => `\`${mapping}\` names ${name}, and there is no ${what} of that name. It is left out.`,
   holdsKeys: (path: string) => `\`${path}\` holds keys of its own, each on a line under it. As written it is left out.`,
+  unnamed: (mapping: string) => `\`${mapping}\` has an entry with no name. It is left out.`,
 };
 
 /** The sentence of a `before:` that names no entry of its mapping. */
@@ -532,8 +533,11 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
         into.entries.set(key, entries);
         for (const [written, raw] of Object.entries(given)) {
           const trimmed = written.trim();
-          if (trimmed === "") continue;
           const entryPath = [...full, written];
+          if (trimmed === "") {
+            say(entryPath, WORDS.unnamed(path));
+            continue;
+          }
           const entryLine = index.line(entryPath);
           const entry = entryOf(raw);
           if (entry === undefined) {

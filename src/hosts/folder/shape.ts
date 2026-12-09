@@ -13,6 +13,7 @@ import type {
   LoreEntry,
   LoreKnowing,
   LoreSecret,
+  Moved,
   PresetRef,
   PromptMap,
   PromptMessage,
@@ -353,6 +354,29 @@ export function factsDoc(where: string, value: unknown): FactsDoc {
     }
   }
   return { defs, values };
+}
+
+// ---------------------------------------------------------------- names that moved
+
+/** `host/moved.json`: the names that moved, each old name to its new one, and what was added (`FilesPort.moved`). */
+export function movedDoc(where: string, value: unknown): Moved {
+  const v = object(where, value, "moved");
+  const table = (field: "definitions" | "skills" | "families" | "windows"): Record<string, string> | undefined => {
+    if (v[field] === undefined) return undefined;
+    const out: Record<string, string> = {};
+    for (const [from, to] of Object.entries(object(where, v[field], field))) out[from] = text(where, to, `${field}.${from}`);
+    return out;
+  };
+  const out: { -readonly [K in keyof Moved]: Moved[K] } = {};
+  for (const field of ["definitions", "skills", "families", "windows"] as const) {
+    const one = table(field);
+    if (one !== undefined) out[field] = one;
+  }
+  if (v.added !== undefined) {
+    const added = object(where, v.added, "added");
+    out.added = { ...(added.tools !== undefined ? { tools: texts(where, added.tools, "added.tools") } : {}), ...(added.families !== undefined ? { families: texts(where, added.families, "added.families") } : {}) };
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- tools

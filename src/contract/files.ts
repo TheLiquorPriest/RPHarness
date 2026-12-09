@@ -80,7 +80,9 @@ export interface Places {
   /**
    * Asked for an agent (`places(scope, agent)`): that agent's own folder, ending in "/", which lasts
    * from one turn and session to the next and is listed in `writable` too, so its writes there are
-   * taken. Absent: the agent has none.
+   * taken. Where the agent's definition is the new name of one that moved (`moved`) and no folder
+   * stands under that new name, the folder kept under the old name, where one stands: what the agent
+   * kept there is still its own. Absent: the agent has none.
    */
   own?: string;
   /**

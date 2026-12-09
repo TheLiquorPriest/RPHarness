@@ -22,6 +22,8 @@ export interface Moves {
   pattern(pattern: string): string;
   /** A `say` target as written: a session's (`@<definition>…`) with its definition moved, else a window's name as a call names it. */
   address(to: string): string;
+  /** A shared window's member as written: a session's (`@<definition>…`) with its definition moved, a definition's name as the new one, `*` as it is. */
+  member(who: string): string;
   /** The names a definition was kept under before it moved, for what is kept under one of them. */
   formerly(definition: string): string[];
   readonly added: { readonly tools: ReadonlySet<string>; readonly families: ReadonlySet<string> };
@@ -77,6 +79,7 @@ export function movesOf(moved: Moved | undefined): Moves {
       return pattern;
     },
     address: (to) => (to.startsWith("@") ? session(to) : window(to)),
+    member: (who) => (who.startsWith("@") ? session(who) : who === "*" ? who : definition(who)),
     formerly: (name) => Object.entries(definitions ?? {}).flatMap(([from, into]) => (into === name && from !== name ? [from] : [])),
     added: { tools: new Set(moved?.added?.tools ?? []), families: new Set(moved?.added?.families ?? []) },
     none: [moved?.definitions, moved?.skills, moved?.families, moved?.windows].every((table) => table === undefined || Object.keys(table).length === 0) && (moved?.added?.tools ?? []).length === 0 && (moved?.added?.families ?? []).length === 0,

@@ -18,7 +18,7 @@ import type { AgentRef, JsonObject, SharedWindowView, TraceEvent } from "../cont
 import type { Moves } from "../files/moved";
 import { type DraftRecord, isPartName, mend, type PartEdit, ReplyDraft } from "../reply/draft";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
-import { changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
+import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
 /** Where a window is kept: its life and its folder, ending in "/". */
 interface Where {
@@ -51,6 +51,8 @@ class Opened implements SharedWindows {
   readonly #where = new Map<string, Where>();
   /** Each window's members as this run last read them, for `role`. */
   readonly #members = new Map<string, SharedWindowView["members"]>();
+  /** Each member as the name it stands for now: a name that moved, as the opener read the table, is the new one. */
+  readonly #now: MemberNow;
   /** Each folder's changes under way, one after another. */
   readonly #chains = new Map<string, Promise<unknown>>();
   #draft: ReplyDraft | undefined;
@@ -60,6 +62,8 @@ class Opened implements SharedWindows {
   constructor(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>) {
     this.#d = deps;
     this.#layout = layout;
+    const moves = deps.moves;
+    this.#now = moves === undefined || moves.none ? AS_WRITTEN : (who) => moves.member(who);
     this.#ready = this.#index();
   }
 
@@ -88,7 +92,7 @@ class Opened implements SharedWindows {
         if (!isWindowName(name) || this.#where.has(name)) continue;
         const folder = `${base}${name}/`;
         const raw = await standing(await load(files, scope, folder), this.#d.line);
-        const view = viewOf(name, raw, []);
+        const view = viewOf(name, raw, [], undefined, this.#now);
         if (view === undefined) continue;
         this.#where.set(name, { life: view.life, folder });
         this.#members.set(name, view.members);
@@ -129,7 +133,7 @@ class Opened implements SharedWindows {
     const kept = await standing(raw, line);
     const reply = name === REPLY ? { turn: scope.turn ?? "", parts: this.#draft?.parts() ?? this.#d.draft ?? [] } : undefined;
     if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0 && this.#draft === undefined) return undefined;
-    const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, name, line) : [], reply);
+    const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, name, line) : [], reply, this.#now);
     if (view === undefined) return undefined;
     this.#where.set(name, where);
     this.#members.set(name, view.members);
@@ -216,19 +220,19 @@ class Opened implements SharedWindows {
   async read(by: AgentRef, name: string): Promise<WindowAnswer> {
     const fresh = await this.#fresh(name, true);
     if (fresh === undefined) return { refused: "no_window", window: name };
-    return roleIn(fresh.view.members, by) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
+    return roleIn(fresh.view.members, by, this.#now) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
   }
 
   async text(reader: AgentRef, name: string, part?: string): Promise<string | undefined> {
     const fresh = await this.#fresh(name, part === undefined);
-    const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader);
+    const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader, this.#now);
     if (fresh === undefined || role === undefined || (part !== undefined && partText(fresh.view, part) === undefined)) return undefined;
     return laidOut(fresh.view, role, await this.#layout?.(), part).text;
   }
 
   /** Whether `by` may write `part` as the window stands: refused where it is no writer, or the part is locked and it is not the owner, or the owner gives no reason; else whether it is an amendment. */
   #may(view: SharedWindowView, by: AgentRef, part: string, reason: string | undefined): { refused: WindowRefusal; owner?: string } | { amends: boolean } {
-    const role = roleIn(view.members, by);
+    const role = roleIn(view.members, by, this.#now);
     if (role === undefined) return { refused: "not_member" };
     if (role === "reader") return { refused: "not_writer" };
     const locked = view.lock !== null || view.parts.some((one) => one.name === part && one.lock !== undefined);
@@ -267,7 +271,7 @@ class Opened implements SharedWindows {
   async #writeReply(by: AgentRef, part: string, change: PartEdit, reason: string | undefined): Promise<WindowAnswer> {
     const draft = this.reply();
     const fresh = await this.#fresh(REPLY);
-    const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() });
+    const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() }, this.#now);
     if (view === undefined) return { refused: "no_window", window: REPLY };
     const may = this.#may(view, by, part, reason);
     if ("refused" in may) return { refused: may.refused, window: REPLY, part, ...(may.owner !== undefined ? { owner: may.owner } : {}) };
@@ -295,7 +299,7 @@ class Opened implements SharedWindows {
     return this.#serial(where.folder, async () => {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
-      if (roleIn(fresh.view.members, by) !== "owner") return { refused: "not_owner", window: name, owner: fresh.view.members.owner };
+      if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner: fresh.view.members.owner };
       if (part !== undefined && !fresh.view.parts.some((one) => one.name === part)) return { refused: "no_part", window: name, part };
       await this.#append(where.folder, RECORD, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), op: "locked", by: whoOf(by), ...(part !== undefined ? { part } : {}) } satisfies RecordLine]);
       this.#tell(by, { window: name, life: where.life, op: "locked", ...(part !== undefined ? { part } : {}) });
@@ -310,8 +314,10 @@ class Opened implements SharedWindows {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
       const { owner } = fresh.view.members;
-      if (roleIn(fresh.view.members, by) !== "owner") return { refused: "not_owner", window: name, owner };
-      if ((change.remove ?? []).includes(owner) || (change.add ?? []).some((member) => member.as === "owner" || member.who === owner)) return { refused: "owner_stays", window: name, owner };
+      if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner };
+      // The owner stays, by whichever name it is named: one written by a name that moved is the new one's.
+      const isOwner = (who: string): boolean => who === owner || this.#now(who) === this.#now(owner);
+      if ((change.remove ?? []).some(isOwner) || (change.add ?? []).some((member) => member.as === "owner" || isOwner(member.who))) return { refused: "owner_stays", window: name, owner };
       const add = change.add ?? [];
       const remove = change.remove ?? [];
       if (add.length === 0 && remove.length === 0) return { ok: fresh.view };
@@ -328,11 +334,11 @@ class Opened implements SharedWindows {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
       const owner = "owner" in by;
-      if (!owner && roleIn(fresh.view.members, by) === undefined) return { refused: "not_member", window: name };
+      if (!owner && roleIn(fresh.view.members, by, this.#now) === undefined) return { refused: "not_member", window: name };
       await this.#append(where.folder, SAID, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
       // The user's words are told by `LiveApi.tell`, on a record of the host's word.
       if (!owner) this.#tell(by, { window: name, life: where.life, op: "said", length: text.length });
-      return { hear: hearers(fresh.view.members, owner ? undefined : by.key) };
+      return { hear: hearers(fresh.view.members, owner ? undefined : by.key, this.#now) };
     });
   }
 
@@ -343,7 +349,7 @@ class Opened implements SharedWindows {
     const out: string[] = [];
     for (const name of [...this.#where.keys()]) {
       const fresh = await this.#fresh(name);
-      const role = fresh === undefined ? undefined : roleIn(fresh.view.members, agent);
+      const role = fresh === undefined ? undefined : roleIn(fresh.view.members, agent, this.#now);
       if (role === "owner" || role === "writer") out.push(name);
     }
     return out;
@@ -351,7 +357,7 @@ class Opened implements SharedWindows {
 
   role(agent: AgentRef, name: string): MemberRole | undefined {
     const members = this.#members.get(name) ?? (name === REPLY && this.#d.turn !== undefined ? READS_ALL : undefined);
-    return members === undefined ? undefined : roleIn(members, agent);
+    return members === undefined ? undefined : roleIn(members, agent, this.#now);
   }
 
   async since(name: string, seen: number): Promise<WindowChange[]> {

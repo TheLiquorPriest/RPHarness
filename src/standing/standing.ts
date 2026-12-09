@@ -29,6 +29,7 @@ import type { AgentRef, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, 
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import type { Guidance } from "../files/api";
+import type { Moves } from "../files/moved";
 import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
 import { PlaceLine } from "../loop/line";
@@ -277,22 +278,14 @@ export class Standing implements StandingApi {
   }
 
   async #resolved(scope: Scope, asked: string, plays: string | undefined): Promise<Resolved> {
-    const records = this.#d.records;
-    if (records === undefined) return undefined;
+    if (this.#d.records === undefined) return undefined;
     const guidance = this.#d.guidance(scope);
     const found = await guidance.definition(asked);
     if (found?.standing !== true) return undefined;
     // A definition named by a name that moved is the new one; a session kept under its old name goes on there, reached by the new.
     const moves = await guidance.moved?.();
     const definition = moves?.definition(asked) ?? asked;
-    const kept = async (key: SessionKey): Promise<SessionKey> => {
-      for (const old of moves?.formerly(definition) ?? []) {
-        const was = `${old}${key.slice(definition.length)}`;
-        if (!(await records.exists(scope, key)) && (await records.exists(scope, was))) return was;
-      }
-      return key;
-    };
-    if (plays === undefined) return { key: await kept(definition) };
+    if (plays === undefined) return { key: await this.#kept(scope, moves, definition, definition) };
     const names = this.#d.names;
     if (names?.played === undefined) return undefined;
     const named = await names.played(scope, plays, definition);
@@ -300,9 +293,20 @@ export class Standing implements StandingApi {
       const near = await names.near?.(scope, definition, plays);
       return { nobody: true, ...(near !== undefined && near.length > 0 ? { near } : {}) };
     }
-    const key = await kept(`${definition}:${named.id}`);
+    const key = await this.#kept(scope, moves, definition, `${definition}:${named.id}`);
     this.#chat(scope.user, scope.chat).named.set(key, named);
     return { key, plays: named };
+  }
+
+  /** The key a session of `definition` goes on under: `key`, or that key under a name the definition moved from, where a session is kept under that one and none under `key`. */
+  async #kept(scope: Scope, moves: Moves | undefined, definition: string, key: SessionKey): Promise<SessionKey> {
+    const records = this.#d.records;
+    if (records === undefined) return key;
+    for (const old of moves?.formerly(definition) ?? []) {
+      const was = `${old}${key.slice(definition.length)}`;
+      if (!(await records.exists(scope, key)) && (await records.exists(scope, was))) return was;
+    }
+    return key;
   }
 
   /**
@@ -314,7 +318,13 @@ export class Standing implements StandingApi {
   async #keyOf(chat: ChatState, scope: Scope, key: SessionKey): Promise<{ key: SessionKey } | { nobody: true; near?: string[] }> {
     if (chat.leads.has(key) || chat.helpers.has(key) || chat.sessions.has(key) || chat.named.has(key)) return { key };
     const { definition, plays } = splitKey(key);
-    if (plays === undefined) return { key };
+    if (plays === undefined) {
+      // A key written by a name that moved is the new one's, and a session kept under the old name is reached by either (a window's members are written by both).
+      const moves = await this.#d.guidance(scope).moved?.();
+      if (moves === undefined || moves.none) return { key };
+      const now = moves.definition(definition);
+      return { key: await this.#kept(scope, moves, now, now) };
+    }
     const resolved = await this.#resolved(scope, definition, plays);
     if (resolved === undefined) return { key };
     if ("key" in resolved) return { key: resolved.key };

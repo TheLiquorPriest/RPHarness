@@ -42,6 +42,12 @@ export function memberOf(agent: AgentRef): string {
   return agent.key !== undefined ? `@${agent.key}` : agent.definition;
 }
 
+/** A member as written, as the name it stands for now (`Moves.member`): one written by a name that moved is the new one's. */
+export type MemberNow = (who: string) => string;
+
+/** Every member as it is written. */
+export const AS_WRITTEN: MemberNow = (who) => who;
+
 /** What a line of a window's files holds beside its own fields: its change's number, when, and the turn it was written in (none for work of no turn, which stands on every line). */
 interface Line {
   n: number;
@@ -114,19 +120,20 @@ export async function standing(raw: Raw, line: LineOf): Promise<Raw> {
   return { records: raw.records.filter(stands), versions: raw.versions.filter(stands), said: raw.said.filter(stands) };
 }
 
-/** The members of a window as it stands, from its making and each change of them after. */
-function membersOf(made: Extract<RecordLine, { op: "made" }> | undefined, records: readonly RecordLine[]): SharedWindowView["members"] {
+/** The members of a window as it stands, from its making and each change of them after: a change names a member by any name it stands for now. */
+function membersOf(made: Extract<RecordLine, { op: "made" }> | undefined, records: readonly RecordLine[], now: MemberNow): SharedWindowView["members"] {
   const members = { owner: made?.owner ?? "", writers: [...(made?.writers ?? [])], readers: [...(made?.readers ?? [])] };
+  const same = (one: string, other: string): boolean => one === other || now(one) === now(other);
   for (const record of records) {
     if (record.op !== "members") continue;
     for (const who of record.remove ?? []) {
-      members.writers = members.writers.filter((other) => other !== who);
-      members.readers = members.readers.filter((other) => other !== who);
+      members.writers = members.writers.filter((other) => !same(other, who));
+      members.readers = members.readers.filter((other) => !same(other, who));
     }
     for (const added of record.add ?? []) {
-      if (added.who === members.owner) continue;
-      members.writers = members.writers.filter((other) => other !== added.who);
-      members.readers = members.readers.filter((other) => other !== added.who);
+      if (same(added.who, members.owner)) continue;
+      members.writers = members.writers.filter((other) => !same(other, added.who));
+      members.readers = members.readers.filter((other) => !same(other, added.who));
       (added.as === "reader" ? members.readers : members.writers).push(added.who);
     }
   }
@@ -137,12 +144,13 @@ function membersOf(made: Extract<RecordLine, { op: "made" }> | undefined, record
  * The window a folder holds, as it stands (`standing`): undefined where it was not made on that line.
  * `reply`: the reply's window, which stands with every turn whether or not its making was recorded
  * yet (every agent of the chat reads it), with the draft's parts as the folder of the draft keeps
- * them where its versions do not hold them (a draft written by the build before).
+ * them where its versions do not hold them (a draft written by the build before). `now`: the names
+ * its members stand for now, by which a change of them names them.
  */
-export function viewOf(name: string, raw: Raw, inside: string[], reply?: { turn: string; parts: readonly { name: string; order: number; text: string }[] }): SharedWindowView | undefined {
+export function viewOf(name: string, raw: Raw, inside: string[], reply?: { turn: string; parts: readonly { name: string; order: number; text: string }[] }, now: MemberNow = AS_WRITTEN): SharedWindowView | undefined {
   const made = raw.records.find((record): record is Extract<RecordLine, { op: "made" }> => record.op === "made");
   if (made === undefined && reply === undefined) return undefined;
-  const members = made === undefined ? { owner: "", writers: [], readers: ["*"] } : membersOf(made, raw.records);
+  const members = made === undefined ? { owner: "", writers: [], readers: ["*"] } : membersOf(made, raw.records, now);
   let lock: SharedWindowView["lock"] = null;
   const partLocks = new Map<string, { by: string; at: number }>();
   const orders = new Map<string, number>();
@@ -185,19 +193,21 @@ export function viewOf(name: string, raw: Raw, inside: string[], reply?: { turn:
   };
 }
 
-/** The role an agent has in a window: the first its members give it, owner then writer then reader; none where it is no member. */
-export function roleIn(members: SharedWindowView["members"], agent: AgentRef): MemberRole | undefined {
-  const forms = new Set(["*", agent.definition, ...(agent.key !== undefined ? [`@${agent.key}`] : [])]);
-  if (forms.has(members.owner)) return "owner";
-  if (members.writers.some((who) => forms.has(who))) return "writer";
-  if (members.readers.some((who) => forms.has(who))) return "reader";
+/** The role an agent has in a window: the first its members give it, owner then writer then reader; none where it is no member. A member and the agent are each the names they stand for now (`now`). */
+export function roleIn(members: SharedWindowView["members"], agent: AgentRef, now: MemberNow = AS_WRITTEN): MemberRole | undefined {
+  const forms = new Set(["*", agent.definition, ...(agent.key !== undefined ? [`@${agent.key}`] : [])].flatMap((form) => [form, now(form)]));
+  const is = (who: string): boolean => forms.has(who) || forms.has(now(who));
+  if (is(members.owner)) return "owner";
+  if (members.writers.some(is)) return "writer";
+  if (members.readers.some(is)) return "reader";
   return undefined;
 }
 
-/** The sessions words said into a window go to: its owner and its writers written `@<key>`, never a reader and never the speaker. */
-export function hearers(members: SharedWindowView["members"], speaker: string | undefined): string[] {
-  const keys = [members.owner, ...members.writers].flatMap((who) => (who.startsWith("@") ? [who.slice(1)] : []));
-  return [...new Set(keys)].filter((key) => key !== speaker);
+/** The sessions words said into a window go to: its owner and its writers written `@<key>`, each by the key it stands for now, never a reader and never the speaker. */
+export function hearers(members: SharedWindowView["members"], speaker: string | undefined, now: MemberNow = AS_WRITTEN): string[] {
+  const keys = [members.owner, ...members.writers].flatMap((who) => (who.startsWith("@") ? [now(who).slice(1)] : []));
+  const self = speaker === undefined ? undefined : now(`@${speaker}`).slice(1);
+  return [...new Set(keys)].filter((key) => key !== speaker && key !== self);
 }
 
 /** A part's newest text, where the window has the part. */

@@ -4,7 +4,7 @@
 // user it acts for (his documents read and kept through the host by his scope, pi-ai's models over
 // his sign-ins, his sign-in flows), and every way in names the user. `createModelLayer` gives:
 //
-// - for each agent, the model pi's `Agent` runs on, the level it thinks at and the stream function
+// - for each agent, the model its loop runs on, the level it thinks at and the stream function
 //   it calls its model through (`agentModel`, whose choice names the user the agent acts for); each
 //   call is shaped from the agent's connection as it stands at the time of the call;
 // - the host's way in (the contract's `ModelsApi`): the connections as the Connections page keeps

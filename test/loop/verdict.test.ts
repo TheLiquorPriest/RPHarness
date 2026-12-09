@@ -19,7 +19,7 @@ test("a failure the model layer judged an overflow is too long, though the words
       if (told) (options as LayerOptions | undefined)?.heard?.({ kind: "call_facts", facts: { status: 400, overflow: true } });
       return scripted.streamFn(model, context, options);
     };
-    const { runner, clock } = rigAgent(author, [], { model: scripted.model, streamFn: layer });
+    const { runner, clock } = await rigAgent(author, [], { model: scripted.model, streamFn: layer });
     const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
     expect([told, outcome.status, outcome.broke?.failure]).toEqual([told, "failed", told ? "too-long" : "invalid"]);
   }
@@ -31,7 +31,7 @@ test("a failure the model layer judged no overflow is not too long, though the w
     (options as LayerOptions | undefined)?.heard?.({ kind: "call_facts", facts: { status: 400 } });
     return scripted.streamFn(model, context, options);
   };
-  const { runner, clock } = rigAgent(author, [], { model: scripted.model, streamFn: layer });
+  const { runner, clock } = await rigAgent(author, [], { model: scripted.model, streamFn: layer });
   const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
   expect([outcome.status, outcome.broke?.failure]).toEqual(["failed", "invalid"]);
 });

@@ -9,15 +9,13 @@
 // both leave as it was last written. A turn with no seat keeps the same record as a file of its own
 // folder (`cache/batches.json`), which its run writes as each batch ends. Beside them, on a seat alone,
 // the pictures drawn to go with the turn's reply (`rph.turn-pictures`), so that the reply of a run that
-// goes on with the turn carries them.
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+// goes on with the turn carries them. Their reads and writes run under the seat's own context
+// (`Seat.own`): a turn's record is kept whoever stops waiting for it.
 import { defineDocFamily, type JsonObject } from "@earendil-works/pi-durable";
 import type { FilesPort, Log, Scope } from "../contract";
 import type { Batches } from "../agents/team";
 import { batchesOf, JobBatches, type StoredBatch } from "./jobs";
 import type { Seat } from "./seat";
-
-const context: Context = BACKGROUND_CONTEXT;
 
 /** Each turn's batches, by its turn's id: `{ batches: StoredBatch[] }`, as JSON. */
 const TURNS = defineDocFamily<JsonObject, null>({
@@ -40,6 +38,7 @@ export interface TurnBatches {
  * kept, where this run goes on with it (`goesOn`); else none, and the record is emptied first.
  */
 export async function turnBatches(seat: Seat, turn: string, goesOn: boolean, log: Log): Promise<TurnBatches> {
+  const context = seat.own;
   const kept = goesOn ? batchesOf(await seat.harness.snapshot(TURNS, turn, context)) : [];
   let chain: Promise<void> = Promise.resolve();
   const write = (batches: StoredBatch[]): void => {
@@ -126,6 +125,7 @@ function picturesOf(kept: unknown): ReplyPicture[] {
  * batches, a document of the database's own, which a stop and a restart leave as it was last written.
  */
 export async function turnPictures(seat: Seat, turn: string, goesOn: boolean, log: Log): Promise<TurnPictures> {
+  const context = seat.own;
   const kept = goesOn ? picturesOf(await seat.harness.snapshot(PICTURES, turn, context)) : [];
   let chain: Promise<void> = Promise.resolve();
   const keep = (pictures: readonly ReplyPicture[]): void => {

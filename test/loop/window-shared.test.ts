@@ -30,7 +30,7 @@ const done: Answer = { pieces: [{ text: "Done." }] };
 const all = (request: { messages: Message[] }): string => request.messages.map((message) => textOf(message)).join("\n");
 
 /** The scout over a brief, with `open` (opens a shared window), `wait` (while others change things: `between`), `speak` (says into the window) and `drop` (lets a thing go); `words`, what its window lays things out by. */
-function rig(shared: SharedWindows, answers: readonly Answer[], between: (() => Promise<void>)[], kept?: KeptWindow, words: WindowWords = WORDS): { run: Promise<unknown>; requests: readonly { messages: Message[] }[]; kept: KeptWindow[]; recorder: TraceRecorder } {
+async function rig(shared: SharedWindows, answers: readonly Answer[], between: (() => Promise<void>)[], kept?: KeptWindow, words: WindowWords = WORDS): Promise<{ run: Promise<unknown>; requests: readonly { messages: Message[] }[]; kept: KeptWindow[]; recorder: TraceRecorder }> {
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, { user: "u1", chat: "c1", session: "s1", turn: "t1" }, "run-1", clock);
@@ -42,7 +42,7 @@ function rig(shared: SharedWindows, answers: readonly Answer[], between: (() => 
     { name: "speak", description: "Fixture speak.", parameters: { type: "object", properties: {} }, run: async () => (await shared.say(SCOUT, "camp", "I see smoke."), said("Said.")) },
     { name: "drop", description: "Fixture drop.", parameters: { type: "object", properties: {} }, run: async (args, ctx) => (await window.ask({ letGo: [{ name: String((args as JsonObject)["name"]) }], bringBack: [] }, ctx.callId), said("Dropped.")) },
   ];
-  const rigged = rigAgent(SCOUT, answers, { clock, recorder, trace, instructions: "Fixture opening.", context: [], tools, point: window.point() });
+  const rigged = await rigAgent(SCOUT, answers, { clock, recorder, trace, instructions: "Fixture opening.", context: [], tools, point: window.point() });
   return { run: clock.settle(rigged.runner.start({ messages: [user("Go.")] }).done), requests: rigged.scripted.requests, kept: keptAll, recorder };
 }
 
@@ -50,7 +50,7 @@ test("an opened window is laid out after the work at the next request; what othe
   const f = folder();
   const { shared } = windows(f, "t1", () => ["t1"]);
   await shared.make(GM, "camp", { life: "turn", members: [{ who: "scout", as: "reader" }], parts: [{ name: "fire", text: "The fire is low." }, { name: "watch", text: "Mara watches." }] });
-  const r = rig(
+  const r = await rig(
     shared,
     [call("open", "c1", { name: "camp" }), call("wait", "c2"), call("speak", "c3"), call("drop", "c4", { name: "window:camp/watch" }), done],
     [
@@ -84,7 +84,7 @@ test("a window made again from what was kept opens what it held open as it stand
   const f = folder();
   const { shared } = windows(f, "t1", () => ["t1"]);
   await shared.make(GM, "camp", { life: "turn", members: [{ who: "scout", as: "reader" }], parts: [{ name: "fire", text: "The fire is low." }, { name: "watch", text: "Mara watches." }] });
-  const first = rig(shared, [call("open", "c1", { name: "camp" }), call("drop", "c2", { name: "window:camp/watch" }), done], []);
+  const first = await rig(shared, [call("open", "c1", { name: "camp" }), call("drop", "c2", { name: "window:camp/watch" }), done], []);
   await first.run;
   const kept = first.kept.at(-1)!;
   // A build before kept no `opened`: such a window holds none open.
@@ -92,7 +92,7 @@ test("a window made again from what was kept opens what it held open as it stand
 
   await shared.say(GM, "camp", "Douse it.");
   await shared.write(GM, "camp", "fire", { text: "The fire is out." });
-  const again = rig(shared, [done], [], kept);
+  const again = await rig(shared, [done], [], kept);
   await again.run;
   const [request] = again.requests;
   const sent = all(request!);
@@ -103,7 +103,7 @@ test("a window made again from what was kept opens what it held open as it stand
   // Made again quietly: the trace is told nothing of opening it.
   expect(again.recorder.records.some((record) => record.event.kind === "window_changed")).toBe(false);
 
-  const old = rig(shared, [done], [], { things: kept.things.filter((thing) => thing.name !== "window:camp/watch") });
+  const old = await rig(shared, [done], [], { things: kept.things.filter((thing) => thing.name !== "window:camp/watch") });
   await old.run;
   expect(all(old.requests[0]!)).not.toContain("# camp");
 });
@@ -113,7 +113,7 @@ test("an opened window is laid out by the role the run's windows give the agent:
   const { shared } = windows(f, "t1", () => ["t1"], { moves: movesOf({ definitions: { pathfinder: "scout" } }) });
   await shared.make(GM, "camp", { life: "turn", members: [{ who: "pathfinder", as: "writer" }], parts: [{ name: "fire", text: "The fire is low." }] });
   const roled: WindowWords = { ...WORDS, kept: (fields) => `${LAYOUT(fields) ?? ""}\n\nrole: ${String((fields["window"] as JsonObject)["role"])}` };
-  const r = rig(shared, [call("open", "c1", { name: "camp" }), done], [], undefined, roled);
+  const r = await rig(shared, [call("open", "c1", { name: "camp" }), done], [], undefined, roled);
   await r.run;
   expect(textOf(r.requests[1]!.messages.at(-1)!)).toBe("# camp\n\n## fire\n\nThe fire is low.\n\nrole: writer");
 });

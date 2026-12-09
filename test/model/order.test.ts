@@ -2,18 +2,17 @@
 // depth) and at its end (an instruction after the history). An agent's call goes out with each one
 // where it stood: on OpenAI-style APIs as a system message in its place, on Anthropic's as a user's
 // message in its place, and never moved to the top. What is checked is the request as it left for
-// the provider, run through pi's own Agent. Without the layer's override pi-ai moves them, which the
-// last two tests show on the same prompt.
+// the provider, run by an agent's runner on a seat, the prompt its work. Without the layer's
+// override pi-ai moves them, which the last two tests show on the same prompt.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
-import { Agent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import type { LoopTool } from "../../src/loop";
 import type { Rig } from "./support";
-import { anthropicStream, anthropicTurn, bodyOf, chatStream, chunk, eventStream, rig, scriptedFetch, textOf, USER } from "./support";
+import { anthropicStream, anthropicTurn, bodyOf, chatStream, chunk, eventStream, rig, scriptedFetch, seatedAgent, textOf, USER } from "./support";
 
 const OPENING = "You are the Author of a story set in a harbour town.";
 const PRESET = "Narrate the harbour town in the second person.";
@@ -37,12 +36,11 @@ const PROMPT: Message[] = [
   { role: "system", content: AFTER, timestamp: 1 },
 ];
 
-const LOOKUP: AgentTool = {
+const LOOKUP: LoopTool = {
   name: "lookup",
-  label: "Lookup",
   description: "Looks a thing up.",
   parameters: { type: "object", properties: { what: { type: "string" } } },
-  execute: async () => ({ content: [{ type: "text", text: "found" }], details: {} }),
+  run: async () => ({ content: [{ type: "text", text: "found" }] }),
 };
 
 /** What a request's messages say, in order: each one's role and text, leaving out what says nothing (pi-ai's own effort marks). */
@@ -56,12 +54,11 @@ afterEach(async () => {
   r = undefined;
 });
 
-/** Runs the prompt through pi's Agent on the layer's model for `connection`, its opening block the system prompt, and gives back the request that left. */
+/** Runs the prompt on the layer's model for `connection`, its opening block the system prompt, and gives back the request that left. */
 async function sent(made: Rig, connection: string): Promise<Record<string, unknown>> {
   const agent = await made.layer.agentModel({ user: USER, connectionId: connection, model: null, effort: "off" });
-  const run = new Agent({ initialState: { systemPrompt: OPENING, model: agent.model, thinkingLevel: agent.thinkingLevel, tools: [LOOKUP] }, streamFn: agent.streamFn });
-  await run.prompt(PROMPT as AgentMessage[]);
-  expect(run.state.errorMessage).toBeUndefined();
+  const run = await seatedAgent(agent, { instructions: OPENING, tools: [LOOKUP] });
+  expect((await run.ask(PROMPT)).status).toBe("done");
   expect(made.sent.length).toBe(1);
   return bodyOf(made.sent[0]);
 }

@@ -20,7 +20,7 @@ function times(transcript: readonly AgentMessage[], role: string, from = 0): num
 describe("the host's clock", () => {
   test("every message the runner gives an agent carries the rig's time: a rule due at the run's end, and a message that continues its work", async () => {
     const clock = new FakeClock(RIG_START);
-    const { runner } = rigAgent(author, [{ pieces: [{ wait: 100 }, { text: "Quiet." }] }, { pieces: [{ wait: 50 }, { text: "Quiet, still." }] }, { pieces: [{ wait: 25 }, { text: "The lamp is lit." }] }], {
+    const { runner } = await rigAgent(author, [{ pieces: [{ wait: 100 }, { text: "Quiet." }] }, { pieces: [{ wait: 50 }, { text: "Quiet, still." }] }, { pieces: [{ wait: 25 }, { text: "The lamp is lit." }] }], {
       clock,
       runEnd: replyMissing(() => false, "Fixture rule: the reply is still owed."),
     });
@@ -38,7 +38,7 @@ describe("the host's clock", () => {
     const clock = new FakeClock(RIG_START);
     const forever = gate();
     const wait = tool("wait", async () => (await forever.opened, said("never")));
-    const { runner } = rigAgent(author, [{ pieces: [{ wait: 40 }, { call: "wait" }] }], { clock, tools: [wait] });
+    const { runner } = await rigAgent(author, [{ pieces: [{ wait: 40 }, { call: "wait" }] }], { clock, tools: [wait] });
 
     const work = runner.start({ messages: [user("Wait.")] });
     await clock.settle(clock.sleep(60));
@@ -52,7 +52,7 @@ describe("the host's clock", () => {
   test("a call whose model writes text and then a tool call records both moments, by the rig's time, in order", async () => {
     const clock = new FakeClock(RIG_START);
     const look = tool("look", async () => said("a quiet room"));
-    const { runner, recorder } = rigAgent(author, [{ pieces: [{ wait: 30 }, { text: "Let me look." }, { wait: 250 }, { call: "look" }] }, { pieces: [{ text: "Quiet." }] }], { clock, tools: [look] });
+    const { runner, recorder } = await rigAgent(author, [{ pieces: [{ wait: 30 }, { text: "Let me look." }, { wait: 250 }, { call: "look" }] }, { pieces: [{ text: "Quiet." }] }], { clock, tools: [look] });
 
     await clock.settle(runner.start({ messages: [user("Look around.")] }).done);
 
@@ -65,7 +65,7 @@ describe("the host's clock", () => {
     const clock = new FakeClock(RIG_START);
     const look = tool("look", async () => said("a quiet room"));
     const listen = tool("listen", async () => said("the sea"));
-    const { runner } = rigAgent(author, [{ pieces: [{ wait: 40 }, { call: "look" }] }, { pieces: [{ wait: 60 }, { call: "listen" }, { call: "missing_tool" }] }, { pieces: [{ text: "Quiet." }] }], { clock, tools: [look, listen] });
+    const { runner } = await rigAgent(author, [{ pieces: [{ wait: 40 }, { call: "look" }] }, { pieces: [{ wait: 60 }, { call: "listen" }, { call: "missing_tool" }] }, { pieces: [{ text: "Quiet." }] }], { clock, tools: [look, listen] });
 
     await clock.settle(runner.start({ messages: [user("Look around.")] }).done);
 

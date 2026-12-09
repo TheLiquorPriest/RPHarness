@@ -10,7 +10,7 @@ const keeper = { id: "keeper", definition: "keeper" };
 test("with no point to make room, a request cut to fit ends the work too long, and the work gone on with holds nothing of the cut answer", async () => {
   const clock = new FakeClock();
   const scripted = scriptedModel([{ pieces: [], end: "length", usage: { input: 64_000, output: 0 } }, { pieces: [{ text: "Fixture: rope and tar." }] }], { clock, contextWindow: 64_000, id: "model-a" });
-  const { runner } = rigAgent(keeper, [], { clock, model: scripted.model, streamFn: scripted.streamFn });
+  const { runner } = await rigAgent(keeper, [], { clock, model: scripted.model, streamFn: scripted.streamFn });
   const first = await clock.settle(runner.start({ messages: [user("Fixture: count the crates.")] }).done);
   expect([first.status, first.broke?.failure]).toEqual(["failed", "too-long"]);
   const next = await clock.settle(runner.start({ message: "Fixture: go on." }).done);
@@ -30,7 +30,7 @@ test("a request cut to fit whose tries are spent is recorded failed with its pro
     })();
     return out;
   };
-  const { runner, recorder } = rigAgent(keeper, [], { clock, model: scripted.model, streamFn });
+  const { runner, recorder } = await rigAgent(keeper, [], { clock, model: scripted.model, streamFn });
   const done = await clock.settle(runner.start({ messages: [user("Fixture: count the crates.")] }).done);
   expect([done.status, done.broke?.failure]).toEqual(["failed", "too-long"]);
   expect(recorder.of("call_failed").map((record) => [record.event.failure, record.event.retried, record.event.stop])).toEqual([["too-long", false, "max_tokens"]]);

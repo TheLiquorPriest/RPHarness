@@ -23,6 +23,20 @@
 // preset's prefill (Anthropic's own continuation, and DeepSeek's prefix path); one sends its tools as text, one sends headers of its own, one takes one tool call per answer.
 // Sign-ins and keys are invented.
 //
+// The runs' cases hold the requests of each kind of run that moved onto a seat after the lead's
+// (4.82): an agent started by `task` or by `delegate`, a judge, a tag check, a compaction's save
+// and summary, and a helper a standing session's stretch starts by `task`, each on four kinds of
+// connection. Their record was committed in `1f2626d`, made from the code of `bbbde18`, where the
+// judge, the tag check and the compaction still ran on pi-agent-core's `Agent`; the stretch's
+// helper's was committed in `38ebda3`, made from the code of `fbd7462`, once a standing session's
+// records stamped the host's clock (before, its inbox's heading carried the machine's time), where
+// the helper still ran on `Agent`. It is never made again for them.
+//
+// A fork a standing session's stretch asks for by `task` is held too, its record committed in
+// `54afc49`, made from the code of `02dc0a5`, the first line where it answers: before, such a fork
+// waited on its caller for good and sent no request, so no earlier request of it could exist. It is
+// never made again either.
+//
 // What a request carries of the machine it runs on (its platform, its architecture, the runtime's
 // version, which some clients put in their headers) is written in the record as a name in angle
 // brackets, and the test checks it is the machine's own: the record holds across machines, and no
@@ -35,7 +49,7 @@ import { join } from "node:path";
 import type { ConnectionInput, JsonObject } from "../../src/contract";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
 import { LEAD_FILE } from "../lead-file";
-import { PROMPT, request, type Stage, stage, USER } from "./support";
+import { CHAT, PROMPT, request, type Stage, stage, USER } from "./support";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire");
 const RECORD = process.env.RPH_WIRE_RECORD === "1";
@@ -94,19 +108,33 @@ function geminiAnswer(step: Step): string {
   return `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP", index: 0 }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 13 } })}\r\n\r\n`;
 }
 
-/** A provider's server: each request kept as it came, and answered with the next step, in the form its address speaks. */
-function server(steps: readonly Step[]): { fetch: typeof globalThis.fetch; wired: Wired[] } {
+/**
+ * A provider's server: each request kept as it came, and answered in the form its address speaks.
+ * A request whose body holds the marker of one of `classes` (the first that matches) takes that
+ * class's next step; any other takes the next of `steps`. A list run out answers with the reply.
+ */
+function server(steps: readonly Step[], classes: readonly StepClass[] = []): { fetch: typeof globalThis.fetch; wired: Wired[] } {
   const wired: Wired[] = [];
+  const taken = new Map<StepClass | undefined, number>();
   const answer = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const sent = new Request(input, init);
     const body = sent.method === "GET" ? "" : await sent.text();
     wired.push({ url: sent.url, method: sent.method, headers: Object.fromEntries([...sent.headers].sort(([a], [b]) => a.localeCompare(b))), body });
     const n = wired.length;
-    const step = steps[n - 1] ?? { text: REPLY };
+    const owner = classes.find((one) => body.includes(one.marker));
+    const at = taken.get(owner) ?? 0;
+    taken.set(owner, at + 1);
+    const step = (owner?.steps ?? steps)[at] ?? { text: REPLY };
     const text = sent.url.includes("/messages") ? anthropicAnswer(step, n) : sent.url.endsWith("/responses") ? responsesAnswer(step, n) : sent.url.includes(":streamGenerateContent") ? geminiAnswer(step) : chatAnswer(step, n);
     return new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   return { fetch: Object.assign(answer, { preconnect: (): void => undefined }), wired };
+}
+
+/** The steps of the requests whose body holds `marker`: another agent's than the turn's lead (a helper, a judge, a save). */
+interface StepClass {
+  marker: string;
+  steps: readonly Step[];
 }
 
 /** What a request may carry of the machine it runs on, by the name the record writes it as. */
@@ -150,7 +178,105 @@ interface Case {
   files?: Record<string, string>;
   /** The global config file. */
   config?: string;
+  /** The turns' lead; `lead` when absent. */
+  lead?: string;
+  /** The steps of the other agents' requests, by a marker of their body. */
+  classes?: readonly StepClass[];
+  /** What is played after the turns (a compaction, a job), on the case's connection. */
+  after?: (s: Stage, connection: string) => Promise<void>;
+  /** How many requests are made, where more than the turns' steps. */
+  requests?: number;
+  /** The host gives each root session a database whatever the mode the file runs in: a standing session has its record there alone. */
+  durable?: true;
 }
+
+// The agents of the cases that hold each kind of run this patch moves onto a seat (4.82): an agent
+// started by `task` or by `delegate`, a judge of a `question:` rule, a tag check, a compaction's
+// save and summary, and a standing session's stretch's helper. Each is played on four kinds of connection, one of each
+// way a request is written (Anthropic's Messages, OpenAI's Responses, a chat-completions server's
+// through OpenRouter, Google's Gemini): what a run's path hands the provider (its session, its
+// effort, its identity, its messages) reaches the wire through those writers alone. The kinds the
+// lead's cases add over these write the same bodies with another sign-in, address or listing.
+const CHIEF = (tools: string) => `---\nname: chief\ndescription: Fixture lead of the wire's runs.\nmodel: default\ntools: [${tools}]\ngiven:\n  - prompt:*\n  - briefing\n---\nFixture chief: you run the turn and answer between <reply> and </reply>.\n`;
+const SCRIBE = "---\nname: scribe\ndescription: Fixture reader of logs.\nmodel: default\ntools: []\n---\nFixture scribe: read what you are handed.\n";
+const GM = "---\nname: gm\ndescription: Fixture keeper of the harbour's log.\nmodel: default\nstanding: true\ntools: [task]\n---\nFixture GM: rule on what you are asked.\n";
+const GM_STEPS: StepClass = { marker: "Fixture GM: rule on what you are asked.", steps: [{ call: "task", args: { agent: "scribe", pieces: [{ brief: "Fixture brief: read the log." }] } }, { text: "Fixture ruling: the log is kept." }] };
+const SCRIBE_SAYS: StepClass = { marker: "Fixture scribe: read what you are handed.", steps: [{ text: "The log is kept." }] };
+// The GM and its fork share its definition's words: their requests take these steps in the order they come (the GM's call, its fork's answer, the GM's ruling).
+const GM_FORKS: StepClass = { marker: "Fixture GM: rule on what you are asked.", steps: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the log.", fork: true }] } }, { text: "Fixture fork: the log is kept." }, { text: "Fixture ruling: the log is kept." }] };
+const QUESTION = "Does it promise a reward?";
+const JUDGED = `---\ndescription: Fixture - a reward promised.\nagents: [chief]\nscope: [text]\nquestion: ${QUESTION}\ninterrupt: always\n---\nFixture rule: no reward is promised here.\n`;
+const SAVE_TEXT = "Fixture save rule: record what should last, then say you are done.";
+const SAVE = `---\ndescription: Fixture - the lead's call before a compaction.\nagents: [lead]\nat: before-compaction\nrepeat: always\n---\n${SAVE_TEXT}\n`;
+const TAG_TURNS = "---\ndescription: Fixture turns of a tag check.\nformat: lines\n---\nask: Fixture ask: keep the tags.\nfirst: Fixture turn: the boat is late.\n";
+
+/** The runs' cases, each played on every kind of `RUN_KINDS`. */
+const RUN_CASES: { name: string; run: Omit<Case, "name" | "connection" | "key"> }[] = [
+  { name: "task", run: { lead: "chief", files: { ".agents/chief.md": CHIEF("task"), ".agents/scribe.md": SCRIBE }, turns: [[{ call: "task", args: { agent: "scribe", pieces: [{ brief: "Fixture brief: read the log." }] } }, { text: REPLY }]], classes: [SCRIBE_SAYS], requests: 3 } },
+  { name: "delegate", run: { lead: "chief", files: { ".agents/chief.md": CHIEF("delegate"), ".agents/scribe.md": SCRIBE }, turns: [[{ call: "delegate", args: { agent: "scribe", brief: "Fixture brief: read the log." } }, { text: REPLY }]], classes: [SCRIBE_SAYS], requests: 3 } },
+  { name: "judge", run: { lead: "chief", files: { ".agents/chief.md": CHIEF("todo"), ".rules/fixture-reward.md": JUDGED }, turns: [[{ text: "<reply>A reward awaits whoever climbs.</reply>" }]], classes: [{ marker: QUESTION, steps: [{ text: "No." }] }], requests: 2 } },
+  {
+    name: "tag-check",
+    run: {
+      files: { ".prompts/tag-check.md": TAG_TURNS },
+      config: "reply:\n  check:\n    turns: 1\n",
+      turns: [],
+      requests: 1,
+      after: async (s, connection) => {
+        const view = await s.harness.jobs.tagCheck(USER, connection);
+        if (!("id" in view)) throw new Error(`The tag check was refused: ${JSON.stringify(view)}`);
+        await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.id === view.id && record.event.job.state === "done"));
+      },
+    },
+  },
+  {
+    name: "compaction",
+    run: {
+      files: { ".rules/fixture-save.md": SAVE },
+      config: "compaction:\n  keepTurns: 2\n",
+      turns: [TURN, TURN, TURN],
+      classes: [{ marker: SAVE_TEXT, steps: [{ text: "Saved." }] }],
+      requests: 9,
+      // Asked for, the compaction is made at the start of the session's next turn: the lead's save, the summary, then the turn's own call.
+      after: async (s) => {
+        await s.harness.sessions!.compact({ user: USER, chat: CHAT, session: "s1" });
+        expect((await s.turn(request("t4", { lead: "lead", carry: "continuing", parent: "t3" }))).outcome.status).toBe("released");
+      },
+    },
+  },
+  // The lead says to the GM, which stands, and waits; the GM's stretch starts a scribe by `task`, which answers it.
+  {
+    name: "stretch-helper",
+    run: {
+      lead: "chief",
+      durable: true,
+      files: { ".agents/chief.md": CHIEF("say"), ".agents/gm.md": GM, ".agents/scribe.md": SCRIBE },
+      turns: [[{ call: "say", args: { to: "@gm", text: "Fixture words: is the log kept?", wait: true } }, { text: REPLY }]],
+      classes: [SCRIBE_SAYS, GM_STEPS],
+      requests: 5,
+    },
+  },
+  // The same, the GM's stretch asking for a fork of itself instead.
+  {
+    name: "stretch-fork",
+    run: {
+      lead: "chief",
+      durable: true,
+      files: { ".agents/chief.md": CHIEF("say"), ".agents/gm.md": GM },
+      turns: [[{ call: "say", args: { to: "@gm", text: "Fixture words: is the log kept?", wait: true } }, { text: REPLY }]],
+      classes: [GM_FORKS],
+      requests: 5,
+    },
+  },
+];
+
+/** The kinds of connection the runs' cases are played on. */
+const RUN_KINDS: readonly Pick<Case, "name" | "connection" | "key">[] = [
+  { name: "anthropic", connection: { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" }, key: "sk-ant-api03-wire-0123456789abcdefghij" },
+  { name: "openai", connection: { name: "OpenAI", provider: "openai", auth: "key", model: "gpt-4.1" }, key: "sk-wire-0123456789abcdefghij" },
+  { name: "openrouter-completions", connection: { name: "OpenRouter flash", provider: "openrouter", auth: "key", model: "~deepseek/deepseek-flash-latest" }, key: "sk-wire-0123456789abcdefghij" },
+  { name: "google", connection: { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, key: "sk-wire-0123456789abcdefghij" },
+];
 
 const KEY = "sk-wire-0123456789abcdefghij";
 const LEAD_AS_TEXT = LEAD_FILE.replace("effort: max\n", "effort: max\ntools_as: text\n");
@@ -179,6 +305,9 @@ const CASES: readonly Case[] = [
   { name: "compatible-tools-as-text", connection: { name: "Harbour text", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8083/v1", model: "fixture-model" }, turns: [[{ text: REPLY }]], files: { ".agents/lead.md": LEAD_AS_TEXT } },
 ];
 
+/** Each run's case on each kind of connection, its record `fixtures/wire/<run>-<kind>.json`. */
+const RUN_ON: readonly { run: string; c: Case }[] = RUN_CASES.flatMap(({ name, run }) => RUN_KINDS.map((kind) => ({ run: name, c: { ...run, ...kind, name: `${name}-${kind.name}` } })));
+
 let open: Stage | undefined;
 const realFetch = globalThis.fetch;
 beforeEach(() => {
@@ -190,10 +319,10 @@ afterEach(async () => {
   open = undefined;
 });
 
-/** Plays the case's turns on its one connection and gives every request its server received. */
+/** Plays the case's turns on its one connection, then what follows them, and gives every request its server received. */
 async function played(c: Case): Promise<Wired[]> {
   const turns = c.turns ?? [TURN, TURN];
-  const { fetch, wired } = server(turns.flat());
+  const { fetch, wired } = server(turns.flat(), c.classes);
   // Every client goes out through the layer's own fetch: the process's own refuses, so a request that went another way fails the case.
   globalThis.fetch = Object.assign(
     async (): Promise<Response> => {
@@ -201,41 +330,50 @@ async function played(c: Case): Promise<Wired[]> {
     },
     { preconnect: (): void => undefined },
   );
-  const s = (open = await stage({ fetch, answers: [], ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
+  const s = (open = await stage({ fetch, answers: [], ...(c.durable === true ? { durable: true } : {}), ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
   if (c.signin !== undefined) await s.env.models.saveSecrets({ user: USER }, { v: 1, keys: {}, signins: { [c.signin.provider]: { type: "oauth", access: c.signin.access, refresh: "wire-refresh", expires: 4_102_444_800_000 } } });
   const saved = await s.harness.models.save(USER, c.connection, c.key);
   await s.harness.models.setDefault(USER, saved.id);
   let parent: string | undefined;
   for (const [at] of turns.entries()) {
     const id = `t${at + 1}`;
-    const asked = c.prefill !== undefined ? request(id, { prefill: c.prefill, prompt: [...PROMPT, { role: "assistant", content: c.prefill }] }) : request(id, { lead: "lead", carry: "continuing", ...(parent !== undefined ? { parent } : {}) });
+    const asked = c.prefill !== undefined ? request(id, { prefill: c.prefill, prompt: [...PROMPT, { role: "assistant", content: c.prefill }] }) : request(id, { lead: c.lead ?? "lead", carry: "continuing", ...(parent !== undefined ? { parent } : {}) });
     const outcome = (await s.turn(asked)).outcome;
     expect(outcome.status).toBe("released");
     parent = id;
   }
-  expect(wired.length).toBe(turns.flat().length);
+  await c.after?.(s, saved.id);
+  expect(wired.length).toBe(c.requests ?? turns.flat().length);
   return wired.map(onRecord);
 }
 
+/** The case played, held to its record byte for byte. `again`: `RPH_WIRE_RECORD=1` makes its record again; else only a record that is not there yet is made. */
+async function held(c: Case, again: boolean): Promise<void> {
+  const wired = await played(c);
+  const file = join(RECORDS, `${c.name}.json`);
+  const text = `${JSON.stringify(wired, null, 2)}\n`;
+  if (RECORD && (again || !existsSync(file))) {
+    await mkdir(RECORDS, { recursive: true });
+    await writeFile(file, text, "utf8");
+  }
+  expect(existsSync(file)).toBe(true);
+  const kept = JSON.parse(await readFile(file, "utf8")) as Wired[];
+  expect(wired.length).toBe(kept.length);
+  for (const [at, request] of wired.entries()) {
+    const was = kept[at];
+    expect(request.url).toBe(was?.url ?? "");
+    expect(request.method).toBe(was?.method ?? "");
+    expect(request.headers).toEqual(was?.headers ?? {});
+    // The body as text, so that a byte that moved shows as well as one that changed.
+    expect(request.body).toBe(was?.body ?? "");
+  }
+}
+
 for (const c of CASES) {
-  test(`the requests of two scripted turns on a connection of ${c.name} are, byte for byte, the record's`, async () => {
-    const wired = await played(c);
-    const file = join(RECORDS, `${c.name}.json`);
-    const text = `${JSON.stringify(wired, null, 2)}\n`;
-    if (RECORD) {
-      await mkdir(RECORDS, { recursive: true });
-      await writeFile(file, text, "utf8");
-    }
-    expect(existsSync(file)).toBe(true);
-    const kept = JSON.parse(await readFile(file, "utf8")) as Wired[];
-    expect(wired.length).toBe(kept.length);
-    for (const [at, request] of wired.entries()) {
-      const was = kept[at];
-      expect(request.url).toBe(was?.url ?? "");
-      expect(request.method).toBe(was?.method ?? "");
-      expect(request.headers).toEqual(was?.headers ?? {});
-      // The body as text, so that a byte that moved shows as well as one that changed.
-      expect(request.body).toBe(was?.body ?? "");
-    }
-  });
+  test(`the requests of two scripted turns on a connection of ${c.name} are, byte for byte, the record's`, () => held(c, true));
+}
+
+// A run's record is made once, at the line before its run moved: never again.
+for (const { run, c } of RUN_ON) {
+  test(`the requests of a turn whose ${run} runs, on a connection of ${c.name.slice(run.length + 1)}, are, byte for byte, the record's`, () => held(c, false));
 }

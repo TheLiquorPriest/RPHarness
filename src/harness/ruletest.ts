@@ -17,6 +17,7 @@ import { firedRule, type Rule } from "../files/rules";
 import { itemKey, writtenKey } from "../files/tree";
 import { Budget, RunTrace } from "../loop";
 import type { ModelSource } from "../model/source";
+import type { HeldSeat, Seats } from "../durable/seats";
 import type { SessionBook } from "../sessions/book";
 import { Judges } from "./judge";
 import type { Judged } from "../loop/rules";
@@ -107,6 +108,8 @@ export interface RuleTestDeps {
   models: ModelSource;
   connections: ModelsApi;
   ids(): string;
+  /** The harness's seats: a test's judges run on a seat in memory of its own, so nothing of them is kept in the session's database. */
+  seats: Seats;
 }
 
 /** One agent's record in a past turn: who it was, and its transcript's lines. */
@@ -229,23 +232,28 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
     const run = d.ids();
     const trace = new RunTrace(d.hub.tee(env.trace, at, () => settings.liveBacklog), at, run, env.clock, d.hub.hold(run));
     const rules = createRuleRun({ scope: at, rules: [rule], read: async () => [rule], facts: createFacts(env.facts, () => ({})), patternTime: settings.patternTime });
-    const judges = new Judges({
-      env,
-      trace,
-      guidance,
-      rules,
-      ids: d.ids,
-      models: d.models,
-      connections: d.connections,
-      settings,
-      budget: new Budget("turn", {}),
-      // The Author's connection: the past turn's lead's, else the asking agent's own.
-      author: async (agent) => connectionOf({ connections: d.connections, scope: at, log: env.log, guidance, settings }, (await guidance.definition(leadRef.definition)) !== undefined ? leadRef.definition : agent.definition, {}),
-      track: () => () => undefined,
-      late: () => undefined,
-    });
     d.hub.started({ run, scope: at, what: "turn", agents: [], started: env.clock.now() });
+    let held: HeldSeat | undefined;
     try {
+      // Its judges on a seat of its own in memory, let go whatever happens after it is taken.
+      held = await d.seats.memory({ user: at.user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: `rule-test-${run}` }, settings.durable);
+      const { seat } = held;
+      const judges = new Judges({
+        env,
+        trace,
+        guidance,
+        rules,
+        ids: d.ids,
+        models: d.models,
+        connections: d.connections,
+        settings,
+        budget: new Budget("turn", {}),
+        // The Author's connection: the past turn's lead's, else the asking agent's own.
+        author: async (agent) => connectionOf({ connections: d.connections, scope: at, log: env.log, guidance, settings }, (await guidance.definition(leadRef.definition)) !== undefined ? leadRef.definition : agent.definition, {}),
+        track: () => () => undefined,
+        late: () => undefined,
+        loop: (agent) => seat.teamLoops().own(agent),
+      });
       const asked: Promise<{ agent: AgentRef; judged: Judged | undefined }>[] = [];
       for (const { agent, lines } of agents) {
         let call = 0;
@@ -260,6 +268,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
       for (const { agent, judged } of await Promise.all(asked)) if (judged !== undefined) firings.push({ ...judged.fired.firing, agent, action: judged.deliver === "briefing" ? "briefing" : "remind" });
       await judges.settled();
     } finally {
+      held?.release();
       d.hub.ended(run);
       await env.trace.flush();
     }

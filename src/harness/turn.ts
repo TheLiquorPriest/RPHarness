@@ -15,6 +15,7 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
@@ -267,8 +268,8 @@ export interface TurnCore {
   external: External;
   /** The keepers of the values parts were rendered with (C17): each run's guidance is given one, and the harness waits for their writes as it closes. */
   fields: PartFields;
-  /** The root sessions' databases (build 2), where the host gives them a place: the turn's agents run on its session's seat. */
-  seats?: Seats;
+  /** The root sessions' seats (build 2): the turn's agents run on its session's, kept where the host gives it a place, else in memory. */
+  seats: Seats;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
   /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
@@ -631,14 +632,16 @@ export class Turn {
     try {
       outcome = await this.#play();
     } catch (error) {
-      env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
+      // A wait of the turn on its seat that its stop cut short ends it stopped, as a stop does: the work it waited for goes on to its end under the seat's own context.
+      const cut = this.#stopped && this.#halt.signal.aborted && error instanceof Error && error.name === "AbortError";
+      if (!cut) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
-      const unopened = failedOpen(error) !== undefined;
+      const unopened = !cut && failedOpen(error) !== undefined;
       if (unopened) this.#tellUnkept(unkeptOf(error));
       const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
-      outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
+      outcome = cut ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
     this.#played = true;
     this.#keep?.stop();
@@ -665,7 +668,7 @@ export class Turn {
     const cause = this.#desk.released ? undefined : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
       const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
-      this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat !== undefined });
+      this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
     }
     await this.#batches?.settled();
     await this.#picturesKept?.settled();
@@ -788,17 +791,15 @@ export class Turn {
     const seats = this.#c.seats;
     /** Why the session's database could not be opened for this turn, told once the run has begun. */
     let unkept: SeatUnkept | undefined;
-    if (seats !== undefined) {
-      this.#seat = await seats
-        .hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable)
-        .catch((error: unknown) => {
-          // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
-          if (error instanceof SeatHeld) throw error;
-          env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
-          unkept = unkeptOf(error);
-          return undefined;
-        });
-    }
+    const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+    this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
+      // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
+      if (error instanceof SeatHeld) throw error;
+      env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
+      unkept = unkeptOf(error);
+      // Its agents run on a seat in memory, which keeps nothing of their work (`seat.kept`).
+      return seats.memory(owner, settings.durable);
+    });
     // How many sessions the harness keeps read between their turns, as this turn reads the setting.
     this.#c.book.held = settings.sessions.held;
     // The most the session files may hold unwritten, every session's, as this turn reads the setting.
@@ -963,8 +964,8 @@ export class Turn {
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
     // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
     const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
-    // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
-    if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+    // The turn's `task` batches, kept as each ends: in the session's database where its seat keeps it, else (a seat in memory) in the turn's folder; a run that goes on with one that ended unfinished is given those it kept.
+    if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     // The pictures for its reply, kept on its seat alone, given back to a run that goes on with the turn.
     if (this.#seat !== undefined) {
@@ -994,10 +995,7 @@ export class Turn {
       settings: () => this.#settings.subAgents,
       perCall: () => this.#settings.perCall,
       terms: (sampling) => callTerms(this.#settings, sampling, { ratios: this.#c.ratios, user: this.scope.user }),
-      track: (entry) => {
-        this.#working.add(entry);
-        return () => this.#working.delete(entry);
-      },
+      track: (entry) => this.#track(entry),
       gauge: (agent, limits) => this.#c.usage.gauge(scope, this.run, agent.id, limits.contextWindow?.tokens ?? 0, limits.maxTokens?.tokens ?? 0),
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
@@ -1024,7 +1022,7 @@ export class Turn {
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
-      ...(this.#seat !== undefined ? { loops: this.#seat.seat.teamLoops() } : {}),
+      loops: this.#held().seat.teamLoops(),
       ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
       standing,
       sharedWindows,
@@ -1057,12 +1055,10 @@ export class Turn {
       budget: this.#budget,
       // The Author's connection judges where neither the rule nor `rules.judge` names one: this turn's lead's (Appendix D.1).
       author: async () => connection,
-      track: (entry) => {
-        this.#working.add(entry);
-        return () => this.#working.delete(entry);
-      },
+      track: (entry) => this.#track(entry),
       late: (agent, judged) => this.#late(agent, judged),
       keep: (agent) => this.#agentRuns().keep(agent),
+      loop: (agent) => this.#own(agent),
     });
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
@@ -1283,10 +1279,7 @@ export class Turn {
               return { replaces, message: placed(systemMessage(now, env.clock.now()), "session:carry"), keptTurns: plan.keptTurns };
             },
           };
-    const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
-      this.#working.add(entry);
-      return () => this.#working.delete(entry);
-    };
+    const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => this.#track(entry);
     const compactor = new Compactor({
       agent: this.#lead,
       trace: this.#trace,
@@ -1302,9 +1295,10 @@ export class Turn {
       log: env.log,
       ended: (session) => this.#c.models.ended?.(scope.user, session),
       keep: (agent) => this.#keeper(agent).keep,
+      loop: (agent) => this.#own(agent),
       track,
       stopped: () => this.#ended(),
-      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), track, stopped: () => this.#ended(), given: handed, sent }),
+      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), loop: (agent) => this.#own(agent), track, stopped: () => this.#ended(), given: handed, sent }),
       ...(earlierTurns !== undefined ? { earlier: earlierTurns } : {}),
       // A summary of the lead's own older calls is the turn's compaction too; it stands for those entries, which the file keeps.
       written: (summary, facts) => void file.add({ type: "compacted", parent: file.log.tip(scope.turn) ?? begun.id, turn: scope.turn, summary, kept: begun.id, of: "run", ...facts }),
@@ -1340,11 +1334,11 @@ export class Turn {
             onReleased: (text) => this.#release(text, "message", this.#lead),
             ...(check !== undefined ? { beforeRelease: check } : {}),
           });
-    // A lead with no seat keeps the thinking of each of its messages in the turn's folder, for a run that goes on with the turn to put back.
-    this.#thoughts = this.#seat === undefined && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
+    // A lead whose seat keeps nothing (in memory) keeps the thinking of each of its messages in the turn's folder, for a run that goes on with the turn to put back.
+    this.#thoughts = this.#seat?.seat.kept !== true && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
     const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
-    const leadOptions: RunnerOptions = {
+    const leadOptions: Omit<RunnerOptions, "loop"> = {
       agent: this.#lead,
       trace: this.#trace,
       model: model.model,
@@ -1395,13 +1389,13 @@ export class Turn {
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
 
     // On the session's seat the lead's work is the session's conversation's, from this run's start; a run that goes on with one that ended unfinished starts from that run's work, as the conversation, or else the session file, keeps it.
-    const seat = this.#seat?.seat;
-    const conversation = seat !== undefined ? await seat.conversation(scope.session) : undefined;
-    let loop: LoopMaker | undefined;
+    const { seat } = this.#held();
+    const conversation = await seat.conversation(scope.session, this.#waits(seat));
+    let loop: LoopMaker;
     let first: AgentMessage[] = [];
-    if (resuming === undefined || req.resume === undefined) loop = seat !== undefined && conversation !== undefined ? await seat.loop(conversation, { fresh: true }) : undefined;
+    if (resuming === undefined || req.resume === undefined) loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat));
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
-    const runner = new AgentRunner({ ...leadOptions, point, ...(loop !== undefined ? { loop } : {}) });
+    const runner = new AgentRunner({ ...leadOptions, point, loop });
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
     const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);
@@ -1413,7 +1407,7 @@ export class Turn {
         if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
         const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
         const entry = { runner, work };
-        this.#working.add(entry);
+        this.#track(entry);
         outcome = await work.done;
         this.#working.delete(entry);
       }
@@ -1569,7 +1563,7 @@ export class Turn {
     const run = haltedRun(file.log, this.scope.turn);
     if ("refused" in run) return run;
     if (tooOld(run.at, settings.resume.keepHours, this.#c.env.clock.now())) return { refused: "left" };
-    if (!((run.halted?.whole ?? true) && this.#seat !== undefined) && !settings.resume.fromRebuilt) return { refused: "none" };
+    if (!((run.halted?.whole ?? true) && this.#seat?.seat.kept === true) && !settings.resume.fromRebuilt) return { refused: "none" };
     if (options.from !== undefined) {
       const { points } = workPoints(file.log, run.turn, run.from);
       if (!Number.isInteger(options.from) || options.from < 1 || options.from > points.length) return { refused: "point", call: options.from };
@@ -1590,17 +1584,17 @@ export class Turn {
    * lead goes on from the break under `continue-after-break`, its channel going on from that text.
    * Told to the trace (`resumed`) and the chat (`resuming`). Gives the lead's loop and its first messages.
    */
-  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat | undefined; conversation: ConversationId | undefined; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop?: LoopMaker; messages: AgentMessage[] }> {
+  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat; conversation: ConversationId; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop: LoopMaker; messages: AgentMessage[] }> {
     const unfinished = (tool: string): string | undefined => this.#texts.unfinished?.({ tool });
     const { seat, conversation } = d;
-    const onSeat = seat !== undefined && conversation !== undefined ? { seat, conversation } : undefined;
-    const whole = (run.halted?.whole ?? true) && onSeat !== undefined;
-    // Off a seat the work comes back from the session file, with the thinking the lead kept beside it in the turn's folder.
+    // Its work comes back whole only from a seat that keeps it.
+    const whole = (run.halted?.whole ?? true) && seat.kept;
+    // Else the work comes back from the session file, with the thinking the lead kept beside it in the turn's folder.
     const turnFolder = this.#places?.turn;
     const thoughts = whole || turnFolder === undefined ? undefined : await this.#c.env.files.read(this.scope, `${turnFolder}${THINKING_FILE}`).catch(() => undefined);
     const thinking = thoughts?.status === "read" ? thinkingKept(thoughts.text) : new Map<string, ThinkingContent[]>();
     const lossy = !whole && thinking.size === 0;
-    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
+    const work = whole ? await seat.work(conversation, this.#waits(seat)) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
     let kept = work;
     let back: { call: number; writes: number } | undefined;
     let stood: { tool: string; receipt?: string }[] = [];
@@ -1646,10 +1640,38 @@ export class Turn {
       if (goOn !== "") after.push(userMessage(goOn, now));
     }
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
-    // On the seat the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; off it, the session file's work goes in as the run's first messages.
-    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: after };
-    const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }) : undefined;
-    return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...after] };
+    // On a seat that keeps it the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; else the session file's work goes in as the run's first messages.
+    if (whole) return { loop: await seat.loop(conversation, { fresh: true, view: kept }, this.#waits(seat)), messages: after };
+    return { loop: await seat.loop(conversation, { fresh: true }, this.#waits(seat)), messages: [...kept, ...after] };
+  }
+
+  /** The context the turn waits on its seat under: the seat's own, cut short by the turn's stop. */
+  #waits(seat: Seat): Context {
+    return withAbortSignal(this.#halt.signal, seat.own);
+  }
+
+  /** The loop of a run of the turn's apart from any call (the writer, a judge, a compaction's save or summary): a conversation of its own on the turn's seat. */
+  #own(agent: AgentRef): Promise<LoopMaker> {
+    return this.#held().seat.teamLoops().own(agent);
+  }
+
+  /** The turn's seat, held from its open until its work is over: nothing of its agents runs before. */
+  #held(): HeldSeat {
+    if (this.#seat === undefined) throw new Error(`Turn ${this.scope.turn ?? ""} has no seat yet: its agents run only once it is open.`);
+    return this.#seat;
+  }
+
+  /**
+   * Tracks a run of the turn's while it works, so that a stop or the turn's time reaches it; gives
+   * what forgets it. A run made ready after the turn was stopped, or after its time ran out (a judge,
+   * a summary, a member whose set-up was under way), is stopped, or held at that limit, at once:
+   * nothing of it is sent.
+   */
+  #track(entry: { runner: AgentRunner; work: Work }): () => void {
+    this.#working.add(entry);
+    if (this.#stopped) entry.work.stop();
+    else if (this.#timeUp !== undefined) entry.runner.limit(this.#timeUp);
+    return () => this.#working.delete(entry);
   }
 
   /**
@@ -2319,7 +2341,7 @@ export class Turn {
     this.#owed = undefined;
     const work = writer.runner.start(input, { parent, given, sent });
     const entry = { runner: writer.runner, work };
-    this.#working.add(entry);
+    this.#track(entry);
     const stop = (): void => work.stop();
     ctx.signal.addEventListener("abort", stop, { once: true });
     let outcome: AgentOutcome;
@@ -2511,6 +2533,7 @@ export class Turn {
     // Its window holds the prompt and the brief as its own work: what it can let go of is what it was handed by name and the results of its own calls.
     const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
+    const loop = await this.#own(ref);
     const runner = new AgentRunner({
       agent: ref,
       trace: this.#trace,
@@ -2543,6 +2566,7 @@ export class Turn {
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
+      loop,
     });
     const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false };
     return { writer, messages, given, sent };

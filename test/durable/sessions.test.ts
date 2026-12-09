@@ -52,7 +52,7 @@ test("an earlier build's open session plays its next turns on the seat, its file
   // The database holds the file whole as the session's first piece, named with its path, size and hash, and the later lines after it.
   const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
   try {
-    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1"), BACKGROUND_CONTEXT))!;
+    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
     const pieces = (await entriesOf(conversation, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === SESSION_LINES).map((entry) => entry.data as { lines: string; carried?: { path: string; bytes: number; hash: string } });
     expect(pieces[0]!.lines).toBe(before.toString("utf8"));
     expect(pieces[0]!.carried).toEqual({ path: "sessions/s1/s1.jsonl", bytes: before.length, hash: createHash("sha256").update(before).digest("hex") });

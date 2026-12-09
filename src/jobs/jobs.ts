@@ -476,7 +476,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (view === undefined) return { refused: "no-job", id };
     if (!AGAIN.includes(view.state)) return { refused: "state", id, state: view.state, applies: [...AGAIN] };
     const { points } = await this.#pointsOf(view);
-    return { points, whole: this.#core.seats !== undefined && this.#core.env.durable !== undefined && view.check === undefined };
+    return { points, whole: this.#core.env.durable !== undefined && view.check === undefined };
   }
 
   /** A job's first agent's work as its session file keeps it, as points to go back to. */
@@ -977,7 +977,7 @@ export class Jobs implements JobsApi, JobsWork {
   async #resumed(view: JobView): Promise<{ going: true } | { going: false; unkept?: SeatUnkept }> {
     const core = this.#core;
     const { env } = core;
-    if (core.seats === undefined || env.durable === undefined) return { going: false };
+    if (env.durable === undefined) return { going: false };
     const { scope } = view;
     try {
       const guidance = loadGuidance(env.files, scope);
@@ -1024,7 +1024,7 @@ export class Jobs implements JobsApi, JobsWork {
   async #endTask(view: JobView): Promise<void> {
     const core = this.#core;
     const { env } = core;
-    if (core.seats === undefined || env.durable === undefined) return;
+    if (env.durable === undefined) return;
     const { scope } = view;
     try {
       const settings = await readSettings(loadGuidance(env.files, scope), env, scope);

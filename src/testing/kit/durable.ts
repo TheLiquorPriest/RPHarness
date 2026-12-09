@@ -50,7 +50,7 @@ export function durableCases(ctx: KitContext<"durable">): void {
     expect(await port.file({ ...thread, chat: ctx.scope.chat })).not.toBe(path);
     const seat = await seatAt(path);
     try {
-      const made = await seat.conversation("talk:kit-agent");
+      const made = await seat.conversation("talk:kit-agent", BACKGROUND_CONTEXT);
       const handle = (await seat.harness.conversation(made, BACKGROUND_CONTEXT))!;
       await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "A world begins with its places." } } }, BACKGROUND_CONTEXT);
       const entries = await handle.entries({}, 10, undefined, BACKGROUND_CONTEXT);
@@ -65,13 +65,13 @@ export function durableCases(ctx: KitContext<"durable">): void {
     if (port === undefined) return;
     const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-seat" });
     const first = await seatAt(file);
-    const made = await first.conversation("kit-lead");
+    const made = await first.conversation("kit-lead", BACKGROUND_CONTEXT);
     const handle = (await first.harness.conversation(made, BACKGROUND_CONTEXT))!;
     await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "The lamp was lit at dusk." } } }, BACKGROUND_CONTEXT);
     await first.close();
     const again = await seatAt(file);
     try {
-      expect(await again.conversation("kit-lead")).toBe(made);
+      expect(await again.conversation("kit-lead", BACKGROUND_CONTEXT)).toBe(made);
       const entries = await (await again.harness.conversation(made, BACKGROUND_CONTEXT))!.entries({}, 10, undefined, BACKGROUND_CONTEXT);
       expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The lamp was lit at dusk." });
     } finally {
@@ -90,7 +90,7 @@ export function durableCases(ctx: KitContext<"durable">): void {
     try {
       expect(await seats.copy(owner, join(folder, "none.sqlite"))).toEqual({ copied: false, reason: "none" });
       const held = await seats.hold(owner, settings);
-      const handle = (await held.seat.harness.conversation(await held.seat.conversation("kit-lead"), BACKGROUND_CONTEXT))!;
+      const handle = (await held.seat.harness.conversation(await held.seat.conversation("kit-lead", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
       await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "The tide turned at noon." } } }, BACKGROUND_CONTEXT);
       const to = join(folder, "copy.sqlite");
       expect(await seats.copy(owner, to)).toMatchObject({ copied: true });
@@ -98,7 +98,7 @@ export function durableCases(ctx: KitContext<"durable">): void {
       expect(existsSync(`${to}-wal`)).toBe(false);
       const copy = await seatAt(to);
       try {
-        const made = await copy.find("kit-lead");
+        const made = await copy.find("kit-lead", BACKGROUND_CONTEXT);
         expect(made).toBeDefined();
         const entries = await (await copy.harness.conversation(made!, BACKGROUND_CONTEXT))!.entries({}, 10, undefined, BACKGROUND_CONTEXT);
         expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The tide turned at noon." });
@@ -120,12 +120,12 @@ export function durableCases(ctx: KitContext<"durable">): void {
     const result: AgentMessage = { role: "toolResult", toolCallId: "kit-call-1", toolName: "kit_light", content: [{ type: "text", text: "The lamp is lit." }], isError: false, timestamp: 3 };
     const failed: AgentMessage = { ...answer, content: [], stopReason: "error", errorMessage: "Kit: the provider failed.", timestamp: 4 };
     const first = await seatAt(file);
-    const made = await first.conversation("kit-lead");
+    const made = await first.conversation("kit-lead", BACKGROUND_CONTEXT);
     await (await first.harness.conversation(made, BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: INPUT, model: [asked, answer, result, failed] } }, BACKGROUND_CONTEXT);
     await first.close();
     const again = await seatAt(file);
     try {
-      expect(await again.work(made)).toEqual([asked, answer, result]);
+      expect(await again.work(made, BACKGROUND_CONTEXT)).toEqual([asked, answer, result]);
     } finally {
       await again.close();
     }

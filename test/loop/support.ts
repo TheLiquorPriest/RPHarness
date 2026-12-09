@@ -1,10 +1,12 @@
 // What the loop's tests share: a trace port and a reply sink that record, the texts a runner sends
-// (invented here; shipped ones are files), and a runner for an agent on a scripted model.
+// (invented here; shipped ones are files), and a runner for an agent on a scripted model, on a seat
+// in memory of its own unless a test gives it a loop.
+import { onTestFinished } from "bun:test";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonValue, ReplyError, ReplySink, RuleMoment, Scope, ToolCtx, ToolResult, TraceDelta, TracePort, TraceRecord, Usage } from "../../src/contract";
 import { DEFAULT_SETTINGS, callTerms } from "../../src/harness/settings";
 import { AgentRunner, type Fired, type LoopTool, type LoopToolResult, type RunEndRules, type RunnerOptions, RunTrace } from "../../src/loop";
-import { type Answer, FakeClock, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
+import { type Answer, FakeClock, memorySeat, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
 
 export { type Answer, FakeClock, gate, type Piece, type RecordedRequest, type Reply, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
 
@@ -89,15 +91,23 @@ export interface Rigged {
   clock: FakeClock;
 }
 
-/** An agent on a scripted model, in a run of its own unless `trace` puts it in another's. */
-export function rigAgent(agent: AgentRef, answers: readonly Answer[], options: Partial<RunnerOptions> & { clock?: FakeClock; recorder?: TraceRecorder; trace?: RunTrace } = {}): Rigged {
-  const { clock: givenClock, recorder: givenRecorder, trace: givenTrace, ...rest } = options;
+/** An agent on a scripted model, in a run of its own unless `trace` puts it in another's, on a seat in memory closed when the test ends unless `loop` is given. */
+export async function rigAgent(agent: AgentRef, answers: readonly Answer[], options: Partial<RunnerOptions> & { clock?: FakeClock; recorder?: TraceRecorder; trace?: RunTrace } = {}): Promise<Rigged> {
+  const { clock: givenClock, recorder: givenRecorder, trace: givenTrace, loop: givenLoop, ...rest } = options;
   const clock = givenClock ?? new FakeClock();
   const recorder = givenRecorder ?? new TraceRecorder();
   const trace = givenTrace ?? new RunTrace(recorder, scope, "run-1", clock);
   const scripted = scriptedModel(answers, { clock, id: `model-of-${agent.id}` });
-  const runner = new AgentRunner({ agent, trace, model: scripted.model, streamFn: scripted.streamFn, connection: "connection-a", session: `session-of-${agent.id}`, texts, terms, ...rest });
+  const loop = givenLoop ?? (await seated());
+  const runner = new AgentRunner({ agent, trace, model: scripted.model, streamFn: scripted.streamFn, connection: "connection-a", session: `session-of-${agent.id}`, texts, terms, loop, ...rest });
   return { runner, scripted, recorder, trace, clock };
+}
+
+/** A fresh loop on a seat in memory of its own, closed when the test ends. */
+export async function seated(): Promise<RunnerOptions["loop"]> {
+  const seat = await memorySeat();
+  onTestFinished(() => seat.close());
+  return seat.loop();
 }
 
 /** A tool with one optional text argument, for tests. */

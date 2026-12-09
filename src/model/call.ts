@@ -72,6 +72,7 @@ import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
+import { emptyStopFailure } from "./empty-stop";
 import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
@@ -794,9 +795,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         watching.alive();
         // The answer has begun: a piece of text, of thinking or of a tool call, or a tool call given whole.
         if (event.type === "toolcall_start" || ((event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") && event.delta !== "")) watching.begun();
-        if (event.type === "error") {
-          if (!received) return event.error;
-          close(await failure(event.error));
+        // An answer that stopped empty for a reason its upstream calls a failure is the failed call it is (empty-stop.ts).
+        const failed = event.type === "error" ? event.error : event.type === "done" ? emptyStopFailure(event.message) : undefined;
+        if (failed !== undefined) {
+          if (!received) return failed;
+          close(await failure(failed));
           return undefined;
         }
         if ("partial" in event) partial = event.partial;
@@ -815,7 +818,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         }
         out.push(event);
       }
-      const result = await events.result();
+      const answered = await events.result();
+      const result = emptyStopFailure(answered) ?? answered;
       if (result.stopReason === "error" || result.stopReason === "aborted") {
         if (!received) return result;
         close(await failure(result));

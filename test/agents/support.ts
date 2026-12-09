@@ -272,8 +272,10 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     };
     const working = new Set<{ runner: AgentRunner; work: Work }>();
     plays.push(working);
-    const gateFor = (agent: AgentRef, parent: ParentCall | undefined, tools: readonly HeldTool[]): TurnGate =>
-      new TurnGate({ scope, agent, ...(parent !== undefined ? { parent } : {}), trace: run, clock, files: env.files, log: env.log, ...(env.approvals !== undefined ? { approvals: env.approvals } : {}), places, rules, words, tools: new Map(tools.map((tool) => [tool.name, tool])), clipChars: 12_000 });
+    const gateFor = (agent: AgentRef, parent: ParentCall | undefined, tools: readonly HeldTool[]): TurnGate => {
+      const held = new Map(tools.map((tool) => [tool.name, tool]));
+      return new TurnGate({ scope, agent, ...(parent !== undefined ? { parent } : {}), trace: run, clock, files: env.files, log: env.log, ...(env.approvals !== undefined ? { approvals: env.approvals } : {}), places, rules, words, tools: held, clipChars: 12_000, ratio: () => settings.tokens.charsPerToken, reaches: (name) => held.has(name), takes: async (name, argument) => (held.get(name)?.added ?? []).includes(argument), reader: false });
+    };
     let registry: Registry | undefined;
     // The lead's runner, made after the team: a fork of the lead starts from it.
     let leadRunner: AgentRunner | undefined;
@@ -318,7 +320,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       const text = toolText(await guidance.tool(name));
       if (text !== undefined) own.set(name, text);
     }
-    const fileDeps: FileToolsDeps = { files: env.files, words, texts: own, most: settings.perCall, sizes: { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken } };
+    const fileDeps: FileToolsDeps = { files: env.files, words, texts: own, most: settings.perCall, sizes: () => ({ partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken }) };
     registry = new Registry([fileRead(fileDeps), fileFind(fileDeps), fileWrite(fileDeps), delegate(team, own.get("delegate")), task(team, own.get("task")), askAuthor(team, own.get("ask_author")), agentMessage(team, own.get("agent_message")), sayTool(team, own.get("say")), listenTool(team, own.get("listen"))], await env.tools.all(scope));
 
     const leadDefinition = await guidance.definition("lead");

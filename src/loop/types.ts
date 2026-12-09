@@ -3,6 +3,7 @@ import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, Think
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
+import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
 import type { ParentCall } from "./trace";
 
@@ -75,6 +76,10 @@ export interface LoopTool {
    * one a call sends anyway is dropped before the tool runs, and the answer says so.
    */
   leftOut?: readonly string[];
+  /** Its answer is something it read (`HostTool.reading`): the harness adds `whole` and `into` to its schema. */
+  reading?: true;
+  /** The arguments the harness added to its schema (`whole`, `into`): taken out of a call before the tool runs, its own arguments alone reaching it. */
+  added?: readonly string[];
 }
 
 /** A tool's answer, with what only RPH's own tools may add. */
@@ -163,6 +168,22 @@ export interface ToolGate {
   permissionOf?(call: GateCall): Promise<CallPermission | undefined>;
   /** Calls of a write tool that ran without failing so far, by any agent of the run: the same call again after one is not a loop. Absent: none counted. */
   writes?(): number;
+  /**
+   * The line an answer of this call is turned into where the rescue lets it go (release 3.2.2's
+   * means, section 2.3): the door's line and outline, naming the file its whole stands in, with the
+   * size and outline of what that file holds; and that file. Absent, or undefined: no line would be
+   * true of it, and it stays as it is.
+   */
+  door?(call: GateCall, text: string, scale?: number): Promise<{ text: string; path: string } | undefined>;
+  /** What the agent is told when the rescue turned answers into their lines, each by its name and the file its line names. Absent, or undefined: nothing is told. */
+  rescued?(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
+  /**
+   * The line a thing handed to this agent by name stands as where it is past the door for every tool
+   * (its outline under it, its whole kept where the agent may read it); `atHand`: it stands at hand in
+   * the agent's window; `ratio`: the characters to a token its fixed context is laid at, so that what
+   * is laid again of a thing that has not changed is the same bytes. Absent, or undefined: it is given whole.
+   */
+  attached?(name: string, text: string, atHand: boolean, ratio?: number): Promise<string | undefined>;
 }
 
 /** What one model call is sent with besides its messages, decided in pi's request hook before that request alone. */
@@ -178,8 +199,10 @@ export interface CallSettings {
 
 /** What every model call of an agent is made on, from the settings: how its tokens are estimated, the least room an answer is given, how its run's own controls stand where its definition sets none, and its definition's own sampling. */
 export interface CallTerms {
-  /** Characters per token, where a provider has not counted (`tokens.charsPerToken`). */
+  /** Characters per token on a connection that has reported no call (`tokens.charsPerToken`). */
   charsPerToken: number;
+  /** The ratio each connection's own reports show (`model/ratio.ts`): asked before `charsPerToken`, and told each call its provider reported. Absent: every count is at `charsPerToken`. */
+  ratios?: ConnectionRatios;
   /** The least room an answer is given (`limits.minAnswerTokens`): with less left under a limit, no call is made. */
   answerFloor: number;
   /** What a token read again from a provider's cache counts for against every limit on tokens sent (`limits.cachedWeight`); absent, in full. */

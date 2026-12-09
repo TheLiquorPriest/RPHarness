@@ -9,7 +9,7 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Message, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { isContextOverflow, normalizeContext } from "@earendil-works/pi-ai";
 import type { ConnectionInput, UserScope } from "../../src/contract";
 import type { LayerEvent, LayerOptions, ModelEffort } from "../../src/model";
 import type { Rig, Script } from "./support";
@@ -274,6 +274,29 @@ describe("a call that failed before any piece of its answer came", () => {
     stop.abort(new Error("The reply was stopped."));
     expect([(await calling).stopReason, (await calling).errorMessage]).toEqual(["aborted", "The reply was stopped."]);
     expect([made.sent.length, made.clock.pending]).toEqual([1, 0]);
+  });
+
+  test("Pi's verdict is asked of the answer as pi-ai gave it, before its words are cut, and handed on with the facts: an overflow phrase past the cut still makes it too long", async () => {
+    // Some 2,500 characters of a provider's notes before the phrase: past the 2,000 the layer keeps of failure words.
+    const message = `${"Fixture provider notes. ".repeat(105)}This endpoint's maximum context length is 128000 tokens.`;
+    const made = rig({ script: () => failed(400, { error: { message, code: 400 } }) });
+    r = made;
+    const saved = await made.layer.api.save(USER, { name: "Proxy", provider: "openai-compatible", auth: "key", baseUrl: "https://proxy.example.com/v1", model: "served-model" }, SERVER_KEY);
+    const heard: LayerEvent[] = [];
+    const options: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
+    const answer = await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, options));
+    // The words the run is handed are cut before the phrase: judged on them, it would be no overflow.
+    expect(answer.errorMessage ?? "").not.toContain("maximum context length");
+    expect(isContextOverflow(answer)).toBe(false);
+    expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 400, overflow: true } }]);
+  });
+
+  test("a 5xx or a 429 whose words Pi calls an overflow is a request too long for its model: never made again here", async () => {
+    for (const status of [500, 429]) {
+      await anthropicFailure(() => failed(status, { type: "error", error: { type: "api_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
+      expect([status, r?.sent.length]).toEqual([status, 1]);
+      await r?.done();
+    }
   });
 
   test("a provider's asked wait (Retry-After) is waited for, up to the longest wait, where the settings keep to it; a run that makes its calls again itself has the call made once, and is told what broke it", async () => {

@@ -38,7 +38,7 @@ beforeAll(async () => {
   notes = (await b.host.files.places(SCOPE)).notes;
   const lines = await b.guidance.part("tool-notices");
   words = (name, fields) => (lines?.format === "lines" ? lines.line(name, fields) : undefined);
-  find = fileFind({ files: b.host.files, words, texts: new Map(), sizes: SIZES });
+  find = fileFind({ files: b.host.files, words, texts: new Map(), sizes: () => SIZES });
   const put = async (name: string, text: string) => expect(await b.host.files.write(SCOPE, `${notes}${name}`, { op: "write", text }, LEAD)).toMatchObject({ status: "written" });
   for (const name of ["a.md", "b.md", "c.md"]) await put(name, `${MARK}\n`);
   await put("big.log", `${MARK} first\n${"filler line of the big note\n".repeat(Math.ceil(GREP_MAX_BYTES / 28) + 10)}`);
@@ -87,7 +87,7 @@ describe("file_find", () => {
 
   test("a host that ran out of time says how long it had, and the hits it found stay", async () => {
     const hit = { path: `${notes}a.md`, type: "file", level: "chat", kind: "notes", line: 1, text: MARK } as const;
-    const timed = fileFind({ files: { ...b.host.files, find: async () => ({ status: "found", hits: [hit], stopped: { time: { ms: 50 } } }) }, words, texts: new Map(), sizes: SIZES });
+    const timed = fileFind({ files: { ...b.host.files, find: async () => ({ status: "found", hits: [hit], stopped: { time: { ms: 50 } } }) }, words, texts: new Map(), sizes: () => SIZES });
     const ctx: ToolCtx = { scope: SCOPE, agent: LEAD, run: "kit-run", callId: "call-1", signal: new AbortController().signal, onUpdate: () => {} };
     expect(textOf(await timed.run({ by: "grep", pattern: MARK }, ctx))).toBe([`${notes}a.md:1: ${MARK}`, worded("stopped_time", { grep: true, ms: 50 })].join("\n"));
   });

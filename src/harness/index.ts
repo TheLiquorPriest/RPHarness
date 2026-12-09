@@ -15,6 +15,7 @@ import { limitsWritten } from "../files/definitions";
 import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
+import { Ratios } from "../model/ratio";
 import { tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
@@ -58,6 +59,8 @@ export interface CreateHarnessOptions extends HarnessOptions {
   fetch?: typeof globalThis.fetch;
   /** The name the app goes by where a provider's sign-in page shows one; the host's id when absent. */
   appName?: string;
+  /** The ratios every count is made at (`model/ratio.ts`), in place of the process's own: a test hears each call through it. */
+  ratios?: Ratios;
 }
 
 function turnKey(scope: Scope): string {
@@ -75,7 +78,10 @@ function sameSession(a: Scope, b: Scope): boolean {
 
 export function createHarness(env: Environment, options: CreateHarnessOptions = {}): Harness {
   const ids = options.ids ?? (() => crypto.randomUUID());
+  // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
+  const ratios = options.ratios ?? new Ratios();
   const layer = createModelLayer({
+    ratios,
     store: env.models,
     now: () => env.clock.now(),
     id: ids,
@@ -158,11 +164,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, ratios });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs, ratios };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing, ratios };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({

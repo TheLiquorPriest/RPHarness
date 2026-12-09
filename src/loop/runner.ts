@@ -33,15 +33,16 @@
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
-import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
+import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
-import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
+import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
+import { ratioOn } from "../model/ratio";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room } from "./budget";
 import { PlaceLine } from "./line";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
-import type { ParentCall, RunTrace } from "./trace";
+import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
@@ -366,6 +367,12 @@ interface Stint {
   retried: number;
   /** What the model layer knew of the call under way's failure (`call_facts`), until the run sorts it. */
   facts?: FailureFacts;
+  /**
+   * Pi's verdict on the answer the last call ended with (`isContextOverflow`, given its model's
+   * window): a request too long for its model, whether its provider refused it, cut it to fit and
+   * stopped at length with nothing written, or read it past the window and answered.
+   */
+  overflow?: boolean;
   /** How much of the reply had been shown when the call under way began. */
   shownAt: number;
   /** What broke the call the work ended on, failed, and how many times that call was made, on every connection it was made on. */
@@ -433,12 +440,16 @@ export class AgentRunner {
   #on: RunsOn;
   /** It moved to the connection for refusals, or was told none could be had: never again in its life. */
   #fellBack = false;
+  /** How this agent is counted: its terms, and the connection its calls go on now, by its name; the run reads it for what its tools tell this agent (`RunTrace.ratioOf`), and it holds nothing of the runner. */
+  readonly #count: Counting;
 
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
     this.#on = { model: options.model, streamFn: options.streamFn, connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
     this.#clock = options.trace.clock;
+    this.#count = { terms: options.terms, connection: options.connection };
+    options.trace.counts(options.agent.id, this.#count);
     this.#budget = this.#ownBudget();
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
@@ -484,7 +495,7 @@ export class AgentRunner {
    * opening block declares included; and the results of its own tool calls in it.
    */
   windowSize(): { tokens: number; results: number } {
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
     return { tokens: requestTokens(this.#request(), ratio, this.#counted), results: promptTokens(results, ratio) };
   }
@@ -669,7 +680,11 @@ export class AgentRunner {
       const cut = stint.cut;
       if (cut === undefined) {
         try {
-          if (failure === undefined && stint.halt === undefined) next = (await this.#retry(stint)) ?? (await this.#resend(stint));
+          if (failure === undefined && stint.halt === undefined) {
+            // What broke the call, judged once: a request too long for its model (refused, or cut to fit) is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind.
+            const broke = this.#broke(stint);
+            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure, broke.stop) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop)));
+          }
         } catch (error) {
           failure = error instanceof Error ? error.message : String(error);
         }
@@ -696,7 +711,8 @@ export class AgentRunner {
     for (const [id, { tool, made, ms }] of stint.reworded) this.#ended(stint, id, tool, made, true, ms);
     stint.reworded.clear();
     const last = stint.last;
-    const failed = stint.halt === undefined && (failure !== undefined || last === undefined || last.stopReason === "error");
+    // A request cut to fit whose tries are spent ends as a refusal as too long does: failed, under its kind (`Stint.broke`).
+    const failed = stint.halt === undefined && (failure !== undefined || last === undefined || last.stopReason === "error" || stint.broke !== undefined);
     if (stint.halt !== undefined || failed) this.#settle(stint);
     // A message its provider broke off in the middle of is no answer: none of it is the outcome's text.
     const base = { agent: this.agent, usage: stint.usage, text: last !== undefined && stint.halt === undefined && last.stopReason !== "error" ? textOf(last) : "" };
@@ -735,7 +751,7 @@ export class AgentRunner {
   #spent(stint: Stint, message: AssistantMessage): Usage {
     const used = usageOf(message);
     if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     if (used.input === 0) used.input = requestTokens(stint.callSent, ratio, this.#counted);
     if (used.output === 0) {
       const written = estimateOf([], message, ratio);
@@ -809,6 +825,16 @@ export class AgentRunner {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
   }
 
+  /** The characters to a token every count of this agent's is made at: the ratio of the connection its calls go on now (`#counting`), else the user's `tokens.charsPerToken`. */
+  #ratio(): number {
+    return ratioOn(this.#o.terms, this.#counting());
+  }
+
+  /** The connection this agent's calls go on now, by its name: the one a connection for refusals moved it to (`#fallBack`), else the one it was made with; while a call is carried by a stand-in for a gone one, that stand-in's, until the call ends. */
+  #counting(): string {
+    return this.#count.connection;
+  }
+
   /** The request with the prefilled start after it, while the stretch under way holds no answer of the model's: what the model's first answer of the stretch goes on from. */
   #prefilled(stint: Stint | undefined, messages: AgentMessage[]): AgentMessage[] {
     const prefill = this.#o.prefill;
@@ -825,6 +851,8 @@ export class AgentRunner {
     const messages = this.#request();
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
+    // The model layer's own estimate of a whole request, the tools its opening block declares included.
+    const estimate = requestTokens(messages, this.#ratio(), this.#counted);
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -832,8 +860,7 @@ export class AgentRunner {
       context: { from, to },
       window: point.window,
       reserve: point.reserve,
-      // The model layer's own estimate of a whole request, the tools its opening block declares included.
-      tokens: requestTokens(messages, this.#o.terms.charsPerToken, this.#counted),
+      tokens: estimate,
       ...(refused !== undefined ? { refused } : {}),
       signal: stint.stopped.signal,
       ...(stint.parent !== undefined ? { parent: stint.parent } : {}),
@@ -885,27 +912,39 @@ export class AgentRunner {
   }
 
   /**
+   * What broke the stint's last call, judged once for its resend or its retry, its connection's own
+   * count of retries, and its provider's own reason for the stop, where it gave one (the answer's, else
+   * the model layer's): a failure, by `failureOf` with what the model layer knew of it and Pi's verdict
+   * on the answer (`Stint.overflow`); an answer its provider cut to fit and stopped at length with
+   * nothing written, a request too long whose refusal names no number. Undefined for any other answer.
+   */
+  #broke(stint: Stint): { failure: CallFailure; retries: number | undefined; stop?: string } | undefined {
+    const last = stint.last;
+    const facts = stint.facts ?? {};
+    stint.facts = undefined;
+    if (last?.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined };
+    if (last?.stopReason !== "error") return undefined;
+    // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
+    const stop = last.rawStopReason ?? facts.stop;
+    return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
+  }
+
+  /**
    * After a call failed (§13.2), where trying again can help (its kind's switch on, a try left):
    * what the broken call produced leaves the transcript (its thinking, its text, a tool call it had
    * not finished, so no tool runs from a call that did not end whole), and after the wait the call goes
    * out again, a call like any other against every limit. Where some of the reply had been shown, it
    * goes on from where that ends, under the line that says so, and what it writes is joined to it as
-   * after a rule's cut; else it goes out as it was. A prompt too long for the model is the run's
-   * point's to make room for (`#resend`). A request the provider refused under its own policy is kept
-   * whole where the settings ask it, and once its own tries are spent goes on the connection for
-   * refusals where one is named (`#fallBack`). Gives the work that sends it again.
+   * after a rule's cut; else it goes out as it was. A request the provider refused under its own
+   * policy is kept whole where the settings ask it, and once its own tries are spent goes on the
+   * connection for refusals where one is named (`#fallBack`). Gives the work that sends it again.
    */
-  async #retry(stint: Stint): Promise<(() => Promise<void>) | undefined> {
+  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
     const terms = this.#o.terms.retry;
     const last = stint.last;
-    const facts = stint.facts ?? {};
-    stint.facts = undefined;
-    if (terms === undefined || last?.stopReason !== "error" || isContextOverflow(last)) return undefined;
+    if (terms === undefined || last === undefined) return undefined;
     const words = last.errorMessage ?? "";
-    // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
-    const stop = last.rawStopReason ?? facts.stop;
-    const failure = failureOf(words, stop !== undefined ? { ...facts, stop } : facts);
-    const retries = retriesOf(terms, failure, facts.retries);
+    const retries = retriesOf(terms, failure, connectionRetries);
     const wait = retried(terms, failure, stint.retried, retries) ? retryWait(terms, stint.retried, failure.asked) : undefined;
     const tries = stint.retried + 1;
     const refused = failure.kind === "refused" ? { words, ...(failure.category !== undefined ? { category: failure.category } : {}), connection: this.#on.connection, model: last.model } : undefined;
@@ -976,6 +1015,7 @@ export class AgentRunner {
       return false;
     }
     this.#on = found;
+    this.#count.connection = found.connection;
     this.#emit(stint, { kind: "call_fallback", call: this.#calls, failure: failure.kind, from, to: { connection: found.connection, model: found.model.id } });
     return true;
   }
@@ -999,18 +1039,32 @@ export class AgentRunner {
   }
 
   /**
-   * After the provider refused a call as too long (§11): the refused answer leaves the transcript,
-   * and the run's point is asked about the request again, with the provider's words. Where it puts
-   * something in place, the call goes out again on it, as many times in a row as the run's setting
-   * says; else the work ends on the provider's refusal. Gives the work that sends it again.
+   * After the provider refused a call as too long (§11, `failureOf`'s `too-long`), or cut its request
+   * to fit and wrote nothing: the answer leaves the transcript, and the run's point is asked about the
+   * request again, with the provider's words (none for a cut). Where it puts something in place, the
+   * call goes out again on it, as many times in a row as the run's setting says; else the work ends
+   * on the provider's answer. The run is told at every resend (`call_failed`, made again). Where the
+   * provider asked for a wait (`CallFailure.asked`), it is told at once, with the wait (`wait`), and
+   * the wait is made as a retry makes it before anything is sent to that provider, a call to make
+   * room included; then room is made. Where none was asked, room is made first and the run is told
+   * once it is. Gives the work that sends it again.
    */
-  async #resend(stint: Stint): Promise<(() => Promise<void>) | undefined> {
+  async #resend(stint: Stint, failure: CallFailure, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
     const point = this.#o.point;
     const last = stint.last;
-    if (point === undefined || last === undefined || stint.resent >= point.resend || !isContextOverflow(last)) return undefined;
+    if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
     stint.resent += 1;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
+    const terms = this.#o.terms.retry;
+    const wait = terms !== undefined ? askedWaitOf(terms, failure.asked) : undefined;
+    const tell = () => this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}), ...(stop !== undefined ? { stop } : {}) });
+    // A wait asked for is told and made first: nothing goes to the provider inside it. Where room then cannot be made, the work ends as the provider answered, the line said all the same.
+    if (wait !== undefined) {
+      tell();
+      if (!(await this.#pause(stint, wait))) return undefined;
+    }
     if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
+    if (wait === undefined) tell();
     // A first call has nothing of the agent's own to go on from.
     return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
   }
@@ -1023,7 +1077,7 @@ export class AgentRunner {
     const reached = this.#budget.reached(this.agent)[0];
     if (reached !== undefined) return { hit: reached };
     const limits = this.#o.limits ?? {};
-    const prompt = requestTokens(messages, this.#o.terms.charsPerToken, this.#counted);
+    const prompt = requestTokens(messages, this.#ratio(), this.#counted);
     if (limits.callTokensIn !== undefined && prompt > limits.callTokensIn) return { hit: { limit: "callTokensIn", per: "agent", max: limits.callTokensIn, value: prompt, agent: this.agent } };
     // A limit on tokens sent and written together counts the call's own prompt before its answer's room, the part its provider will likely read again from its cache at that limit's weight.
     return this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
@@ -1082,8 +1136,8 @@ export class AgentRunner {
       tools: this.#tools.size,
       ...(request !== undefined ? { request } : {}),
       // The model layer's own estimate, so these weigh as its counts of a whole request do.
-      toolTokens: tokensOf(declared, this.#o.terms.charsPerToken),
-      openingTokens: tokensOf(this.#o.instructions ?? "", this.#o.terms.charsPerToken),
+      toolTokens: tokensOf(declared, this.#ratio()),
+      openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
       parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
       ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
     });
@@ -1095,7 +1149,11 @@ export class AgentRunner {
         heard: (event) => {
           if (event.kind === "call_facts") stint.facts = event.facts;
           else if (event.kind === "call_unmade") stint.unmade = true;
-          else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
+          // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
+          else if (event.kind === "connection_stand_in") {
+            this.#count.connection = event.used;
+            this.#emit(stint, event);
+          } else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
           else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
           else if (event.kind === "warm") this.#warmed(stint, event);
@@ -1106,6 +1164,8 @@ export class AgentRunner {
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
         cache: { ...this.#o.cache?.(), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
+        // The throttle's estimate of it is made at this agent's ratio, as every count of its own is.
+        ratio: this.#ratio(),
       };
       source = Promise.resolve(this.#on.streamFn(model, context, layered));
     } catch (error) {
@@ -1135,7 +1195,7 @@ export class AgentRunner {
     if (opening !== undefined && messages[0] === opening) add({ part: "opening", chars: contentText(opening.content).length });
     add({ part: "tools", chars: declared });
     for (const message of messages) if (message !== opening) for (const size of this.#sizes(message)) add(size);
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     return [...sums.values()].map((sum) => ({ ...sum, tokens: Math.ceil(sum.chars / ratio) }));
   }
 
@@ -1215,26 +1275,43 @@ export class AgentRunner {
         this.#budget.count(used);
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
-        // A provider's count of the request: the next estimate starts from it. An answer with none leaves the last count standing.
-        if (message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
+        // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
+        // A failure the model layer told of (`call_facts`) is judged there, once, on the answer as pi-ai gave it, before its words were rewritten: its verdict stands. Any other answer, its words pi-ai's own, is judged here.
+        const model = this.#settings.model ?? this.#on.model;
+        const told = message.stopReason === "error" ? stint.facts : undefined;
+        const overflow = !stint.unmade && (told !== undefined ? told.overflow === true : isContextOverflow(message, model.contextWindow > 0 ? model.contextWindow : undefined));
+        // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words.
+        const cutToFit = overflow && message.stopReason === "length";
+        // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`DurableLoop`).
+        if (cutToFit) this.#pi.state.messages = this.#pi.state.messages.filter((one) => one !== message);
+        // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
+        if (!cutToFit && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
+          if (message.usage.input + message.usage.cacheRead + message.usage.cacheWrite > 0) {
+            // The request as this agent's runner made it, against what its provider counted: so whatever the model layer adds on its way is in the ratio, and the next estimate comes out at the provider's count.
+            const sent = promptChars(stint.callSent);
+            if (!sent.pictures) this.#o.terms.ratios?.heard(this.#counting(), sent.chars, used.input);
+          }
         }
+        // A stand-in's name holds for the call it carried and for nothing of the next: from here the agent is counted, and its next call sized and checked, at the connection it is on.
+        this.#count.connection = this.#on.connection;
         // What it asked of the provider's cache and what came of it, against the request this agent sent before it; then it is the last one sent.
         const cache = this.#cacheOf(stint, message);
         this.#wentOut(stint);
         if (stint.halt !== undefined) return;
         if (stint.cut === undefined) {
           stint.last = message;
+          stint.overflow = overflow;
           // Only refusals one after another are counted against the run's setting, and only failures one after another against the retries: an answer ends the row.
-          if (message.stopReason !== "error") {
+          if (message.stopReason !== "error" && !cutToFit) {
             stint.resent = 0;
             stint.retried = 0;
             stint.before = 0;
           }
           // A message the provider failed in the middle of did not end whole: what of it was held back
-          // is dropped, as at a cut, and no reply is released on it (§10.7).
-          if (message.stopReason === "error" || message.stopReason === "aborted") this.#o.channel?.cut();
+          // is dropped, as at a cut, and no reply is released on it (§10.7). One cut to fit wrote nothing.
+          if (message.stopReason === "error" || message.stopReason === "aborted" || cutToFit) this.#o.channel?.cut();
           else this.#o.channel?.end(message);
         }
         const thinking = thinkingOf(message);
@@ -1254,8 +1331,11 @@ export class AgentRunner {
           ms: this.#clock.now() - stint.callStartedAt,
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
+          // Its provider read the request past the model's window and answered: the answer stands, and the trace says so.
+          ...(overflow && message.stopReason === "stop" ? { pastWindow: true as const } : {}),
+          ...(cutToFit ? { cutToFit: true as const } : {}),
         });
-        if (stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted") this.#judge(stint, message);
+        if (stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && !cutToFit) this.#judge(stint, message);
         return;
       }
       case "tool_execution_start": {
@@ -1492,7 +1572,7 @@ export class AgentRunner {
     stint.results.set(call.callId, { ...kept, error: true });
     stint.read.set(call.callId, read);
     const text = read.map((part) => (part.type === "text" ? part.text : "")).join("");
-    stint.reading.set(call.callId, tokensOf(text, this.#o.terms.charsPerToken));
+    stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
     return { block: true, reason: text };
   }
 
@@ -1523,7 +1603,7 @@ export class AgentRunner {
     const limit = this.#o.limits?.callTokensIn;
     const most = fits === undefined ? limit : limit === undefined ? fits : Math.min(fits, limit);
     if (most === undefined) return undefined;
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     let taken = requestTokens(this.#request(), ratio, this.#counted);
     for (const tokens of stint.reading.values()) taken += tokens;
     return Math.max(0, Math.floor((most - taken) * ratio));
@@ -1556,7 +1636,7 @@ export class AgentRunner {
     }
     if (taken === undefined || stint.halt !== undefined) return undefined;
     stint.results.set(id, taken.kept);
-    stint.reading.set(id, tokensOf(taken.read.map((part) => (part.type === "text" ? part.text : "")).join(""), this.#o.terms.charsPerToken));
+    stint.reading.set(id, tokensOf(taken.read.map((part) => (part.type === "text" ? part.text : "")).join(""), this.#ratio()));
     const answer: AfterToolCallResult = { content: taken.read, ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}), isError: taken.kept.error === true };
     // A found tool's answer goes back through its carrier's call, which decides whether the work ends.
     if (found) return answer;
@@ -1834,18 +1914,21 @@ export class AgentRunner {
 
   /**
    * Runs the tool, without the arguments it was handed without (`LoopTool.leftOut`): one the call
-   * sent anyway is dropped first, and the answer ends with the runner's text for it. One that throws
-   * is answered with the runner's text for it; the error's own words are kept in the call's details,
-   * for the trace alone.
+   * sent anyway is dropped first, and the answer ends with the runner's text for it. The arguments the
+   * harness added to its schema (`LoopTool.added`: `whole`, `into`) are taken out before it runs, and
+   * said nothing of: they are the gate's. One that throws is answered with the runner's text for it;
+   * the error's own words are kept in the call's details, for the trace alone.
    */
   async #run(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
-    const sent = tool.leftOut === undefined || typeof args !== "object" || args === null || Array.isArray(args) ? [] : tool.leftOut.filter((name) => Object.hasOwn(args, name));
+    const named = typeof args !== "object" || args === null || Array.isArray(args) ? undefined : args;
+    const sent = tool.leftOut === undefined || named === undefined ? [] : tool.leftOut.filter((name) => Object.hasOwn(named, name));
+    const added = tool.added === undefined || named === undefined ? [] : tool.added.filter((name) => Object.hasOwn(named, name));
     try {
-      if (sent.length === 0) return await tool.run(args, ctx);
+      if (sent.length === 0 && added.length === 0) return await tool.run(args, ctx);
       const kept: JsonObject = {};
-      for (const [name, value] of Object.entries(args as JsonObject)) if (!sent.includes(name)) kept[name] = value;
+      for (const [name, value] of Object.entries(named as JsonObject)) if (!sent.includes(name) && !added.includes(name)) kept[name] = value;
       const ran = await tool.run(kept, ctx);
-      const line = this.#o.texts.leftOut?.({ tool: tool.name, arguments: sent.join(", ") });
+      const line = sent.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: sent.join(", ") });
       return line === undefined || line === "" ? ran : { ...ran, content: [...ran.content, { type: "text", text: line }] };
     } catch (error) {
       return this.#failed(tool.name, error);

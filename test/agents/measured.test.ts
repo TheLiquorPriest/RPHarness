@@ -59,7 +59,8 @@ test("a piece's line says what it sent once: what its provider's cache answered 
     files: { ".agents/chief.md": CHIEF, ".agents/scout.md": SCOUT },
     tools: TOOLS,
     answers: [
-      call("task", "t-1", { agent: "scout", pieces: [{ brief: "Fixture: read the tides." }] }),
+      // A brief about as long as what the provider says the piece's request came to, at three to four characters a token: the connection's ratio is taken from that report.
+      call("task", "t-1", { agent: "scout", pieces: [{ brief: `Fixture: read the tides.${" The tide table is long, so read it line by line.".repeat(62)}` }] }),
       // As a provider counts it: 100 tokens it had not seen, 900 its cache answered, 50 it kept.
       { pieces: [{ text: "High water at six." }], usage: { input: 100, cacheRead: 900, cacheWrite: 50, output: 7 } },
       reply,

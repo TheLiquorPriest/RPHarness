@@ -45,7 +45,7 @@
 // prefix path, as Lumiverse's own DeepSeek provider sends it; anywhere else it goes as sent.
 //
 // Each call is held to its connection's throttle (throttle.ts) before it is sent: a place among its
-// calls at once, then room in its minute for its estimate (its prompt at `tokens.charsPerToken` and
+// calls at once, then room in its minute for its estimate (its prompt at the ratio its run counts its connection at, else `tokens.charsPerToken`, and
 // its room), each waited for, the agent's run told of the wait; its spend corrects the estimate once
 // it ends. A call bigger than its connection's whole minute is not made, and the agent's run is told
 // that limit. An agent whose connection is gone runs on the default connection, and its run is told
@@ -55,7 +55,7 @@ import { createHash } from "node:crypto";
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
-import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
@@ -169,6 +169,8 @@ export interface CallAsk {
   carried: Pick<SimpleStreamOptions, "identity" | "transport" | "maxRetryDelayMs" | "timeoutMs" | "metadata" | "onResponse" | "onProviderStreamEvent" | "onPayload">;
   /** Where the agent's run is told of a wait for the connection's throttle, or of the limit it cannot be made within; absent: nobody is told. */
   heard?(event: LayerEvent): void;
+  /** The characters to a token the agent's run counts its connection at, which the throttle's estimate is made at; absent: `tokens.charsPerToken`. */
+  ratio?: number;
 }
 
 /** A connection's throttle as the user's settings give it, each figure by the connection's id, else its name; its calls at once its own, else every connection's. */
@@ -567,6 +569,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     if (input + cacheRead + cacheWrite + output > 0) spent = input + cacheRead + cacheWrite + output;
   };
   const secrets = (): Promise<string[]> => deps.book.secretValues().catch(() => []);
+  /** Pi's verdict on the answer the latest try ended with, as pi-ai gave it, before any of its words are rewritten or cut (`isContextOverflow`, given the model's window): a request too long for its model. Handed on with the facts (`FailureFacts.overflow`). */
+  let overflow = false;
+  const judge = (answer: AssistantMessage): void => {
+    overflow = answer.stopReason === "error" && isContextOverflow(answer, model.contextWindow > 0 ? model.contextWindow : undefined);
+  };
   /** How an answer that ended in an error or a stop goes on: in the words of whatever ended it. */
   const failure = async (message: AssistantMessage): Promise<AssistantMessage> => {
     if (signal?.aborted === true) return { ...message, content: [...message.content], stopReason: "aborted", errorMessage: message.errorMessage ?? stopWords(signal) };
@@ -590,6 +597,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(connection.retries !== undefined ? { retries: connection.retries } : {}),
       ...(stop !== undefined ? { stop } : {}),
       ...(category !== undefined ? { category } : {}),
+      ...(overflow ? { overflow: true } : {}),
     };
   };
   /** Just before its answer ends in a failure, the run is told what the layer knew of it (`call_facts`), so it can sort it and decide whether to make it again. */
@@ -714,7 +722,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         working: warm.working,
         heard,
         read: async (reading) => {
-          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
+          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
           if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
           let used: number | undefined;
           try {
@@ -749,7 +757,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait });
       return () => ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait, ms: deps.now() - since });
     };
-    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, settings.charsPerToken) + (budget.maxTokens ?? 0), ended, waited);
+    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + (budget.maxTokens ?? 0), ended, waited);
     if (throttled === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
     if ("tooBig" in throttled) {
       const { max, value } = throttled.tooBig;
@@ -775,6 +783,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     };
     /** One go at the call: `out` ended, or the failure of a go that received nothing, which may be made again. */
     const attempt = async (): Promise<AssistantMessage | undefined> => {
+      // Each try is judged on its own answer.
+      overflow = false;
       watching.sent();
       const events = deps.pi.streamSimple(sentTo, { messages }, options);
       const iterator = events[Symbol.asyncIterator]();
@@ -804,6 +814,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         const failed = event.type === "error" ? event.error : event.type === "done" ? emptyStopFailure(event.message) : undefined;
         if (failed !== undefined) {
           if (!received) return failed;
+          judge(failed);
           close(await failure(failed));
           return undefined;
         }
@@ -827,6 +838,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const result = emptyStopFailure(answered) ?? answered;
       if (result.stopReason === "error" || result.stopReason === "aborted") {
         if (!received) return result;
+        judge(result);
         close(await failure(result));
         return undefined;
       }
@@ -865,6 +877,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         tried -= 1;
         continue;
       }
+      // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
+      judge(failed);
       // Google's client goes out through no fetch of the layer's: its status is the one its words lead with.
       const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed));
       // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
@@ -882,7 +896,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.
-    const ending = emptyAnswer(model, "error", redact(networkWords(errorWords(error)), await secrets(), settings), deps.now());
+    const thrown = emptyAnswer(model, "error", networkWords(errorWords(error)), deps.now());
+    judge(thrown);
+    const ending = { ...thrown, errorMessage: redact(thrown.errorMessage ?? "", await secrets(), settings) };
     report(ending);
     endWith(out, ending);
   } finally {
@@ -949,6 +965,7 @@ function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, 
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
+    ...(options.ratio !== undefined ? { ratio: options.ratio } : {}),
     carried,
   };
 }

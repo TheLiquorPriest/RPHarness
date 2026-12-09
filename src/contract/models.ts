@@ -355,8 +355,10 @@ export interface ModelsApi {
   limits(user: string, connection: string | null, model?: string): Promise<ModelLimits>;
   /**
    * The tokens of a prompt going to a connection of the user's (null: his default) in a chat (C-M7),
-   * counted as RPH counts its own calls' prompts before a provider does: at the chat's
-   * `tokens.charsPerToken`. Rejects, in words that say what to do, where the connection can't be used.
+   * counted as RPH counts its own calls' prompts before a provider does: at the ratio of characters
+   * to tokens that connection's own reports of its last calls show (`tokens.ratioCalls`), and at the
+   * chat's `tokens.charsPerToken` until it has reported. Rejects, in words that say what to do, where
+   * the connection can't be used.
    */
   count(scope: Scope, connection: string | null, prompt: readonly PromptMessage[]): Promise<number>;
   /**

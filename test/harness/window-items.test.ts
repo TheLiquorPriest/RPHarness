@@ -646,7 +646,9 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
     ];
     // A summary is asked of the model by its own opening; every other request takes the next answer.
     const pick = (asked: RecordedRequest) => (textOf(asked.messages[0]!).startsWith("Write what the lead must still have") ? { pieces: [{ text: "Fixture summary." }] } : (queue.shift() ?? { pieces: [{ text: "<reply>Fixture spare.</reply>" }] }));
-    const { s, play } = await wardenStage(WARDEN, { [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}notes.md`]: `${N1}\n` }, Array.from({ length: 60 }, () => pick));
+    // A door wider than either ledger: each is read whole, and neither is a large answer the rescue would turn into its line, so what does not fit is summarized.
+    const DOOR = "results:\n  doorTokens: 20000\n";
+    const { s, play } = await wardenStage(WARDEN, { "config.yml": DOOR, [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}notes.md`]: `${N1}\n` }, Array.from({ length: 60 }, () => pick));
     const counts: number[][] = [];
     let parent: string | null = null;
     for (const n of ["1", "2", "3", "4", "5"]) {
@@ -657,7 +659,7 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
       counts.push(wardenRequests(s, from).map((request) => times(request, N2)));
       if (n === "2") {
         // From the third stretch on, the session's earlier work does not fit and is summarized.
-        await Bun.write(join(s.dir, "files", "config.yml"), "compaction:\n  reserveTokens: 50000\n  keepRecentTokens: 1000\n");
+        await Bun.write(join(s.dir, "files", "config.yml"), `${DOOR}compaction:\n  reserveTokens: 50000\n  keepRecentTokens: 1000\n`);
         if (restart) await s.restart(true);
       }
     }

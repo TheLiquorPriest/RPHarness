@@ -13,7 +13,7 @@
 // A name the prompt does not have finds nothing. Lore goes through the host's lore, which leaves out
 // what a character the reader plays may not know (§9.4).
 import type { AgentRef, LoreEntry, PromptRole, SliceKind } from "../contract";
-import { type PullSizes, tokensOf } from "../tools/pull";
+import { type SizesOf, tokensOf } from "../tools/pull";
 import type { Piece } from "./cut";
 import type { Slice, TurnPrompt } from "./prompt";
 
@@ -27,8 +27,8 @@ export interface Reading {
   kept?(id: string): boolean | undefined;
   /** The lead's note on an entry it let go, where it wrote one: on the entry, or on what it let go that holds it. */
   note?(id: string): string | undefined;
-  /** The ratio a size is told at (`tokens.charsPerToken`). */
-  sizes: PullSizes;
+  /** How much a part holds, and the ratio a size is told at: the reader's own, its connection's ratio within a run (`tokens.charsPerToken` outside one). */
+  sizes: SizesOf;
 }
 
 /** One thing a name found, in the order it is laid out. */
@@ -168,7 +168,7 @@ async function entries(prompt: TurnPrompt, ids: readonly string[], reader: Agent
   return (await activatedEntries(prompt, ids, reader)).map((entry) => {
     if (reading?.kept?.(entry.id) !== false) return { type: "entry" as const, entry };
     const note = reading.note?.(entry.id);
-    return { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes), ...(note !== undefined ? { note } : {}) } };
+    return { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes(reader, "prompt")), ...(note !== undefined ? { note } : {}) } };
   });
 }
 

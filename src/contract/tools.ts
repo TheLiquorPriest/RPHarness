@@ -39,6 +39,12 @@ export interface ToolResult {
    * What a session carries of the answer into later turns names it too. Never sent to the model.
    */
   kept?: string;
+  /**
+   * RPH cut this answer to fit and could not keep its whole anywhere (it says so beside it): what is
+   * carried of it is the cut, and no file holds it whole. RPH's alone to set: a tool's own answer
+   * that carries it is taken without it. Never sent to the model.
+   */
+  notKept?: true;
 }
 
 /** A text a reader is handed, by the name it is told it under (an entry's id, a stretch of the chat, a file's path, a record's name). */
@@ -93,6 +99,13 @@ export interface HostTool {
    * tier, which is under it whatever lane it names.
    */
   lane?: string;
+  /**
+   * Its answer is something it read (a record, an entry, a search's hits), not the report of what it
+   * did. RPH adds two arguments to its schema and takes them out before it runs: `whole`, for the
+   * whole answer past the door (`results.doorTokens`), and `into`, a window of the caller's own to put
+   * the answer in, in place of the caller's context. A tool that takes either already keeps its own.
+   */
+  reading?: true;
   /**
    * What it does and what it takes (§6.8): the body of the host's editable file for it (§5.4
    * "Tools") and nothing else. When an agent uses a tool is said by its definition and the guides,

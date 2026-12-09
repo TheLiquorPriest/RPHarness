@@ -7,7 +7,7 @@ import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Cursor, EntryRecord } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
-import { CUT_RESULTS, entriesOf, natural } from "../../src/durable/view";
+import { CUT_RESULTS, entriesOf, natural, rebuilt } from "../../src/durable/view";
 import { CHAT, request, said, stage, USER } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tide_table]\n---\nFixture keeper.\n";
@@ -16,6 +16,8 @@ test("a tool's output past pi durable's own limits (3,000 lines, about 120 KB) r
   const output = Array.from({ length: 3000 }, (_, i) => `Fixture tide ${String(i).padStart(4, "0")}: low water at the causeway.`).join("\n");
   const s = await stage({
     durable: true,
+    // With no door, so that the answer reaches the model whole, as pi durable's limits are what is held to it.
+    config: "results:\n  doorTokens: ~\n",
     files: { ".agents/keeper.md": KEEPER },
     tools: { tide_table: { tier: "read", description: "Fixture: the tide table.", run: async () => said(output) } },
     answers: [{ pieces: [{ call: "tide_table", args: {}, id: "t-1" }] }, { pieces: [{ text: "<reply>Low water at noon.</reply>" }] }],
@@ -64,4 +66,14 @@ test("a result rebuilt from the database leaves out the diagnostics pi durable r
     expect(message).toMatchObject({ role: "toolResult", content: [{ type: "text", text: "Fixture: low water." }] });
     expect(CUT_RESULTS.has(message)).toBe(cut);
   }
+});
+
+test("an answer that stopped at its length with nothing written, kept by pi durable before any record of the work, is no part of the work rebuilt from the database; one that holds words is, though its provider reported no output", () => {
+  const usage = (output: number) => ({ input: 64_000, output, cacheRead: 0, cacheWrite: 0, totalTokens: 64_000 + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+  const input = { id: 1, kind: "rph.input", model: [{ role: "user", content: "Fixture: count the crates.", timestamp: 0 }] } as unknown as EntryRecord;
+  const cut = { id: 2, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
+  const said = { id: 3, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Fixture: forty crates." }], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
+  const thought = { id: 4, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "thinking", thinking: "Fixture: count again." }], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
+  expect(rebuilt([input, cut]).map((message) => message.role)).toEqual(["user"]);
+  expect(natural([input, cut, said, thought]).map(({ item }) => item.e)).toEqual([1, 3, 4]);
 });

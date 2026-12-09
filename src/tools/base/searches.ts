@@ -12,7 +12,7 @@ import type { JsonValue, SearchHit, StoreInfo, StoreItem, StoresPort, WebSearchC
 import { isRecord } from "../../contract/json";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { firstLine, gistLine, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
+import { firstLine, gistLine, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 import { SessionsStore } from "./sessions";
 
@@ -41,8 +41,10 @@ function inTurn<T>(lists: readonly (readonly T[])[], most: number): T[] {
  */
 function laid(words: Words, notices: Words, item: StoreItem, pull: Pull, sizes: PullSizes): string {
   const head = words("archive_item", { ref: item.ref, store: item.store, title: item.title });
-  const part = pull.how === "part" ? partOf(item.text, pull, sizes) : pull.how === "gist" ? firstLine(item.text) : undefined;
-  const note = part === undefined ? undefined : pull.how === "part" ? partLine(notices, "archive_search", part, item.text.length, sizes) : part.lines > 1 ? gistLine(notices, "archive_search", false, part.lines, item.text.length, sizes) : undefined;
+  // A part is held with its line and the item's head to the part's size.
+  const fitted = pull.how === "part" ? partWithLine(item.text, pull, sizes, (cut) => partLine(notices, "archive_search", cut, item.text.length, sizes), (head?.length ?? 0) + 1) : undefined;
+  const part = fitted !== undefined ? fitted.part : pull.how === "gist" ? firstLine(item.text) : undefined;
+  const note = part === undefined ? undefined : fitted !== undefined ? fitted.note : part.lines > 1 ? gistLine(notices, "archive_search", false, part.lines, item.text.length, sizes) : undefined;
   // A part that is the whole text, or a gist of a text of one line, is the text as it is.
   if (part === undefined || note === undefined) return shown([head, item.text]).join("\n");
   return shown([head, part.text, note]).join("\n");
@@ -54,6 +56,7 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
     name: "archive_search",
     family: "stores",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, stores: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 }, ref: { type: "string" }, ...PULL_PROPERTIES }, [], own),
     async run(args, ctx) {
@@ -67,7 +70,7 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
       if (ref !== undefined) {
         const item = (await sessions.read(scope, ref)) ?? (await stores?.read(scope, ref));
         if (item === undefined) return answer(words("no_item", { ref }), true);
-        return answer(laid(words, await noticesOf(deps.guidance), item, pullOf(given), deps.sizes));
+        return answer(laid(words, await noticesOf(deps.guidance), item, pullOf(given), deps.sizes(ctx.agent, "archive_search")));
       }
       const query = text(given, "query")?.trim() || undefined;
       if (query === undefined) return answer(words("archive_needs"), true);
@@ -141,6 +144,7 @@ export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): 
     name: "web_search",
     family: "web",
     tier: "external",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 } }, ["query"], own),
     async run(args, ctx) {

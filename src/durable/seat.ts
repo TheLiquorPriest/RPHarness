@@ -54,12 +54,12 @@ import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, 
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
-import { handedOnly } from "../loop/check";
+import { type DataMisfit, dataMisfit, handedOnly, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
 import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type LoopCalls, type LoopHeldTool, type LoopMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
-import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_READ } from "./loop";
+import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./loop";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
@@ -67,7 +67,7 @@ import { keepBeforeMigration } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
-import type { Joins } from "../loop/types";
+import type { Joins, KeptAt, KeptDocs } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
 export interface SeatTelemetry {
@@ -115,6 +115,12 @@ interface SeatRunOptions {
   telemetry?(): Promise<SeatTelemetry | undefined>;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
   models?(): Models;
+  /**
+   * Told of a model's call whose tool gave data that does not fit the tool's `dataSchema` (or gave
+   * none where it gives some): the value is dropped, and what the model reads stands as it is. Pi's
+   * own report of it is not passed on (`report`): this is it.
+   */
+  misfit?(tool: string, misfit: DataMisfit): void;
   /** The harness's picture processor for fitting (`Images.fitting`), which fits the pictures of every call's answer to what its agent's model takes, through Pi's `fit-images`. None: pictures go as their tools gave them. */
   pictures?: ImageProcessor;
 }
@@ -187,6 +193,38 @@ const REPEATS = defineDoc<{ wrote: string[]; rows: { [agent: string]: JsonObject
   initial: () => ({ wrote: [], rows: {} }),
   checkpointWhen: () => true,
 });
+
+/**
+ * An agent's `todo` list, a document of its conversation: the work it was written for (`workOf`: a
+ * turn, whatever run of it, or a job's or a talk's run) and its items. Rewindable, so a fork of the
+ * conversation starts with it as it stood at the fork; a handoff and a compaction change no document.
+ * A list of other work reads as none.
+ */
+const TODO = defineDoc<{ work: string | null; items: { text: string; done: boolean }[] }>({
+  kind: "rph.todo",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ work: null, items: [] }),
+  checkpointWhen: () => true,
+});
+
+/** What `workflow` keeps of an agent's work, a document of its conversation as `TODO` is: the work, the workflow chosen, those given whole, and the skills their phases gave. */
+const WORKFLOW = defineDoc<{ work: string | null; chosen: string | null; loaded: string[]; skills: string[] }>({
+  kind: "rph.workflow",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] }),
+  checkpointWhen: () => true,
+});
+
+/** The work a kept document is for (`Kept`): the turn, whatever run of it, or else the run. */
+function workOf(at: KeptAt): string {
+  return at.scope.turn !== undefined ? `turn ${at.scope.turn}` : `run ${at.run}`;
+}
 
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
 const KEYS = defineDocFamily<{ id: number }, number>({
@@ -299,6 +337,11 @@ export class Seat {
   readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
   #lost: SeatOptions["lost"];
   #unkept: SeatOptions["unkept"];
+  #misfit: SeatOptions["misfit"];
+  /** The schema of each tool's data, by its name, as it is declared (`LoopHeldTool.dataSchema`). */
+  readonly #dataSchemas = new Map<string, JsonObject>();
+  /** The tasks of the model's calls whose data was dropped as not fitting, until Pi's report of each is heard and kept from the host (`misfit` told it). */
+  readonly #dropped = new Set<TaskId>();
   /** The root session it holds (`SeatOptions.owner`). */
   #owner: SeatOptions["owner"];
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
@@ -356,7 +399,7 @@ export class Seat {
     // Pi's own fitting of an answer's pictures comes first, so that RPH's steps after a call see them fitted.
     const fitting = options.pictures === undefined ? undefined : createFitImagesExtension(options.pictures);
     if (fitting !== undefined) registry.install(fitting);
-    const holder: { loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
+    const holder: { dropped?: (task: TaskId) => boolean; loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
     const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
     const harness = await Harness.open(
       storage,
@@ -375,7 +418,11 @@ export class Seat {
           // A conversation selects `rph` and, by its own configuration, its agent's wraps alone: never another agent's. The extension is found by its name as it is installed.
           extensions: [...(fitting !== undefined ? [defineExtension({ name: fitting.name })] : []), defineExtension({ name: RPH })],
         },
-        onReport: (report) => options.report(report),
+        // Pi's report of a tool whose data it dropped from a model's call is the seat's `misfit`, told already.
+        onReport: (report) => {
+          if (report.kind === "extension_error" && report.task !== undefined && holder.dropped?.(report.task.id) === true) return;
+          options.report(report);
+        },
         ...(readOnly ? { readOnly: true } : {}),
         ...(telemetry !== undefined ? { telemetry: telemetry.context } : {}),
       },
@@ -386,6 +433,8 @@ export class Seat {
     });
     const seat = new Seat(harness, registry, options.report, db, own, telemetry);
     seat.#lost = options.lost;
+    seat.#misfit = options.misfit;
+    holder.dropped = (task) => seat.#dropped.delete(task);
     seat.#unkept = options.unkept;
     seat.#owner = options.owner;
     seat.#settled = options.settled;
@@ -493,6 +542,7 @@ export class Seat {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
+    const kept = await this.#kept(conversation, context);
     const initial = [...view];
     // What its next request carries before what it is started with: the work it goes on from, then what was given to it and went into no request.
     const held = [...view, ...queued];
@@ -504,7 +554,7 @@ export class Seat {
         message.content = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
         message.isError = true;
       }
-      const loop = new DurableLoop(this, conversation, options, tools, view, calls, queued, span);
+      const loop = new DurableLoop(this, conversation, options, tools, view, calls, kept, queued, span);
       this.#loops.set(conversation, loop);
       this.#made.get(conversation)?.resolve(loop);
       this.#made.delete(conversation);
@@ -1045,7 +1095,79 @@ export class Seat {
     const details = result.details;
     const kept = typeof details === "object" && details !== null && !Array.isArray(details) ? details : {};
     const read = Array.isArray(kept[FOUND_READ]) ? (kept[FOUND_READ] as unknown as ToolContent[]) : [];
-    return { read, isError: result.isError, ...(kept[FOUND_DETAILS] !== undefined ? { details: kept[FOUND_DETAILS] } : {}) };
+    // Whether it failed as the steps after it answered it: Pi fails a nested call whose data does not fit, which the model's answer is not.
+    const isError = typeof kept[FOUND_FAILED] === "boolean" ? kept[FOUND_FAILED] : result.isError;
+    return { read, isError, ...(kept[FOUND_DETAILS] !== undefined ? { details: kept[FOUND_DETAILS] } : {}) };
+  }
+
+  /**
+   * A model's call's result with its data as Pi will keep it: the tool's own where it fits the tool's
+   * schema; dropped where it does not, or where a tool that gives data gave none, the seat's `misfit`
+   * told and Pi's report of it kept back, so that what the model reads stands as it is. A call that
+   * ended without its tool's answer (`code`) has none to check.
+   */
+  #fitted(task: TaskId, tool: string, result: ToolExecutionResult, code: string | undefined): ToolExecutionResult {
+    const misfit = this.#misfitOf(tool, result, code);
+    if (misfit === undefined) return result;
+    this.#dropped.add(task);
+    this.#misfit?.(tool, misfit);
+    const { structuredOutput: _dropped, ...rest } = result;
+    return rest;
+  }
+
+  /** Where the data of a call of `tool` that ran (no `code`) does not fit the tool's schema, or is missing from an answer not marked an error; none for a tool that gives no data. */
+  #misfitOf(tool: string, result: ToolExecutionResult, code: string | undefined): DataMisfit | undefined {
+    const schema = this.#dataSchemas.get(tool);
+    if (schema === undefined || code !== undefined) return undefined;
+    // A schema no data can be checked by: any data its answer gives is left out, and none to leave out is no misfit.
+    const unread = unreadSchema(schema);
+    if (unread !== undefined) return result.structuredOutput === undefined ? undefined : unread;
+    if (result.structuredOutput === undefined) return result.isError === true ? undefined : { at: "", kind: "required" };
+    return dataMisfit(schema, result.structuredOutput);
+  }
+
+  /**
+   * The documents of `conversation` its agent's own tools keep (`TODO`, `WORKFLOW`), read as they
+   * stand now: each written through in the call that changes it (that call's commit), or the seat's
+   * own commit outside one.
+   */
+  async #kept(conversation: ConversationId, context: Context): Promise<KeptDocs> {
+    const [todo, workflow] = await Promise.all([this.harness.snapshot(TODO, conversation, context), this.harness.snapshot(WORKFLOW, conversation, context)]);
+    let list = { work: todo?.work ?? null, items: [...(todo?.items ?? [])] };
+    let followed = { work: workflow?.work ?? null, chosen: workflow?.chosen ?? null, loaded: [...(workflow?.loaded ?? [])], skills: [...(workflow?.skills ?? [])] };
+    const commit = async (change: (tx: Parameters<Parameters<Harness["commit"]>[0]>[0]) => Promise<void>): Promise<void> => {
+      const call = this.#call();
+      if (call !== undefined) await call.api.commit(change, call.context);
+      else await this.harness.commit(change, this.own);
+    };
+    return {
+      todo: {
+        now: (at) => (list.work === workOf(at) ? list.items : []),
+        write: async (at, items) => {
+          list = { work: workOf(at), items: items.map((item) => ({ text: item.text, done: item.done })) };
+          const kept = list;
+          await commit(async (tx) => {
+            const doc = await tx.doc(TODO, conversation);
+            doc.work = kept.work;
+            doc.items = kept.items.map((item) => ({ ...item }));
+          });
+        },
+      },
+      workflow: {
+        now: (at) => (followed.work === workOf(at) ? { ...(followed.chosen !== null ? { chosen: followed.chosen } : {}), loaded: followed.loaded, skills: followed.skills } : { loaded: [], skills: [] }),
+        write: async (at, value) => {
+          followed = { work: workOf(at), chosen: value.chosen ?? null, loaded: [...value.loaded], skills: [...value.skills] };
+          const kept = followed;
+          await commit(async (tx) => {
+            const doc = await tx.doc(WORKFLOW, conversation);
+            doc.work = kept.work;
+            doc.chosen = kept.chosen;
+            doc.loaded = [...kept.loaded];
+            doc.skills = [...kept.skills];
+          });
+        },
+      },
+    };
   }
 
   /** Where the row of the same call is kept for `agent` of `run` (`REPEATS`). */
@@ -1090,7 +1212,7 @@ export class Seat {
   /** Keeps each of `tools` in `TOOLS` as it is declared now, where this process has not kept it so: one commit for those that changed. */
   async #keepOffered(tools: readonly LoopHeldTool[]): Promise<void> {
     const changed = tools.flatMap((tool) => {
-      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}) };
+      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
       const text = JSON.stringify(declared);
       return this.#offered.get(tool.name) === text ? [] : [{ name: tool.name, declared, text }];
     });
@@ -1200,8 +1322,18 @@ export class Seat {
               // A question of a call that ended without its answer, whatever ended it (a stop, the work's end, a restart that cut it off, its tool gone), no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
               await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
               if (loop === undefined) return undefined;
-              if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
-              return loop.after(call.id, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+              if (call.parent !== undefined) {
+                // A found tool's call, carried for the model's, is a model's call: data that does not fit is left out and told as a held call's is, and its carrier reads past Pi's failure of the nested call (`FOUND_FAILED`). A program's own call keeps its data for Pi to judge, unless its schema is none, which Pi is not given.
+                const misfit = this.#misfitOf(call.name, result, code);
+                const carried = call.id.endsWith(`/${FOUND}`);
+                if (misfit !== undefined && (carried || misfit.kind === "schema")) {
+                  this.#misfit?.(call.name, misfit);
+                  const { structuredOutput: _dropped, ...rest } = result;
+                  return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
+                }
+                return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+              }
+              return loop.after(call.id, call.name, argumentsOf(call.arguments), this.#fitted(api.taskId, call.name, result, code), code, hookContext.abortSignal);
             },
           }),
         ],
@@ -1220,12 +1352,16 @@ export class Seat {
    * conversation's ledger (`pi.usage.tools`).
    */
   #tool(held: LoopHeldTool): ToolRegistration {
+    if (held.dataSchema !== undefined) this.#dataSchemas.set(held.name, held.dataSchema);
+    else this.#dataSchemas.delete(held.name);
     return defineTool({
       name: held.name,
       description: held.general.description,
       parameters: held.general.parameters,
       deferred: true,
       replay: held.replay ?? "unsafe",
+      // A schema no data can be checked by is not given Pi, whose own check of it would fault the call: its data is left out of every answer (`#misfitOf`).
+      ...(held.dataSchema !== undefined && unreadSchema(held.dataSchema) === undefined ? { structuredOutputSchema: held.dataSchema } : {}),
       ...(held.sequential === true ? { executionMode: "sequential" as const } : {}),
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (args, api, callContext): Promise<ToolExecutionResult | ToolPark> => {
@@ -1372,5 +1508,6 @@ async function liveOffered(harness: Harness, readOnly: boolean, context: Context
 /** A tool as `TOOLS` keeps it, offered as it was. */
 function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
   const general = kept["general"] as unknown as LoopHeldTool["general"];
-  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}) };
+  const dataSchema = kept["dataSchema"];
+  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
 }

@@ -46,7 +46,7 @@ import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, t
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
-import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
+import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
@@ -54,7 +54,7 @@ import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadO
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
-import { type WorkflowEvent, WorkflowRuns } from "../tools/base/workflow";
+import type { WorkflowEvent } from "../tools/base/workflow";
 import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
@@ -385,9 +385,8 @@ export class Turn {
   readonly #desk = new ReplyDesk();
   /** The families whose guide a tool search gave each agent of the turn but the lead (the lead's are the session's, in its cache). */
   readonly #guides = new Map<string, Set<string>>();
-  readonly #todos = new TodoLists();
-  /** What the workflow tool keeps of each agent's run in this turn: the workflow it chose, and the skills its phases gave. */
-  readonly #workflowRuns = new WorkflowRuns();
+  /** The last runner of each agent of the turn, by its id, kept after its work ended: what its documents hold for the turn's run is read through it (`AgentRunner.todo`). */
+  readonly #runners = new Map<string, AgentRunner>();
   /** The workflows the lead's briefing was handed whole for a situation of the turn, by name. */
   #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
@@ -1121,10 +1120,16 @@ export class Turn {
     this.#hooked = joined(started.added);
     // A request that carries no prompt (a run asked for to settle a turn's records, say) leaves the prompt's record as it was: nothing of it is compared, kept or saved, no view of it is written over the turn's, and its prompt tools find none.
     if (req.prompt.length > 0) {
-      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, by: this.#lead, sceneMap: this.#sceneMap() });
+      // The turn it follows may have been played in the chat this one was branched from: its prompt is compared with that turn's there.
+      const parentChat = req.parent === undefined || req.parent === null ? undefined : file.log.turn(req.parent)?.played?.chat;
+      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, ...(parentChat !== undefined && parentChat !== scope.chat ? { parentChat } : {}), by: this.#lead, sceneMap: this.#sceneMap() });
       this.#prompt = prompt;
       this.#notices = located.notices.length;
-      this.#front = frontTexts(prompt, located.front);
+      // Where nothing of it is shared with a turn before (a session's first turn, a prompt changed from its start), the mark at the front goes at the end of its own prompt, so that the turn after it reads all of it from the cache.
+      // A prefilled start the prompt ends with is no history: the next turn's prompt has the reply in its place.
+      const front = frontTexts(prompt, located.front);
+      const own = req.prefill !== undefined && req.prompt.at(-1)?.role === "assistant" ? prompt.texts.slice(0, -1) : prompt.texts;
+      this.#front = front.length > 0 ? front : frontTexts(prompt, { length: own.reduce((chars, text) => chars + text.length, 0) });
       if (located.notices.length > 0) this.#trace.event(this.#lead, undefined, { kind: "prompt_notices", notices: located.notices });
       // The views are written alongside the lead's run, not before its first call; a read of one waits for its write, and the turn's end for them all.
       if (places.turn !== undefined) {
@@ -1696,6 +1701,7 @@ export class Turn {
    */
   #track(entry: { runner: AgentRunner; work: Work }): () => void {
     this.#working.add(entry);
+    this.#runners.set(entry.runner.agent.id, entry.runner);
     if (this.#stopped) entry.work.stop();
     else if (this.#timeUp !== undefined) entry.runner.limit(this.#timeUp);
     return () => this.#working.delete(entry);
@@ -1762,7 +1768,6 @@ export class Turn {
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
       words: (name, fields) => this.#words(name, fields),
-      todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
       reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
@@ -1782,7 +1787,6 @@ export class Turn {
       // The lead's run is the general one; each agent the team made, the one it was made for.
       runOf: (agent) => this.#team?.runOf(agent.id) ?? {},
       workflows: {
-        runs: this.#workflowRuns,
         traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
         handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
       },
@@ -1931,7 +1935,7 @@ export class Turn {
 
   /** RPH's own facts for an agent, now (§5.4 "Facts"). */
   #ownFacts(agent: AgentRef): OwnFactValues {
-    const open = this.#todos.get(agent.id).filter((item) => !item.done);
+    const open = (this.#runners.get(agent.id)?.todo() ?? []).filter((item) => !item.done);
     // What is left to the agent at work under its own limits and the turn's.
     const runner = [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
     const left = leftFact(runner?.left() ?? {}, this.#limits.left());
@@ -2633,6 +2637,8 @@ export class Turn {
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
+      // The prompt's front, which its request holds where it is given the prompt: marked there as the lead's is. Whether the chat is in play it is not told, as before.
+      cache: () => (this.#front.length > 0 ? { front: this.#front } : {}),
       // Its conversation is read again at its next part, whether or not it holds a tool; kept warm between its stretches while the reply is not released.
       readAgain: true,
       warmBetween: () => this.#warmBetween() && this.#team?.gone(ref.id) !== true,

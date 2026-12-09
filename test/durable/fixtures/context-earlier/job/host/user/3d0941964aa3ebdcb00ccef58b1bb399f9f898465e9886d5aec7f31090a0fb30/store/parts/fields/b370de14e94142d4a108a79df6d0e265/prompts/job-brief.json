@@ -1,0 +1,7 @@
+{
+  "agent": "keeper-1",
+  "definition": "keeper",
+  "job": true,
+  "task": "Fixture: read the log and say when the lamp was lit.",
+  "attachments": []
+}

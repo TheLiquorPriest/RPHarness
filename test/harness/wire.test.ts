@@ -56,19 +56,30 @@
 // job, so that what moves when it does shows as the difference it is. No case's request may carry any of Pi Durable's own
 // words for a compaction (`PI_WORDS`).
 //
+// Two cases hold the two other shapes that carry Anthropic's cache marks (4.88): OpenRouter's
+// Anthropic models over chat completions in Anthropic's convention, and Bedrock's Claude, whose client
+// is the AWS SDK's own, over HTTP/2 to a server of the test's that answers in Bedrock's event stream.
+// Bedrock's record writes the server's address as `<server>` and the SDK's id of each call as
+// `<invocation-id>`, checked to be one.
+//
 // What a request carries of the machine it runs on (its platform, its architecture, the runtime's
-// version, which some clients put in their headers) is written in the record as a name in angle
-// brackets, and the test checks it is the machine's own: the record holds across machines, and no
-// byte of the request is passed over. To make the record again: `RPH_WIRE_RECORD=1 bun test
+// version, the system's release, which some clients put in their headers) is written in the record as
+// a name in angle brackets, and the test checks it is the machine's own: the record holds across
+// machines, and no byte of the request is passed over. To make the record again: `RPH_WIRE_RECORD=1 bun test
 // test/harness/wire.test.ts`.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer, type ServerHttp2Stream } from "node:http2";
+import { release } from "node:os";
 import { join } from "node:path";
+import type { Provider } from "@earendil-works/pi-ai";
+import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 import type { ApprovalsPort, ConnectionInput, JsonObject, SwitchesPort } from "../../src/contract";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
 import { LEAD_FILE } from "../lead-file";
 import { CHAT, type HostToolFixture, png, PROMPT, request, type Stage, stage, USER } from "./support";
+import { bedrockRefusal, bedrockRefused, bedrockStreamed, type Step as Answer } from "./wire-answers";
 import { holdsNoPiWords } from "./wire-record";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire");
@@ -174,17 +185,25 @@ const MACHINE: readonly [string, string][] = [
   ["<node-version>", process.version.replace(/^v/, "")],
   ["<platform>", process.platform],
   ["<arch>", process.arch],
+  ["<os-release>", release()],
 ];
 
 /** What of the machine a header's value names, written as its name: only within a header known to carry it, so no body byte is touched. */
-const MACHINE_HEADERS: Readonly<Record<string, true>> = { "user-agent": true, "x-stainless-os": true, "x-stainless-arch": true, "x-stainless-runtime": true, "x-stainless-runtime-version": true, "x-goog-api-client": true };
+const MACHINE_HEADERS: Readonly<Record<string, true>> = { "user-agent": true, "x-amz-user-agent": true, "x-stainless-os": true, "x-stainless-arch": true, "x-stainless-runtime": true, "x-stainless-runtime-version": true, "x-goog-api-client": true };
 
 /** The OS's name as the Stainless clients write it. */
 const STAINLESS_OS: Readonly<Record<string, string>> = { darwin: "MacOS", linux: "Linux", win32: "Windows" };
 
+/** The form of the AWS SDK's id of a call, which it makes afresh for each. */
+const INVOCATION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 function onRecord(request: Wired): Wired {
   const headers = Object.fromEntries(
     Object.entries(request.headers).map(([name, value]) => {
+      if (name === "amz-sdk-invocation-id") {
+        expect(value).toMatch(INVOCATION);
+        return [name, "<invocation-id>"];
+      }
       if (!Object.hasOwn(MACHINE_HEADERS, name)) return [name, value];
       let named = name === "x-stainless-os" ? value.replace(STAINLESS_OS[process.platform] ?? process.platform, "<os>") : value;
       for (const [label, actual] of MACHINE) if (actual !== "") named = named.split(actual).join(label);
@@ -228,6 +247,8 @@ interface Case {
   approvals?: ApprovalsPort;
   /** The host's switches. */
   switches?: SwitchesPort;
+  /** Bedrock's: its client, the AWS SDK's own, reaches an HTTP/2 server of the test's, answered in Bedrock's event stream. */
+  bedrock?: true;
 }
 
 // The agents of the cases that hold each kind of run this patch moves onto a seat (4.82): an agent
@@ -366,6 +387,8 @@ const CASES: readonly Case[] = [
   { name: "anthropic-budget-connection", connection: { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-haiku-4-5" }, key: "sk-ant-api03-wire-0123456789abcdefghij", config: "calls:\n  thinkingBudgets:\n    high: 6000\nconnections:\n  Anthropic:\n    thinkingBudgets:\n      high: 900\n" },
   { name: "google-budget", connection: { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, key: KEY, config: "calls:\n  thinkingBudgets:\n    high: 3000\n" },
   { name: "google-budget-connection", connection: { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, key: KEY, config: "calls:\n  thinkingBudgets:\n    high: 3000\nconnections:\n  Gemini:\n    thinkingBudgets:\n      high: 700\n" },
+  { name: "openrouter-anthropic-completions", connection: { name: "OpenRouter Claude", provider: "openrouter", auth: "key", model: "anthropic/claude-sonnet-5:batch" }, key: KEY },
+  { name: "bedrock", connection: { name: "Bedrock", provider: "amazon-bedrock", auth: "key", model: "anthropic.claude-haiku-4-5-20251001-v1:0" }, key: "bedrock-api-key-wire-0123456789", bedrock: true },
   { name: "compatible-tools-as-text", connection: { name: "Harbour text", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8083/v1", model: "fixture-model" }, turns: [[{ text: REPLY }]], files: { ".agents/lead.md": LEAD_AS_TEXT } },
 ];
 
@@ -444,6 +467,7 @@ const CALL_CASES: readonly Case[] = [
 ];
 
 let open: Stage | undefined;
+const closing: (() => void)[] = [];
 const realFetch = globalThis.fetch;
 beforeEach(() => {
   globalThis.fetch = realFetch;
@@ -452,12 +476,47 @@ afterEach(async () => {
   globalThis.fetch = realFetch;
   await open?.close();
   open = undefined;
+  for (const close of closing.splice(0)) close();
 });
+
+/** Bedrock's server: HTTP/2, each request kept as it came (its address as `<server>`), answered in Bedrock's event stream with the next of `steps`; and pi-ai's Bedrock provider with its models at the server's address. */
+async function bedrockServer(steps: readonly Step[]): Promise<{ wired: Wired[]; provider: Provider }> {
+  const wired: Wired[] = [];
+  const h2 = createServer();
+  h2.on("stream", (stream: ServerHttp2Stream, headers) => {
+    let body = "";
+    stream.on("data", (chunk: Buffer) => {
+      body += chunk.toString("utf8");
+    });
+    stream.on("end", () => {
+      const named = Object.entries(headers).flatMap(([name, value]) => (name.startsWith(":") ? [] : [[name, String(value)] as const]));
+      wired.push({ url: `<server>${String(headers[":path"])}`, method: String(headers[":method"]), headers: Object.fromEntries(named.sort(([a], [b]) => a.localeCompare(b))), body });
+      // A request Bedrock's Converse refuses by its rules is refused here as it would be.
+      const refused = bedrockRefused(body);
+      if (refused !== undefined) {
+        const refusal = bedrockRefusal(refused);
+        stream.respond({ ":status": refusal.status, ...refusal.headers });
+        stream.end(refusal.body);
+        return;
+      }
+      stream.respond({ ":status": 200, "content-type": "application/vnd.amazon.eventstream" });
+      // Its turns are a call and a reply: no step of a raw answer or an id of its own.
+      stream.end(Buffer.from(bedrockStreamed((steps[wired.length - 1] ?? { text: REPLY }) as Answer, wired.length)));
+    });
+  });
+  await new Promise<void>((listening) => h2.listen(0, "127.0.0.1", () => listening()));
+  closing.push(() => h2.close());
+  const address = `http://127.0.0.1:${(h2.address() as { port: number }).port}`;
+  const real = amazonBedrockProvider();
+  return { wired, provider: { ...real, getModels: () => real.getModels().map((model) => ({ ...model, baseUrl: address })) } };
+}
 
 /** Plays the case's turns on its one connection, then what follows them, and gives every request its server received. */
 async function played(c: Case): Promise<Wired[]> {
   const turns = c.turns ?? [TURN, TURN];
   const { fetch, wired } = server(turns.flat(), c.classes, c.counted === true ? (body) => Math.ceil(body.length / 4) : undefined);
+  const bedrock = c.bedrock === true ? await bedrockServer(turns.flat()) : undefined;
+  const sent = bedrock?.wired ?? wired;
   // Every client goes out through the layer's own fetch: the process's own refuses, so a request that went another way fails the case.
   globalThis.fetch = Object.assign(
     async (): Promise<Response> => {
@@ -465,7 +524,7 @@ async function played(c: Case): Promise<Wired[]> {
     },
     { preconnect: (): void => undefined },
   );
-  const s = (open = await stage({ fetch, answers: [], ...(c.durable === true ? { durable: true } : {}), ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}), ...(c.tools !== undefined ? { tools: c.tools } : {}), ...(c.approvals !== undefined ? { approvals: c.approvals } : {}), ...(c.switches !== undefined ? { switches: c.switches } : {}) }));
+  const s = (open = await stage({ fetch, ...(bedrock !== undefined ? { providers: [bedrock.provider] } : {}), answers: [], ...(c.durable === true ? { durable: true } : {}), ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}), ...(c.tools !== undefined ? { tools: c.tools } : {}), ...(c.approvals !== undefined ? { approvals: c.approvals } : {}), ...(c.switches !== undefined ? { switches: c.switches } : {}) }));
   if (c.signin !== undefined) await s.env.models.saveSecrets({ user: USER }, { v: 1, keys: {}, signins: { [c.signin.provider]: { type: "oauth", access: c.signin.access, refresh: "wire-refresh", expires: 4_102_444_800_000 } } });
   const saved = await s.harness.models.save(USER, c.window !== undefined ? { ...c.connection, limits: { [c.connection.model ?? ""]: { contextWindow: c.window } } } : c.connection, c.key);
   await s.harness.models.setDefault(USER, saved.id);
@@ -478,8 +537,8 @@ async function played(c: Case): Promise<Wired[]> {
     parent = id;
   }
   await c.after?.(s, saved.id);
-  expect(wired.length).toBe(c.requests ?? turns.flat().length);
-  return wired.map(onRecord);
+  expect(sent.length).toBe(c.requests ?? turns.flat().length);
+  return sent.map(onRecord);
 }
 
 /** The case played, held to its record byte for byte. `again`: `RPH_WIRE_RECORD=1` makes its record again; else only a record that is not there yet is made. */

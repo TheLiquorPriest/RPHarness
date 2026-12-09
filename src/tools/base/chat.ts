@@ -7,7 +7,7 @@
 // A long answer is clipped by what runs around every call (the user's `results.clipChars`), as every
 // tool's is.
 import type { ChatMessage, JsonValue } from "../../contract";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
+import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown as kept, wordsOf } from "./deps";
 
@@ -114,6 +114,9 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
   };
 }
 
+/** What `chat_search` gives a program: its hits as their lines name them (`meaning` found by meaning, `outside_story` outside the story). */
+const CHAT_SEARCH_DATA = DATA.object({ hits: DATA.list(DATA.object({ index: DATA.count, id: DATA.string, name: DATA.string, snippet: DATA.string, meaning: DATA.boolean, outside_story: DATA.boolean }, ["index", "id", "name", "snippet"])) }, ["hits"]);
+
 export function chatSearch(deps: BaseToolsDeps): OwnTool {
   const own = deps.texts.get("chat_search");
   return {
@@ -125,6 +128,7 @@ export function chatSearch(deps: BaseToolsDeps): OwnTool {
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 }, story: { type: "boolean" } }, ["query"], own),
+    dataSchema: CHAT_SEARCH_DATA,
     async run(args, ctx) {
       const at = await inChat(deps.guidance, ctx, "chat_search");
       if ("answer" in at) return at.answer;
@@ -135,11 +139,10 @@ export function chatSearch(deps: BaseToolsDeps): OwnTool {
       const asked = story ? deps.perCall : limit;
       const [words, found] = await Promise.all([wordsOf(deps.guidance), deps.env.chat.search(at.scope, { text: text(given, "query") ?? "", ...(asked !== undefined ? { limit: asked } : {}) })]);
       const hits = (story ? found.filter((hit) => hit.story !== false) : found).slice(0, limit ?? deps.perCall);
-      if (hits.length === 0) return answer(words("none_found"));
-      return linesAnswer(
-        hits.map((hit) => words("chat_hit", { index: hit.index, id: hit.id, name: hit.name, snippet: hit.snippet, ...(hit.how === "meaning" ? { meaning: true } : {}), ...outside(hit) })),
-        "\n",
-      );
+      const fields = hits.map((hit) => ({ index: hit.index, id: hit.id, name: hit.name, snippet: hit.snippet, ...(hit.how === "meaning" ? { meaning: true as const } : {}), ...outside(hit) }));
+      const data: JsonValue = { hits: fields };
+      if (hits.length === 0) return { ...answer(words("none_found")), data };
+      return { ...linesAnswer(fields.map((hit) => words("chat_hit", hit)), "\n"), data };
     },
   };
 }

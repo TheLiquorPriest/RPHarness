@@ -31,8 +31,8 @@ import { userMessage } from "../harness/prompt";
 import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import type { Ratios } from "../model/ratio";
-import { answer, fileFind, fileRead, fileWrite, type OwnTool, Registry, replyEdit, replyRelease, type ReplyWork, todo, TodoLists, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
-import { BASE_TOOLS, baseTools, WorkflowRuns } from "../tools/base";
+import { answer, fileFind, fileRead, fileWrite, type OwnTool, Registry, replyEdit, replyRelease, type ReplyWork, todo, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
+import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { PullSizes } from "../tools/pull";
 import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
@@ -276,7 +276,6 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         })
       : core.hub.hold(ask.id),
   );
-  const todos = new TodoLists();
   /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A stretch's own run has neither. */
   const firstAt: { id?: string; key?: SessionKey } = {};
   /** What an agent of the run runs on and is held to in `run`, by the one order over the run's files (`runMeans`). */
@@ -303,7 +302,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
     toolFormerly: (tool) => registry?.formerly(tool) ?? [],
     facts: createFacts(env.facts, (_scope, agent) => {
-      const open = todos.get(agent.id).filter((item) => !item.done);
+      const open = (runners.get(agent.id)?.todo() ?? []).filter((item) => !item.done);
       const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
       // What is left under its own limits and its run's: a job's limits, or, for a stretch's own run, the turn's or the job's it is bound to while that run is open.
       const left = leftFact(runner?.left() ?? {}, bounds.left());
@@ -422,9 +421,12 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
   const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
+  /** The last runner of each agent of the job, by its id, kept after its work ended: what its documents hold for the job's run is read through it (`AgentRunner.todo`). */
+  const runners = new Map<string, AgentRunner>();
   /** Tracks a run of the job's while it works, so that a stop or the job's time reaches it; a run made ready after the job was stopped, or after its time ran out, is stopped, or held at that limit, at once: nothing of it is sent. */
   const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
     working.add(entry);
+    runners.set(entry.runner.agent.id, entry.runner);
     if (halt.signal.aborted) entry.work.stop();
     else if (timeUp !== undefined) entry.runner.limit(timeUp);
     return () => working.delete(entry);
@@ -654,7 +656,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     fileWrite({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
-    todo({ lists: todos, words, text: own.get("todo"), changed: (agent, items) => trace.event(agent, undefined, { kind: "todo", items: [...items] }) }),
+    todo({ words, text: own.get("todo"), changed: (agent, items) => trace.event(agent, undefined, { kind: "todo", items: [...items] }) }),
     ...(replying ? [writeReply(reply, own.get("write_reply")), replyEdit(reply, own.get("reply_edit")), replyRelease(reply, own.get("reply_release"))] : []),
     delegate(team, own.get("delegate")),
     task(team, own.get("task")),
@@ -683,7 +685,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       texts: own,
       runOf,
       skillsGiven: (agent) => rules.skillsGiven(agent),
-      workflows: { runs: new WorkflowRuns(), traced: (agent, event) => trace.event(agent, undefined, event) },
+      workflows: { traced: (agent, event) => trace.event(agent, undefined, event) },
       ids: () => core.ids(),
       gapHits: settings.gapHits,
       perCall: settings.perCall,
@@ -1010,6 +1012,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}), ...(room !== undefined ? { room: { ...room, added } } : {}) });
           entry = { runner, work };
           working.add(entry);
+          runners.set(runner.agent.id, runner);
           done = work.done;
         }
       }

@@ -180,6 +180,8 @@ export interface PromptTurnInput {
   messages: readonly PromptMessage[];
   /** The turn this one follows (`TurnRequest.parent`). */
   parent: string | null | undefined;
+  /** The chat that turn was played in, where it is not this one (a branched chat's first turn follows a turn of the chat it was branched from). */
+  parentChat?: string;
   /** The agent the turn is run for: a map the breakdown corrected is saved under its name. */
   by: AgentRef;
   /** The scene's copy of the map in the session's cache (§11, HT-23); absent: the host's map alone is used. */
@@ -239,7 +241,7 @@ export async function promptTurn(input: PromptTurnInput): Promise<{ prompt: Turn
     return undefined;
   };
   const memory = new PromptMemory(env.store, env.files);
-  const [prompt, before] = await Promise.all([TurnPrompt.read({ env, scope, messages: input.messages }), memory.before(scope, input.parent).catch(told("What the turn before held of its prompt could not be read."))]);
+  const [prompt, before] = await Promise.all([TurnPrompt.read({ env, scope, messages: input.messages }), memory.before(input.parentChat === undefined ? scope : { ...scope, chat: input.parentChat }, input.parent).catch(told("What the turn before held of its prompt could not be read."))]);
   if (input.sceneMap !== undefined) await sceneMapped(prompt, input.sceneMap).catch(told("The scene's copy of the prompt map could not be read or kept."));
   prompt.compareWith(before);
   const located = locatedOf(prompt, before);

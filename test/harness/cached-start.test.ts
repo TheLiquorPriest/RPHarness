@@ -5,26 +5,32 @@
 // Anthropic's API a turn reads the history through the front the turn before marked, and every call
 // carries its marks where they must sit. Three turns of three calls are played on each family of
 // request (Anthropic's Messages, OpenAI's Responses, a chat-completions server's through OpenRouter,
-// Google's Gemini, and DeepSeek's in the two-step form with a prefill), over a server answered from a
-// script, each turn's prompt the one before with the reply and a new message added, as a chat grows;
-// no record is kept. On Anthropic's API, the moments: a thing let go and brought back, a fork, a
-// compaction, a handoff, a restart and a branched chat. Then the check is held to what it claims: a
+// Google's Gemini, DeepSeek's in the two-step form with a prefill, OpenRouter's Anthropic models over
+// chat completions in Anthropic's convention, and Bedrock's Claude, whose server speaks HTTP/2 and
+// answers in Bedrock's event stream), over a server answered from a script, each turn's prompt the
+// one before with the reply and a new message added, as a chat grows; no record is kept. On each of
+// the three shapes that carry Anthropic's marks, the moments: a thing let go and brought back, a
+// fork, a compaction, a handoff, a restart, a branched chat, and the two-step narrator's prefill.
+// Then the check is held to what it claims: a
 // table of changes, each made to one request of those plays on every family it applies to, where
 // every change a provider's cache would miss on is refused and every change that is meant passes.
 // And every record the requests' tests keep (`fixtures/wire*/`) carries its marks where they must sit.
 //
-// Three cases are marked as failing today, each turned plain by the task that lays an agent's context
-// (4.88): a turn with no turn before (a chat's first, a branch's first) places no mark at the end of
-// its history, so the turn after it reads only what earlier marks hold; and a handoff, which lets go
-// of the prompt's own system messages, changes the one system block the opening shares with them.
+// A turn with no turn before marks the end of its own history, and a branched chat's first turn finds
+// the turn it follows in the chat it was branched from, so the turn after either reads all of it from
+// the cache; and the opening is a system block of its own, apart from the prompt's own system text,
+// so a handoff, which lets that text go, keeps the opening's cached start.
 // Every name, key and text is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createServer, type ServerHttp2Stream } from "node:http2";
 import { join } from "node:path";
+import type { Provider } from "@earendil-works/pi-ai";
+import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 import type { ConnectionInput, JsonValue, PromptMessage, TurnRequest } from "../../src/contract";
 import { type Call, cachedStart, callsOf, type Finding } from "./cached-start";
-import { CHARACTER, CHAT, heard, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
-import { apiOf, type Step, streamed } from "./wire-answers";
+import { CHARACTER, CHAT, heard, png, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
+import { type Api, apiOf, bedrockRefusal, bedrockRefused, bedrockStreamed, idOf, type Step, streamed } from "./wire-answers";
 import { type Wired, wired as kept } from "./wire-record";
 
 const REPLY = "<reply>The sea is grey and high.</reply>";
@@ -52,7 +58,7 @@ function promptOf(n: number): PromptMessage[] {
 const FRONTS = [undefined, ...Array.from({ length: 8 }, (_, n) => ask(n))];
 const READS = [undefined, String(HISTORY.at(-1)!.content), ...Array.from({ length: 8 }, (_, n) => ask(n))];
 
-type Kind = "anthropic" | "responses" | "chat" | "gemini" | "two-step";
+type Kind = "anthropic" | "responses" | "chat" | "gemini" | "two-step" | "chat-anthropic" | "bedrock";
 
 interface Family {
   name: string;
@@ -68,12 +74,21 @@ const FAMILIES: readonly Family[] = [
   { name: "a chat-completions server's, through OpenRouter", kind: "chat", connection: { name: "OpenRouter flash", provider: "openrouter", auth: "key", model: "~deepseek/deepseek-flash-latest" }, key: KEY },
   { name: "Google's Gemini", kind: "gemini", connection: { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, key: KEY },
 ];
+/** The two shapes besides Anthropic's Messages that carry its marks. */
+const OPENROUTER_CLAUDE: Family = { name: "OpenRouter's Anthropic models over chat completions", kind: "chat-anthropic", connection: { name: "OpenRouter Claude", provider: "openrouter", auth: "key", model: "anthropic/claude-sonnet-5:batch" }, key: KEY };
+const BEDROCK: Family = { name: "Bedrock's Claude", kind: "bedrock", connection: { name: "Bedrock", provider: "amazon-bedrock", auth: "key", model: "anthropic.claude-haiku-4-5-20251001-v1:0" }, key: "bedrock-api-key-start-0123456789" };
+/** The families whose provider keeps only what ends at a mark. */
+const MARKED: readonly Family[] = [ANTHROPIC, OPENROUTER_CLAUDE, BEDROCK];
+/** The API a family's requests speak, for the ids of the calls its server answers with. */
+const API_OF: Record<Kind, Api> = { anthropic: "anthropic", responses: "responses", chat: "chat", gemini: "gemini", "two-step": "chat", "chat-anthropic": "chat", bedrock: "bedrock" };
 const TWO_STEP: Family = { name: "DeepSeek's, in the two-step form whose narrator goes on from a prefill", kind: "two-step", connection: { name: "DeepSeek", provider: "deepseek", auth: "key", model: "deepseek-v4-pro" }, key: KEY };
 
 let open: Stage | undefined;
+const closing: (() => void)[] = [];
 afterEach(async () => {
   await open?.close();
   open = undefined;
+  for (const close of closing.splice(0)) close();
 });
 
 /** A provider's server: each request kept as it came, answered with the next of `steps`, the reply once they run out. */
@@ -93,10 +108,42 @@ interface Play {
   calls: Call[];
 }
 
+/** Bedrock's server: HTTP/2, each request kept as it came, answered in Bedrock's event stream with the next of `steps`; and a stand-in for pi-ai's Bedrock provider whose models are at its address. */
+async function bedrockServer(steps: Step[]): Promise<{ requests: Wired[]; provider: Provider }> {
+  const requests: Wired[] = [];
+  const h2 = createServer();
+  h2.on("stream", (stream: ServerHttp2Stream, headers) => {
+    let body = "";
+    stream.on("data", (chunk: Buffer) => {
+      body += chunk.toString("utf8");
+    });
+    stream.on("end", () => {
+      const named = Object.fromEntries(Object.entries(headers).flatMap(([name, value]) => (name.startsWith(":") ? [] : [[name, String(value)]])));
+      requests.push({ url: `${address}${String(headers[":path"])}`, method: String(headers[":method"]), headers: named, body });
+      // A request Bedrock's Converse refuses by its rules is refused here as it would be.
+      const refused = bedrockRefused(body);
+      if (refused !== undefined) {
+        const refusal = bedrockRefusal(refused);
+        stream.respond({ ":status": refusal.status, ...refusal.headers });
+        stream.end(refusal.body);
+        return;
+      }
+      stream.respond({ ":status": 200, "content-type": "application/vnd.amazon.eventstream" });
+      stream.end(Buffer.from(bedrockStreamed(steps.shift() ?? { text: REPLY }, requests.length)));
+    });
+  });
+  await new Promise<void>((listening) => h2.listen(0, "127.0.0.1", () => listening()));
+  closing.push(() => h2.close());
+  const address = `http://127.0.0.1:${(h2.address() as { port: number }).port}`;
+  const real = amazonBedrockProvider();
+  return { requests, provider: { ...real, getModels: () => real.getModels().map((model) => ({ ...model, baseUrl: address })) } };
+}
+
 /** A stage on one connection of `family`, its default, every call answered by `steps`; `played` reads what it sent with the turns' ids in the order they were played. */
 async function on(family: Family, steps: Step[], options: Partial<StageOptions> = {}) {
-  const wire = server(steps);
-  const s = (open = await stage({ fetch: wire.fetch, answers: [], ...options }));
+  const bedrock = family.kind === "bedrock" ? await bedrockServer(steps) : undefined;
+  const wire = bedrock ?? server(steps);
+  const s = (open = await stage({ fetch: "fetch" in wire ? wire.fetch : globalThis.fetch, ...(bedrock !== undefined ? { providers: [bedrock.provider] } : {}), answers: [], ...options }));
   const saved = await s.harness.models.save(USER, family.connection, family.key);
   await s.harness.models.setDefault(USER, saved.id);
   const ids: string[] = [];
@@ -123,9 +170,6 @@ function findings(play: Play): Finding[] {
   return cachedStart(play.requests, { calls: play.calls, fronts: FRONTS, reads: READS });
 }
 
-/** Whether a finding is the history the turn after a turn with none before does not read, which that turn's own case holds. */
-const afterFirst = (turns: readonly number[]) => (finding: Finding): boolean => finding.rule === "history" && turns.includes(finding.turn);
-
 /** Three turns on a family, played once for the cases that read them. */
 const plays = new Map<Kind, Promise<Play>>();
 function threeTurns(family: Family): Promise<Play> {
@@ -148,34 +192,56 @@ function threeTurns(family: Family): Promise<Play> {
 }
 
 describe("three turns' requests keep their cached start", () => {
-  for (const family of [...FAMILIES, TWO_STEP]) {
+  for (const family of [...FAMILIES, TWO_STEP, OPENROUTER_CLAUDE, BEDROCK]) {
     test(`on a connection of ${family.name}`, async () => {
-      expect(findings(await threeTurns(family)).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+      expect(findings(await threeTurns(family))).toEqual([]);
     });
   }
 });
 
-describe("on Anthropic's API, where the provider keeps only what ends at a mark", () => {
-  test.failing("the second turn of a session reads the first turn's history from the cache (fails today: a turn with no turn before marks no front, so the turn after it reads only the tools and the system; 4.88 turns it plain)", async () => {
-    expect(findings(await threeTurns(ANTHROPIC))).toEqual([]);
+for (const MARKS of MARKED) describe(`on ${MARKS.name}, where the provider keeps only what ends at a mark`, () => {
+  /** The id of the call the server's `n`th request is answered with, on this family. */
+  const id = (n: number): string => idOf(API_OF[MARKS.kind], n);
+
+  test("the second turn of a session reads the first turn's history from the cache: a turn with no turn before marks the end of its own history", async () => {
+    expect(findings(await threeTurns(MARKS))).toEqual([]);
+  });
+
+  test("a tool that answers with a picture: each request after it keeps one mark at its end, on a part its shape marks, and the opening's block its own", async () => {
+    const lead = "---\nname: chief\ndescription: Fixture lead with a camera.\nmodel: default\ntools: [lamp_photo, todo]\ngiven:\n  - prompt:*\n  - briefing\n---\nFixture chief: you run the turn and answer between <reply> and </reply>.\n";
+    const picture = { type: "image" as const, data: Buffer.from(png(40, 30)).toString("base64"), mimeType: "image/png" };
+    const { play, played } = await on(MARKS, [{ call: "lamp_photo", args: {} }, TURN[0]!, { text: REPLY }, ...TURN], { files: { ".agents/chief.md": lead }, tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture] }) } } });
+    await play(led("t1", 0, undefined, { lead: "chief" }));
+    await play(led("t2", 1, "t1", { lead: "chief" }));
+    expect(findings(played())).toEqual([]);
+  });
+
+  test("the two-step narrator's request, which ends on its prefilled start, has its history marked before the prefill, and each turn's narrator reads the history the turn before marked", async () => {
+    const { play, played } = await on(MARKS, [...NARRATED, ...NARRATED, ...NARRATED], { drafted: true });
+    await play(prefilled("t1", 0));
+    await play(prefilled("t2", 1, "t1"));
+    await play(prefilled("t3", 2, "t2"));
+    const sent = played();
+    expect(sent.requests).toHaveLength(12);
+    expect(findings(sent)).toEqual([]);
   });
 
   test("a thing let go, then brought back: each call after extends the call before it up to the thing, and the next turn reads the history the turn before marked", async () => {
     const steps: Step[] = [
       { call: "todo", args: { items: [{ text: "look at the sea", done: false }] } },
-      { call: "window", args: { let_go: [{ name: "call:toolu_1" }] } },
-      { call: "window", args: { bring_back: ["call:toolu_1"] } },
+      { call: "window", args: { let_go: [{ name: `call:${id(1)}` }] } },
+      { call: "window", args: { bring_back: [`call:${id(1)}`] } },
       { text: REPLY },
       ...TURN,
       ...TURN,
     ];
-    const { play, played } = await on(ANTHROPIC, steps, { files: { ".agents/chief.md": CHIEF } });
+    const { play, played } = await on(MARKS, steps, { files: { ".agents/chief.md": CHIEF } });
     await play(led("t1", 0, undefined, { lead: "chief" }));
     await play(led("t2", 1, "t1", { lead: "chief" }));
     await play(led("t3", 2, "t2", { lead: "chief" }));
     const sent = played();
     expect(sent.calls.map((call) => call.moment?.kind)).toEqual([undefined, undefined, "let-go", "bring-back", undefined, undefined, undefined, undefined, undefined, undefined]);
-    expect(findings(sent).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+    expect(findings(sent)).toEqual([]);
   });
 
   test("a pinned file changed in the middle of a run is handed again after the work: the call after extends the call before up to the old copy, whose place holds its `replaced` line; a start moved before it, or a new copy left out, is refused", async () => {
@@ -196,7 +262,7 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
     };
     const steps: Step[] = [{ call: "fixture_tide", args: {} }, { call: "todo", args: { items: [{ text: "look at the sea", done: false }] } }, { text: REPLY }];
     const chief = CHIEF.replace("tools: [todo, window, task]", "tools: [todo, window, task, fixture_tide]");
-    const made = await on(ANTHROPIC, steps, {
+    const made = await on(MARKS, steps, {
       filesPort: ear.wrap,
       tools: { fixture_tide: tide },
       config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n",
@@ -221,10 +287,16 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
       requests[1]!.body = JSON.stringify(body);
       return cachedStart(requests, { calls: sent.calls });
     };
-    expect(refused((body) => void ((body["system"] as Body[]).at(-1)!["text"] = `${String((body["system"] as Body[]).at(-1)!["text"])} X`)).map((finding) => finding.rule)).toContain("opening");
-    expect(refused((body) => void (body["messages"] as Body[]).splice(0, 1)).map((finding) => finding.rule)).toContain("extends");
+    expect(
+      refused((body) => {
+        const system = systemOf(MARKS.kind, body);
+        system.blocks[0]!["text"] = `X${String(system.blocks[0]!["text"])}`;
+        system.write(system.blocks);
+      }).map((finding) => finding.rule),
+    ).toContain("opening");
+    expect(refused((body) => void messagesOf(MARKS.kind, body).splice(0, 1)).map((finding) => finding.rule)).toContain("extends");
     const leftOut = refused((body) => {
-      const messages = body["messages"] as Body[];
+      const messages = messagesOf(MARKS.kind, body);
       messages.splice(messages.findLastIndex((message) => JSON.stringify(message).includes("sail at the second tide")), 1);
     });
     expect(leftOut.map((finding) => finding.detail)).toContain("given:file:persistent-workspace/plan.md is not handed again after all request 0 held");
@@ -232,7 +304,7 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
 
   test("a fork's first call is the call that asked for it, whole", async () => {
     const steps: Step[] = [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the sea.", fork: true }] } }, { text: "Fixture fork: the sea is weighed." }, { text: REPLY }];
-    const { play, played } = await on(ANTHROPIC, steps, { files: { ".agents/chief.md": CHIEF } });
+    const { play, played } = await on(MARKS, steps, { files: { ".agents/chief.md": CHIEF } });
     await play(led("t1", 0, undefined, { lead: "chief" }));
     const sent = played();
     expect(sent.calls.map((call) => call.moment?.kind)).toEqual([undefined, "fork", undefined]);
@@ -240,18 +312,18 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
   });
 
   test("after a restart, the next turn reads from the cache the history the turn before marked", async () => {
-    const { s, play, played } = await on(ANTHROPIC, [...TURN, ...TURN, ...TURN]);
+    const { s, play, played } = await on(MARKS, [...TURN, ...TURN, ...TURN]);
     await play(led("t1", 0));
     await play(led("t2", 1, "t1"));
     await s.restart(true);
     await play(led("t3", 2, "t2"));
-    expect(findings(played()).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+    expect(findings(played())).toEqual([]);
   });
 
   test("after a compaction, the turn's calls keep the opening and the history through the front, and the next turn reads it from the cache", async () => {
     const save = "Fixture save rule: record what should last, then say you are done.";
     const rule = `---\ndescription: Fixture - the lead's call before a compaction.\nagents: [lead]\nat: before-compaction\nrepeat: always\n---\n${save}\n`;
-    const { s, play, played } = await on(ANTHROPIC, [...TURN, ...TURN, ...TURN, { text: "Saved." }, { text: "Fixture summary." }, ...TURN, ...TURN], { config: "compaction:\n  keepTurns: 2\n", files: { ".rules/fixture-save.md": rule } });
+    const { s, play, played } = await on(MARKS, [...TURN, ...TURN, ...TURN, { text: "Saved." }, { text: "Fixture summary." }, ...TURN, ...TURN], { config: "compaction:\n  keepTurns: 2\n", files: { ".rules/fixture-save.md": rule } });
     await play(led("t1", 0));
     await play(led("t2", 1, "t1"));
     await play(led("t3", 2, "t2"));
@@ -260,13 +332,13 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
     await play(led("t5", 4, "t4"));
     const sent = played();
     expect(sent.calls.filter((call) => call.moment?.kind === "compaction")).toHaveLength(1);
-    expect(findings(sent).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+    expect(findings(sent)).toEqual([]);
   });
 
   /** A turn whose lead notes a line, hands off, then replies, and a turn after it. */
   async function handedOff(): Promise<Play> {
     const handoff: Step = { call: "window", args: { handoff: { note: "Fixture note: the sea was looked at.", keep: [] } } };
-    const { play, played } = await on(ANTHROPIC, [TURN[0]!, handoff, { text: REPLY }, ...TURN], { files: { ".agents/chief.md": CHIEF } });
+    const { play, played } = await on(MARKS, [TURN[0]!, handoff, { text: REPLY }, ...TURN], { files: { ".agents/chief.md": CHIEF } });
     await play(led("t1", 0, undefined, { lead: "chief" }));
     await play(led("t2", 1, "t1", { lead: "chief" }));
     const sent = played();
@@ -279,16 +351,16 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
   const handoffsSystem = (finding: Finding): boolean => finding.request === AFTER_HANDOFF || (finding.request === AFTER_HANDOFF + 1 && finding.rule === "opening");
 
   test("after a handoff, the lead's calls extend the call that follows it, and the next turn shares the opening and the history through the front with the turn's calls before it", async () => {
-    expect(findings(await handedOff()).filter((finding) => !afterFirst([1])(finding) && !handoffsSystem(finding))).toEqual([]);
+    expect(findings(await handedOff())).toEqual([]);
   });
 
-  test.failing("a handoff keeps the system's cached start (fails today: the opening block shares one system block with the prompt's own system messages, which the handoff lets go, so the call after it reads only the tools; 4.88 turns it plain)", async () => {
+  test("a handoff keeps the system's cached start: the opening is a system block of its own, apart from the prompt's own system text, which the handoff lets go", async () => {
     expect(findings(await handedOff()).filter(handoffsSystem)).toEqual([]);
   });
 
   /** A chat branched from the stage's at its second turn: its first two turns played after the stage's two, its line going on from the turn it was branched at. */
   async function branched(): Promise<Play> {
-    const { s, play, played } = await on(ANTHROPIC, [...TURN, ...TURN, ...TURN, ...TURN]);
+    const { s, play, played } = await on(MARKS, [...TURN, ...TURN, ...TURN, ...TURN]);
     await play(led("t1", 0));
     await play(led("t2", 1, "t1"));
     const branch = `${CHAT}-branch`;
@@ -308,10 +380,10 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
   const branchesFront = (finding: Finding): boolean => (finding.rule === "marks" && finding.turn === 2) || (finding.rule === "history" && finding.turn === 3);
 
   test("a branched chat's first turn reads from the cache the history the turn it was branched from marked", async () => {
-    expect(findings(await branched()).filter((finding) => !afterFirst([1])(finding) && !branchesFront(finding))).toEqual([]);
+    expect(findings(await branched())).toEqual([]);
   });
 
-  test.failing("the second turn of a branched chat reads its first turn's history from the cache (fails today: a branch's first turn finds no turn before in its own chat and marks no front, so the turn after it reads only what the chat it was branched from marked; 4.88 turns it plain)", async () => {
+  test("the second turn of a branched chat reads its first turn's history from the cache: a branch's first turn finds the turn it follows in the chat it was branched from, and marks its front", async () => {
     expect(findings(await branched()).filter(branchesFront)).toEqual([]);
   });
 });
@@ -342,6 +414,7 @@ function holders(value: JsonValue | undefined, key: string, out: Body[] = []): B
 }
 
 function toolsOf(kind: Kind, body: Body): JsonValue[] {
+  if (kind === "bedrock") return (body["toolConfig"] as Body)["tools"] as JsonValue[];
   const tools = body["tools"] as JsonValue[];
   return kind === "gemini" ? ((tools[0] as Body)["functionDeclarations"] as JsonValue[]) : tools;
 }
@@ -349,6 +422,16 @@ function toolsOf(kind: Kind, body: Body): JsonValue[] {
 /** The system's texts as blocks a change edits, and how they are written back. */
 function systemOf(kind: Kind, body: Body): { blocks: Body[]; write: (blocks: Body[]) => void } {
   if (kind === "anthropic") return { blocks: body["system"] as Body[], write: (blocks) => (body["system"] = blocks) };
+  if (kind === "bedrock") {
+    // Each block with the point after it, where it had one.
+    const list = body["system"] as Body[];
+    const pointAfter = new Map(list.flatMap((block, at) => (block["cachePoint"] === undefined && list[at + 1]?.["cachePoint"] !== undefined ? [[block, list[at + 1]!] as const] : [])));
+    return { blocks: list.filter((block) => block["cachePoint"] === undefined), write: (blocks) => (body["system"] = blocks.flatMap((block) => [block, ...(pointAfter.has(block) ? [pointAfter.get(block)!] : [])])) };
+  }
+  if (kind === "chat-anthropic") {
+    const lead = (body["messages"] as Body[])[0]!;
+    return { blocks: lead["content"] as Body[], write: (blocks) => (lead["content"] = blocks) };
+  }
   if (kind === "gemini") {
     const instruction = body["systemInstruction"] as Body;
     return { blocks: instruction["parts"] as Body[], write: (blocks) => (instruction["parts"] = blocks) };
@@ -384,17 +467,72 @@ function rewritten(kind: Kind, body: Body, text: string, edit: (json: string) =>
 /** The results of tool calls a request holds, as each API carries them. */
 function resultsOf(kind: Kind, body: Body): Body[] {
   if (kind === "anthropic") return holders(body["messages"], "tool_use_id");
+  if (kind === "bedrock") return holders(body["messages"], "toolResult");
   if (kind === "responses") return (body["input"] as Body[]).filter((item) => item["type"] === "function_call_output");
   if (kind === "gemini") return holders(body["contents"], "functionResponse");
   return (body["messages"] as Body[]).filter((message) => message["role"] === "tool");
 }
 
-/** Anthropic's message blocks in order, and which carry a mark. */
-function blocksOf(body: Body): Body[] {
-  return (body["messages"] as Body[]).flatMap((message) => (Array.isArray(message["content"]) ? (message["content"] as Body[]) : []));
+/** A place a mark closes, as its shape writes the mark: on the block (`cache_control`), or as Bedrock's point after it. */
+interface Spot {
+  marked(): boolean;
+  /** The mark it carries; none where it carries none. */
+  mark(): Body | undefined;
+  set(mark: Body): void;
+  drop(): void;
 }
 
-const onlyAnthropic = (kind: Kind): string | undefined => (kind === "anthropic" ? undefined : "no marks on its API");
+function spotsIn(kind: Kind, list: Body[]): Spot[] {
+  if (kind === "bedrock") {
+    return list
+      .filter((block) => block["cachePoint"] === undefined)
+      .map((block) => {
+        const point = (): Body | undefined => {
+          const next = list[list.indexOf(block) + 1];
+          return next?.["cachePoint"] !== undefined ? next : undefined;
+        };
+        return {
+          marked: () => point() !== undefined,
+          mark: () => point()?.["cachePoint"] as Body | undefined,
+          set: (mark) => {
+            const at = point();
+            if (at !== undefined) at["cachePoint"] = mark;
+            else list.splice(list.indexOf(block) + 1, 0, { cachePoint: mark });
+          },
+          drop: () => {
+            const at = point();
+            if (at !== undefined) list.splice(list.indexOf(at), 1);
+          },
+        };
+      });
+  }
+  return list.map((block) => ({
+    marked: () => block["cache_control"] !== undefined,
+    mark: () => block["cache_control"] as Body | undefined,
+    set: (mark) => {
+      block["cache_control"] = mark;
+    },
+    drop: () => {
+      delete block["cache_control"];
+    },
+  }));
+}
+
+/** A request's marks on a shape that carries them: its tools', its system blocks' and its messages' blocks', in its provider's order; a message's bare text made its one block. */
+function marksOf(kind: Kind, body: Body): { tools: Spot[]; system: Spot[]; blocks: Spot[] } {
+  const messages = (kind === "chat-anthropic" ? (body["messages"] as Body[]).slice(1) : (body["messages"] as Body[])).map((message) => {
+    if (typeof message["content"] === "string") message["content"] = [{ type: "text", text: message["content"] }];
+    return message;
+  });
+  const tools = kind === "bedrock" ? ((body["toolConfig"] as Body | undefined)?.["tools"] as Body[] | undefined) ?? [] : ((body["tools"] as Body[] | undefined) ?? []);
+  const system = kind === "chat-anthropic" ? ((body["messages"] as Body[])[0]!["content"] as Body[]) : (body["system"] as Body[]);
+  return { tools: spotsIn(kind, tools), system: spotsIn(kind, system), blocks: messages.flatMap((message) => (Array.isArray(message["content"]) ? spotsIn(kind, message["content"] as Body[]) : [])) };
+}
+
+/** The mark a shape writes, of the short lifetime. */
+const SHORT = (kind: Kind): Body => (kind === "bedrock" ? { type: "default" } : { type: "ephemeral" });
+
+const onlyAnthropic = (kind: Kind): string | undefined => (kind === "anthropic" || kind === "chat-anthropic" || kind === "bedrock" ? undefined : "no marks on its API");
 const LATER = "Wren is already up there, polishing the brass.";
 const EARLIER = "I climb the stairs to the lamp room.";
 
@@ -518,15 +656,16 @@ const CHANGES: Record<string, { is: "miss" | "meant"; change: Change }> = {
       const results = resultsOf(kind, body);
       if (results.length < 2) return "fewer than two results";
       const first = results[0]!;
-      const key = Object.keys(first).find((name) => ["content", "output", "functionResponse"].includes(name))!;
+      const key = Object.keys(first).find((name) => ["content", "output", "functionResponse", "toolResult"].includes(name))!;
       const was = first[key]!;
       first[key] = typeof was === "string" ? `${was} Fixture: rewritten.` : Array.isArray(was) ? [...was, { type: "text", text: "Fixture: rewritten." }] : { ...(was as Body), fixture: "rewritten" };
     },
   },
   "the model changed": {
     is: "miss",
-    change: (_kind, body, request) => {
-      if (body["model"] === undefined) request.url = request.url.replace(/models\/([^:]+)/, "models/$1-other");
+    change: (kind, body, request) => {
+      if (kind === "bedrock") request.url = request.url.replace(/\/model\/([^/]+)\//, "/model/$1-other/");
+      else if (body["model"] === undefined) request.url = request.url.replace(/models\/([^:]+)/, "models/$1-other");
       else body["model"] = `${String(body["model"])}-other`;
     },
   },
@@ -534,6 +673,7 @@ const CHANGES: Record<string, { is: "miss" | "meant"; change: Change }> = {
     is: "miss",
     change: (kind, body) => {
       if (kind === "anthropic") body["thinking"] = { type: "enabled", budget_tokens: 1_024 };
+      else if (kind === "bedrock") body["additionalModelRequestFields"] = { thinking: { type: "enabled", budget_tokens: 1_024 } };
       else if (kind === "gemini") (body["generationConfig"] as Body)["thinkingConfig"] = { thinkingBudget: 1_024 };
       else body["reasoning"] = { effort: "low" };
     },
@@ -542,10 +682,11 @@ const CHANGES: Record<string, { is: "miss" | "meant"; change: Change }> = {
     is: "miss",
     change: (kind, body) => {
       if (kind === "gemini") body["toolConfig"] = { functionCallingConfig: { mode: "ANY" } };
+      else if (kind === "bedrock") (body["toolConfig"] as Body)["toolChoice"] = { any: {} };
       else body["tool_choice"] = kind === "anthropic" ? { type: "any" } : "required";
     },
   },
-  "a sampling setting added": { is: "miss", change: (kind, body) => void (kind === "gemini" ? ((body["generationConfig"] as Body)["temperature"] = 0.3) : (body["temperature"] = 0.3)) },
+  "a sampling setting added": { is: "miss", change: (kind, body) => void (kind === "gemini" ? ((body["generationConfig"] as Body)["temperature"] = 0.3) : kind === "bedrock" ? ((body["inferenceConfig"] as Body)["temperature"] = 0.3) : (body["temperature"] = 0.3)) },
   "the cache's key changed": {
     is: "miss",
     change: (_kind, body) => {
@@ -563,53 +704,74 @@ const CHANGES: Record<string, { is: "miss" | "meant"; change: Change }> = {
   },
   "every mark dropped": {
     is: "miss",
-    change: (kind, body) => onlyAnthropic(kind) ?? void holders(body, "cache_control").forEach((holder) => delete holder["cache_control"]),
+    change: (kind, body) => {
+      if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
+      const { tools, system, blocks } = marksOf(kind, body);
+      for (const spot of [...tools, ...system, ...blocks]) spot.drop();
+    },
   },
   "the last block's mark dropped": {
     is: "miss",
-    change: (kind, body) => onlyAnthropic(kind) ?? void delete blocksOf(body).at(-1)!["cache_control"],
+    change: (kind, body) => onlyAnthropic(kind) ?? void marksOf(kind, body).blocks.at(-1)!.drop(),
   },
   "the last block's mark moved a block earlier": {
     is: "miss",
     change: (kind, body) => {
       if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
-      const blocks = blocksOf(body);
-      blocks.at(-2)!["cache_control"] = blocks.at(-1)!["cache_control"]!;
-      delete blocks.at(-1)!["cache_control"];
+      const { blocks } = marksOf(kind, body);
+      const mark = blocks.at(-1)!.mark()!;
+      blocks.at(-1)!.drop();
+      blocks.at(-2)!.set(mark);
     },
   },
   "the system's mark dropped": {
     is: "miss",
-    change: (kind, body) => onlyAnthropic(kind) ?? void delete (body["system"] as Body[]).at(-1)!["cache_control"],
+    change: (kind, body) => onlyAnthropic(kind) ?? void marksOf(kind, body).system.at(-1)!.drop(),
   },
   "the tools' mark dropped": {
     is: "miss",
-    change: (kind, body) => onlyAnthropic(kind) ?? void delete (body["tools"] as Body[]).at(-1)!["cache_control"],
+    change: (kind, body) => {
+      if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
+      const last = marksOf(kind, body).tools.at(-1)!;
+      // Past the four marks the API takes, the tools' mark gives way to the opening's block, which stands for it.
+      if (!last.marked()) return "no mark on its tools: the opening's block stands for it";
+      last.drop();
+    },
+  },
+  "the opening's block's mark dropped, where the opening is a block of its own": {
+    is: "miss",
+    change: (kind, body) => {
+      if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
+      const { system } = marksOf(kind, body);
+      if (system.length < 2) return "the opening is no block of its own";
+      system.at(-2)!.drop();
+    },
   },
   "the front's mark dropped": {
     is: "miss",
     change: (kind, body) => {
       if (onlyAnthropic(kind) !== undefined) return onlyAnthropic(kind);
-      const marked = blocksOf(body).filter((block) => block["cache_control"] !== undefined);
+      const marked = marksOf(kind, body).blocks.filter((spot) => spot.marked());
       if (marked.length < 2) return "no front's mark: its turn has no turn before";
-      delete marked[0]!["cache_control"];
+      marked[0]!.drop();
     },
   },
   "the reply's room changed": {
     is: "meant",
     change: (kind, body) => {
       if (kind === "gemini") (body["generationConfig"] as Body)["maxOutputTokens"] = 1_000;
+      else if (kind === "bedrock") (body["inferenceConfig"] as Body)["maxTokens"] = 1_000;
       else body[["max_tokens", "max_output_tokens", "max_completion_tokens"].find((name) => body[name] !== undefined) ?? (kind === "responses" ? "max_output_tokens" : "max_tokens")] = 1_000;
     },
   },
   "the body laid out with other whitespace": { is: "meant", change: () => "laid out" },
   "a mark more, on the first block": {
     is: "meant",
-    change: (kind, body) => onlyAnthropic(kind) ?? void (blocksOf(body)[0]!["cache_control"] = { type: "ephemeral" }),
+    change: (kind, body) => onlyAnthropic(kind) ?? void marksOf(kind, body).blocks[0]!.set(SHORT(kind)),
   },
   "the system mark's lifetime changed": {
     is: "meant",
-    change: (kind, body) => onlyAnthropic(kind) ?? void ((body["system"] as Body[]).at(-1)!["cache_control"] = { type: "ephemeral", ttl: "1h" }),
+    change: (kind, body) => onlyAnthropic(kind) ?? void marksOf(kind, body).system.at(-1)!.set({ ...SHORT(kind), ttl: "1h" }),
   },
 };
 
@@ -624,7 +786,7 @@ function targetsOf(play: Play): { within: number; first: number } {
 const named = (finding: Finding): string => `${finding.rule}@${finding.request}`;
 
 describe("the check refuses each change a provider's cache misses on, and passes each change that is meant", () => {
-  for (const family of [...FAMILIES, TWO_STEP]) {
+  for (const family of [...FAMILIES, TWO_STEP, OPENROUTER_CLAUDE, BEDROCK]) {
     test(`on ${family.name}`, async () => {
       const play = await threeTurns(family);
       const plain = new Set(findings(play).map(named));
@@ -649,9 +811,7 @@ describe("the check refuses each change a provider's cache misses on, and passes
 });
 
 /** Records whose marks miss today, each with why. */
-const MISSES: Record<string, string> = {
-  "wire/anthropic-prefill.json": "fails today: the narrator's request ends on its prefill, and pi-ai marks a last message only where it is the player's or the system's, so each turn's narrator reads only its system from the cache",
-};
+const MISSES: Record<string, string> = {};
 
 describe("every record the requests' tests keep carries its marks where they must sit", () => {
   const fixtures = join(import.meta.dir, "fixtures");

@@ -241,7 +241,7 @@ export interface CallTerms {
   toolsAtOnce?: number;
   /** The same call with the same arguments this many times in a row, nothing written between, ends the run (`limits.repeats`); absent, never. */
   repeats?: number;
-  /** Its definition's sampling (`agents.<definition>.sampling`), on each call whose settings give none. */
+  /** Its own sampling, as its files set it for its run (`RunMeans.sampling`), on each call whose settings give none. */
   sampling?: Sampling;
   /** How a call that failed is made again (`calls.retries` and the settings beside it); absent, never. */
   retry?: RetryTerms;

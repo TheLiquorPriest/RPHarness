@@ -98,6 +98,8 @@ export interface OwnToolsDeps {
   skillsGiven?: NonNullable<BaseToolsDeps["skillsGiven"]>;
   /** What the workflow tool keeps of each agent's run, where it records each choice and phase, and what a briefing was handed; none: it keeps each run's choice itself and records nothing. */
   workflows?: NonNullable<BaseToolsDeps["workflows"]>;
+  /** The run each agent was made for, which `skill_load` and `workflow` read its definition for. */
+  runOf: BaseToolsDeps["runOf"];
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
@@ -124,7 +126,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     listenTool(d.team, texts.get("listen")),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
-    ...baseTools({ env, guidance, texts, skills: (definition) => settings.agents[definition]?.skills, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
+    ...baseTools({ env, guidance, texts, runOf: d.runOf, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),
     promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, reading, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
     ...searchTools({
@@ -193,5 +195,6 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     prompt: async () => undefined,
     pictures: { draw: never, images: new Images(env.log) },
     reach: { of: never, run: never },
+    runOf: never,
   });
 }

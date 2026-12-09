@@ -8,16 +8,16 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
+import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { Fields, RuleMemory } from "../files/api";
 import type { OpenTurn } from "../harness/turn";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
-import { connectionOf, lines, refusalFallback, runnerTexts, runnerTextsOf, template } from "../harness/means";
+import { lines, refusalFallback, type RunMeans, runMeans, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
-import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
+import { callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
 import type { External } from "../external";
@@ -176,6 +176,8 @@ export interface JobHooked {
 export interface PreparedJob {
   settings: Settings;
   connection: { id: string | null; name: string | null };
+  /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`); none where they set none. */
+  atOnce?: number;
   agent: AgentRef;
   trace: RunTrace;
   /** Its limits: what its own agents spend counts here, with what the pieces its words woke spend while it runs and what the jobs its agents start spend (`JobAsk.over`); what it reports is its own agents' alone. */
@@ -274,6 +276,12 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const todos = new TodoLists();
   /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A stretch's own run has neither. */
   const firstAt: { id?: string; key?: SessionKey } = {};
+  /** What an agent of the run runs on and is held to in `run`, by the one order over the run's files (`runMeans`). */
+  const means = (agent: string, run: RunAs): Promise<RunMeans> => runMeans({ connections: core.connections, scope, log: env.log, guidance, settings }, agent, run);
+  /** The run of the job's first agent: a talk's for the agent the user talks with; else a job's, a piece of its own session's too where its agent stands. */
+  const firstRun = (): RunAs => (ask.talk !== undefined ? { ways: ["talk"] } : firstAt.key !== undefined ? { session: firstAt.key, ways: ["session", "job"] } : { ways: ["job"] });
+  /** The run an agent of the run was made for: a piece of a standing session its session's (the job's own session's, the job's first agent's), the job's first agent the job's, any other the one its team made it for. */
+  const runOf = (agent: AgentRef): RunAs => (agent.key !== undefined ? (agent.key === firstAt.key ? firstRun() : { session: agent.key, ways: ["session"] }) : agent.id === firstAt.id ? firstRun() : team.runOf(agent.id));
   /** The place the job's first agent holds in the chat's line while it works (`limits.chat.agentsAtOnce`), once it has one. */
   let firstPlace: HeldPlace | undefined;
   /** While its run waits for a place in the chat's line, its time does not run: what holds its clock, once its run runs. */
@@ -316,10 +324,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     stops: async (agent) => {
       const definition = await guidance.definition(agent.definition);
       if (definition === undefined) return interruptFor(settings, { id: null, name: null }) === "stop";
-      // On the connection it runs on where it runs: a stretch by its session's key, the job's first agent (or its own session's stretch) as a job's.
-      const job = agent.key !== undefined ? agent.key === firstAt.key : agent.id === firstAt.id;
-      const connection = await connectionOf(core.connections, scope, definition, env.log, settings, agent.key !== undefined || job ? { ...(agent.key !== undefined ? { key: agent.key } : {}), ...(job ? { job: true as const } : {}) } : undefined);
-      return interruptFor(settings, connection) === "stop";
+      // On the connection it runs on in the run it was made for.
+      return interruptFor(settings, (await means(definition.name, runOf(agent))).connection) === "stop";
     },
     // A rule's command is asked under the user's `rules.commandTimeoutSeconds`; one that failed shows in the trace and the log, never as a "no".
     command: core.external.ruleCommands(scope.user, settings),
@@ -439,7 +445,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     settings,
     budget,
     // The Author's connection judges where neither the rule nor `rules.judge` names one: the definition the chat's config names its lead (`turn.lead`), else the asking agent's own.
-    author: async (agent) => connectionOf(core.connections, scope, (await guidance.definition(settings.lead ?? agent.definition)) ?? {}, env.log, settings),
+    author: async (agent) => (await means(settings.lead ?? agent.definition, {})).connection,
     track: (entry) => {
       working.add(entry);
       return () => working.delete(entry);
@@ -487,8 +493,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     guidance,
     ids: () => core.ids(),
     models: core.models,
-    connection: (definition, at) => connectionOf(core.connections, scope, definition, env.log, settings, at),
-    fallback: (definition) => refusalFallback(settings.model.refusalFallback, definition, (named) => connectionOf(core.connections, scope, named, env.log, settings), core.models),
+    means,
+    fallback: (definition) => refusalFallback(settings.model.refusalFallback, async (run) => (await means(definition.name, run)).connection, core.models),
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
     // A name no registration knows is warned, as a misspelt one; one the host gives other kinds of run (`ToolsPort.known`), or RPH a turn, is no fault, logged at debug.
     unregistered: (name, tools) =>
@@ -516,9 +522,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       return agents !== undefined ? { ...subAgents, agents } : subAgents;
     },
     perCall: () => settings.perCall,
-    terms: (definition) => callTerms(settings, definition, { ratios: core.ratios, user: scope.user }),
-    limits: (definition) => agentLimits(settings, definition),
-    skills: (definition) => settings.agents[definition]?.skills,
+    terms: (sampling) => callTerms(settings, sampling, { ratios: core.ratios, user: scope.user }),
     track: (entry) => {
       working.add(entry);
       return () => working.delete(entry);
@@ -576,8 +580,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // The team one stretch of a standing session stands in: made with the run's own means, its helpers in memory (the run's seat is no session of theirs), its window kept in its session's record.
   const stretchTeam = (key: SessionKey): StretchTeam => {
     const { loops: _loops, batches: _batches, ...own } = teamDeps;
-    // A stretch of the job's own session (a job whose agent stands) is the job's first agent: its definition's profile for jobs stands after its session's.
-    const made = new Team({ ...own, key, connection: (definition, at) => connectionOf(core.connections, scope, definition, env.log, settings, at?.key !== undefined && at.key === firstAt.key ? { ...at, job: true } : at), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
+    // A piece of the job's own session (a job whose agent stands) is the job's first agent: it runs as a piece of its session and as a job's first agent.
+    const made = new Team({ ...own, key, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
     const handles: string[] = [];
     return {
       make: async (input) => {
@@ -649,7 +653,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       env,
       guidance,
       texts: own,
-      skills: (definition) => settings.agents[definition]?.skills,
+      runOf,
       skillsGiven: (agent) => rules.skillsGiven(agent),
       workflows: { runs: new WorkflowRuns(), traced: (agent, event) => trace.event(agent, undefined, event) },
       ids: () => core.ids(),
@@ -775,6 +779,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   }
   let first: FirstAgent | undefined;
   let connection: { id: string | null; name: string | null };
+  let atOnce: number | undefined;
   try {
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
     const on = ask.goOn?.resume?.options;
@@ -788,8 +793,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       firstAt.id = made.ref.id;
     }
     const definition = await guidance.definition(ask.call.agent);
-    // Its first agent's, where it runs: as a job's first agent, a stretch of its own session where its agent stands.
-    connection = definition === undefined ? { id: null, name: null } : await connectionOf(core.connections, scope, definition, env.log, settings, session !== undefined ? { key: session.key, job: true } : { job: true });
+    // Its first agent's, in its run: a job's, a piece of its own session's too where its agent stands; the agent the user talks with's, a talk's.
+    const firstMeans = definition === undefined ? undefined : await means(definition.name, firstRun());
+    connection = firstMeans?.connection ?? { id: null, name: null };
+    atOnce = firstMeans?.jobsAtOnce;
   } catch (error) {
     await seated?.end();
     throw error;
@@ -803,6 +810,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   return {
     settings,
     connection: { id: connection.id, name: connection.name },
+    ...(atOnce !== undefined ? { atOnce } : {}),
     agent: ref,
     trace,
     limits: bounds,

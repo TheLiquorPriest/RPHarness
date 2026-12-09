@@ -2,8 +2,8 @@
 // answer in: the lines of the prompt part `base-tools`, read through the turn's guidance when a tool
 // is called. Each tool's description and its arguments' are its own file in `.tools/`, read by the
 // harness with its other tools' files (`BASE_TOOLS`).
-import type { AgentRef, Environment, JsonValue, LoreEntry, Scope, ToolCtx, WebSearchPort } from "../../contract";
-import type { Guidance, SkillChoices } from "../../files/api";
+import type { AgentRef, Environment, JsonValue, LoreEntry, RunAs, Scope, ToolCtx, WebSearchPort } from "../../contract";
+import type { Guidance } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
 import type { SizesOf } from "../pull";
@@ -20,10 +20,10 @@ const NOTICES_PART = "tool-notices";
 export interface BaseToolsDeps {
   /** The host's ports they work over. */
   env: Pick<Environment, "chat" | "lore" | "searchers" | "stores" | "files" | "events" | "log">;
-  /** The guidance of the scope the tools serve: the answers' lines, the skills `skill_load` gives, the workflows `workflow` gives, and the definition of the agent that asks for one. */
+  /** The guidance of the scope the tools serve: the answers' lines, the skills `skill_load` gives, the workflows `workflow` gives, and the definition of the agent that asks for one, read for its run. */
   guidance: Pick<Guidance, "part" | "skill" | "definition" | "workflow" | "workflows">;
-  /** How skills stand before a definition's agents as the user's settings say (`agents.<definition>.skills`); none where they say nothing. */
-  skills(definition: string): SkillChoices | undefined;
+  /** The run an agent was made for, which its definition is read for: how skills stand before it is its files' `skills` for that run. The general run for an agent no team of the run made. */
+  runOf(agent: AgentRef): RunAs;
   /** The skills a rule that fired has put before an agent, whole, in this run (`RuleRun.skillsGiven`); none: no rule puts any before it. */
   skillsGiven?(agent: AgentRef): readonly string[];
   /** What `workflow` keeps of each agent's run, where it records each choice and phase, and what a briefing was handed; none: it keeps each run's choice for as long as these tools are, and records nothing. */

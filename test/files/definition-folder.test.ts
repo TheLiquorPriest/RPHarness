@@ -111,7 +111,7 @@ describe("the one order", () => {
     expect(keeper?.effort).toBe("low");
     expect(keeper?.keys.key("config", "effort")?.source).toEqual({ key: "effort", path: "@character/agents/keeper/config.yml", level: "character", line: 1 });
     expect(keeper?.limits.calls).toBe(7);
-    expect(keeper?.keys.key("config", "limits.calls")).toEqual({ value: 7, ours: false, source: { key: "limits.calls", path: "@global/.agents/keeper/config.yml", level: "global", line: 3 } });
+    expect(keeper?.keys.key("config", "limits.calls")).toEqual({ value: 7, ours: false, section: "", source: { key: "limits.calls", path: "@global/.agents/keeper/config.yml", level: "global", line: 3 } });
   });
 
   test("at one level the agent's own folder decides over its lane's, its lane's over its tier's, and its tier's over every agent's", async () => {

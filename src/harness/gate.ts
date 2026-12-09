@@ -31,7 +31,7 @@ import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
-import { keptReaches } from "../tools/files";
+import { keptReaches, pictureEnding } from "../tools/files";
 import type { SharedWindows, WindowAnswer, WindowLife } from "../windows/api";
 import { isWindowName } from "../windows/kept";
 import { heldTo, lineChars, outlineLines } from "./door";
@@ -408,9 +408,10 @@ export class TurnGate implements ToolGate {
    * where the whole is kept, and the ways on the caller can take, each naming only a tool the caller
    * holds or reaches and an argument its own schema of that tool has. `whole`: the text the whole is
    * (its size and its outline), and the file it stands in or is to be kept at. `rescued`: the rescue's
-   * line, which never asks for the call again. Undefined where the words have none.
+   * line, which never asks for the call again. `picturesAt`: the files its pictures are kept in, where
+   * they are let go with it. Undefined where the words have none.
    */
-  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean, scale = 1, size?: AnswerSize): Promise<{ text: string; path: string } | undefined> {
+  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean, scale = 1, size?: AnswerSize, picturesAt: readonly string[] = []): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const { text, path } = whole;
     const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
@@ -421,8 +422,9 @@ export class TurnGate implements ToolGate {
     const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...((await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
     const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
     // Its size as the door weighed it: with pictures, the whole count and how many there are; else its text's, as it always read.
-    const pictured = size !== undefined && size.pictures > 0 ? { tokens: scaledTokens(size.tokens, scale), pictures: size.pictures } : { tokens: scaledTokens(tokensOf(text, ratio), scale) };
-    const line = d.words("door", { tool: call.tool, ...pictured, chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
+    const pictured = size !== undefined && size.pictures.length > 0 ? { tokens: scaledTokens(size.tokens, scale), pictures: size.pictures.length } : { tokens: scaledTokens(tokensOf(text, ratio), scale) };
+    const kept = picturesAt.length > 0 ? { pictures_kept: true, pictures_at: picturesAt.map((at) => ({ path: at })) } : {};
+    const line = d.words("door", { tool: call.tool, ...pictured, chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path, ...kept });
     if (line === undefined || line === "") return undefined;
     return { text: [line, ...outlineLines(d.words, text, terms)].join("\n"), path };
   }
@@ -433,11 +435,13 @@ export class TurnGate implements ToolGate {
    * answer). It names the file its whole stands in, as this gate laid it or as the agent's session
    * keeps that answer (`recorded`), and gives the size and the outline of what that file holds. Only
    * an answer that names no such file is kept, under its call's name and `.rescued`: such an answer was
-   * laid whole, and `text` is its whole. Where nothing is known of it, its file cannot be read, or it
-   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `size`:
-   * the answer as the request counted it, its pictures among it, which is what the door weighs, on
-   * every path. `scale`: how far the provider's own count of the refused request is past the
-   * harness's, which its size is corrected by. Undefined for an answer within that door.
+   * laid whole, and `text` is its whole. Its pictures are let go with it only where each is kept in a
+   * file of its own beside that file (`#keepPictures`), which the line names. Where nothing is known of
+   * it, its file cannot be read, it was cut and its whole kept nowhere (`notKept`), or a picture of it
+   * could not be kept, there is no line that would be true of it. `size`: the answer as the request
+   * counted it, its pictures among it, which is what the door weighs, on every path. `scale`: how far
+   * the provider's own count of the refused request is past the harness's, which its size is
+   * corrected by. Undefined for an answer within that door.
    */
   async door(call: GateCall, text: string, size: AnswerSize, scale = 1): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
@@ -450,10 +454,15 @@ export class TurnGate implements ToolGate {
     if (stands !== undefined) {
       const read = await d.files.read(d.scope, stands).catch(() => undefined);
       if (read?.status !== "read") return undefined;
-      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true, scale, size);
+      const picturesAt = await this.#keepPictures(call, read.path, size.pictures);
+      if (picturesAt === undefined) return undefined;
+      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true, scale, size, picturesAt);
     }
     const file = `${call.callId}${RESCUED}`;
-    const line = await this.#doorLine(call, { text, path: this.#keptAt(file) }, at, ratio, true, scale, size);
+    const path = this.#keptAt(file);
+    const picturesAt = await this.#keepPictures(call, path, size.pictures);
+    if (picturesAt === undefined) return undefined;
+    const line = await this.#doorLine(call, { text, path }, at, ratio, true, scale, size, picturesAt);
     if (line === undefined) return undefined;
     return (await this.#keep(call, text, file)) === undefined ? undefined : line;
   }
@@ -497,7 +506,7 @@ export class TurnGate implements ToolGate {
     return (await this.#keepAt(folder, file, text, { tool: "attached", callId: name }, ownFolder ? d.agent : "harness")) === undefined ? undefined : laid;
   }
 
-  /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool: where it was saved, or undefined, logged, when it could not be. */
+  /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool, each of its pictures beside it in a file of its own (`#keepPictures`): where it was saved, or undefined, logged, when it could not be. */
   async #saveRead(call: GateCall, result: LoopToolResult): Promise<string | undefined> {
     const d = this.#d;
     const name = `${agentFileName(d.agent)}.${call.callId}.${call.tool}`.replace(/[^A-Za-z0-9._-]/g, "_");
@@ -509,6 +518,7 @@ export class TurnGate implements ToolGate {
       const written = await d.files.write(d.scope, at, { op: "write", text }, "harness");
       if (written.status === "written") {
         this.#failing.landed(folder, "Reads' results are saved in queries/ again; those that failed before are not there.", { agent: d.agent.id, folder });
+        await this.#keepPictures(call, written.path, result.content.flatMap((part) => (part.type === "image" ? [part] : [])));
         return written.path;
       }
       this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
@@ -516,6 +526,43 @@ export class TurnGate implements ToolGate {
       this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, error: errorText(error) });
     }
     return undefined;
+  }
+
+  /**
+   * Keeps each of an answer's pictures in a file of its own beside the file its whole is kept at
+   * (`whole`), named after it with `.picture-<n>` and the picture's kind (`picturePath`), as the
+   * harness writes, so that `file_read` with its path brings it back. One kept already is not written
+   * again. The files, in the pictures' order; undefined, logged, where one could not be kept (its kind
+   * is none a picture's file has, or the write failed).
+   */
+  async #keepPictures(call: GateCall, whole: string, pictures: readonly { data: string; mimeType: string }[]): Promise<string[] | undefined> {
+    const d = this.#d;
+    const paths: string[] = [];
+    const failed = "An answer's picture could not be kept beside its whole; the answer is not let go.";
+    for (const [n, picture] of pictures.entries()) {
+      const at = picturePath(whole, n, picture.mimeType);
+      if (at === undefined) {
+        d.log.warn(failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: whole, mimeType: picture.mimeType });
+        return undefined;
+      }
+      try {
+        const there = await d.files.readBytes(d.scope, at, { offset: 0, length: 0 });
+        if (there.status === "bytes") {
+          paths.push(there.path);
+          continue;
+        }
+        const written = await d.files.write(d.scope, at, { op: "bytes", data: Buffer.from(picture.data, "base64") }, "harness");
+        if (written.status !== "written") {
+          this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
+          return undefined;
+        }
+        paths.push(written.path);
+      } catch (error) {
+        this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, error: errorText(error) });
+        return undefined;
+      }
+    }
+    return paths;
   }
 
   /**
@@ -555,7 +602,7 @@ export class TurnGate implements ToolGate {
     if (door !== undefined && at !== undefined && counted > at) {
       // Its whole stands where its own tool or the saved read keeps it; else it is kept now, once its line is found smaller than it.
       const stands = result.kept ?? door.saved;
-      const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false, 1, { tokens: counted, pictures: result.content.filter((part) => part.type === "image").length });
+      const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false, 1, { tokens: counted, pictures: result.content.flatMap((part) => (part.type === "image" ? [part] : [])) });
       // A line with its outline that is not smaller than the answer is not laid: the answer goes as it would with no door. Nor is one past the owner's ceiling or the call's room (`most`): the answer is cut there, its whole kept, as with no door.
       if (line !== undefined && line.text.length < answered.length && line.text.length <= most && (stands !== undefined || (await this.#keep(call, answered)) !== undefined)) {
         // A picture is no text to count: it stays, before the line.
@@ -649,6 +696,12 @@ function ownAnswer(result: LoopToolResult): LoopToolResult {
 /** The path a whole is kept at in `folder`, as `file` made a file's name. */
 function keptName(folder: string, file: string): string {
   return `${folder}${file.replace(/[^A-Za-z0-9._-]/g, "_")}.md`;
+}
+
+/** The file the `n`th (from 0) picture of a whole kept at `whole` is kept in beside it: its name, `.picture-<n>` from 1, and the ending of the picture's kind; undefined for a kind no picture's file has. */
+function picturePath(whole: string, n: number, mimeType: string): string | undefined {
+  const ending = pictureEnding(mimeType);
+  return ending === undefined ? undefined : `${whole.replace(/\.md$/, "")}.picture-${n + 1}.${ending}`;
 }
 
 /** The lane a tool's permission is asked under: the external tier's own setting whatever lane it names; a write, its lane's. */

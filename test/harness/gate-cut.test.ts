@@ -57,7 +57,7 @@ test("an answer cut to fit whose whole could not be kept says so, and no rescue 
   expect(laid.length).toBeLessThan(WHOLE.length);
 
   // Its size past every door: what keeps a line from it is that its whole was kept nowhere.
-  const past = { tokens: 1_000_000, pictures: 0 };
+  const past = { tokens: 1_000_000, pictures: [] };
   expect(await cutter.door(CALL, laid, past)).toBeUndefined();
   // A later turn's gate, where a whole could be kept: it keeps nothing of the cut as though it were the whole.
   expect(await gateIn("t2", files, false, async () => ({ notKept: true })).door(CALL, laid, past)).toBeUndefined();

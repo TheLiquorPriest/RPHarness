@@ -472,23 +472,69 @@ test("on a seat, an answer that stopped at its length with its words, from a pro
   expect(all(s.model.requests[2]!)).toContain(WORDS);
 });
 
-test("a saved read's answer of text and pictures within the door, refused as too long by a count that puts it past the door, is turned into its line, which names the size the rescue weighed and its pictures", async () => {
-  const PICTURE = { type: "image" as const, data: "aGFyYm91cg==", mimeType: "image/png" };
-  const CAPTION = "Fixture chart caption: the tide at the bar. ".repeat(12).slice(0, 480);
-  const content = [{ type: "text" as const, text: CAPTION }, PICTURE, PICTURE];
-  const refusedAt = (scale: number) => (req: RecordedRequest): Reply => TOO_LONG(Math.ceil(promptTokens(req.messages, 3.2, 1372) * scale));
+const HARBOUR = { type: "image" as const, data: "aGFyYm91cg==", mimeType: "image/png" };
+const TIDE = { type: "image" as const, data: "dGlkZQ==", mimeType: "image/png" };
+const CAPTION = "Fixture chart caption: the tide at the bar. ".repeat(12).slice(0, 480);
+/** A refusal as too long by a count `scale` times the harness's of the request. */
+const refusedBy = (scale: number) => (req: RecordedRequest): Reply => TOO_LONG(Math.ceil(promptTokens(req.messages, 3.2, 1372) * scale));
+/** The files a door's line says an answer's pictures are kept in, in order. */
+const picturesIn = (line: string): string[] => (/Each is kept in a file of its own: ([^\]]+?)\. /.exec(line)?.[1] ?? "").split(" ").filter((path) => path !== "");
+
+for (const [shape, content, door] of [
+  ["text and pictures", [{ type: "text" as const, text: CAPTION }, HARBOUR, TIDE], 3000],
+  ["pictures alone", [HARBOUR, TIDE], 2800],
+] as const) {
+  test(`a saved read's answer of ${shape} within the door, refused as too long by a count that puts it past the door, is turned into its line, which names the size the rescue weighed, its pictures and the file each is kept in; file_read with one brings that picture back`, async () => {
+    const s = (open = await stage({
+      config: `results:\n  doorTokens: ${door}\n`,
+      tools: { chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [...content] }) } },
+      files: { ".agents/chief.md": lead(["chart", "file_read"]) },
+      answers: [call("chart", {}, "c-1"), refusedBy(1.05), (req: RecordedRequest) => call("file_read", { path: picturesIn(answered(req.messages, "c-1"))[1] ?? "" }, "r-1"), REPLY],
+    }));
+    expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+    // Laid whole first: its text and its two pictures, under the door by this count.
+    expect(promptTokens([s.model.requests[1]!.messages.find((message) => message.role === "toolResult")!], 3.2, 1372)).toBeLessThan(door);
+    // Sent again as its line, which names its size as the refusal counted it, its pictures, and where each is kept.
+    const again = answered(s.model.requests[2]!.messages, "c-1");
+    const text = content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    expect(again).toMatch(new RegExp(`^\\[chart answered \\d+ tokens \\(${text.length} characters, pictures: 2\\)`));
+    expect(Number(/answered (\d+) tokens/.exec(again)?.[1])).toBeGreaterThan(door);
+    const kept = picturesIn(again);
+    const whole = keptAt(again);
+    expect(kept).toEqual([`${whole.replace(/\.md$/, "")}.picture-1.png`, `${whole.replace(/\.md$/, "")}.picture-2.png`]);
+    expect(again).toContain("file_read with a picture's path brings that picture back.");
+    // Each file holds its picture's bytes, and the whole its text.
+    const scope = request("t1").scope;
+    for (const [n, picture] of [HARBOUR, TIDE].entries()) {
+      const bytes = await s.host.files.readBytes(scope, kept[n]!);
+      expect(bytes.status === "bytes" ? Buffer.from(bytes.data).toString("base64") : bytes.status).toBe(picture.data);
+    }
+    const read = await s.host.files.read(scope, whole);
+    expect(read.status === "read" ? read.text : read.status).toBe(text);
+    // file_read with the second picture's path brings that picture back.
+    const back = s.model.requests[3]!.messages.find((message) => message.role === "toolResult" && message.toolCallId === "r-1");
+    expect(back?.role === "toolResult" ? back.content : undefined).toEqual([TIDE]);
+  });
+}
+
+test("an answer whose pictures cannot be kept in files of their own is not let go by the rescue, which lets the next answer go in its place", async () => {
+  const BITMAP = { type: "image" as const, data: "Yml0bWFw", mimeType: "image/bmp" };
+  // Some 2,860 tokens of text: under the door, past it by the refusal's count, and smaller than the chart.
+  const NOTES = "Fixture tide notes: the bar is dry at the ebb. ".repeat(196);
   const s = (open = await stage({
     config: "results:\n  doorTokens: 3000\n",
-    tools: { chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content }) } },
-    files: { ".agents/chief.md": lead(["chart"]) },
-    answers: [call("chart", {}, "c-1"), refusedAt(1.05), REPLY, REPLY],
+    tools: {
+      chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [{ type: "text", text: CAPTION }, BITMAP, BITMAP] }) },
+      notes: { tier: "read", description: "Fixture: gives the tide notes.", run: async () => ({ content: [{ type: "text", text: NOTES }] }) },
+    },
+    files: { ".agents/chief.md": lead(["chart", "notes"]) },
+    answers: [call("chart", {}, "c-1"), call("notes", {}, "n-1"), refusedBy(1.05), REPLY],
   }));
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
-  // Laid whole first: its text and its two pictures, under the door by this count.
-  const size = promptTokens([s.model.requests[1]!.messages.find((message) => message.role === "toolResult")!], 3.2, 1372);
-  expect(size).toBeLessThan(3000);
-  // Sent again as its line, which names its size as the refusal counted it, and its pictures.
-  const again = answered(s.model.requests[2]!.messages, "c-1");
-  expect(again).toMatch(new RegExp(`^\\[chart answered \\d+ tokens \\(${CAPTION.length} characters, pictures: 2\\)`));
-  expect(Number(/answered (\d+) tokens/.exec(again)?.[1])).toBeGreaterThan(3000);
+  const sent = s.model.requests[3]!.messages;
+  // The chart stays whole, its pictures with it; the notes are turned into their line.
+  const chart = sent.find((message) => message.role === "toolResult" && message.toolCallId === "c-1");
+  expect(chart?.role === "toolResult" ? chart.content : undefined).toEqual([{ type: "text", text: CAPTION }, BITMAP, BITMAP]);
+  expect(answered(sent, "n-1")).toStartWith("[notes answered ");
+  expect(s.logged.some((line) => line.message === "An answer's picture could not be kept beside its whole; the answer is not let go.")).toBe(true);
 });

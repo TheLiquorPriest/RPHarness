@@ -129,10 +129,16 @@ test("a picture in a system message on the folder host: the request carries none
   expect(s.trace.of("prompt_notices").flatMap((record) => record.event.pictures ?? [])).toEqual([{ message: 0, count: 1 }]);
   // Nothing about the picture reaches the agent from RPH: no word of pictures in what it was sent.
   expect(sent.some((message) => /pictur/i.test(JSON.stringify(message.content)))).toBe(false);
-  // RPH's own files say nothing of a picture left out: a sentence that names pictures only counts them (the door's line says how many an answer held). A file's `description:` header is for the person who reads the page, not sent to an agent. The tool that draws pictures speaks of its own pictures, never of one a prompt held, so its files are not these lines.
+  // RPH's own files say nothing of a picture left out: a sentence that names pictures only counts them (the door's line says how many an answer held), or says where each picture a door's line stands for is kept (its `pictures_kept` section: those are kept, and file_read brings each back, so none is left out). A file's `description:` header is for the person who reads the page, not sent to an agent. The tool that draws pictures speaks of its own pictures, never of one a prompt held, so its files are not these lines.
   const drawing = [".tools/picture_draw.md", ".prompts/picture-answers.md"];
   const named = (await shippedLines()).filter(({ file, line }) => !drawing.includes(file) && /pictur|image/i.test(line) && !line.startsWith("description:"));
-  const sentences = named.flatMap(({ file, line }) => line.split(/(?<=[.!?])(?:\s+|(?=\{\{))/).filter((sentence) => /pictur|image/i.test(sentence)).map((sentence) => ({ file, sentence })));
+  const sentences = named.flatMap(({ file, line }) =>
+    line
+      .replace(/\{\{#pictures_kept\}\}.*?\{\{\/pictures_kept\}\}/g, "")
+      .split(/(?<=[.!?])(?:\s+|(?=\{\{))/)
+      .filter((sentence) => /pictur|image/i.test(sentence))
+      .map((sentence) => ({ file, sentence })),
+  );
   expect(sentences.filter(({ sentence }) => /left|leav|drop|omit|remov|strip|cannot|can't|could not|carr|unable|not (?:be )?(?:sent|shown)/i.test(sentence))).toEqual([]);
 });
 

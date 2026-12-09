@@ -829,9 +829,9 @@ export class Window {
       // Refused, at least one goes; with no window known, one at each refusal.
       if (room === undefined ? items.length > 0 : scaledTokens(tokens, scale) <= room && !(refused && items.length === 0)) break;
       const call = thing.call!;
-      const pictures = call.result.role === "toolResult" ? call.result.content.filter((part) => part.type === "image").length : 0;
+      const pictures = call.result.role === "toolResult" ? call.result.content.filter((part): part is ImageContent => part.type === "image") : [];
       const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, { tokens: thing.tokens, pictures }, scale);
-      // An answer no line would be true of stays as it is, and so does one whose line spares nothing.
+      // An answer no line would be true of stays as it is (among them one whose pictures could not all be kept), and so does one whose line spares nothing.
       if (line === undefined || tokensOf(line.text, ratio) >= thing.tokens) continue;
       thing.door = line.text;
       const put = this.#put({ op: "let_go", name: thing.name, quiet: true }, scene, words, request.call - 1)[0];

@@ -1,7 +1,9 @@
 // The folder host's file port (§5, §5.1): reads and finds over the agents' view, and writes held to
 // where each writer may write. An agent's write in a turn goes in the turn's journal, so the lead
-// can drop that agent's writes (§13.4). A scope that names only the user sees the shipped and global
-// levels alone, and writes nowhere.
+// can drop that agent's writes (§13.4), wherever it may write; save what RPH keeps in an agent's own
+// folder under its `cache/` (a whole its line points at), written as that agent, which is not the
+// turn's. A scope that names only the user sees the shipped and global levels alone, and writes
+// nowhere.
 
 import { createHash, type Hash } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
@@ -29,6 +31,9 @@ function runOf(scope: RunScope | UserScope): RunScope | undefined {
   if (namesChat(scope)) return scope;
   return "session" in scope && typeof scope.session === "string" ? { user: scope.user, session: scope.session } : undefined;
 }
+
+/** Where RPH keeps in an agent's own folder what its lines point at (the wholes of what it was handed past the door): not the turn's (`FilesPort.write`). */
+const OWN_KEPT = "cache/";
 
 /** The journal of agents' writes in a turn. */
 export function journalPath(site: Site, chat: string, turn: string): string {
@@ -408,16 +413,17 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
       // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
       const run = runOf(scope);
       if (run === undefined || (run.chat === undefined && lookup.at.level !== "chat")) return refusal(scope, lookup.at.path, "mounted", by);
-      const reason = refusalFor(lookup.at, writableFor(await placesFor(run, by === "harness" ? undefined : by), by));
+      const places = await placesFor(run, by === "harness" ? undefined : by);
+      const reason = refusalFor(lookup.at, writableFor(places, by));
       if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
       return serial.run(lookup.at.disk, async () => {
         // Found again in this file's turn, so a write that waited sees what the one before it left.
         const again = await locate(loc, path);
         if (!again.ok) return refusal(scope, again.path, again.reason, by);
-        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash.
-        const journaled = by !== "harness" && run.turn !== undefined;
+        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. What RPH keeps in the agent's own folder under its `cache/`, written as that agent, is not the turn's: a drop or a swipe never takes away a whole a line points at.
+        const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(`${places.own}${OWN_KEPT}`));
         const { result, old } = await apply(again.at, op, running, journaled);
-        if (result.status === "written" && by !== "harness" && run.turn !== undefined) {
+        if (result.status === "written" && journaled && typeof by === "object" && run.turn !== undefined) {
           const line: JournalLine = { agent: by, path: result.path, before: old, after: result.hash };
           const journal = journalPath(site, run.chat, run.turn);
           await mkdir(dirname(journal), { recursive: true });

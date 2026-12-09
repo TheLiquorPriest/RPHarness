@@ -338,8 +338,11 @@ export interface FilesPort {
   /**
    * Changes one file. A place this writer may not write is `Refused`, and nothing changes (§5.1).
    * Every write of an agent is recorded against `scope.turn` where there is one (§5.1: "notes
-   * follow the turn"), so a swipe or a delete puts it back. A scope that names only the user writes
-   * nowhere but the global config, by the owner's own press: every other write so named is refused, `writable` empty.
+   * follow the turn"), so a swipe or a delete puts it back, wherever it may write; save what RPH
+   * keeps in an agent's own folder (`Places.own`) under its `cache/`, a whole a line of the agent's
+   * points at, which RPH writes as that agent and which is not the turn's: no drop or swipe takes it
+   * away. A scope that names only the user writes nowhere but the global config, by the owner's own
+   * press: every other write so named is refused, `writable` empty.
    */
   write(scope: Scope | UserScope, path: string, op: FileOp, by: Writer | OwnerWrite): Promise<Written | Refused | Unapplied>;
 }

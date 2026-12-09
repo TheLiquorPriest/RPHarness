@@ -26,12 +26,13 @@ import type { Effort, Environment, FilesPort, JsonObject, JsonValue, LayerLevel,
 import type { AgentDefinition, DefinitionLimits, Guidance } from "../../files/api";
 import type { CallTerms } from "../../loop/types";
 import { retryTermsOf } from "../../model/failure";
+import type { Ratios } from "../../model/ratio";
 import { AGENTS } from "./agents";
 import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
 import { COMPACTION } from "./compaction";
 import { DURABLE } from "./durable";
-import { CONNECTION, DEFINITION, frozen, type Group, isNamed, KEY, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry } from "./entry";
+import { CONNECTION, DEFINITION, frozen, type Group, isNamed, KEY, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry, TOOL } from "./entry";
 import { HOOKS } from "./hooks";
 import { JOBS } from "./jobs";
 import { LIMITS } from "./limits";
@@ -76,8 +77,8 @@ type Taken<D extends SettingEntry> = TakenBy<D["takes"]> | (D extends { readonly
 /** A setting's value: one a level sets, or its default, which is one it takes or none (null). */
 type ValueOf<D extends SettingEntry> = Taken<D> | (null extends D["default"] ? null : never);
 
-/** The named parts of a key: a connection's, a definition's, a profile's or a profile row's name, or a standing session's key. */
-type Named = typeof CONNECTION | typeof DEFINITION | typeof PROFILE | typeof SELECTOR | typeof KEY;
+/** The named parts of a key: a connection's, a definition's, a profile's or a profile row's name, a standing session's key, or a tool's name. */
+type Named = typeof CONNECTION | typeof DEFINITION | typeof PROFILE | typeof SELECTOR | typeof KEY | typeof TOOL;
 
 /** Where a value lands at the path `P` of `Settings`: none leaves the field out, so a field that may be none is optional, where it is not kept (`K`, the entry's `noneKept`) as null; connections, definitions, profiles and a profile's rows are keyed by name, as the files write them. */
 type Land<P extends string, V, K extends boolean = false> = P extends `${Named}.${infer Rest}`
@@ -429,14 +430,17 @@ function settingsFrom<const G extends readonly Group[]>(groups: G, levels: reado
       const connections = path.slice(0, named);
       const parent = holder(connections.slice(0, -1));
       if (!Object.hasOwn(parent, connections.at(-1)!)) own(parent, connections.at(-1)!, Object.create(null));
-      for (const names of read.named(entry)) {
+      // A name the entry ships a value for (`SettingDef.defaults`) holds it until a level sets that name; none set at a level is left out, but where it stands over another source (`noneKept`): there it lands as null.
+      const place = (names: readonly string[], value: unknown): void => {
         let at = 0;
         const to = path.map((part) => (isNamed(part) ? names[at++]! : part));
-        holder(to.slice(0, -1), path);
-        const value = read.taken(entry, names);
-        // None set at a level is left out, but where it stands over another source (`noneKept`): there it lands as null.
-        if (value !== undefined && (value !== null || entry.noneKept === true)) land(to, value);
-      }
+        const into = holder(to.slice(0, -1), path);
+        if (value === undefined) return;
+        if (value !== null || entry.noneKept === true) land(to, value);
+        else delete into[to.at(-1)!];
+      };
+      for (const [name, value] of Object.entries(entry.defaults ?? {})) place([name], value);
+      for (const names of read.named(entry)) place(names, read.taken(entry, names));
     }
   }
   if (judged !== undefined) {
@@ -503,12 +507,16 @@ export function interruptFor(settings: Settings, connection: { id: string | null
  * runs at once where the definition sets none, the loop's count of the same call in a row, how a
  * call that failed is made again, and, for an agent of a definition, that definition's own sampling,
  * on each call whose own settings give none. An agent of no definition (a judging call, the writer of
- * a narrator's reply, which takes the preset's) has no sampling of its own.
+ * a narrator's reply, which takes the preset's) has no sampling of its own. With the harness's ratios
+ * and the user the agent acts for, its counts are made at the ratio each connection's own reports
+ * show, its last `tokens.ratioCalls` calls, and each call its provider reports is told to them.
  */
-export function callTerms(settings: Settings, definition?: string): CallTerms {
+export function callTerms(settings: Settings, definition?: string, counted?: { ratios: Ratios | undefined; user: string }): CallTerms {
   const own = definition !== undefined && Object.hasOwn(settings.sampling, definition) ? settings.sampling[definition] : undefined;
+  const ratios = counted?.ratios?.forUser(counted.user, () => settings.tokens.ratioCalls);
   return {
     charsPerToken: settings.tokens.charsPerToken,
+    ...(ratios !== undefined ? { ratios } : {}),
     answerFloor: settings.answerFloor,
     cachedWeight: settings.cachedWeight,
     toolsAtOnce: settings.toolsAtOnce,

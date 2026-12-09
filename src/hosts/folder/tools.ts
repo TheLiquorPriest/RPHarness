@@ -29,6 +29,8 @@ interface KeptTool {
   parameters: JsonObject;
   /** A command tool's command line. */
   command?: string;
+  /** Its answer is something it read (`HostTool.reading`). */
+  reading?: true;
 }
 
 export function folderTools(site: Site, files: FilesPort, manifestPath: string, handlers: Readonly<Record<string, ToolHandler>>, log: Log, switches: SwitchesPort): ToolsPort {
@@ -87,7 +89,7 @@ export function folderTools(site: Site, files: FilesPort, manifestPath: string, 
         description = read.text;
       }
       if (description === undefined) continue;
-      out.push({ name: t.name, family: t.family, tier: t.command !== undefined ? "external" : t.tier, ...(t.lane !== undefined ? { lane: t.lane } : {}), description, parameters: t.parameters, ...(t.command !== undefined ? { command: t.command } : {}) });
+      out.push({ name: t.name, family: t.family, tier: t.command !== undefined ? "external" : t.tier, ...(t.lane !== undefined ? { lane: t.lane } : {}), description, parameters: t.parameters, ...(t.command !== undefined ? { command: t.command } : {}), ...(t.reading === true ? { reading: true as const } : {}) });
     }
     return out;
   }

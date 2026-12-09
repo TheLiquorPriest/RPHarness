@@ -62,6 +62,29 @@ export function withoutLeftOut<T extends LoopTool>(tool: T, named: readonly stri
   return { ...tool, parameters: { ...tool.parameters, properties: kept }, leftOut: [...(tool.leftOut ?? []), ...out] };
 }
 
+/**
+ * The arguments the harness adds to a reading tool's schema (`HostTool.reading`; release 3.2.2's
+ * means, sections 2.1 and 2.4), each described by its line of `.prompts/tool-notices.md`
+ * (`whole_argument`, `into_argument`): `whole`, for the whole answer past the door; `into`, a window of
+ * the caller's own, or a part of one, to put the answer in, in place of its context.
+ */
+export const DOOR_ARGUMENTS: Readonly<Record<"whole" | "into", JsonObject>> = {
+  whole: { type: "boolean" },
+  into: { type: "object", properties: { name: { type: "string" }, part: { type: "string" }, life: { type: "string", enum: ["turn", "scene", "chat"] } }, required: ["name"] },
+};
+
+/** A reading tool with the arguments the harness adds (`DOOR_ARGUMENTS`) in its schema, each it does not take already, named in its `added`; `into` only where its run has shared windows (`windows`); any other tool as it is. */
+export function withDoorArguments<T extends LoopTool>(tool: T, windows = true): T {
+  if (tool.reading !== true) return tool;
+  const given = tool.parameters["properties"];
+  const properties: JsonObject = typeof given === "object" && given !== null && !Array.isArray(given) ? given : {};
+  const added = Object.keys(DOOR_ARGUMENTS).filter((name) => !Object.hasOwn(properties, name) && (windows || name !== "into")) as (keyof typeof DOOR_ARGUMENTS)[];
+  if (added.length === 0) return tool;
+  const more: JsonObject = {};
+  for (const name of added) more[name] = DOOR_ARGUMENTS[name];
+  return { ...tool, parameters: { ...tool.parameters, type: "object", properties: { ...properties, ...more } }, added };
+}
+
 /** A line of the tool answers' file, filled in; undefined when the file has no line of that name. */
 export type Words = (name: string, fields?: Fields) => string | undefined;
 

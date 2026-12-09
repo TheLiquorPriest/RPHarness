@@ -8,7 +8,7 @@
 // `tools.perCall` entries or hits.
 import type { LoreEntry } from "../../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { firstLine, gistLine, lineCount, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
+import { firstLine, gistLine, lineCount, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 
 /**
@@ -25,8 +25,9 @@ function laid(words: Words, notices: Words, entry: LoreEntry, pull: Pull, sizes:
     knowing?.by === "gate" ? words("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined,
   ];
   if (pull.how === "part") {
-    const part = partOf(entry.text, pull, sizes);
-    return shown([...head, part.text, partLine(notices, "lore_read", part, entry.text.length, sizes)]).join("\n");
+    // Held with its line and the entry's head to the part's size.
+    const { part, note } = partWithLine(entry.text, pull, sizes, (cut) => partLine(notices, "lore_read", cut, entry.text.length, sizes), shown(head).join("\n").length + 1);
+    return shown([...head, part.text, note]).join("\n");
   }
   if (pull.how === "gist") {
     const kept = entry.gist !== undefined && entry.gist.trim() !== "";
@@ -43,6 +44,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
     name: "lore_read",
     family: "lore",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } }, ...PULL_PROPERTIES, ...QUESTION_PROPERTY }, ["ids"], own),
     async run(args, ctx) {
@@ -63,7 +65,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
       if (question !== undefined) {
         const sources = ids.flatMap((id) => {
           const entry = byId.get(id);
-          return entry === undefined ? [] : [{ name: entry.id, text: laid(words, notices, entry, {}, deps.sizes) }];
+          return entry === undefined ? [] : [{ name: entry.id, text: laid(words, notices, entry, {}, deps.sizes(ctx.agent, "lore_read")) }];
         });
         return readerAnswer(ctx, notices, "lore_read", question, sources, [...ids.filter((id) => !byId.has(id)).map((id) => words("no_entry", { id })), left]);
       }
@@ -74,7 +76,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
         [
           ...ids.map((id) => {
             const entry = byId.get(id);
-            return entry === undefined ? words("no_entry", { id }) : laid(words, notices, entry, pull, deps.sizes);
+            return entry === undefined ? words("no_entry", { id }) : laid(words, notices, entry, pull, deps.sizes(ctx.agent, "lore_read"));
           }),
           left,
         ],
@@ -90,6 +92,7 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
     name: "lore_search",
     family: "lore",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, sources: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 } }, ["query"], own),
     async run(args, ctx) {

@@ -41,6 +41,17 @@ export function promptTokens(messages: readonly Message[], charsPerToken: number
   return tokens;
 }
 
+/** A request's characters as the estimate counts them, and whether it holds a picture (whose tokens the estimate cannot know), for a connection's ratio (`ratio.ts`). */
+export function promptChars(messages: readonly Message[]): { chars: number; pictures: boolean } {
+  let chars = 0;
+  let pictures = false;
+  for (const m of messages) {
+    chars += messageText(m).length;
+    if ((m.role === "user" || m.role === "toolResult") && Array.isArray(m.content) && m.content.some((part) => part.type === "image")) pictures = true;
+  }
+  return { chars, pictures };
+}
+
 /** A provider's count of a request it was sent: the messages as they went, and the tokens it reported they came to (what it read from its cache and wrote to it included). */
 export interface ProviderCount {
   messages: readonly Message[];

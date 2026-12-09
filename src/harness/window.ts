@@ -17,7 +17,7 @@ import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunSco
 import type { Guidance } from "../files/api";
 import { marksOff } from "../agents/attachments";
 import type { DescribeMessage, RunTrace } from "../loop";
-import { type KeptWindow, type PlacedHome, type PlacedThing, textOf, Window, type WindowWords } from "../loop/window";
+import { type KeptWindow, type PlacedHome, type PlacedThing, textOf, Window, type WindowDeps, type WindowWords } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { Words } from "../tools/kit";
 import type { SharedWindows } from "../windows/api";
@@ -170,6 +170,8 @@ export interface HandedText extends NamedText {
   title?: string;
   slice?: string;
   atHand?: { changed?: true };
+  /** Given at hand because it is past the door: the door's line that stands for it in place of the at-hand line (`PlacedThing.line`). */
+  line?: string;
   hash?: string;
   /** What it gives adds to what was handed under its name before (`ContextBlock.adds`): a newer copy never takes the place of an earlier one. */
   adds?: true;
@@ -190,6 +192,7 @@ export function givenThings(message: AgentMessage, found: readonly HandedText[],
       places: [{ message, ranges: [[at.start, at.end]] }],
       piece: { part: "given" as const, name: at.name },
       ...(item?.atHand !== undefined ? { atHand: item.atHand } : {}),
+      ...(item?.atHand !== undefined && item.line !== undefined ? { line: item.line } : {}),
       ...(item?.hash !== undefined ? { hash: item.hash } : {}),
       ...(item?.adds === true ? { adds: true as const } : {}),
     };
@@ -290,7 +293,7 @@ export class Windows {
    * too. `keep`: a standing session's stretch, whose window its session's record keeps (`kept`, as
    * its start kept it, and each change after into `keep`), and no file of the run's.
    */
-  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void }): Promise<Window> {
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window> {
     const path = made.keep !== undefined ? undefined : await this.#path(made.session);
     let kept: KeptFile | undefined = made.kept;
     if (made.again === true && path !== undefined) {
@@ -309,7 +312,9 @@ export class Windows {
       {
         agent,
         trace: this.#d.trace,
-        ratio: made.ratio,
+        ratio: () => made.ratio(),
+        ...(made.laidAt !== undefined ? { laidAt: made.laidAt } : {}),
+        ...(made.rescue !== undefined ? { rescue: made.rescue } : {}),
         weights: () => this.#d.weights(),
         words: async () => (await this.words()).window,
         ...(made.keep !== undefined ? { keep: made.keep } : path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }) } : {}),

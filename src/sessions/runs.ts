@@ -11,6 +11,7 @@ import type { AgentRef, Log, RunScope, SessionParent, TraceEvent } from "../cont
 import type { AgentRecord, ParentCall, RunTrace } from "../loop/trace";
 import { type HeldFile, type NewEntry, type SessionBook, sessionScope } from "./book";
 import type { CompactFacts } from "./compact";
+import { type RecordedAnswer, recordedOf } from "./file";
 
 /** What a record of an agent's work is in its session's file: its intent record, what it wrote in a call, a call, what came back; nothing for any other record. */
 export function entryOf(event: TraceEvent, turn: string, parent: string | null): NewEntry | undefined {
@@ -18,7 +19,7 @@ export function entryOf(event: TraceEvent, turn: string, parent: string | null):
     case "intent":
       return { type: "intent", parent, turn, text: event.text };
     case "call_ended":
-      return { type: "message", parent, turn, call: event.call, text: event.text, stop: event.stop, ...(event.error !== undefined ? { error: event.error } : {}) };
+      return { type: "message", parent, turn, call: event.call, text: event.text, stop: event.stop, ...(event.error !== undefined ? { error: event.error } : {}), ...(event.cutToFit === true ? { cutToFit: true as const } : {}) };
     case "tool_started":
       return { type: "call", parent, turn, callId: event.callId, tool: event.tool, args: event.args, ...(event.via !== undefined ? { via: event.via } : {}) };
     case "tool_ended": {
@@ -34,6 +35,7 @@ export function entryOf(event: TraceEvent, turn: string, parent: string | null):
         ...(result.reports !== undefined && result.reports.length > 0 ? { reports: result.reports } : {}),
         ...(result.error === true ? { error: true as const } : {}),
         ...(result.kept !== undefined ? { file: result.kept } : {}),
+        ...(result.notKept === true ? { notKept: true as const } : {}),
       };
     }
     default:
@@ -71,7 +73,7 @@ export class RunSessions {
   /** Each agent's session, by its id, as its start record names it: what a sub-agent's file names as the session it was started from. */
   readonly #sessions = new Map<string, string>();
   /** The runs that are sessions of their own, by agent id: what they are, until each begins. */
-  readonly #asked = new Map<string, { kind: "agent" | "job" | "talk" | "standing"; parent: SessionParent; stretch?: Began }>();
+  readonly #asked = new Map<string, { kind: "agent" | "job" | "talk" | "standing"; parent: SessionParent; stretch?: Began; laidAt?: number }>();
   readonly #opened = new Map<string, Opened>();
   /** The turn their work is kept under: the run's turn, or the run itself where it has none. */
   readonly #turn: string;
@@ -90,14 +92,30 @@ export class RunSessions {
    * An agent's run is a session of its own: a sub-agent (`agent`), a job's first agent (`job`), or
    * the agent the user talks with (`talk`), whose thread stays open past its run, each message a turn
    * of it. `by` is the call that started it, none for a job the owner started or a talk. Its file
-   * begins when its work does.
+   * begins when its work does, its opening naming `laidAt` where its start laid a size
+   * (`SessionHeader.laidAt`).
    */
-  open(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined): void {
+  open(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void {
     const session = by === undefined ? undefined : this.#sessions.get(by.agent);
     const turn = this.#d.scope.turn;
     const parent: SessionParent = by === undefined ? { owner: true } : { agent: by.agent, call: by.call, ...(session !== undefined ? { session } : {}), ...(turn !== undefined ? { turn } : {}) };
     const asked = this.#asked.get(agent.id);
-    this.#asked.set(agent.id, { kind, parent, ...(asked?.stretch !== undefined ? { stretch: asked.stretch } : {}) });
+    this.#asked.set(agent.id, { kind, parent, ...(asked?.stretch !== undefined ? { stretch: asked.stretch } : {}), ...(laidAt !== undefined ? { laidAt } : {}) });
+  }
+
+  /**
+   * The characters to a token a session's start was laid at, as its opening names it
+   * (`SessionHeader.laidAt`): what it is laid at again as it goes on. Undefined where it names none,
+   * or there is no such session yet. `standing`: it is a standing session, a root of its own.
+   */
+  async laidAt(session: string, standing: boolean): Promise<number | undefined> {
+    const own = sessionScope(this.#d.scope, session);
+    const held = await (standing ? this.#d.book.hold(own) : this.#d.book.hold(own, this.#d.scope.session));
+    try {
+      return held.file.header?.laidAt;
+    } finally {
+      held.release();
+    }
   }
 
   #take(record: AgentRecord): void {
@@ -135,7 +153,7 @@ export class RunSessions {
       const opened: Opened = { scope: own, held: this.#d.book.hold(own), open: true, stretch: { id: began.id, turn: began.turn, last: null } };
       this.#opened.set(agent.id, opened);
       this.#on(opened, (file) => {
-        file.begin({ kind: "standing", parent: asked.parent, agent: agent.definition, key: began.key });
+        file.begin({ kind: "standing", parent: asked.parent, agent: agent.definition, key: began.key, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) });
         const base = began.base === undefined ? null : (file.log.stretchTip(began.base) ?? null);
         const added = file.add({ type: "stretch", parent: base, turn: began.turn, stretch: began.id, key: began.key, ...(began.base !== undefined ? { base: began.base } : {}), ...(began.replayed !== undefined && began.replayed.length > 0 ? { replayed: began.replayed } : {}), cause: began.cause });
         opened.stretch!.last = added.id;
@@ -146,9 +164,22 @@ export class RunSessions {
     const opened: Opened = { scope: own, held: this.#d.book.hold(own, this.#d.scope.session), ...(asked.kind === "talk" ? { open: true as const } : {}) };
     this.#opened.set(agent.id, opened);
     this.#on(opened, (file) => {
-      file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition });
+      file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) });
       if (file.log.turn(this.#turn) === undefined) file.add({ type: "turn", parent: file.log.leaf, turn: this.#turn, kind: "new", lead: agent.definition });
     });
+  }
+
+  /**
+   * What an agent's session file keeps of a call's answer (`ResultEntry`), its earlier runs' with
+   * this one's: the file that holds it whole, where one does, or that it was cut and its whole kept
+   * nowhere. Undefined for an agent that is no session of its own here, or a call its file keeps
+   * nothing of.
+   */
+  async result(agent: AgentRef, callId: string): Promise<RecordedAnswer | undefined> {
+    const opened = this.#opened.get(agent.id);
+    if (opened === undefined) return undefined;
+    const entry = (await opened.held).file.log.result(callId);
+    return entry === undefined ? undefined : recordedOf(entry);
   }
 
   /** A summary of such an agent's own older calls (§11), kept in its file as its run's compaction; it stands for those entries, which the file keeps. */

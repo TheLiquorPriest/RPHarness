@@ -386,7 +386,7 @@ export const SIZES: PullSizes = { partTokens: DEFAULT_SETTINGS.partTokens, chars
 
 /** A mapper's `prompt_map_write` call on `prompt`, its signatures keeping `head` characters (the setting's default when not given): the answer's text, and whether it is an error. */
 export async function write(host: MemoryHost, prompt: TurnPrompt, slices: JsonValue, head = DEFAULT_SETTINGS.signatureHead): Promise<{ text: string; error: boolean }> {
-  const tool = promptMapWrite({ prompt: async () => prompt, guidance: shippedParts(), texts: new Map([["prompt_map_write", await shippedTool("prompt_map_write")]]), env: host.env, reading: { sizes: SIZES }, signatureHead: head });
+  const tool = promptMapWrite({ prompt: async () => prompt, guidance: shippedParts(), texts: new Map([["prompt_map_write", await shippedTool("prompt_map_write")]]), env: host.env, reading: { sizes: () => SIZES }, signatureHead: head });
   const result = await tool.run({ slices }, ctxOf(MAPPER));
   return { text: result.content.map((part) => (part.type === "text" ? part.text : "")).join(""), error: result.error === true };
 }

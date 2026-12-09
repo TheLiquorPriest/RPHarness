@@ -26,7 +26,7 @@ afterAll(() => b.close());
 
 /** The three file tools over `files`, as `agent` calls them. */
 function tools(files: FilesPort, agent: AgentRef) {
-  const deps = { files, words, texts: new Map(), sizes: SIZES };
+  const deps = { files, words, texts: new Map(), sizes: () => SIZES };
   const ctx: ToolCtx = { scope: SCOPE, agent, run: "kit-run", callId: "call-1", signal: new AbortController().signal, onUpdate: () => {} };
   const call = (tool: OwnTool) => (args: JsonObject) => tool.run(args, ctx).then(textOf);
   return { read: call(fileRead(deps)), find: call(fileFind(deps)), write: call(fileWrite(deps)) };

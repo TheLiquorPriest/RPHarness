@@ -43,7 +43,7 @@ function described(parameters: JsonObject, text: ToolText | undefined): JsonObje
 /** A manifest as a tool. */
 function ownerTool(d: OwnerToolsDeps, m: ToolManifest, text: ToolText | undefined): HostTool {
   const runs = m.runs;
-  const tool = { name: m.name, family: m.family, tier: "external" as const, description: text?.description ?? "", parameters: described(m.parameters, text) };
+  const tool = { name: m.name, family: m.family, tier: "external" as const, description: text?.description ?? "", parameters: described(m.parameters, text), ...(m.reading === true ? { reading: true as const } : {}) };
   if ("command" in runs) {
     const timeoutMs = m.timeout !== undefined ? m.timeout * 1000 : d.terms.commandTimeout;
     return { ...tool, switchable: { kind: "command-tool", name: m.name, target: runs.command }, run: (args, ctx) => callCommandTool({ tool: m.name, command: runs.command, args, ctx, timeoutMs, readMost: d.terms.answerMax, switches: d.switches, words: d.words }) };

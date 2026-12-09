@@ -48,7 +48,7 @@ function scout(loop: LoopMaker, answers: readonly Answer[], kept: KeptWindow | u
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, "run-1", clock);
   const window = new Window(
-    { agent, trace, ratio: terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep },
+    { agent, trace, ratio: () => terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep },
     [{ message: brief, part: "brief" }],
     [{ name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [[start, start + LORE.length]] }] }],
     kept,

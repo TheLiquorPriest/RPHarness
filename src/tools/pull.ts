@@ -6,7 +6,7 @@
 // nothing: where the record holds no gist, the text's first line stands in and the line says so.
 // And a question asked of what a tool reads (plan 3.2 §7.4): the tool reads it whole and hands it,
 // with the question, to a reader, whose answer the caller is given in place of the text.
-import type { JsonObject, JsonValue, ReaderSource, ToolCtx } from "../contract";
+import type { AgentRef, JsonObject, JsonValue, ReaderSource, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
 import { answer, text, whole, type Words } from "./kit";
 
@@ -49,11 +49,14 @@ export interface Pull {
   end?: number;
 }
 
-/** How much a part holds when its call names no end, and the ratio sizes are told at (the user's `tools.partTokens` and `tokens.charsPerToken`). */
+/** How much a part holds when its call names no end, its line with it (the user's `tools.partTokens`, no more than its tool's door lays whole), and the ratio sizes are told at (the ratio the agent told is counted at). */
 export interface PullSizes {
   partTokens: number;
   charsPerToken: number;
 }
+
+/** The sizes a tool tells an agent at: its part as the user's setting has it, held to that tool's door, and that agent's own ratio (its connection's reports within a run, `RunTrace.ratioOf`; else `tokens.charsPerToken`). */
+export type SizesOf = (agent: AgentRef, tool: string) => PullSizes;
 
 /** What a call's arguments ask for. */
 export function pullOf(given: Readonly<Record<string, JsonValue>>): Pull {
@@ -88,13 +91,14 @@ export interface PartOf {
  * The part of `text` a call asks for: its lines `start` to `end`; where the call names no end, from
  * `start` as many whole lines as the part's size holds, and one at least.
  */
-export function partOf(text: string, pull: Pull, sizes: PullSizes): PartOf {
+export function partOf(text: string, pull: Pull, sizes: PullSizes, reserve = 0): PartOf {
   const lines = linesOf(text);
   const from = pull.start ?? 1;
   let to = from - 1;
   if (pull.end !== undefined) to = Math.min(pull.end, lines.length);
   else {
-    const room = sizes.partTokens * sizes.charsPerToken;
+    // Its size, less what is laid with it (`reserve`: the line under it, the head above it).
+    const room = sizes.partTokens * sizes.charsPerToken - reserve;
     let used = 0;
     while (to < lines.length) {
       const next = (lines[to] as string).length + 1;
@@ -106,6 +110,22 @@ export function partOf(text: string, pull: Pull, sizes: PullSizes): PartOf {
   }
   const shown = lines.slice(from - 1, Math.max(to, from - 1));
   return { text: shown.join("\n"), from, to: from + shown.length - 1, lines: lines.length };
+}
+
+/**
+ * A part, where its call names no last line, with the line laid under it (`line`, made of the part)
+ * and what else is laid with it (`head`, in characters), held together to the part's size
+ * (`tools.partTokens`, no more than its tool's door lays whole: `PullSizes.partTokens`): so that a
+ * part read always comes whole, whatever the two settings are. The first line of a part is given
+ * whatever its length.
+ */
+export function partWithLine(text: string, pull: Pull, sizes: PullSizes, line: (part: PartOf) => string | undefined, head = 0): { part: PartOf; note: string | undefined } {
+  const first = partOf(text, pull, sizes, head);
+  const note = line(first);
+  if (pull.end !== undefined || note === undefined) return { part: first, note };
+  // A shorter part's line is no longer than a longer one's: taken again with room for this one, the two fit.
+  const part = partOf(text, pull, sizes, head + note.length + 1);
+  return { part, note: line(part) };
 }
 
 /** The first line of a text that holds any words, which stands in for a gist the record does not hold. */

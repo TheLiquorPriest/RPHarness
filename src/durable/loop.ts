@@ -59,6 +59,8 @@ export class DurableLoop implements AgentLoop {
   #failed: { error: unknown } | undefined;
   /** The runner's words for a call cut off before it finished. */
   readonly #unfinished: (tool: string) => string | undefined;
+  /** The answer its last call ended in, where it ended whole: what pi durable's context ends in until something is written after it. */
+  #answer: AssistantMessage | undefined;
 
   constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
     this.#seat = seat;
@@ -97,6 +99,15 @@ export class DurableLoop implements AgentLoop {
         return loop.#pending;
       },
     };
+  }
+
+  /**
+   * Whether the answer its last call ended in, whole, is no longer in its work: the runner took it
+   * out (an answer its provider cut to fit and wrote nothing in). pi durable's context still ends in
+   * it, so a run that goes on writes a start after it (`Seat.run`).
+   */
+  get answerTakenOut(): boolean {
+    return this.#answer !== undefined && !this.#messages.includes(this.#answer);
   }
 
   /** The tools it holds, by the names its conversation offers them under. */
@@ -307,7 +318,9 @@ export class DurableLoop implements AgentLoop {
       this.#messages.push(message);
       this.#added.push(message);
       this.#emit({ type: "message_end", message });
-      if (message.stopReason !== "error" && message.stopReason !== "aborted") this.#seat.answered(this, message);
+      this.#answer = message.stopReason !== "error" && message.stopReason !== "aborted" ? message : undefined;
+      // The runner took an answer cut to fit out of the work as it ended (its verdict, with the model's window): no record of the work holds it.
+      if (this.#answer !== undefined && this.#messages.includes(message)) this.#seat.answered(this, message);
       // An answer that failed or was stopped ends the work, after the runner's `finishTurn`, as in pi-agent-core's loop.
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added });

@@ -1,7 +1,7 @@
 // RPH's own tools (§6), each described by its file in `.tools/`: made for a turn's agents, and made
 // for a page that lists what an agent holds (its stack on the Files page), where none of them runs.
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, type TeamWork } from "../agents";
-import type { Environment, Log, ToolsPort } from "../contract";
+import type { AgentRef, Environment, Log, ToolsPort } from "../contract";
 import type { Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
@@ -10,6 +10,8 @@ import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyE
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
+import type { PullSizes } from "../tools/pull";
+import { pullSizes } from "./door";
 import type { GuidesGiven } from "../tools/search/tools";
 import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
@@ -56,6 +58,8 @@ export interface OwnToolsDeps {
   guidance: Guidance;
   texts: ReadonlyMap<string, ToolText>;
   settings: Settings;
+  /** The characters to a token an agent of the run is counted at (`RunTrace.ratioOf`), which the reading tools tell it sizes at; none, or a handle it does not count: `tokens.charsPerToken`, as a page lists them. */
+  ratioOf?(agent: AgentRef): number | undefined;
   /** The tool answers' lines. */
   words: Words;
   todos: TodoLists;
@@ -94,9 +98,9 @@ export interface OwnToolsDeps {
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const { env, guidance, texts, settings } = d;
-  // How much a part of a text holds, and the ratio the reading tools tell a size at.
-  const sizes = { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken };
-  // How the prompt tools read a name: the lore as the lead keeps it, each size at the same ratio.
+  // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
+  const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, d.ratioOf?.(agent) ?? settings.tokens.charsPerToken);
+  // How the prompt tools read a name: the lore as the lead keeps it, each size at the reader's ratio.
   const reading = { sizes, ...(d.loreKept !== undefined ? { kept: d.loreKept } : {}) };
   const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written };
   return [

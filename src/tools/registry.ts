@@ -11,7 +11,7 @@ import type { Guidance, Problem, PromptPart } from "../files/api";
 import { namesNothing } from "../files/folder";
 import { problemAt } from "../files/header";
 import type { LoopTool, LoopToolResult } from "../loop/types";
-import { leftOutOf, type OwnTool, toolTextOf, withoutLeftOut } from "./kit";
+import { leftOutOf, type OwnTool, toolTextOf, withDoorArguments, withoutLeftOut } from "./kit";
 
 /** A tool as an agent holds it, with what the user's permissions are judged by. */
 export interface HeldTool extends LoopTool {
@@ -36,9 +36,13 @@ export class Registry {
   /** Host tools, and his own, left out because a tool before them has the name: RPH's own, then the host's. */
   readonly shadowed: string[] = [];
 
-  /** RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name already taken is left out. */
-  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = []) {
-    for (const tool of own) this.#tools.set(tool.name, { ...tool, from: "rph" });
+  /**
+   * RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name
+   * already taken is left out. A reading tool holds the arguments the harness adds
+   * (`withDoorArguments`): `into` only where the run has shared windows to put an answer in (`windows`).
+   */
+  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true) {
+    for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const }, windows));
     for (const [tools, from] of [
       [host, "host"],
       [owner, "owner"],
@@ -49,7 +53,7 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, { name: tool.name, description: tool.description, parameters: tool.parameters, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), from });
+        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), from }, windows));
       }
     }
   }
@@ -105,27 +109,31 @@ export class Registry {
  * The tools an agent holds, as its definition words them: `guidance` read as that definition
  * (`Guidance.as`). A tool its definition has its own file of (`<tools>/<definition>/<name>.md`) is
  * declared with that file's description, and each argument the file's `arguments:` describes with
- * that description; RPH's tools and the host's alike. The file in force for it, its own or the
- * general one, leaves out of its schema the arguments its `leaves_out:` names (`withoutLeftOut`).
- * Its name, the rest of its schema and how it runs stay as they are; every other tool is as the
- * registry holds it.
+ * that description; RPH's tools and the host's alike. An argument the harness added to a reading
+ * tool (`whole`, `into`) the file does not describe is described by its line of the tool notices it
+ * reads (`whole_argument`, `into_argument`). The file in force for it, its own or the general one,
+ * leaves out of its schema the arguments its `leaves_out:` names (`withoutLeftOut`). Its name, the
+ * rest of its schema and how it runs stay as they are; every other tool is as the registry holds it.
  */
 export async function worded(tools: readonly HeldTool[], guidance: Guidance): Promise<HeldTool[]> {
+  const notices = tools.some((tool) => (tool.added ?? []).length > 0) ? await guidance.part("tool-notices") : undefined;
+  const argumentWords = (name: string): string | undefined => (notices?.format === "lines" ? notices.line(`${name}_argument`) : undefined);
   return Promise.all(
     tools.map(async (tool) => {
       const file = await guidance.tool(tool.name);
       const leaves = file?.format === "template" ? file.leavesOut?.names : undefined;
       const text = file?.of === undefined ? undefined : toolTextOf(file);
-      if (text === undefined) return withoutLeftOut(tool, leaves);
+      const added = tool.added ?? [];
+      if (text === undefined && added.length === 0) return withoutLeftOut(tool, leaves);
       const properties = tool.parameters["properties"];
-      if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return { ...tool, description: text.description };
+      if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return text === undefined ? withoutLeftOut(tool, leaves) : { ...tool, description: text.description };
       const described: JsonObject = {};
       for (const [name, schema] of Object.entries(properties)) {
-        const said = text.arguments[name];
+        const said = text?.arguments[name] ?? (added.includes(name) ? argumentWords(name) : undefined);
         described[name] = said !== undefined && typeof schema === "object" && schema !== null && !Array.isArray(schema) ? { ...schema, description: said } : schema;
       }
       const parameters: JsonSchema = { ...tool.parameters, properties: described };
-      return withoutLeftOut({ ...tool, description: text.description, parameters }, leaves);
+      return withoutLeftOut({ ...tool, ...(text !== undefined ? { description: text.description } : {}), parameters }, leaves);
     }),
   );
 }

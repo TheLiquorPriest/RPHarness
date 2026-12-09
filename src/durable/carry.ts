@@ -27,12 +27,14 @@
 // All of one earlier root is written in one commit of the chat's database, with its record
 // (`rph.carried`, by the root): the earlier database's path, its size and time, its SHA-256, the
 // schema it stood at, the sessions whose lines it held (with how many pieces) and the standing keys,
-// and when. A kill in the middle leaves none of it, and the next open carries it again. A root whose
-// database could not be read is recorded `uncarried` with its cause, whole, in a commit of its own,
-// and tried again the next time the chat's database is opened; the chat plays on. A carried root's
-// database that changed after it was carried (an earlier build ran on it since) has the lines it
-// gained carried, once.
-import { rmSync, statSync } from "node:fs";
+// and when. A kill in the middle leaves none of it, and the next open carries it again; what a kill
+// left of a copy is removed at the next open, never read. A root whose database could not be read is
+// recorded `uncarried` with its cause, whole, in a commit of its own, and tried again the next time
+// the chat's database is opened; the chat plays on. A carried root's database that changed after it
+// was carried (an earlier build ran on it since) has the lines it gained carried, once. A host that
+// opens databases to read alone carries nothing: what is not carried yet is said so where it is read
+// (`seat_carry_pending`), never read as empty.
+import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { defineDocFamily, type ConversationId, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
@@ -70,6 +72,18 @@ export interface CarriedRecord {
   uncarried?: SeatUnkept;
 }
 
+/** An earlier build's database of a root session not carried yet, read by a host that opens databases to read alone, which carries nothing (`seat_carry_pending`). */
+export class SeatCarryPending extends Error {
+  readonly code = "seat_carry_pending";
+  readonly path: string;
+
+  constructor(path: string) {
+    super(`The earlier database ${path} is not carried into its chat's database yet; a host that writes must open the chat first.`);
+    this.name = "SeatCarryPending";
+    this.path = path;
+  }
+}
+
 /** The conversation a session's carried lines are kept in. */
 export function carriedLinesKey(session: string): string {
   return `carried:session:${session}`;
@@ -98,6 +112,8 @@ export interface Uncarried {
 /** Carries every earlier root of the chat not carried yet into the chat's database on `seat`; answers those still not carried. */
 export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<Uncarried[]> {
   const out: Uncarried[] = [];
+  // What a carry a kill cut off left of its copies is removed, never read: the chat's database is held alone, so no other carry of it is under way.
+  for (const name of readdirSync(options.folder)) if (name.startsWith("rph.carry-")) rmSync(join(options.folder, name), { force: true, recursive: true });
   for (const root of options.roots) {
     const path = await options.port.earlier({ user: options.user, chat: options.chat, session: root });
     if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) continue;

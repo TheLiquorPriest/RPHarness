@@ -228,10 +228,13 @@ export interface WindowItem {
  * carried into the chat's database (`cause`, the failure's own words, whole: its copy could not be
  * made, another process holds it, pi durable refused to move the copy on, a record in it could not be
  * read); the chat plays on, and the carry is tried again the next time the chat's database is
- * opened. `path`: the database, where it was found.
+ * opened. `seat_carry_pending`: an earlier build's database of one of the chat's root sessions is not
+ * carried into the chat's database yet, and the host opens databases to read alone, which carries
+ * nothing: what it held is read once a host that writes has opened the chat. `path`: the database,
+ * where it was found.
  */
 export interface SeatUnkept {
-  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried";
+  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried" | "seat_carry_pending";
   path?: string;
   to?: string;
   version?: number;
@@ -501,7 +504,7 @@ export type TraceEvent =
    * once for each such run, on its trace; for a stretch, on the trace of the run that woke it. An
    * earlier build's database of one of the chat's root sessions that the open of the chat's database
    * could not carry (`seat_uncarried`; `session`, that root) is told once for each such open, by the
-   * first turn or job run after it.
+   * first turn, job or talk run after it.
    * `turn`: the turn the run is, where it is one; `key`: a standing session's key, where it is one.
    */
   | ({ kind: "session"; session: string; change: "unkept"; turn?: string; key?: string } & SeatUnkept)

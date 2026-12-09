@@ -238,7 +238,11 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
 
     get: async (scope) => {
       const seen = await book.with(scope, (file) => (file.header === undefined && file.log.entries.length === 0 ? undefined : view(file, scope)));
-      return seen === undefined ? undefined : lived(await placed(seen));
+      if (seen !== undefined) return lived(await placed(seen));
+      // Nothing of it can be read here, where an earlier build's database of it stands uncarried and the host reads alone: it is as the chat's index last saw it, said so, never answered as none.
+      const unkept = scope.chat !== undefined ? await book.unkept(scope) : undefined;
+      const indexed = unkept?.code === "seat_carry_pending" && scope.chat !== undefined ? (await d.listing.all(scope.user, scope.chat))?.find((one) => one.id === scope.session) : undefined;
+      return indexed !== undefined ? { ...indexed, unkept: unkept! } : undefined;
     },
 
     async list(user, chat, page) {

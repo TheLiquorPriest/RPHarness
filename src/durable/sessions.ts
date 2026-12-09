@@ -116,6 +116,9 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
       if (scope.chat === undefined) return undefined;
       const root = (await store.get(scope, rootKey(scope.chat, scope.session))) ?? scope.session;
       if (typeof root !== "string" || statSync(await port.earlier({ user: scope.user, chat: scope.chat, session: root }), { throwIfNoEntry: false })?.isFile() !== true) return undefined;
+      // A host that reads alone carries nothing: an earlier database not carried yet is said so, and what is read is what the chat's database holds.
+      const pending = await seats.pendingCarry(ownerOf(scope.user, scope.chat, root), settings());
+      if (pending !== undefined) return pending;
       return (await seats.carried(scope.user, scope.chat, settings())).get(root)?.uncarried;
     },
     async live(scope) {

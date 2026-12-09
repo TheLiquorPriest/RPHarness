@@ -8,6 +8,7 @@
 import type { SeatUnkept } from "../contract";
 import { errorWords } from "../model/words";
 import type { Words } from "../tools/kit";
+import { SeatCarryPending } from "./carry";
 import { failedOpen } from "./seats";
 import { SeatBehind, SeatCopyFailed, SeatMigrationRefused } from "./sqlite";
 
@@ -15,6 +16,7 @@ export function unkeptOf(error: unknown): SeatUnkept {
   if (error instanceof SeatCopyFailed) return { code: "seat_copy_failed", path: error.path, to: error.to, cause: errorWords(error.cause) };
   if (error instanceof SeatBehind) return { code: "seat_behind", path: error.path, version: error.version, current: error.current };
   if (error instanceof SeatMigrationRefused) return { code: "seat_migration_refused", path: error.path, version: error.version, current: error.current, cause: errorWords(error.cause) };
+  if (error instanceof SeatCarryPending) return { code: "seat_carry_pending", path: error.path };
   return { code: "seat_unopened", ...failedOpen(error), cause: errorWords(error) };
 }
 

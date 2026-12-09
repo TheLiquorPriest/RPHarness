@@ -46,7 +46,7 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
-import { carriedRecords } from "./carry";
+import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
@@ -245,6 +245,11 @@ export class StandingRecords implements SessionRecords {
   async open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord> {
     const owner = this.#owner(scope.user, scope.chat, key);
     const file = await placeOf(this.#port, owner);
+    // A host that reads alone carries nothing: where the chat has no database yet and an earlier build kept this session in one of its own, it is said so, never read as empty.
+    if (this.#port.readOnly === true && !existsSync(file)) {
+      const pending = await this.#seats.pendingCarry(owner, this.#settings());
+      if (pending !== undefined) throw new SeatCarryPending(pending.path!);
+    }
     for (;;) {
       const copying = COPYING.get(file);
       if (copying === undefined) break;
@@ -512,7 +517,7 @@ class StandingRecord implements SessionRecord {
   }
 
   async uncarried(): Promise<SeatUnkept | undefined> {
-    return this.#use(async (seat) => (await carriedRecords(seat, [this.session])).get(this.session)?.uncarried);
+    return (await this.#seats.pendingCarry(this.#owner, this.#settings())) ?? this.#use(async (seat) => (await carriedRecords(seat, [this.session])).get(this.session)?.uncarried);
   }
 
   async settle(): Promise<StretchRecord[]> {

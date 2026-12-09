@@ -280,3 +280,38 @@ test("a carry cut off in the middle of a root's commit leaves none of that root 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("a talk that is the first run after the chat's database is opened tells on its own trace the earlier database that could not be carried", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  await cp(FIXTURE, dir, { recursive: true });
+  const standing = join(dir, SESSIONS, "st-gm", "rph.sqlite");
+  await writeFile(standing, "Fixture: not a database.");
+  // No job goes on by itself, so the talk is the first run after the open.
+  const s = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [{ pieces: [{ text: "Fixture: the logbook is in the lamp room." }] }] });
+  open = { stage: s, dir };
+  await s.harness.talk!({ user: USER, chat: CHAT, session: "talk-1" }, "keeper", "Fixture: where is the logbook?", new WatchedSink());
+  const told = s.trace.records.filter((record) => record.event.kind === "session" && record.event.change === "unkept");
+  expect(told.map((record) => [record.event, s.trace.records.find((one) => one.run === record.run && one.event.kind === "run_started")?.event])).toEqual([
+    [expect.objectContaining({ session: "st-gm", code: "seat_uncarried", path: standing }), expect.objectContaining({ run: "talk" })],
+  ]);
+});
+
+test("a host that reads alone, over a chat whose earlier databases are not carried yet, answers what it can read and says of each that it stands uncarried until a host that writes opens the chat", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  await cp(FIXTURE, dir, { recursive: true });
+  // No job record, so nothing of the first harness's opens the chat before the reader comes.
+  for (const job of new Bun.Glob("host/user/*/jobs/*.json").scanSync({ cwd: dir, absolute: true })) await rm(job);
+  const before = await hashes(dir, SESSIONS);
+  const s = await stageAt(dir, { durable: true, answers: [] });
+  open = { stage: s, dir };
+  await s.restart("read");
+  const at = (root: string) => join(dir, SESSIONS, root, "rph.sqlite");
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ id: "s1", unkept: { code: "seat_carry_pending", path: at("s1") } });
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "gm", unkept: { code: "seat_carry_pending", path: at("st-gm") } });
+  expect((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, one.state])).toEqual(ROOTS.map((root) => [root, { uncarried: { code: "seat_carry_pending", path: at(root) } }]));
+  // Nothing was made, and nothing of the earlier files changed.
+  await s.harness.close();
+  expect(await Bun.file(join(dir, CHAT_DATABASE)).exists()).toBe(false);
+  const after = await hashes(dir, SESSIONS);
+  expect([...before].filter(([path, hash]) => after.get(path) !== hash).map(([path]) => path)).toEqual([]);
+});

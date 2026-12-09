@@ -24,6 +24,7 @@ import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, T
 import type { Seat } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
+import type { Uncarried } from "../durable/carry";
 import { errorWords } from "../model/words";
 import { emptyUsage, RunTrace } from "../loop";
 import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf, VIEW } from "../durable/view";
@@ -258,8 +259,10 @@ export class Talks {
       }
       // A run takes what the thread was given and no run took, this message first; then, for as long as one that got to work ends owing an answer (it ended, at its end or at a limit, before taking what was given to it meanwhile), another, answered where the newest of that was given. A run stopped, or failed, is not followed: what it left unanswered is read so, and the next message's run takes it.
       let answer: ReplySink | undefined = sink;
+      // What the open of the chat's database could not carry of its earlier databases, told by this talk's first run where it was the first to ask.
+      const untold = held.untold?.() ?? [];
       while (answer !== undefined && !thread.stop.signal.aborted) {
-        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made);
+        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0));
         answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
@@ -269,7 +272,7 @@ export class Talks {
   }
 
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
-  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void): Promise<boolean> {
+  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[]): Promise<boolean> {
     const { core } = this.#d;
     const loop = await seat.loop(conversation, { fresh: false }, seat.own);
     const id = core.ids();
@@ -286,7 +289,7 @@ export class Talks {
         opening.now = now;
       },
     };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(), memory, opened } });
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(), memory, opened, ...(untold.length > 0 ? { untold } : {}) } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });

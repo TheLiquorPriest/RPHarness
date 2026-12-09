@@ -37,6 +37,7 @@ import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
+import { SeatCarryPending } from "../durable/carry";
 import type { Guidance } from "../files/api";
 import type { Moves } from "../files/moved";
 import type { Holds } from "../jobs/hold";
@@ -1369,7 +1370,7 @@ export class Standing implements StandingApi {
           return { session: record.session, stretches, waiting, line };
         });
       } catch (error) {
-        if (failedOpen(error) === undefined) throw error;
+        if (failedOpen(error) === undefined && !(error instanceof SeatCarryPending)) throw error;
         unkept = unkeptOf(error);
         const session = this.#d.records.sessionOf(key);
         read = { session, stretches: [], waiting: [], line: this.#lineOf(state, at !== "" ? at : session, undefined) };

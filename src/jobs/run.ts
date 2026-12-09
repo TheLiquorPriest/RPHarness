@@ -49,6 +49,7 @@ import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptSlices, pr
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
 import { unkeptOf } from "../durable/unkept";
+import type { Uncarried } from "../durable/carry";
 import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch, TalkOpened, TeamLoops } from "../agents/team";
 
@@ -135,7 +136,8 @@ export interface JobAsk {
    * at the thread's last message, and where the one it is made from now is told (`Team.talker`). It
    * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened };
+  /** `untold`: what the open of the chat's database could not carry of its earlier databases, which this run of the talk tells on its trace (`HeldSeat.untold`). */
+  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[] };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -883,7 +885,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       // A session's database that could not be opened is told, not hidden: the job runs with nothing of it kept there.
       if (unkept !== undefined) trace.event(ref, ask.parent, { kind: "session", session: scope.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...unkept });
       // An earlier build's database of a session of the chat that the open of the chat's database could not carry is told by the first run after that open, on its trace.
-      for (const one of seated?.untold() ?? []) trace.event(ref, ask.parent, { kind: "session", session: one.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...one.unkept });
+      for (const one of seated?.untold() ?? ask.talk?.untold ?? []) trace.event(ref, ask.parent, { kind: "session", session: one.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...one.unkept });
       // The run's time is the time it runs: while the owner holds it (his pause, all jobs held, or the point it asks him at), and while it waits in the chat's line for a place, the clock waits.
       let left = time;
       let armedAt = startedAt;

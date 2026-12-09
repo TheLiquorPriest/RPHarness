@@ -21,7 +21,7 @@
 // of a root session is copied by its earlier place alone, never opened by a seat.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { DurablePort, EarlierStore, Log, StoreCopy } from "../contract";
+import type { DurablePort, EarlierStore, Log, SeatUnkept, StoreCopy } from "../contract";
 import { Seat, type SeatOptions } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase } from "./sqlite";
@@ -224,15 +224,49 @@ export class Seats {
     }
   }
 
-  /** The chat's earlier databases and what became of each, as its database records them (`SessionsApi.earlier`). */
+  /**
+   * The chat's earlier databases and what became of each, as its database records them
+   * (`SessionsApi.earlier`); where the host opens databases to read alone, each that is not carried
+   * yet too, said so (`seat_carry_pending`).
+   */
   async earlier(user: string, chat: string, settings: SeatSettings): Promise<EarlierStore[]> {
     const out: EarlierStore[] = [];
-    for (const [session, record] of await this.carried(user, chat, settings)) {
+    const records = await this.carried(user, chat, settings);
+    for (const [session, record] of records) {
       const state = record.carried !== undefined ? { carried: record.at } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
       if (state === undefined) continue;
       out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
     }
+    if (this.#port?.readOnly === true) {
+      for (const session of (await this.roots?.(user, chat)) ?? []) {
+        if (records.get(session)?.carried !== undefined) continue;
+        const pending = await this.pendingCarry({ user, chat, session }, settings);
+        if (pending === undefined) continue;
+        out.push({ session, sessions: [], keys: [], path: pending.path!, bytes: statSync(pending.path!).size, state: { uncarried: pending } });
+      }
+    }
     return out;
+  }
+
+  /**
+   * Where the host opens databases to read alone, which carries nothing: an earlier build's database
+   * of the root that the chat's database does not hold carried, said so (`seat_carry_pending`, its
+   * path); none where the host writes, where there is none, or where it is carried.
+   */
+  async pendingCarry(owner: SeatOwner, settings: SeatSettings): Promise<SeatUnkept | undefined> {
+    const port = this.#port;
+    if (port?.readOnly !== true || owner.chat === undefined) return undefined;
+    const path = await port.earlier({ user: owner.user, chat: owner.chat, session: owner.session });
+    if (!isFile(path)) return undefined;
+    if (isFile(await placeOf(port, owner))) {
+      const held = await this.hold(owner, settings);
+      try {
+        if ((await carriedRecords(held.seat, [owner.session])).get(owner.session)?.carried !== undefined) return undefined;
+      } finally {
+        held.release();
+      }
+    }
+    return { code: "seat_carry_pending", path };
   }
 
   /** `held`, counted for its root session's `live` until it is let go. */

@@ -27,6 +27,21 @@ describe("what broke a call", () => {
     expect(failureOf("Overloaded", { status: 529, asked: 20_000 })).toEqual({ kind: "overloaded", status: 529, asked: 20_000 });
   });
 
+  test("a plan's, a subscription's or a workspace's limit, as Pi's own list words one, is credit whatever its status, and is never made again", () => {
+    for (const [words, status] of [
+      ["429: Monthly usage limit reached. Enable usage of your available balance to continue.", 429],
+      ['429: {"error":{"code":"1308","message":"Usage limit reached for the plan."}}', 429],
+      ["subscription_sharing_usage_limit_exceeded: the shared usage limit resets later.", undefined],
+      ["503: GoUsageLimitError: the plan's limit was reached.", 503],
+    ] as const) {
+      const failure = failureOf(words, status !== undefined ? { status } : {});
+      expect([words, failure.kind]).toEqual([words, "credit"]);
+      expect(retried({ retries: 2, wait: 0, growth: 2, most: 0, asked: true, kinds: RETRIED_KINDS, refusals: 1 }, failure, 0)).toBe(false);
+    }
+    // A busy provider is still busy.
+    expect(failureOf("429: Rate limit reached for requests.").kind).toBe("overloaded");
+  });
+
   // Invented words in the shape of a provider's.
   const EXPLAINED = "This request was blocked as it seems to violate the provider's Terms of Service restrictions on a fixture's misuse. To learn more, visit https://provider.invalid/terms.";
 

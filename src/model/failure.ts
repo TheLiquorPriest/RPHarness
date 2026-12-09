@@ -12,8 +12,12 @@
 // The wait before each try starts at `calls.retryWaitSeconds` and grows as the settings say, never
 // past the longest they allow; a provider that asks for a wait (a `Retry-After` header, or "try
 // again in 6s" in its words) is waited for where the settings keep to it.
+//
+// Pi's list of the limits no try helps (pi-ai's `isProviderLimitError`) is read beside the
+// product's own words for a call refused for want of credit.
 
 import type { CallFailureKind } from "../contract";
+import { isProviderLimitError } from "@earendil-works/pi-ai/utils/retry";
 
 /** The kinds of failure making a call again can help, each with its own switch. */
 export const RETRIED_KINDS = ["connection", "timeout", "overloaded", "server", "other"] as const satisfies readonly CallFailureKind[];
@@ -189,7 +193,9 @@ function byStatus(status: number, words: string): CallFailureKind {
  * provider's stop reason first; by its words only where its server answered no status, or 400. A
  * request too long for its model is known by Pi's verdict on its answer (`FailureFacts.overflow`),
  * whatever its status: the one judge of it, which the run goes by when it makes room and sends it
- * again.
+ * again. A usage, quota, plan or billing limit, as pi-ai's own list of them words it
+ * (`isProviderLimitError`, by this repository's patch of pi-ai), is `credit` whatever its status: a
+ * limit that resets after hours or needs the account changed, which no try helps.
  */
 export function failureOf(words: string, facts: FailureFacts = {}): CallFailure {
   const said = Number(STATUS.exec(words.trim())?.[1]);
@@ -200,25 +206,27 @@ export function failureOf(words: string, facts: FailureFacts = {}): CallFailure 
     ? "refused"
     : facts.overflow === true
       ? "too-long"
-      : status !== undefined
-        ? byStatus(status, words)
-        : facts.unmade === true
-          ? "unmade"
-          : facts.silent === true
-            ? "timeout"
-            : CREDIT.test(words)
-              ? "credit"
-              : KEY.test(words)
-                ? "key"
-                : OVERLOADED.test(words)
-                  ? "overloaded"
-                  : facts.unreached === true || CONNECTION.test(words)
-                    ? "connection"
-                    : TIMEOUT.test(words)
-                      ? "timeout"
-                      : SERVER.test(words)
-                        ? "server"
-                        : "other";
+      : isProviderLimitError(words)
+        ? "credit"
+        : status !== undefined
+          ? byStatus(status, words)
+          : facts.unmade === true
+            ? "unmade"
+            : facts.silent === true
+              ? "timeout"
+              : CREDIT.test(words)
+                ? "credit"
+                : KEY.test(words)
+                  ? "key"
+                  : OVERLOADED.test(words)
+                    ? "overloaded"
+                    : facts.unreached === true || CONNECTION.test(words)
+                      ? "connection"
+                      : TIMEOUT.test(words)
+                        ? "timeout"
+                        : SERVER.test(words)
+                          ? "server"
+                          : "other";
   return { kind, ...(status !== undefined ? { status } : {}), ...(asked !== undefined ? { asked } : {}), ...(refused && facts.category !== undefined ? { category: facts.category } : {}) };
 }
 

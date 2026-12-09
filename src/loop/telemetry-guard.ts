@@ -4,7 +4,8 @@
 //
 // It runs the work at once by itself, whatever the sink does, and forwards each span to its sink
 // guarded: a throw, a rejection or a silence there loses that record and nothing else, and is said in
-// the log once for each call of the sink in a process. It lets through only what the schemas declare
+// the log once for each call of that sink that failed. A span a sink has not opened within
+// `telemetry.sinkWaitSeconds` is let go, with what waits on it. It lets through only what the schemas declare
 // (Pi Durable's, pi-ai's and the harness's own): a span or a metric none declares is not sent, an
 // attribute or an event its span does not declare is dropped, a link carries no attributes, and a
 // status is its code and the failure's kind in the harness's own terms, never the words a provider or
@@ -24,7 +25,7 @@ import type { SqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { AI_TELEMETRY_SCHEMA } from "@earendil-works/pi-ai/models";
 import { DURABLE_TELEMETRY_SCHEMA } from "@earendil-works/pi-durable";
 import { type HistogramOptions, type InstrumentOptions, type SpanAttributes, type SpanLink, type SpanOptions, type SpanStatus, type StoredMetric, type StoredSpan, type TelemetryCarrier, type TelemetryContext, type TelemetryCounter, type TelemetryHistogram, type TelemetryMetrics, type TelemetryPropagation, type TelemetrySchemaDefinition, type TelemetrySpan, telemetryNow } from "@earendil-works/pi-telemetry";
-import type { CallFailureKind } from "../contract";
+import type { CallFailureKind, ReplyError } from "../contract";
 import { RPH_TELEMETRY_SCHEMA } from "./telemetry";
 
 /** What a span may carry: its attributes, start and end alike, and its events' attributes, by event; none sensitive. */
@@ -61,7 +62,9 @@ function only(given: SpanAttributes | undefined, allowed: ReadonlySet<string> | 
 const CALL_KINDS: Record<CallFailureKind, true> = { connection: true, timeout: true, overloaded: true, server: true, other: true, credit: true, key: true, invalid: true, "too-long": true, unmade: true, refused: true, restarted: true };
 /** The codes a status may carry, each with the kind it stands for where the status names none of the harness's. */
 const CODES: Record<string, string> = { provider_error: "other", task_failed: "failed", task_faulted: "faulted", task_orphaned: "orphaned", threw: "threw" };
-const KINDS: ReadonlySet<string> = new Set([...Object.keys(CALL_KINDS), ...Object.values(CODES)]);
+/** The kinds of a run's failure the harness names (`ReplyError.code`). */
+const RUN_KINDS: Record<ReplyError["code"], true> = { "no-reply": true, limit: true, provider: true, stopped: true, failed: true, "no-definition": true, "no-tags": true, hook: true, resume: true };
+const KINDS: ReadonlySet<string> = new Set([...Object.keys(CALL_KINDS), ...Object.keys(RUN_KINDS), ...Object.values(CODES)]);
 
 /** A status as it is let through: ok, or its code and the failure's kind in the harness's terms (`kind`, where the harness judged the failure), never its words. */
 function statusOf(status: SpanStatus, kind: string | undefined): SpanStatus {
@@ -73,17 +76,24 @@ function statusOf(status: SpanStatus, kind: string | undefined): SpanStatus {
   return { status: "error", error: { name: code, message: known ?? CODES[code] ?? "error" } };
 }
 
-/** What failed in a sink, which call of it (`startSpan`, `setAttributes`, `metrics`…), told once for each in a process. */
+/** What failed in a sink, which call of it (`startSpan`, `setAttributes`, `metrics`…). */
 export type SinkFailed = (what: string, error: unknown) => void;
-const SAID = new Set<string>();
 
-/** `failed`, said once for each call of a sink in the process. */
+/** `failed`, said once for each call of one sink that failed. */
 function once(failed: SinkFailed): SinkFailed {
+  const said = new Set<string>();
   return (what, error) => {
-    if (SAID.has(what)) return;
-    SAID.add(what);
+    if (said.has(what)) return;
+    said.add(what);
     failed(what, error);
   };
+}
+
+/** A sink that did not open a span within the bound (`telemetry.sinkWaitSeconds`). */
+class SinkSilent extends Error {
+  constructor(ms: number) {
+    super(`It did not answer within ${ms / 1000} seconds.`);
+  }
 }
 
 /** Runs a call of the sink: a throw or a rejection is told, and nothing else of it is waited for. */
@@ -138,7 +148,15 @@ class Later<T> {
 
   then(run: (value: T) => void): void {
     if (this.value !== undefined) run(this.value);
-    else this.#waiting.push(run);
+    else if (!this.#gone) this.#waiting.push(run);
+  }
+
+  #gone = false;
+
+  /** It will not come: what waits on it is let go, and nothing waits on it after. */
+  drop(): void {
+    this.#gone = true;
+    this.#waiting = [];
   }
 }
 
@@ -148,10 +166,12 @@ class LiveSink implements Sink {
   readonly #host: TelemetryContext;
   readonly #failed: SinkFailed;
   readonly #instruments = new Map<string, TelemetryCounter | TelemetryHistogram>();
+  readonly #wait: () => number | undefined;
 
-  constructor(host: TelemetryContext, failed: SinkFailed) {
+  constructor(host: TelemetryContext, failed: SinkFailed, wait: () => number | undefined) {
     this.#host = host;
     this.#failed = failed;
+    this.#wait = wait;
     this.root = Later.of(host);
   }
 
@@ -160,12 +180,26 @@ class LiveSink implements Sink {
     const waiting: [string, (span: TelemetrySpan) => void][] = [];
     let made: TelemetrySpan | undefined;
     let ended = false;
+    let gone = false;
     const done = Promise.withResolvers<void>();
     const failed = this.#failed;
     const apply = (what: string, call: (span: TelemetrySpan) => void): void => {
       if (made !== undefined) guarded(failed, what, () => call(made!));
-      else waiting.push([what, call]);
+      else if (!gone) waiting.push([what, call]);
     };
+    // A span the sink has not opened within the bound is let go, with what waits on it: its children's records too.
+    const ms = this.#wait();
+    const timer =
+      ms === undefined
+        ? undefined
+        : setTimeout(() => {
+            if (made !== undefined) return;
+            gone = true;
+            waiting.length = 0;
+            handle.drop();
+            failed("startSpan", new SinkSilent(ms));
+          }, ms);
+    timer?.unref?.();
     (parent as Later<TelemetryContext>).then((on) => {
       const linked = links.flatMap((to) => {
         const context = (to as Later<TelemetryContext>).value;
@@ -173,6 +207,9 @@ class LiveSink implements Sink {
       });
       guarded(failed, "startSpan", () =>
         on.startSpan({ name, attributes, ...(linked.length > 0 ? { links: linked } : {}) }, (span) => {
+          clearTimeout(timer);
+          // Too late: its record was let go, and it ends at once.
+          if (gone) return undefined;
           made = span;
           for (const [what, call] of waiting.splice(0)) guarded(failed, what, () => call(span));
           handle.set(span);
@@ -305,7 +342,8 @@ export class FileSink implements Sink {
   }
 
   measure(kind: MetricKind, name: string, options: HistogramOptions | undefined, value: number, attributes: SpanAttributes): void {
-    if (this.#broken || this.#closed) {
+    // At most `capacity` measurements wait, as spans do; past it they are dropped and counted.
+    if (this.#broken || this.#closed || this.#metrics.length >= this.#capacity) {
       this.lostMeasurements += 1;
       return;
     }
@@ -490,10 +528,15 @@ class Guard {
   }
 }
 
-/** The harness's own context over a host's (or one in memory): its failures said at warn by `warn`, once for each call of it in the process. */
-export function guardedLive(host: TelemetryContext, warn: (text: string, fields: Record<string, string>) => void): TelemetryContext {
+/**
+ * The harness's own context over a host's (or one in memory): its failures said at warn by `warn`,
+ * once for each call of it that failed; a span it has not opened within `wait()` milliseconds let go
+ * (none: waited for). A context of the harness's own is given back as it is, so a host's is wrapped once.
+ */
+export function guardedLive(host: TelemetryContext, warn: (text: string, fields: Record<string, string>) => void, wait: () => number | undefined): TelemetryContext {
+  if (host instanceof Root) return host;
   const failed: SinkFailed = (what, error) => warn("The host's telemetry failed; the work goes on, and that record is lost.", { what, error: error instanceof Error ? error.message : String(error) });
-  return new Guard(new LiveSink(host, once(failed))).root();
+  return new Guard(new LiveSink(host, once(failed), wait)).root();
 }
 
 /** The harness's own context over the file's recorder (`FileSink`). */

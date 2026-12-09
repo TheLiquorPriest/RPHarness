@@ -537,7 +537,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
  }
  /**
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6f66c1873 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51138290fd 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
 @@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
@@ -545,7 +545,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
  import type { ExecutionEnv, ShellOutputSkip, ShellOutputWindow } from "../env/index.ts";
  import type { SignalKey, SignalResult, SignalState, SignalToken } from "../signals.ts";
 -import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
-+import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ConversationRemoval, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, Footprint, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
++import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ConversationRemoval, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, Footprint, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SessionDocumentAddress, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
  import type { TaskGraph, TaskGraphWatch } from "./task-graph.ts";
  import type { UsageState } from "./usage.ts";
  import type { ConversationView, ConversationWindow } from "./view.ts";
@@ -564,7 +564,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
  } | {
      readonly type: "write";
      readonly entry: EntryDraft;
-@@ -942,6 +950,18 @@ export interface Harness extends Session {
+@@ -942,6 +950,20 @@ export interface Harness extends Session {
      inspect(context: Context): Promise<HarnessInspection>;
      /** Reacquire a submission, for example after reopen. */
      submission(id: SubmissionId, context: Context): Promise<Submission | undefined>;
@@ -575,15 +575,17 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
 +     * fork reads as before and a fork made later at one of its entries is given its documents as of that entry.
 +     * Refused (`busy`, nothing removed) while any of them has a task that is not terminal or a submission queued or
 +     * placed, or a task that a task which stays waits on, or woke from waiting on and has not moved on from. With `plan`, answers what it would remove and removes nothing. Rejects with `ReadOnlySession` on a
-+     * read-only Harness.
++     * read-only Harness. With `documents`, documents of the Session's own scope go in the same step, each at its address
++     * with every incarnation, live or retired, and every revision; the Session's caches of them are dropped.
 +     */
 +    forget(ids: readonly ConversationId[], options: {
 +        readonly plan?: boolean;
++        readonly documents?: readonly SessionDocumentAddress[];
 +    } | undefined, context: Context): Promise<ForgetResult>;
      /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
      abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
      /**
-@@ -1002,8 +1022,82 @@ export interface HookApi extends DocumentReader {
+@@ -1002,8 +1024,82 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -666,7 +668,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
      /** Before every request attempt, including recovery; the result is used for that request only. */
      beforeRequest(request: {
          readonly messages: readonly Message[];
-@@ -1023,6 +1117,12 @@ export interface GenerationHooks {
+@@ -1023,6 +1119,12 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
@@ -679,7 +681,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
      /**
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
-@@ -1140,6 +1240,13 @@ export interface CompactionHooks {
+@@ -1140,6 +1242,13 @@ export interface CompactionHooks {
      } | {
          readonly kind: "summary";
          readonly summary: string;
@@ -694,7 +696,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
  }
  export {};
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 01315042a755c9225fd17cf5d31442e51c8afe81..640e4288f7cdfcbff2187322edd4f9d1d09de981 100644
+index 01315042a755c9225fd17cf5d31442e51c8afe81..cc74beab5acf06f84cf8ea03ffc5b79daedf96a4 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -18,7 +18,10 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
@@ -704,13 +706,13 @@ index 01315042a755c9225fd17cf5d31442e51c8afe81..640e4288f7cdfcbff2187322edd4f9d1
 -export { UsageDoc, type UsageState } from "./harness/usage.ts";
 +export type { FailedAttempt, RetryDecision } from "./harness/types.ts";
 +export type { ForgetResult } from "./harness/types.ts";
-+export type { ConversationRemoval, Footprint } from "./types.ts";
++export type { ConversationRemoval, Footprint, SessionDocumentAddress } from "./types.ts";
 +export { addUsage, recordUsage, UsageDoc, type UsageState } from "./harness/usage.ts";
  export type { ConversationView, ConversationWindow } from "./harness/view.ts";
  export { createSession } from "./session/session.ts";
  export { defineSignal, type SignalDefinition, type SignalKey, type SignalResult, type SignalState, type SignalToken, SubmissionSettled, } from "./signals.ts";
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
-index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d82dff6367 100644
+index 0d2d784019ed1d09e622dfe1b74571129ffe5111..f13d2ba10e11dfd9e132668db3ac23950af48290 100644
 --- a/dist/harness/harness.js
 +++ b/dist/harness/harness.js
 @@ -9,6 +9,7 @@ import { ROOT_CONVERSATION_ID } from "../types.js";
@@ -730,7 +732,7 @@ index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d8
              settleOutcome: settleSchedulerOutcome,
              withdrawInputs: withdrawAbortedInputs,
              conversation: async (id, binding, callContext) => {
-@@ -206,6 +207,78 @@ class HarnessImpl extends SessionImpl {
+@@ -206,6 +207,79 @@ class HarnessImpl extends SessionImpl {
              return { scheduling, tasks, submissions };
          });
      }
@@ -796,14 +798,15 @@ index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d8
 +            if (busy.length > 0)
 +                return { value: { status: "busy", conversations: busy } };
 +            const removals = [...going].sort((a, b) => a - b).map((id) => (keep.has(id) ? { id, keepThrough: keep.get(id) } : { id }));
-+            const footprint = await storage.footprint(removals, context);
++            const documents = options?.documents ?? [];
++            const footprint = await storage.footprint(removals, context, documents);
 +            const value = {
 +                status: options?.plan === true ? "planned" : "forgotten",
 +                conversations: removals.map((removal) => removal.id),
 +                kept: removals.filter((removal) => removal.keepThrough !== undefined),
 +                footprint,
 +            };
-+            return options?.plan === true ? { value } : { removals, value };
++            return options?.plan === true ? { value } : { removals, documents, value };
 +        }, context);
 +    }
      submission(id, context) {
@@ -960,14 +963,14 @@ index 908492f520c857c8198355820ad9de96fc6ff713..8771e5c1a3d0c56a06fd10241a3aa72a
          const { users, first } = await applyBoundary(tx, boundary, "final", now);
          if (users.length > 0)
 diff --git a/dist/session/cached-storage.d.ts b/dist/session/cached-storage.d.ts
-index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..e56a9146ebc52774a4df80ebdf435d133b49a378 100644
+index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..221267ac355f948a855f26f45c7b6a4846e8b7b3 100644
 --- a/dist/session/cached-storage.d.ts
 +++ b/dist/session/cached-storage.d.ts
 @@ -1,6 +1,6 @@
  import type { Context } from "@earendil-works/chord/context";
  import type { JsonValue } from "@earendil-works/chord/json";
 -import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
-+import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, ConversationRemoval, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Footprint, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
++import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, ConversationRemoval, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Footprint, Id, Page, Seq, SessionDocumentAddress, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
  type AnyTaskRecord = TaskRecord<JsonValue, JsonValue, JsonValue>;
  type StoredEntry = {
      readonly entry: EntryRecord;
@@ -985,13 +988,13 @@ index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..e56a9146ebc52774a4df80ebdf435d13
 +     * on the Session line once every admitted commit is published, so no read is in flight (reads run on the line too)
 +     * and none can bring one back.
 +     */
-+    forget(removals: readonly ConversationRemoval[], context: Context): Promise<void>;
-+    footprint(removals: readonly ConversationRemoval[], context: Context): Promise<Footprint>;
++    forget(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    footprint(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
      close(context: Context): Promise<void>;
      /** Records kept per table, for tests that bound memory. */
      get sizes(): {
 diff --git a/dist/session/cached-storage.js b/dist/session/cached-storage.js
-index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b162841c765 100644
+index 90d1335626a9581716a78b47f71e48221952de92..27cd30d918d4c4a2df0ad8dfad69623682c446d9 100644
 --- a/dist/session/cached-storage.js
 +++ b/dist/session/cached-storage.js
 @@ -118,6 +118,33 @@ export class CachedStorage {
@@ -1010,8 +1013,8 @@ index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b16
 +     * on the Session line once every admitted commit is published, so no read is in flight (reads run on the line too)
 +     * and none can bring one back.
 +     */
-+    async forget(removals, context) {
-+        await this.#storage.forget(removals, context);
++    async forget(removals, context, documents) {
++        await this.#storage.forget(removals, context, documents);
 +        const ids = new Set(removals.map((removal) => removal.id));
 +        for (const removal of removals)
 +            if (removal.keepThrough === undefined)
@@ -1022,8 +1025,8 @@ index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b16
 +                awaited.record = undefined;
 +        this.#submissions.deleteWhere((record) => ids.has(record.conversationId));
 +    }
-+    footprint(removals, context) {
-+        return this.#storage.footprint(removals, context);
++    footprint(removals, context, documents) {
++        return this.#storage.footprint(removals, context, documents);
 +    }
      close(context) {
          return this.#storage.close(context);
@@ -1073,7 +1076,7 @@ index 152cdc22efa493ab2a449c4ef3400350a780b3e0..8002c36c58ca1e563cc89d7425cfccb6
      get size() {
          return this.#latest.size;
 diff --git a/dist/session/session.d.ts b/dist/session/session.d.ts
-index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cdf2f32e31 100644
+index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..c9694d5bb5f4a1f6adf04a41af45b54277aa5073 100644
 --- a/dist/session/session.d.ts
 +++ b/dist/session/session.d.ts
 @@ -1,7 +1,7 @@
@@ -1081,11 +1084,11 @@ index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cd
  import type { JsonValue } from "@earendil-works/chord/json";
  import { type WatchEnd } from "@earendil-works/chord/watch";
 -import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
-+import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, ConversationRemoval, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
++import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, ConversationRemoval, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocumentAddress, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
  import { type HeadMarker } from "./conversation-tails.ts";
  import { Transaction, type TransactionScope } from "./transaction.ts";
  /**
-@@ -138,6 +138,18 @@ export declare class SessionImpl implements Session {
+@@ -138,6 +138,20 @@ export declare class SessionImpl implements Session {
       * theirs.
       */
      readOnLine<T>(job: (storage: Storage) => Promise<T>): Promise<T>;
@@ -1095,20 +1098,22 @@ index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cd
 +     * commit can change before the removal; it answers the removals to make, if any, and the job's value. Then the
 +     * Session's caches of what went are dropped, and nothing else: the removed conversations' newest entries and head
 +     * markers, the loaded documents of those removed whole, and the loaded documents of the tasks removed. Rejects with `ReadOnlySession` for a read-only Session; a Storage without
-+     * `forget` removes nothing (`plan` is told so by `forgets`).
++     * `forget` removes nothing (`plan` is told so by `forgets`). The Session's own documents `plan` answers go in the
++     * same step, and their loaded incarnations leave the cache.
 +     */
 +    forgetOnLine<T>(plan: (storage: Storage, forgets: boolean) => Promise<{
 +        readonly removals?: readonly ConversationRemoval[];
++        readonly documents?: readonly SessionDocumentAddress[];
 +        readonly value: T;
 +    }>, context: Context): Promise<T>;
      /**
       * Internal: a conversation document's current incarnation and value, for a job already running on the line (see
       * `readOnLine()`). Absent documents are `undefined`.
 diff --git a/dist/session/session.js b/dist/session/session.js
-index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320e402345d 100644
+index 9167948312733935634f5fa1a34c6e74b778103e..8a7735609eed250ee6cfb0882eb103d1860cbf16 100644
 --- a/dist/session/session.js
 +++ b/dist/session/session.js
-@@ -398,6 +398,46 @@ export class SessionImpl {
+@@ -398,6 +398,51 @@ export class SessionImpl {
              return { value: await job(this.#gated) };
          });
      }
@@ -1118,7 +1123,8 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
 +     * commit can change before the removal; it answers the removals to make, if any, and the job's value. Then the
 +     * Session's caches of what went are dropped, and nothing else: the removed conversations' newest entries and head
 +     * markers, the loaded documents of those removed whole, and the loaded documents of the tasks removed. Rejects with `ReadOnlySession` for a read-only Session; a Storage without
-+     * `forget` removes nothing (`plan` is told so by `forgets`).
++     * `forget` removes nothing (`plan` is told so by `forgets`). The Session's own documents `plan` answers go in the
++     * same step, and their loaded incarnations leave the cache.
 +     */
 +    forgetOnLine(plan, context) {
 +        try {
@@ -1135,18 +1141,22 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
 +            if (this.#failure === undefined)
 +                await this.#storeHolds(() => [...this.#holds.values()], context);
 +            const planned = await plan(this.#storage, this.#storage.forgets);
-+            if (planned.removals !== undefined && planned.removals.length > 0) {
-+                await this.#storage.forget(planned.removals, context);
-+                this.#tails?.forgot(planned.removals.map((removal) => removal.id));
++            const removals = planned.removals ?? [];
++            const documents = planned.documents ?? [];
++            if (removals.length > 0 || documents.length > 0) {
++                await this.#storage.forget(removals, context, documents);
++                this.#tails?.forgot(removals.map((removal) => removal.id));
 +                // Only what went leaves the cache, and all of it: the documents of the conversations removed whole, and
 +                // those of the tasks removed, which the task's record, read again now, no longer names. Every other
 +                // conversation's documents stay loaded as they are, with their watches and what a run of theirs holds.
 +                // None of what went can be written back: the holds were stored above, and only a commit makes a hold.
-+                const whole = new Set(planned.removals.filter((removal) => removal.keepThrough === undefined).map((removal) => removal.id));
-+                for (const [addressId, document] of [...this.#documents]) {
++                // The Session's own documents removed leave it at their addresses, whichever incarnation is loaded.
++                const whole = new Set(removals.filter((removal) => removal.keepThrough === undefined).map((removal) => removal.id));
++                const own = new Set(documents.map((address) => addressId({ kind: address.kind, scope: { kind: "session" }, ...(address.key === undefined ? {} : { key: address.key }) })));
++                for (const [id, document] of [...this.#documents]) {
 +                    const scope = document.record.scope;
-+                    if (scope.kind === "conversation" ? whole.has(scope.conversationId) : scope.kind === "task" && (await this.#storage.task(scope.taskId, context)) === undefined)
-+                        this.#dropDocument(addressId);
++                    if (scope.kind === "session" ? own.has(id) : scope.kind === "conversation" ? whole.has(scope.conversationId) : (await this.#storage.task(scope.taskId, context)) === undefined)
++                        this.#dropDocument(id);
 +                }
 +            }
 +            return { value: planned.value };
@@ -1155,7 +1165,7 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
      /**
       * Internal: a conversation document's current incarnation and value, for a job already running on the line (see
       * `readOnLine()`). Absent documents are `undefined`.
-@@ -1671,6 +1711,17 @@ class GuardedStorage {
+@@ -1671,6 +1716,17 @@ class GuardedStorage {
              return this.#storage.scanDocuments(query, limit, cursor, context);
          });
      }
@@ -1164,28 +1174,28 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
 +        return this.#storage instanceof CachedStorage ? this.#storage.forgets : typeof this.#storage.forget === "function";
 +    }
 +    /** `Storage.forget()` under the guard: a refusal (`StorageRequestError`) fails that call only, and removed nothing. */
-+    forget(removals, context) {
-+        return this.#call(context, () => this.#storage.forget(removals, context));
++    forget(removals, context, documents) {
++        return this.#call(context, () => this.#storage.forget(removals, context, documents));
 +    }
-+    footprint(removals, context) {
-+        return this.#call(context, () => this.#storage.footprint(removals, context));
++    footprint(removals, context, documents) {
++        return this.#call(context, () => this.#storage.footprint(removals, context, documents));
 +    }
      /**
       * Close the backend once every call underway has settled, so none outlives it or fails after `closed` settles. New
       * calls are refused from here on: a paged read must not start its next page while the backend closes.
 diff --git a/dist/storage/memory.d.ts b/dist/storage/memory.d.ts
-index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71fd3a70ca1 100644
+index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..c4fc8b0bb0ef8b553c7df20fc364a6f575836e46 100644
 --- a/dist/storage/memory.d.ts
 +++ b/dist/storage/memory.d.ts
 @@ -1,6 +1,6 @@
  import type { Context } from "@earendil-works/chord/context";
  import type { JsonValue } from "@earendil-works/chord/json";
 -import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
-+import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
++import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, SessionDocumentAddress, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
  type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
  /** A fully validated, detached state mutation whose application performs no fallible preparation. */
  export interface PreparedMemoryCommit {
-@@ -53,6 +53,20 @@ export declare class MemoryStorage implements Storage {
+@@ -53,6 +53,24 @@ export declare class MemoryStorage implements Storage {
      findDocument(address: DocumentAddress, at: DocumentPoint, _context: Context): Promise<DocumentRecord | undefined>;
      document(id: DocumentId, at: DocumentPoint, _context: Context): Promise<StoredDocument | undefined>;
      scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<DocumentRecord, Cursor>>;
@@ -1195,9 +1205,13 @@ index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71f
 +     * keeps its record, its entries through it and its documents whole. Record IDs stay in `recordTypes` and `nextId` is
 +     * not lowered, so none is minted again.
 +     */
-+    forget(removals: readonly ConversationRemoval[], _context: Context): Promise<void>;
-+    /** What `forget(removals)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
-+    footprint(removals: readonly ConversationRemoval[], _context: Context): Promise<Footprint>;
++    forget(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    /** What `forget(removals, documents)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
++    footprint(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
++    /** Every incarnation, live or retired, of each of the Session's own documents `documents` names. */
++    private sessionDocuments;
++    /** Takes a document out of every index of the state. */
++    private removeDocument;
 +    /**
 +     * The tasks and submissions of conversation `id`, its tasks' documents, and its own documents unless it is kept
 +     * through an entry (`keepThrough`): then it keeps them whole.
@@ -1207,7 +1221,7 @@ index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71f
      private materializeDocument;
      private visibleEntries;
 diff --git a/dist/storage/memory.js b/dist/storage/memory.js
-index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9abce851cf 100644
+index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..5760c0234bc40949d340f83be0c71c9a969151b0 100644
 --- a/dist/storage/memory.js
 +++ b/dist/storage/memory.js
 @@ -93,6 +93,14 @@ const insertMapId = (index, key, id) => {
@@ -1225,7 +1239,7 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
  const scopeKey = (scope) => {
      switch (scope.kind) {
          case "session":
-@@ -539,6 +547,110 @@ export class MemoryStorage {
+@@ -539,6 +547,132 @@ export class MemoryStorage {
          }
          return page(values, limit);
      }
@@ -1235,7 +1249,7 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
 +     * keeps its record, its entries through it and its documents whole. Record IDs stay in `recordTypes` and `nextId` is
 +     * not lowered, so none is minted again.
 +     */
-+    async forget(removals, _context) {
++    async forget(removals, _context, documents = []) {
 +        this.assertOpen();
 +        for (const { id } of removals) {
 +            if (this.ownedBy(id).tasks.some((task) => task.state.status !== "terminal") ||
@@ -1243,25 +1257,9 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
 +                throw new StorageRequestError(`Conversation ${id} has work under way and cannot be forgotten`);
 +        }
 +        for (const { id, keepThrough } of removals) {
-+            const { tasks, submissions, documents } = this.ownedBy(id, keepThrough);
-+            for (const [documentId, stored] of documents) {
-+                this.state.documents.delete(documentId);
-+                const key = recordAddressKey(stored.record);
-+                const address = this.state.documentAddresses.get(key);
-+                if (address !== undefined) {
-+                    removeSorted(address.ids, documentId);
-+                    if (address.currentId === documentId)
-+                        delete address.currentId;
-+                    if (address.ids.length === 0)
-+                        this.state.documentAddresses.delete(key);
-+                }
-+                const scopeIds = this.state.documentIdsByScope.get(scopeKey(stored.record.scope));
-+                if (scopeIds !== undefined) {
-+                    removeSorted(scopeIds, documentId);
-+                    if (scopeIds.length === 0)
-+                        this.state.documentIdsByScope.delete(scopeKey(stored.record.scope));
-+                }
-+            }
++            const { tasks, submissions, documents: owned } = this.ownedBy(id, keepThrough);
++            for (const [documentId, stored] of owned)
++                this.removeDocument(documentId, stored);
 +            for (const submission of submissions) {
 +                this.state.submissions.delete(submission.id);
 +                removeSorted(this.state.submissionIds, submission.id);
@@ -1297,28 +1295,66 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
 +                    this.state.headEntryIds.set(id, headIds.filter((entryId) => entryId <= keepThrough));
 +            }
 +        }
++        for (const [documentId, stored] of this.sessionDocuments(documents))
++            this.removeDocument(documentId, stored);
 +    }
-+    /** What `forget(removals)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
-+    async footprint(removals, _context) {
++    /** What `forget(removals, documents)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
++    async footprint(removals, _context, documents = []) {
 +        this.assertOpen();
 +        const total = { conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 0, bytes: 0 };
 +        const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 +        for (const { id, keepThrough } of removals) {
-+            const { tasks, submissions, documents } = this.ownedBy(id, keepThrough);
++            const { tasks, submissions, documents: owned } = this.ownedBy(id, keepThrough);
 +            const entries = (this.state.entryIds.get(id) ?? []).filter((entryId) => keepThrough === undefined || entryId > keepThrough);
 +            const conversation = keepThrough === undefined ? this.state.conversations.get(id) : undefined;
 +            total.conversations += conversation === undefined ? 0 : 1;
 +            total.entries += entries.length;
 +            total.tasks += tasks.length;
 +            total.submissions += submissions.length;
-+            total.documents += documents.length;
++            total.documents += owned.length;
 +            total.bytes += (conversation === undefined ? 0 : bytes(conversation)) +
 +                entries.reduce((sum, entryId) => sum + bytes(this.state.entries.get(entryId)), 0) +
 +                tasks.reduce((sum, task) => sum + bytes(task), 0) +
 +                submissions.reduce((sum, submission) => sum + bytes(submission), 0) +
-+                documents.reduce((sum, [, stored]) => sum + bytes(stored.record) + bytes(stored.revisions), 0);
++                owned.reduce((sum, [, stored]) => sum + bytes(stored.record) + bytes(stored.revisions), 0);
++        }
++        for (const [, stored] of this.sessionDocuments(documents)) {
++            total.documents += 1;
++            total.bytes += bytes(stored.record) + bytes(stored.revisions);
 +        }
 +        return total;
++    }
++    /** Every incarnation, live or retired, of each of the Session's own documents `documents` names. */
++    sessionDocuments(documents) {
++        const out = [];
++        for (const { kind, key } of documents) {
++            const address = this.state.documentAddresses.get(addressKey({ kind, scope: { kind: "session" }, ...(key === undefined ? {} : { key }) }));
++            for (const documentId of address?.ids ?? []) {
++                const stored = this.state.documents.get(documentId);
++                if (stored !== undefined)
++                    out.push([documentId, stored]);
++            }
++        }
++        return out;
++    }
++    /** Takes a document out of every index of the state. */
++    removeDocument(documentId, stored) {
++        this.state.documents.delete(documentId);
++        const key = recordAddressKey(stored.record);
++        const address = this.state.documentAddresses.get(key);
++        if (address !== undefined) {
++            removeSorted(address.ids, documentId);
++            if (address.currentId === documentId)
++                delete address.currentId;
++            if (address.ids.length === 0)
++                this.state.documentAddresses.delete(key);
++        }
++        const scopeIds = this.state.documentIdsByScope.get(scopeKey(stored.record.scope));
++        if (scopeIds !== undefined) {
++            removeSorted(scopeIds, documentId);
++            if (scopeIds.length === 0)
++                this.state.documentIdsByScope.delete(scopeKey(stored.record.scope));
++        }
 +    }
 +    /**
 +     * The tasks and submissions of conversation `id`, its tasks' documents, and its own documents unless it is kept
@@ -1337,7 +1373,7 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
          this.closed = true;
      }
 diff --git a/dist/storage/sqlite/storage.d.ts b/dist/storage/sqlite/storage.d.ts
-index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2e368bb5d 100644
+index e08d2f72e8998c7fdf94061d1477582279c0ee47..7cfbb712b99a46708b8c7762a687a6dcfb12d83c 100644
 --- a/dist/storage/sqlite/storage.d.ts
 +++ b/dist/storage/sqlite/storage.d.ts
 @@ -1,7 +1,7 @@
@@ -1345,7 +1381,7 @@ index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2
  import type { JsonValue } from "@earendil-works/chord/json";
  import { type SqliteDatabase } from "@earendil-works/chord/sqlite";
 -import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
-+import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
++import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, SessionDocumentAddress, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
  type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
  export type SqliteStorageOptions = {
      /**
@@ -1359,17 +1395,29 @@ index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2
 +     * record, its entries through it and its documents whole. Record IDs stay in `record_ids` and `next_id` is not
 +     * lowered, so none is minted again.
 +     */
-+    forget(removals: readonly ConversationRemoval[], _context: Context): Promise<void>;
-+    /** What `forget(removals)` would remove, counted and measured as stored (`Storage.footprint()`). */
-+    footprint(removals: readonly ConversationRemoval[], _context: Context): Promise<Footprint>;
++    forget(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    /** What `forget(removals, documents)` would remove, counted and measured as stored (`Storage.footprint()`). */
++    footprint(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
      close(_context: Context): Promise<void>;
      private closeDatabase;
      /**
 diff --git a/dist/storage/sqlite/storage.js b/dist/storage/sqlite/storage.js
-index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a7cc73573 100644
+index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..4c8a665134f9cf165bdc62ab3f87a9292832eb34 100644
 --- a/dist/storage/sqlite/storage.js
 +++ b/dist/storage/sqlite/storage.js
-@@ -433,6 +433,68 @@ export class SqliteStorage {
+@@ -53,6 +53,11 @@ function watchCalls(executor, calls) {
+     };
+ }
+ /** Portable SQLite implementation of the Pico storage contract. */
++/** The rows of every incarnation of one of the Session's own documents (`Storage.forget()`), live or retired. */
++const sessionAddress = (address) => {
++    const parts = addressParts({ kind: address.kind, scope: { kind: "session" }, ...(address.key === undefined ? {} : { key: address.key }) });
++    return { where: "kind = ? AND scope_kind = ? AND owner_id = ? AND family = ? AND key_value = ?", params: [parts.kind, parts.scopeKind, parts.ownerId, parts.family, parts.keyValue] };
++};
+ export class SqliteStorage {
+     db;
+     schema;
+@@ -433,6 +438,81 @@ export class SqliteStorage {
          const rows = await this.db.all(`SELECT record FROM ${this.schema.tables.documents} WHERE ${clauses.join(" AND ")} ORDER BY id ${BOUND_LIMIT}`, ...params);
          return page(rows.map((row) => parseJson(row.record)), limit);
      }
@@ -1379,7 +1427,7 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
 +     * record, its entries through it and its documents whole. Record IDs stay in `record_ids` and `next_id` is not
 +     * lowered, so none is minted again.
 +     */
-+    async forget(removals, _context) {
++    async forget(removals, _context, documents = []) {
 +        this.assertOpen();
 +        const t = this.schema.tables;
 +        await this.db.transaction(async (transaction) => {
@@ -1406,10 +1454,16 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
 +                else
 +                    await transaction.run(`DELETE FROM ${t.entries} WHERE conversation_id = ? AND id > ?`, id, keepThrough);
 +            }
++            // The Session's own documents named, every incarnation at each address, live or retired, with its revisions.
++            for (const address of documents) {
++                const { where, params } = sessionAddress(address);
++                await transaction.run(`DELETE FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${where})`, ...params);
++                await transaction.run(`DELETE FROM ${t.documents} WHERE ${where}`, ...params);
++            }
 +        });
 +    }
 +    /** What `forget(removals)` would remove, counted and measured as stored (`Storage.footprint()`). */
-+    async footprint(removals, _context) {
++    async footprint(removals, _context, documents = []) {
 +        this.assertOpen();
 +        const t = this.schema.tables;
 +        const total = { conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 0, bytes: 0 };
@@ -1423,15 +1477,22 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
 +                : await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.entries} WHERE conversation_id = ? AND id > ?`, id, keepThrough);
 +            const tasks = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.tasks} WHERE conversation_id = ?`, id);
 +            const submissions = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.submissions} WHERE conversation_id = ?`, id);
-+            const documents = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${owned}`, ...params);
++            const ownedDocuments = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${owned}`, ...params);
 +            const revisions = await this.db.get(`SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${owned})`, ...params);
 +            const conversation = keepThrough === undefined ? await this.db.get(`SELECT LENGTH(CAST(record AS BLOB)) AS bytes FROM ${t.conversations} WHERE id = ?`, id) : undefined;
 +            total.conversations += conversation === undefined ? 0 : 1;
 +            total.entries += Number(entries?.n ?? 0);
 +            total.tasks += Number(tasks?.n ?? 0);
 +            total.submissions += Number(submissions?.n ?? 0);
-+            total.documents += Number(documents?.n ?? 0);
-+            total.bytes += Number(entries?.bytes ?? 0) + Number(tasks?.bytes ?? 0) + Number(submissions?.bytes ?? 0) + Number(documents?.bytes ?? 0) + Number(revisions?.bytes ?? 0) + Number(conversation?.bytes ?? 0);
++            total.documents += Number(ownedDocuments?.n ?? 0);
++            total.bytes += Number(entries?.bytes ?? 0) + Number(tasks?.bytes ?? 0) + Number(submissions?.bytes ?? 0) + Number(ownedDocuments?.bytes ?? 0) + Number(revisions?.bytes ?? 0) + Number(conversation?.bytes ?? 0);
++        }
++        for (const address of documents) {
++            const { where, params } = sessionAddress(address);
++            const incarnations = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${where}`, ...params);
++            const revisions = await this.db.get(`SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${where})`, ...params);
++            total.documents += Number(incarnations?.n ?? 0);
++            total.bytes += Number(incarnations?.bytes ?? 0) + Number(revisions?.bytes ?? 0);
 +        }
 +        return total;
 +    }
@@ -1439,7 +1500,7 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
          if (this.closing === undefined) {
              this.closed = true;
 diff --git a/dist/testing/storage-conformance.js b/dist/testing/storage-conformance.js
-index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2714a7ade 100644
+index 038452e9db274142b2b3374a97d647937ef9abb4..e648e089813b5a4e0f1cc436522ac2355842840f 100644
 --- a/dist/testing/storage-conformance.js
 +++ b/dist/testing/storage-conformance.js
 @@ -73,6 +73,33 @@ function checkReceipts(storage, assertions) {
@@ -1476,7 +1537,7 @@ index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2
  function createCase(options, name, test) {
      return { name, run: () => options.withStorage((storage) => test(checkReceipts(storage, options.assertions))) };
  }
-@@ -1468,6 +1495,111 @@ export function createStorageConformance(options) {
+@@ -1468,6 +1495,169 @@ export function createStorageConformance(options) {
              expect(await storage.conversation(laterId, context)).toBeUndefined();
              expect((await storage.document(sourceId, "current", context))?.value).toEqual({ count: 2 });
          }),
@@ -1585,14 +1646,72 @@ index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2
 +            expect(await seen(storage, fork.id)).toEqual([parent.first, fork.first, fork.second]);
 +            expect(await storage.task(fork.taskId, context)).toBeDefined();
 +        }),
++        createCase(options, "forgets the session's own documents it is given, every incarnation at each address, live or retired, and nothing of another's", async (storage) => {
++            if (storage.forget === undefined || storage.footprint === undefined)
++                return;
++            const own = (id, kind, key) => ({ id, kind, scope: { kind: "session" }, ...(key === undefined ? {} : { key }) });
++            const base = (value) => ({ kind: "base", version: 1, value });
++            const retired = await storage.mintId();
++            const live = await storage.mintId();
++            const single = await storage.mintId();
++            const other = await storage.mintId();
++            await commitWrites(storage, [{ type: "document.create", record: own(retired, "test.own", "gone"), content: base({ text: "first" }) }], context);
++            await commitWrites(storage, [{ type: "document.change", id: retired, content: { kind: "delta", version: 1, ops: [["s", ["text"], "changed"]] } }], context);
++            await commitWrites(storage, [
++                { type: "document.retire", id: retired },
++                { type: "document.create", record: own(live, "test.own", "gone"), content: base({ text: "second" }) },
++            ], context);
++            await commitWrites(storage, [
++                { type: "document.create", record: own(single, "test.single"), content: base({ text: "alone" }) },
++                { type: "document.create", record: own(other, "test.own", "stays"), content: base({ text: "kept" }) },
++            ], context);
++            const named = [{ kind: "test.own", key: "gone" }, { kind: "test.single" }, { kind: "test.own", key: "never" }];
++            const footprint = await storage.footprint([], context, named);
++            expect(footprint).toMatchObject({ conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 3 });
++            expect(footprint.bytes).toBeGreaterThan(0);
++            expect((await storage.document(live, "current", context))?.value).toEqual({ text: "second" });
++            await storage.forget([], context, named);
++            for (const id of [retired, live, single])
++                expect(await storage.document(id, "current", context)).toBeUndefined();
++            expect(await storage.findDocument({ kind: "test.own", scope: { kind: "session" }, key: "gone" }, "current", context)).toBeUndefined();
++            expect(await storage.findDocument({ kind: "test.single", scope: { kind: "session" } }, "current", context)).toBeUndefined();
++            expect((await storage.scanDocuments({ scope: { kind: "session" }, at: "current" }, 10, undefined, context)).items.map((record) => record.id)).toEqual([other]);
++            expect((await storage.document(other, "current", context))?.value).toEqual({ text: "kept" });
++            expect(await storage.footprint([], context, named)).toMatchObject({ documents: 0, bytes: 0 });
++            // No id is minted again; the address takes a new document.
++            await expect(commitWrites(storage, [{ type: "document.create", record: own(live, "test.own", "again"), content: base({}) }], context)).rejects.toThrow("already belongs");
++            const again = await storage.mintId();
++            expect(again).toBeGreaterThan(other);
++            await commitWrites(storage, [{ type: "document.create", record: own(again, "test.own", "gone"), content: base({ text: "anew" }) }], context);
++            expect((await storage.findDocument({ kind: "test.own", scope: { kind: "session" }, key: "gone" }, "current", context))?.id).toBe(again);
++        }),
++        createCase(options, "forgets conversations and the session's own documents in one step: a refusal removes neither", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const idle = await populated(storage);
++            const busy = await populated(storage);
++            const liveTask = await storage.mintId();
++            const note = await storage.mintId();
++            await commitWrites(storage, [
++                { type: "task", value: pendingTask(liveTask, busy.id) },
++                { type: "document.create", record: { id: note, kind: "test.note", scope: { kind: "session" }, key: "n" }, content: { kind: "base", version: 1, value: { n: 1 } } },
++            ], context);
++            await expect(storage.forget([{ id: idle.id }, { id: busy.id }], context, [{ kind: "test.note", key: "n" }])).rejects.toThrow("cannot be forgotten");
++            expect((await storage.document(note, "current", context))?.value).toEqual({ n: 1 });
++            expect(await seen(storage, idle.id)).toEqual([idle.first, idle.second]);
++            await storage.forget([{ id: idle.id }], context, [{ kind: "test.note", key: "n" }]);
++            expect(await storage.document(note, "current", context)).toBeUndefined();
++            expect(await storage.conversation(idle.id, context)).toBeUndefined();
++            expect(await seen(storage, busy.id)).toEqual([busy.first, busy.second]);
++        }),
          createCase(options, "rejects every operation after close", async (storage) => {
              await createRoot(storage);
              await storage.close(context);
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb66317e3f9 100644
+index d8435c749e3286e520395cb29405f36d8d92ef36..e0bf428411db5bc93f28695320cf382394e657e2 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
-@@ -1240,8 +1240,36 @@ export interface Storage {
+@@ -1240,8 +1240,43 @@ export interface Storage {
      document(id: DocumentId, at: DocumentPoint, context: Context): Promise<StoredDocument | undefined>;
      /** Scan incarnations alive in one exact scope at the selected point. */
      scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<DocumentRecord, Cursor>>;
@@ -1604,11 +1723,13 @@ index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb6
 +     * made of it, or of a fork of it, at one of its entries copies them as of that entry. Record IDs stay reserved: none of them is minted
 +     * again. Refused with a `StorageRequestError`, removing nothing, where a task of one of them is not terminal or a
 +     * submission of one of them is queued or placed. The Session calls it on its line, after every admitted commit is
-+     * stored, and decides what goes (`Harness.forget()`). A storage without it cannot remove anything.
++     * stored, and decides what goes (`Harness.forget()`). A storage without it cannot remove anything. In the same step,
++     * `documents`: documents of the storage's own scope (`session`), each at its address with every incarnation, live or
++     * retired, and every revision, so no read finds one again at any point.
 +     */
-+    forget?(removals: readonly ConversationRemoval[], context: Context): Promise<void>;
-+    /** Optional, with `forget`: what `forget(removals)` would remove, in records and in stored bytes; removes nothing. */
-+    footprint?(removals: readonly ConversationRemoval[], context: Context): Promise<Footprint>;
++    forget?(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    /** Optional, with `forget`: what `forget(removals, documents)` would remove, in records and in stored bytes; removes nothing. */
++    footprint?(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
      /** Release backend resources; all later operations must reject. */
      close(context: Context): Promise<void>;
  }
@@ -1617,6 +1738,11 @@ index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb6
 +    readonly id: ConversationId;
 +    /** The newest of its entries a conversation that stays still sees through its ancestry; absent, none is kept. */
 +    readonly keepThrough?: EntryId;
++};
++/** A document of the storage's own scope (`session`) that `Storage.forget()` removes: its kind, and its key in a family (absent: the singleton). */
++export type SessionDocumentAddress = {
++    readonly kind: string;
++    readonly key?: string;
 +};
 +/** Records a removal takes, and the bytes they hold as stored (`Storage.footprint()`). */
 +export type Footprint = {

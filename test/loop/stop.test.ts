@@ -22,7 +22,7 @@ describe("stop", () => {
     const sink = new SinkRecorder();
     const reply = new TagReply({ tags, sink, heldSentences: 0, tailSentences: DEFAULT_SETTINGS.tailSentences });
     const later = gate();
-    const { runner, scripted, recorder, clock } = rigAgent(
+    const { runner, scripted, recorder, clock } = await rigAgent(
       author,
       [{ pieces: [{ text: "<reply>The first line arrives. " }, { wait: 10 }, { text: "Then another" }, { hold: later }, { text: " that must not show.</reply>" }], ignoreAbort: true }, { pieces: [{ text: "Going on." }] }],
       { channel: reply },
@@ -62,7 +62,7 @@ describe("stop", () => {
       await slowDone.opened;
       return said("slow answer");
     });
-    const { runner, scripted, recorder, clock } = rigAgent(author, [{ pieces: [{ text: "Checking two things." }, { call: "quick" }, { call: "slow" }] }, { pieces: [{ text: "Fresh start." }] }], { tools: [quick, slow] });
+    const { runner, scripted, recorder, clock } = await rigAgent(author, [{ pieces: [{ text: "Checking two things." }, { call: "quick" }, { call: "slow" }] }, { pieces: [{ text: "Fresh start." }] }], { tools: [quick, slow] });
     const work = runner.start({ messages: [user("Check.")] });
     await clock.settle(clock.sleep(5));
     expect(runner.idle).toBe(false);
@@ -81,10 +81,10 @@ describe("stop", () => {
     expect(scripted.requests).toHaveLength(1);
     expect(runner.idle).toBe(true);
     expect(consistent(runner.transcript as Message[])).toBe(true);
-    // The call that finished keeps its answer; the one the stop left is answered as unfinished, never with its late answer.
+    // On a seat a stopped batch is answered whole as unfinished, the call that had finished too (its batch never ended), and never with a late answer.
     expect(runner.transcript.slice(-3).map((message) => [message.role, textOf(message)])).toEqual([
       ["assistant", "Checking two things."],
-      ["toolResult", "quick answer"],
+      ["toolResult", "Fixture: quick did not finish."],
       ["toolResult", "Fixture: slow did not finish."],
     ]);
     // Continued, its next request is one a provider accepts.
@@ -96,7 +96,7 @@ describe("stop", () => {
     const firstDone = gate();
     const first = tool("first", async () => (await firstDone.opened, said("first answer")), { sequential: true });
     const second = tool("second", async () => said("second answer"), { sequential: true });
-    const { runner, clock } = rigAgent(author, [{ pieces: [{ call: "first" }, { call: "second" }] }], { tools: [first, second] });
+    const { runner, clock } = await rigAgent(author, [{ pieces: [{ call: "first" }, { call: "second" }] }], { tools: [first, second] });
     const work = runner.start({ messages: [user("Check.")] });
     await clock.settle(clock.sleep(5));
 
@@ -131,7 +131,7 @@ describe("stop", () => {
     const ran: string[] = [];
     const apply = tool("world_apply", async () => (ran.push("ran"), said("applied")));
     const around = asking(player);
-    const { runner, scripted, clock } = rigAgent(author, [{ pieces: [{ call: "world_apply", args: { note: "open the vault" } }] }, { pieces: [{ text: "Done." }] }], { tools: [apply], gate: around });
+    const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ call: "world_apply", args: { note: "open the vault" } }] }, { pieces: [{ text: "Done." }] }], { tools: [apply], gate: around });
     const work = runner.start({ messages: [user("Open the vault.")] });
     await clock.settle(clock.sleep(5));
 
@@ -153,7 +153,7 @@ describe("stop", () => {
     const slowDone = gate();
     const slow = tool("slow", async () => (await slowDone.opened, said("slow answer")));
     const around = asking(player);
-    const { runner, clock } = rigAgent(author, [{ pieces: [{ call: "slow" }] }], { tools: [slow], gate: around });
+    const { runner, clock } = await rigAgent(author, [{ pieces: [{ call: "slow" }] }], { tools: [slow], gate: around });
     const work = runner.start({ messages: [user("Check.")] });
     await clock.settle(clock.sleep(5));
 
@@ -170,7 +170,7 @@ describe("limits", () => {
   test("a call limit ends the work before the call past it, and says which limit", async () => {
     const step = tool("step", async () => said("stepped"));
     const answers = Array.from({ length: 5 }, () => ({ pieces: [{ call: "step" }] }));
-    const { runner, scripted, recorder, clock } = rigAgent(author, answers, { tools: [step], limits: { calls: 2 } });
+    const { runner, scripted, recorder, clock } = await rigAgent(author, answers, { tools: [step], limits: { calls: 2 } });
 
     const outcome = await clock.settle(runner.start({ messages: [user("Walk.")] }).done);
 
@@ -184,7 +184,7 @@ describe("limits", () => {
   test("a time limit stops work that runs past it", async () => {
     const forever = gate();
     const wait = tool("wait", async () => (await forever.opened, said("never")));
-    const { runner, clock } = rigAgent(author, [{ pieces: [{ call: "wait" }] }], { tools: [wait], limits: { time: 1_000 } });
+    const { runner, clock } = await rigAgent(author, [{ pieces: [{ call: "wait" }] }], { tools: [wait], limits: { time: 1_000 } });
 
     const outcome = await clock.settle(runner.start({ messages: [user("Wait.")] }).done);
 
@@ -199,8 +199,8 @@ describe("limits", () => {
     const turn = new Budget("turn", { calls: 3 });
     const step = tool("step", async () => said("stepped"));
     const answers = () => Array.from({ length: 4 }, () => ({ pieces: [{ call: "step" }, { wait: 1 }] }));
-    const one = rigAgent({ id: "one", definition: "a" }, answers(), { clock, recorder, tools: [step], turn });
-    const two = rigAgent({ id: "two", definition: "b" }, answers(), { clock, recorder, trace: one.trace, tools: [step], turn });
+    const one = await rigAgent({ id: "one", definition: "a" }, answers(), { clock, recorder, tools: [step], turn });
+    const two = await rigAgent({ id: "two", definition: "b" }, answers(), { clock, recorder, trace: one.trace, tools: [step], turn });
 
     const outcomes = await clock.settle(Promise.all([one.runner.start({ messages: [user("Go.")] }).done, two.runner.start({ messages: [user("Go.")] }).done]));
 

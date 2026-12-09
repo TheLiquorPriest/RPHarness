@@ -404,7 +404,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         return facts;
       },
       switch: (scope, rule, on, level) => switchRule(env, scope, rule, on, level),
-      test: (scope, rule, turn) => testRule({ env, book, hub, models: options.models ?? layer, connections: layer.api, ids }, scope, rule, turn),
+      test: (scope, rule, turn) => testRule({ env, book, hub, models: options.models ?? layer, connections: layer.api, ids, seats }, scope, rule, turn),
     },
 
     live: hub,
@@ -533,7 +533,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await usage.settled();
       await book.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.
-      await seats?.close();
+      await seats.close();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

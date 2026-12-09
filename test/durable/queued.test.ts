@@ -21,14 +21,14 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The keeper on a seat's loop, with `lamp_check`, which does `during` while it runs. */
-function keeper(loop: LoopMaker, answers: readonly Answer[], during: () => Promise<void>) {
+async function keeper(loop: LoopMaker, answers: readonly Answer[], during: () => Promise<void>) {
   const tools = [
     tool("lamp_check", async () => {
       await during();
       return said("The lamp is trimmed.");
     }),
   ];
-  return rigAgent({ id: "keeper-1", definition: "keeper" }, answers, { tools, context: [user("Fixture brief: keep the lamp.")], loop });
+  return await rigAgent({ id: "keeper-1", definition: "keeper" }, answers, { tools, context: [user("Fixture brief: keep the lamp.")], loop });
 }
 
 /** How many times the message stands in a request. */
@@ -47,7 +47,7 @@ if (process.env.QUEUED_CHILD !== undefined) {
     process.stdout.write("asked\n");
     return new Promise(() => undefined);
   };
-  const rig = keeper(loop, [{ pieces: [{ call: "lamp_check", args: {}, id: "c-1" }] }, () => hang()], async () => {
+  const rig = await keeper(loop, [{ pieces: [{ call: "lamp_check", args: {}, id: "c-1" }] }, () => hang()], async () => {
     rig.runner.tell(MESSAGE);
     if (before) {
       await seat.queued(conversation, BACKGROUND_CONTEXT);
@@ -86,7 +86,7 @@ if (process.env.QUEUED_CHILD !== undefined) {
       await killedAt(file, at);
 
       seat = await open(file);
-      const rig = keeper(await seat.loop(await seat.conversation("keeper-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Lit, and the bell rung." }] }], async () => undefined);
+      const rig = await keeper(await seat.loop(await seat.conversation("keeper-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Lit, and the bell rung." }] }], async () => undefined);
       const outcome = await rig.runner.start({ resume: true }).done;
 
       expect(outcome).toMatchObject({ status: "done", text: "Lit, and the bell rung." });

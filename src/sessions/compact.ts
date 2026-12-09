@@ -75,8 +75,8 @@ export interface CompactorDeps {
   /** A summary call's own session ended: what pi keeps for it is let go. */
   ended(session: string): void;
   keep?(agent: AgentRef): KeepRequest | undefined;
-  /** The loop a summary call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). None: in memory. */
-  loop?(agent: AgentRef): Promise<LoopMaker | undefined>;
+  /** The loop a summary call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). */
+  loop(agent: AgentRef): Promise<LoopMaker>;
   /** A call of the compaction's own began: it stops with the run, and is forgotten once it ends. */
   track(entry: { runner: AgentRunner; work: Work }): () => void;
   /** Whether the run has stopped, beside each request's own signal. */
@@ -93,8 +93,8 @@ export interface CompactorDeps {
 
 /** What an agent's save call at the moment before compaction is made with. */
 export interface SaveDeps {
-  /** The agent's own runner's options: the save call is its call, on its model, tools, gate and session. */
-  options: RunnerOptions;
+  /** The agent's own runner's options: the save call is its call, on its model, tools, gate and session, on a loop of its own. */
+  options: Omit<RunnerOptions, "loop">;
   rules: RuleRun;
   /** `compaction.saveCalls`: the calls the rule gives, bounded by the definition's own where that is less. */
   saveCalls: number;
@@ -105,8 +105,8 @@ export interface SaveDeps {
   /** What its start record names it was handed, by name, and each with its size and who chose it. */
   given?: string[];
   sent?: SentItem[];
-  /** The loop the save call runs on: a conversation of its own on the run's seat (`TeamLoops.own`), never the agent's own, whose run the save is made inside. None: in memory. */
-  loop?(agent: AgentRef): Promise<LoopMaker | undefined>;
+  /** The loop the save call runs on: a conversation of its own on the run's seat (`TeamLoops.own`), never the agent's own, whose run the save is made inside. */
+  loop(agent: AgentRef): Promise<LoopMaker>;
 }
 
 /**
@@ -120,15 +120,15 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
   const due = await d.rules.beforeCompaction(options.agent);
   if (due.length === 0 || d.stopped()) return;
   for (const fired of due) options.trace.event(options.agent, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: options.agent, action: "call" } });
-  const { channel: _channel, point: _point, runEnd: _runEnd, questions: _questions, changed: _changed, keep: _keep, loop: _loop, ...own } = options;
-  const loop = await d.loop?.(options.agent);
+  const { channel: _channel, point: _point, runEnd: _runEnd, questions: _questions, changed: _changed, keep: _keep, ...own } = options;
+  const loop = await d.loop(options.agent);
   const saver = new AgentRunner({
     ...own,
     context: request.messages.slice(request.context.from),
     limits: { ...options.limits, calls: Math.min(d.saveCalls, options.limits?.calls ?? d.saveCalls) },
     stream: d.rules.stream(options.agent),
     ...(d.keep !== undefined ? { keep: d.keep } : {}),
-    ...(loop !== undefined ? { loop } : {}),
+    loop,
     // Its calls are the save before a compaction, whatever the agent's own are for.
     operation: "save",
   });
@@ -350,7 +350,7 @@ export class Compactor {
     const session = d.ids();
     const summarizing: AgentRef = { id: d.ids(), definition: d.agent.definition, ...(d.agent.job !== undefined ? { job: d.agent.job } : {}) };
     const keep = d.keep?.(summarizing);
-    const loop = await d.loop?.(summarizing);
+    const loop = await d.loop(summarizing);
     const runner = new AgentRunner({
       agent: summarizing,
       trace: d.trace,
@@ -364,7 +364,7 @@ export class Compactor {
       texts: d.texts,
       ...(d.budget !== undefined ? { turn: d.budget } : {}),
       ...(keep !== undefined ? { keep } : {}),
-      ...(loop !== undefined ? { loop } : {}),
+      loop,
       operation: "compaction",
     });
     const work = runner.start({ messages: [{ role: "user", content: material, timestamp: d.trace.clock.now() }] });

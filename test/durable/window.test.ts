@@ -42,7 +42,7 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The scout on a seat's loop, over its brief, with `look`, `weather` and `window`; `kept`, what its window kept before, and `keep`, each state it keeps now. */
-function scout(loop: LoopMaker, answers: readonly Answer[], kept: KeptWindow | undefined, keep: (state: KeptWindow) => void) {
+async function scout(loop: LoopMaker, answers: readonly Answer[], kept: KeptWindow | undefined, keep: (state: KeptWindow) => void) {
   const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
   const start = BRIEF.indexOf(LORE);
   const clock = new FakeClock();
@@ -65,7 +65,7 @@ function scout(loop: LoopMaker, answers: readonly Answer[], kept: KeptWindow | u
   };
   const look: LoopTool = { name: "look", description: "Fixture look.", parameters: { type: "object", properties: {} }, run: async () => said(TIDES) };
   const weather: LoopTool = { name: "weather", description: "Fixture weather.", parameters: { type: "object", properties: {} }, run: async () => said(WEATHER) };
-  return rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, windowTool], point: window.point(), loop });
+  return await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, windowTool], point: window.point(), loop });
 }
 
 /** Each message of a request as role and text. */
@@ -79,7 +79,7 @@ if (process.env.WINDOW_CHILD !== undefined) {
   const seat = await open(file);
   const loop = await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
   let kept: KeptWindow | undefined;
-  const rig = scout(
+  const rig = await scout(
     loop,
     [
       call("look", "c1"),
@@ -129,7 +129,7 @@ if (process.env.WINDOW_CHILD !== undefined) {
     expect(cutOff.some(([, text]) => text.includes(NOTE) && text.includes(TIDES))).toBe(true);
 
     seat = await open(file);
-    const rig = scout(await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "The boat came at six." }] }], kept, () => undefined);
+    const rig = await scout(await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "The boat came at six." }] }], kept, () => undefined);
     const outcome = await rig.runner.start({ resume: true }).done;
 
     expect(outcome).toMatchObject({ status: "done", text: "The boat came at six." });

@@ -14,9 +14,9 @@ export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
 export type Joins = "steer" | "follow-up";
 
 /**
- * The loop an agent's work runs on, as the runner drives it: what it uses of pi-agent-core's
- * `Agent`, which has this shape. A seat's loop (`src/durable/loop.ts`) runs the same work on a
- * conversation pi durable keeps, with the same hooks and events.
+ * The loop an agent's work runs on, as the runner drives it: pi-agent-core's `Agent`'s shape, which
+ * a seat's loop (`src/durable/loop.ts`) has, running the work on a conversation pi durable keeps or
+ * holds in memory, with the same hooks and events.
  */
 export interface AgentLoop {
   readonly state: {
@@ -35,9 +35,10 @@ export interface AgentLoop {
 }
 
 /**
- * Makes the loop an agent runs on, from what the runner would make pi-agent-core's `Agent` with, the
- * tools it holds, and the words it answers a call with that was cut off before it finished (its
- * file's `unfinished`; none leaves the answer empty), which a seat's loop needs for a call a crash cut off.
+ * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
+ * `AgentOptions`), the tools it holds, and the words it answers a call with that was cut off before
+ * it finished (its file's `unfinished`; none leaves the answer empty), which a seat's loop needs for
+ * a call a crash cut off.
  */
 export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
 

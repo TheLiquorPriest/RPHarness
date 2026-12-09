@@ -30,7 +30,7 @@ test("a call stopped while it waited to be sent was no call: the work, the budge
     return out;
   };
   const turn = new Budget("turn", {});
-  const { runner, clock, recorder } = rigAgent(author, [], { streamFn: waiting, turn });
+  const { runner, clock, recorder } = await rigAgent(author, [], { streamFn: waiting, turn });
 
   const work = runner.start({ messages: [user("Count the bells.")] });
   await clock.idle();
@@ -54,7 +54,7 @@ test("a call refused before it was sent (no key) was no call either, and is not 
     return out;
   };
   const turn = new Budget("turn", {});
-  const { runner, clock, recorder } = rigAgent(author, [], { streamFn: refused, turn });
+  const { runner, clock, recorder } = await rigAgent(author, [], { streamFn: refused, turn });
 
   const outcome = await clock.settle(runner.start({ messages: [user("Count the bells.")] }).done);
 
@@ -83,7 +83,7 @@ test("a call that was no call is given back where it was counted as it began: be
     const turn = new Budget("turn", {});
     let open = atStart;
     const piece = new Budget("job", {}, undefined, { under: () => (open ? turn : undefined) });
-    const { runner, clock } = rigAgent(author, [], { streamFn: held, turn: piece });
+    const { runner, clock } = await rigAgent(author, [], { streamFn: held, turn: piece });
 
     const work = runner.start({ messages: [user("Count the bells.")] });
     await clock.idle();

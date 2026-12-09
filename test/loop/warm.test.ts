@@ -12,12 +12,12 @@ import { AgentRunner, RunTrace } from "../../src/loop";
 import type { AgentLimits } from "../../src/loop/types";
 import type { CacheShape, LayerEvent, LayerOptions } from "../../src/model/source";
 import { FakeClock, scriptedModel } from "../../src/testing/rig";
-import { scope, terms, texts, TraceRecorder, user } from "./support";
+import { scope, seated, terms, texts, TraceRecorder, user } from "./support";
 
 const gm: AgentRef = { id: "gm-1", definition: "gm", parent: "lead" };
 
 /** An agent on a scripted model whose stream function, as the model layer does, keeps what each request said for the cache and tells its run `told` as its first request goes out. */
-function rigged(told: readonly LayerEvent[], cache?: () => Pick<CacheShape, "inPlay" | "front">, limits?: AgentLimits): { runner: AgentRunner; recorder: TraceRecorder; shapes: CacheShape[] } {
+async function rigged(told: readonly LayerEvent[], cache?: () => Pick<CacheShape, "inPlay" | "front">, limits?: AgentLimits): Promise<{ runner: AgentRunner; recorder: TraceRecorder; shapes: CacheShape[] }> {
   const recorder = new TraceRecorder();
   const clock = new FakeClock(5_000);
   const scripted = scriptedModel([{ pieces: [{ text: "Ruled." }], usage: { input: 100, output: 5 } }], { clock });
@@ -28,12 +28,12 @@ function rigged(told: readonly LayerEvent[], cache?: () => Pick<CacheShape, "inP
     for (const event of told) layered?.heard?.(event);
     return scripted.streamFn(model, context, options);
   };
-  const runner = new AgentRunner({ agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, ...(cache !== undefined ? { cache } : {}), ...(limits !== undefined ? { limits } : {}) });
+  const runner = new AgentRunner({ loop: await seated(), agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, ...(cache !== undefined ? { cache } : {}), ...(limits !== undefined ? { limits } : {}) });
   return { runner, recorder, shapes };
 }
 
 test("each request tells the layer what the run knows for the cache, and whether its agent still works: yes while its work is under way, no once it has ended", async () => {
-  const { runner, shapes } = rigged([], () => ({ inPlay: true, front: ["The lore of the harbour."] }));
+  const { runner, shapes } = await rigged([], () => ({ inPlay: true, front: ["The lore of the harbour."] }));
   const work = runner.start({ messages: [user("Rule on the jump.")] });
   await work.done;
   expect(shapes).toHaveLength(1);
@@ -42,19 +42,19 @@ test("each request tells the layer what the run knows for the cache, and whether
   expect(shapes[0]?.working?.()).toBe(false);
 
   let during: boolean | undefined;
-  const live = rigged([]);
+  const live = await rigged([]);
   const scripted = scriptedModel([{ pieces: [{ text: "Ruled." }] }]);
   const asking: StreamFn = (model, context, options) => {
     during = (options as LayerOptions | undefined)?.cache?.working?.();
     return scripted.streamFn(model, context, options);
   };
-  const runner2 = new AgentRunner({ agent: gm, trace: new RunTrace(live.recorder, scope, "run-2", new FakeClock()), model: scripted.model, streamFn: asking, connection: "connection-a", session: "session-a", texts, terms });
+  const runner2 = new AgentRunner({ loop: await seated(), agent: gm, trace: new RunTrace(live.recorder, scope, "run-2", new FakeClock()), model: scripted.model, streamFn: asking, connection: "connection-a", session: "session-a", texts, terms });
   await runner2.start({ messages: [user("Rule on the jump.")] }).done;
   expect(during).toBe(true);
 });
 
 test("a warm read is traced as work of its own under the agent's warm handle, one call with what it used, and the agent's own call stays as it was", async () => {
-  const { runner, recorder } = rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 }]);
+  const { runner, recorder } = await rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 }]);
   const outcome = await runner.start({ messages: [user("Rule on the jump.")] }).done;
   const warm = recorder.records.filter((record) => record.agent?.id === "gm-1-warm");
   expect(warm.map((record) => record.event.kind)).toEqual(["agent_started", "call_started", "call_ended", "agent_ended"]);
@@ -71,7 +71,7 @@ test("a warm read is traced as work of its own under the agent's warm handle, on
 
 test("a warm read on a priced model carries what it cost on its call and on its work, as a call's usage does", async () => {
   const cost = { input: 0.000009, output: 0.000015, cacheRead: 0.00027, cacheWrite: 0, total: 0.000294 };
-  const { runner, recorder } = rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, cost, ms: 40, after: 270_000 }]);
+  const { runner, recorder } = await rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, cost, ms: 40, after: 270_000 }]);
   await runner.start({ messages: [user("Rule on the jump.")] }).done;
   const warm = recorder.records.filter((record) => record.agent?.id === "gm-1-warm");
   const read = { calls: 1, input: 903, cacheRead: 900, cacheWrite: 0, output: 1, cost };
@@ -80,7 +80,7 @@ test("a warm read on a priced model carries what it cost on its call and on its 
 });
 
 test("a warm read's tokens count against a limit on tokens sent as a call's do, the cache's at its weight, and a limit on the agent's calls is not spent on it", async () => {
-  const { runner } = rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 50_000, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 }], undefined, { calls: 3, tokensIn: 100_000 });
+  const { runner } = await rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 50_000, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 }], undefined, { calls: 3, tokensIn: 100_000 });
   await runner.start({ messages: [user("Rule on the jump.")] }).done;
   const left = runner.left();
   // One call was the agent's own; the read is none of its calls.
@@ -91,7 +91,7 @@ test("a warm read's tokens count against a limit on tokens sent as a call's do, 
 });
 
 test("a warm read that failed is traced as failed with the layer's words, and a request that cannot be replayed is traced as told", async () => {
-  const { runner, recorder } = rigged([
+  const { runner, recorder } = await rigged([
     { kind: "warm", model: "scripted", usage: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, ms: 12, after: 270_000, error: "529 The provider is overloaded." },
     { kind: "warm_unmade", why: "unreplayable" },
   ]);

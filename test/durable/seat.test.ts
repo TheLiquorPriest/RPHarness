@@ -25,7 +25,7 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes), its brief, and the answers it is given. */
-function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void) {
+async function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void) {
   const tools = [tool("note_read", async () => {
     runs.count += 1;
     if (hang !== undefined) {
@@ -34,7 +34,7 @@ function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1
     }
     return said("The lamp room is locked from the inside.");
   })];
-  return rigAgent({ id: "lead-1", definition: "lead" }, answers, { tools, context: [user("Fixture brief: find out who locked the lamp room.")], loop: seatLoop });
+  return await rigAgent({ id: "lead-1", definition: "lead" }, answers, { tools, context: [user("Fixture brief: find out who locked the lamp room.")], loop: seatLoop });
 }
 
 if (process.env.SEAT_CHILD !== undefined) {
@@ -43,7 +43,7 @@ if (process.env.SEAT_CHILD !== undefined) {
   const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
   const inTool = process.env.SEAT_CHILD_IN === "tool";
   const said = (): void => void process.stdout.write("asked\n");
-  const rig = killedAgent(loop, [{ pieces: [{ call: "note_read", args: { note: "lamp room" }, id: "n-1" }] }, () => {
+  const rig = await killedAgent(loop, [{ pieces: [{ call: "note_read", args: { note: "lamp room" }, id: "n-1" }] }, () => {
     said();
     return new Promise(() => undefined);
   }], { count: 0 }, inTool ? said : undefined);
@@ -128,7 +128,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     const conversation = await seat.conversation("lead-1", BACKGROUND_CONTEXT);
     expect(await seat.live(BACKGROUND_CONTEXT)).toContain(conversation);
     const runs = { count: 0 };
-    const rig = killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "The keeper did." }] }], runs);
+    const rig = await killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "The keeper did." }] }], runs);
     expect(rig.runner.transcript.map((message) => message.role)).toEqual(["user", "assistant", "toolResult"]);
 
     const outcome = await rig.runner.start({ resume: true }).done;
@@ -149,7 +149,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     seat = await open(file);
     const conversation = await seat.conversation("lead-1", BACKGROUND_CONTEXT);
     const runs = { count: 0 };
-    const rig = killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Nobody can say yet." }] }], runs);
+    const rig = await killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Nobody can say yet." }] }], runs);
     expect(rig.runner.transcript.map((message) => message.role)).toEqual(["user", "assistant"]);
 
     const outcome = await rig.runner.start({ resume: true }).done;
@@ -179,12 +179,12 @@ if (process.env.SEAT_CHILD !== undefined) {
       };
     };
     const answers = [{ pieces: [{ text: "The lamp is lit." }] }];
-    const off = rigAgent({ id: "lead-1", definition: "lead" }, answers, { point: thrown() });
+    const off = await rigAgent({ id: "lead-1", definition: "lead" }, answers, { point: thrown() });
     const offSeat = await off.runner.start({ messages: [user("Light the lamp.")] }).done;
     expect(offSeat).toMatchObject({ status: "failed", error: "Fixture: the disk is full." });
 
     const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
-    const rig = rigAgent({ id: "lead-1", definition: "lead" }, answers, { point: thrown(), loop });
+    const rig = await rigAgent({ id: "lead-1", definition: "lead" }, answers, { point: thrown(), loop });
     const onSeat = await rig.runner.start({ messages: [user("Light the lamp.")] }).done;
     expect(onSeat).toMatchObject({ status: offSeat.status, error: offSeat.error, failure: offSeat.failure });
     expect(rig.scripted.requests).toHaveLength(0);
@@ -199,7 +199,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     // Asked again after the cut, the point never answers: the process stops there, before the request goes again.
     const holding: RequestPoint = { window: 64_000, reserve: 0, resend: 1, check: (request) => (request.refused === undefined ? undefined : new Promise(() => undefined)) };
     const cut = scriptedModel([{ pieces: [], end: "length", usage: { input: 64_000, output: 0 } }], { contextWindow: 64_000, id: "lead-model" });
-    const first = rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) });
+    const first = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) });
     void first.runner.start({ messages: [user("Count the crates.")] }).done;
     // The cut is in: its end is traced, and the point is asked again.
     while (!first.recorder.records.some((record) => record.event.kind === "call_ended")) await Bun.sleep(5);
@@ -208,7 +208,7 @@ if (process.env.SEAT_CHILD !== undefined) {
 
     seat = await open(file);
     const again = scriptedModel([{ pieces: [{ text: "Fixture: forty crates." }] }], { contextWindow: 64_000, id: "lead-model" });
-    const going = rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, resend: 1, check: () => undefined }, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT) });
+    const going = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, resend: 1, check: () => undefined }, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT) });
     return { outcome: await going.runner.start(input).done, requests: again.requests };
   }
 
@@ -232,7 +232,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
     const asked = gate();
     const never = gate();
-    const rig = rigAgent({ id: "lead-1", definition: "lead" }, [() => {
+    const rig = await rigAgent({ id: "lead-1", definition: "lead" }, [() => {
       asked.open();
       return { ignoreAbort: true, pieces: [{ hold: never }, { text: "Never said." }] };
     }], { loop });

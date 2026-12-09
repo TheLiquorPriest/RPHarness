@@ -72,8 +72,8 @@ export interface JobCore {
   external: External;
   /** The keepers of the values parts were rendered with (C17): each job's guidance is given one, and the harness waits for their writes as it closes. */
   fields: PartFields;
-  /** The root sessions' databases (build 2), where the host gives them a place: a job's agents run on its root session's seat. None: in memory. */
-  seats?: Seats;
+  /** The root sessions' seats (build 2): a job's agents run on its root session's, kept where the host gives it a place, else in memory. */
+  seats: Seats;
   /** The chat's standing sessions: a run's words reach them, and a job whose agent's definition stands is that session's stretch. None: no call reaches a session. */
   standing?: Standing;
   /** The chat's shared windows as they stand at its head (its scenes' and its own), for a run of no turn's folder, its window changes traced on `trace`; with `ofTurn` (a stretch's own run), those of `scope`'s session, where its waking words were said, with those the turn of `scope` keeps too. None: there are none here. */
@@ -327,8 +327,12 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   let seated: SeatedJob | undefined;
   /** Each standing session's seat's loops, by its key, once a stretch of it began in this run: what that stretch's agent starts runs there. */
   const stretchLoops = new Map<SessionKey, TeamLoops>();
-  /** The loops of its root session's seat, for its runs apart from any call: its own seat's, its thread's for a talk, or, for a stretch's own run, its session's (the first stretch it made). */
-  const loops = (): TeamLoops | undefined => seated?.loops ?? ask.talk?.loops ?? (ask.owner !== undefined ? stretchLoops.values().next().value : undefined);
+  /** The loops of its root session's seat, for its runs apart from any call: its own seat's, its thread's for a talk, or, for a stretch's own run, its session's (the first stretch it made). Every agent of it is made once it has one. */
+  const loops = (): TeamLoops => {
+    const found = seated?.loops ?? ask.talk?.loops ?? (ask.owner !== undefined ? stretchLoops.values().next().value : undefined);
+    if (found === undefined) throw new Error(`Run ${ask.id} has no seat yet: its agents run only once it has one.`);
+    return found;
+  };
   /** What a call of its agents starts, on the seat whose call it is: each seat answers for its own call alone, so the first answer is that seat's. */
   const onCall = async <T>(of: (one: TeamLoops) => Promise<T | undefined>): Promise<T | undefined> => {
     for (const one of [seated?.loops, ask.talk?.loops, ...stretchLoops.values()]) {
@@ -448,7 +452,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       return () => working.delete(entry);
     },
     keep: (agent) => runs.keep(agent),
-    loop: async (agent) => loops()?.own(agent),
+    loop: (agent) => loops().own(agent),
     // A job has no briefing to hold a rule's text for.
     late: (agent, judged) => env.log.info("A rule's question was answered yes after its agent's work had ended; its text went to no agent.", { job: ask.id, agent: agent.id, rule: judged.fired.firing.rule }),
   });
@@ -555,12 +559,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     answerReceiptTokens: () => settings.answerReceiptTokens,
     reader: () => settings.reader ?? undefined,
     // On a seat (build 2): what a call of its agents starts runs on a conversation that call owns, on the seat whose call it is, and each batch of a list is kept as it ends; what it runs apart from a call, on its root session's.
-    ...(core.seats !== undefined
-      ? {
-          loops: { child: () => onCall((one) => one.child()), fork: (callId: string) => onCall((one) => one.fork(callId)), kept: () => onCall(async (one) => one.kept?.()), own: async (agent: AgentRef) => loops()?.own(agent) },
-          batches: { take: (key: string, at: string) => seated?.batches.take(key, at), ended: (key: string, at: string, batch: KeptBatch) => seated?.batches.ended(key, at, batch), settled: (at: string) => seated?.batches.settled(at) },
-        }
-      : {}),
+    loops: { child: () => onCall((one) => one.child()), fork: (callId: string) => onCall((one) => one.fork(callId)), kept: () => onCall(async (one) => one.kept?.()), own: (agent: AgentRef) => loops().own(agent) },
+    batches: { take: (key: string, at: string) => seated?.batches.take(key, at), ended: (key: string, at: string, batch: KeptBatch) => seated?.batches.ended(key, at, batch), settled: (at: string) => seated?.batches.settled(at) },
     ...(standing !== undefined && chat !== undefined
       ? {
           standing,
@@ -578,9 +578,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // The team one stretch of a standing session stands in: made with the run's own means, what its agent starts on its session's seat (a helper as a child of the call that starts it, a fork as a fork of its conversation), its window kept in its session's record.
   const stretchTeam = (key: SessionKey): StretchTeam => {
     const { batches: _batches, ...own } = teamDeps;
-    const on = (): TeamLoops | undefined => stretchLoops.get(key);
+    const on = (): TeamLoops => {
+      const found = stretchLoops.get(key);
+      if (found === undefined) throw new Error(`Standing session ${key} has no stretch in run ${ask.id} yet: its agent is made only with one.`);
+      return found;
+    };
     // A stretch of the job's own session (a job whose agent stands) is the job's first agent: its definition's profile for jobs stands after its session's.
-    const made = new Team({ ...own, key, loops: { child: async () => on()?.child(), fork: async (callId: string) => on()?.fork(callId), kept: async () => on()?.kept?.(), own: async (agent: AgentRef) => on()?.own(agent) }, connection: (definition, at) => connectionOf(core.connections, scope, definition, env.log, settings, at?.key !== undefined && at.key === firstAt.key ? { ...at, job: true } : at), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
+    const made = new Team({ ...own, key, loops: { child: () => on().child(), fork: (callId: string) => on().fork(callId), kept: async () => on().kept?.(), own: (agent: AgentRef) => on().own(agent) }, connection: (definition, at) => connectionOf(core.connections, scope, definition, env.log, settings, at?.key !== undefined && at.key === firstAt.key ? { ...at, job: true } : at), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
     const handles: string[] = [];
     return {
       make: async (input) => {
@@ -749,7 +753,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     causeRun.own = session.key;
   }
   // A job's run is a task of its own session's (build 2), its first agent's work stored as it goes where the host gives each root session a database; where it gives none, or the database cannot be opened, the run is on a seat in memory, which keeps nothing. A talk's run works on its thread's conversation, which it is given.
-  if (ask.talk === undefined && session === undefined && core.seats !== undefined) {
+  if (ask.talk === undefined && session === undefined) {
     const seats = core.seats;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     const goesOn = ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined };

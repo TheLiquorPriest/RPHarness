@@ -3,15 +3,14 @@
 // lead stands so its helpers stand at depth one, is given an item written `first:` on its first
 // stretch alone, keeps its own pieces of its own definition as instances, and puts its question to
 // whoever woke it, into the window it was woken in where it was. The sessions and windows are fakes.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, onTestFinished, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentRef } from "../../src/contract";
 import { userMessage } from "../../src/harness/prompt";
 import type { MadeStretch, Say, SayAnswer, StandingApi, StretchInput } from "../../src/standing/api";
 import type { SharedWindows } from "../../src/windows/api";
 import { definition, type Stage, stage, textOf } from "./support";
-import type { Answer } from "../../src/testing/rig";
+import { type Answer, memorySeat } from "../../src/testing/rig";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -77,6 +76,9 @@ async function staged(models: Record<string, Answer[]>): Promise<{ s: Stage; fak
   }));
   const played = await s.play("We wait at the gate.");
   await played.done;
+  // Each stretch on a conversation of its own on a seat in memory.
+  const seat = await memorySeat();
+  onTestFinished(() => seat.close());
   let n = 0;
   return {
     s,
@@ -90,9 +92,8 @@ async function staged(models: Record<string, Answer[]>): Promise<{ s: Stage; fak
         session: `st-character-c-12-${n}`,
         plays: { id: "c-12", name: "Mara" },
         handle: n === 1 ? "character_c-12" : `character_c-12-${n}`,
-        loop: (options) => new Agent(options),
-        // What the stretch starts runs in memory here: none of these cases starts anyone.
-        loops: { child: async () => undefined, fork: async () => undefined, own: async () => undefined },
+        loop: await seat.loop(),
+        loops: seat.seat.teamLoops(),
         stretch: { first: true },
         window: { keep: () => undefined },
         ...input,

@@ -45,8 +45,8 @@ export interface JudgeDeps {
   late(agent: AgentRef, judged: Judged): void;
   /** Keeps what a judge's call is sent, as the run keeps every agent's (`trace.requests`). */
   keep?(agent: AgentRef): KeepRequest | undefined;
-  /** The loop a judge's call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). None: in memory. */
-  loop?(agent: AgentRef): Promise<LoopMaker | undefined>;
+  /** The loop a judge's call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). */
+  loop(agent: AgentRef): Promise<LoopMaker>;
 }
 
 /** Whether an answer gives the word that fires the rule: as its first word, whatever the case of its letters. */
@@ -137,7 +137,7 @@ export class Judges implements QuestionRules {
     // A judge of a job's agent is that job's: what it spends counts as the job's, against the jobs' day too.
     const agent: AgentRef = { id: d.ids(), definition: question.agent.definition, parent: question.agent.id, ...(question.agent.job !== undefined ? { job: question.agent.job } : {}) };
     const keep = d.keep?.(agent);
-    const loop = await d.loop?.(agent);
+    const loop = await d.loop(agent);
     const runner = new AgentRunner({
       agent,
       trace: d.trace,
@@ -150,7 +150,7 @@ export class Judges implements QuestionRules {
       texts: { continueAfterRule: () => "" },
       turn: d.budget,
       ...(keep !== undefined ? { keep } : {}),
-      ...(loop !== undefined ? { loop } : {}),
+      loop,
       // Its start record says it is a judge, of which rule, about whose message.
       judges: { rule: question.rule, agent: question.agent.id },
       operation: "judge",

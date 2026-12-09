@@ -1,4 +1,4 @@
-// What a runner asks for to run an agent: the model pi's `Agent` is given, the level it thinks at,
+// What a runner asks for to run an agent: the model its loop is given, the level it thinks at,
 // the stream function the agent calls its model through, and the model's limits. The model layer
 // gives one for a connection's model (index.ts); the scripted-model rig gives one for a script
 // (testing/rig), in the same shape, so a runner takes either.
@@ -43,7 +43,7 @@ export interface UserChoice extends AgentChoice {
 }
 
 export interface AgentModel {
-  /** `initialState.model` of the agent's `Agent`. */
+  /** `initialState.model` of the agent's loop. */
   model: Model<Api>;
   /** `initialState.thinkingLevel`. */
   thinkingLevel: ThinkingLevel;

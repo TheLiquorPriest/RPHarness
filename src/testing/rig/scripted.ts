@@ -1,5 +1,5 @@
-// A model that answers from a script, standing wherever a real one does: pi's `Agent` is given its
-// model and its stream function (`StreamFn`), the two things the model layer gives an agent for a
+// A model that answers from a script, standing wherever a real one does: an agent's runner is given
+// its model and its stream function (`StreamFn`), the two things the model layer gives an agent for a
 // connection's model (`AgentModel`). Each call takes the script's next answer: pieces of text, of
 // thinking and tool calls, in the order and the split the script gives, with waits between them on
 // the rig's clock or a gate the test opens; the usage numbers; and how the answer ends: finished, at
@@ -125,7 +125,7 @@ export interface ScriptedOptions {
 }
 
 export interface ScriptedModel {
-  /** `initialState.model` of an `Agent` that answers from the script. */
+  /** `initialState.model` of an agent's loop that answers from the script. */
   readonly model: Model<Api>;
   /** Its `streamFn`. */
   readonly streamFn: StreamFn;

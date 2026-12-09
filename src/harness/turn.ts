@@ -265,8 +265,8 @@ export interface TurnCore {
   external: External;
   /** The keepers of the values parts were rendered with (C17): each run's guidance is given one, and the harness waits for their writes as it closes. */
   fields: PartFields;
-  /** The root sessions' databases (build 2), where the host gives them a place: the turn's agents run on its session's seat. */
-  seats?: Seats;
+  /** The root sessions' seats (build 2): the turn's agents run on its session's, kept where the host gives it a place, else in memory. */
+  seats: Seats;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
   /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
@@ -779,17 +779,15 @@ export class Turn {
     const seats = this.#c.seats;
     /** Why the session's database could not be opened for this turn, told once the run has begun. */
     let unkept: SeatUnkept | undefined;
-    if (seats !== undefined) {
-      const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-      this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
-        // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
-        if (error instanceof SeatHeld) throw error;
-        env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
-        unkept = unkeptOf(error);
-        // Its agents run on a seat in memory, which keeps nothing of their work (`seat.kept`).
-        return seats.memory(owner, settings.durable);
-      });
-    }
+    const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+    this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
+      // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
+      if (error instanceof SeatHeld) throw error;
+      env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
+      unkept = unkeptOf(error);
+      // Its agents run on a seat in memory, which keeps nothing of their work (`seat.kept`).
+      return seats.memory(owner, settings.durable);
+    });
     // How many sessions the harness keeps read between their turns, as this turn reads the setting.
     this.#c.book.held = settings.sessions.held;
     // The most the session files may hold unwritten, every session's, as this turn reads the setting.
@@ -1008,7 +1006,7 @@ export class Turn {
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
-      ...(this.#seat !== undefined ? { loops: this.#seat.seat.teamLoops() } : {}),
+      loops: this.#held().seat.teamLoops(),
       ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
       standing,
       sharedWindows,
@@ -1326,7 +1324,7 @@ export class Turn {
     this.#thoughts = this.#seat?.seat.kept !== true && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
     const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
-    const leadOptions: RunnerOptions = {
+    const leadOptions: Omit<RunnerOptions, "loop"> = {
       agent: this.#lead,
       trace: this.#trace,
       model: model.model,
@@ -1377,13 +1375,13 @@ export class Turn {
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
 
     // On the session's seat the lead's work is the session's conversation's, from this run's start; a run that goes on with one that ended unfinished starts from that run's work, as the conversation, or else the session file, keeps it.
-    const seat = this.#seat?.seat;
-    const conversation = seat !== undefined ? await seat.conversation(scope.session, this.#waits(seat)) : undefined;
-    let loop: LoopMaker | undefined;
+    const { seat } = this.#held();
+    const conversation = await seat.conversation(scope.session, this.#waits(seat));
+    let loop: LoopMaker;
     let first: AgentMessage[] = [];
-    if (resuming === undefined || req.resume === undefined) loop = seat !== undefined && conversation !== undefined ? await seat.loop(conversation, { fresh: true }, this.#waits(seat)) : undefined;
+    if (resuming === undefined || req.resume === undefined) loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat));
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
-    const runner = new AgentRunner({ ...leadOptions, point, ...(loop !== undefined ? { loop } : {}) });
+    const runner = new AgentRunner({ ...leadOptions, point, loop });
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
     const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);
@@ -1572,18 +1570,17 @@ export class Turn {
    * lead goes on from the break under `continue-after-break`, its channel going on from that text.
    * Told to the trace (`resumed`) and the chat (`resuming`). Gives the lead's loop and its first messages.
    */
-  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat | undefined; conversation: ConversationId | undefined; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop?: LoopMaker; messages: AgentMessage[] }> {
+  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat; conversation: ConversationId; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop: LoopMaker; messages: AgentMessage[] }> {
     const unfinished = (tool: string): string | undefined => this.#texts.unfinished?.({ tool });
     const { seat, conversation } = d;
-    const onSeat = seat !== undefined && conversation !== undefined ? { seat, conversation } : undefined;
     // Its work comes back whole only from a seat that keeps it.
-    const whole = (run.halted?.whole ?? true) && onSeat?.seat.kept === true;
+    const whole = (run.halted?.whole ?? true) && seat.kept;
     // Else the work comes back from the session file, with the thinking the lead kept beside it in the turn's folder.
     const turnFolder = this.#places?.turn;
     const thoughts = whole || turnFolder === undefined ? undefined : await this.#c.env.files.read(this.scope, `${turnFolder}${THINKING_FILE}`).catch(() => undefined);
     const thinking = thoughts?.status === "read" ? thinkingKept(thoughts.text) : new Map<string, ThinkingContent[]>();
     const lossy = !whole && thinking.size === 0;
-    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation, this.#waits(onSeat.seat)) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
+    const work = whole ? await seat.work(conversation, this.#waits(seat)) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
     let kept = work;
     let back: { call: number; writes: number } | undefined;
     let stood: { tool: string; receipt?: string }[] = [];
@@ -1630,9 +1627,8 @@ export class Turn {
     }
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
     // On a seat that keeps it the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; else the session file's work goes in as the run's first messages.
-    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }, this.#waits(onSeat.seat)), messages: after };
-    const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }, this.#waits(onSeat.seat)) : undefined;
-    return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...after] };
+    if (whole) return { loop: await seat.loop(conversation, { fresh: true, view: kept }, this.#waits(seat)), messages: after };
+    return { loop: await seat.loop(conversation, { fresh: true }, this.#waits(seat)), messages: [...kept, ...after] };
   }
 
   /** The context the turn waits on its seat under: the seat's own, cut short by the turn's stop. */
@@ -1641,8 +1637,14 @@ export class Turn {
   }
 
   /** The loop of a run of the turn's apart from any call (the writer, a judge, a compaction's save or summary): a conversation of its own on the turn's seat. */
-  async #own(agent: AgentRef): Promise<LoopMaker | undefined> {
-    return this.#seat?.seat.teamLoops().own(agent);
+  #own(agent: AgentRef): Promise<LoopMaker> {
+    return this.#held().seat.teamLoops().own(agent);
+  }
+
+  /** The turn's seat, held from its open until its work is over: nothing of its agents runs before. */
+  #held(): HeldSeat {
+    if (this.#seat === undefined) throw new Error(`Turn ${this.scope.turn ?? ""} has no seat yet: its agents run only once it is open.`);
+    return this.#seat;
   }
 
   /**
@@ -2516,7 +2518,7 @@ export class Turn {
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
-      ...(loop !== undefined ? { loop } : {}),
+      loop,
     });
     const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false };
     return { writer, messages, given, sent };

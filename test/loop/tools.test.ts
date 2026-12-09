@@ -23,7 +23,7 @@ describe("around a tool call", () => {
       ctx.onUpdate(said("south wing done"));
       return { content: [{ type: "text", text: "both wings" }], marks: ["unsourced"] };
     });
-    const { runner, scripted, recorder, clock } = rigAgent(author, [{ pieces: [{ call: "survey", args: {} }] }, { pieces: [{ text: "Done." }] }], { tools: [survey] });
+    const { runner, scripted, recorder, clock } = await rigAgent(author, [{ pieces: [{ call: "survey", args: {} }] }, { pieces: [{ text: "Done." }] }], { tools: [survey] });
 
     await clock.settle(runner.start({ messages: [user("Survey the house.")] }).done);
 
@@ -39,7 +39,7 @@ describe("around a tool call", () => {
     const broken = tool("broken", async () => {
       throw new Error("Fixture failure: the ledger is locked.");
     });
-    const { runner, scripted, recorder, clock } = rigAgent(author, [{ pieces: [{ call: "broken", args: { closing: true } }] }, { pieces: [{ text: "It failed; going on." }] }], { tools: [broken] });
+    const { runner, scripted, recorder, clock } = await rigAgent(author, [{ pieces: [{ call: "broken", args: { closing: true } }] }, { pieces: [{ text: "It failed; going on." }] }], { tools: [broken] });
 
     const outcome = await clock.settle(runner.start({ messages: [user("Check the ledger.")] }).done);
 
@@ -59,7 +59,7 @@ describe("around a tool call", () => {
       before: async (call) => (call.tool === "world_apply" ? { hold: fired("vault-shut", "tool-call", HOLD), remind: [] } : { remind: [] }),
       after: async (_call, result) => ({ result, remind: [] }),
     };
-    const { runner, scripted, recorder, clock } = rigAgent(
+    const { runner, scripted, recorder, clock } = await rigAgent(
       author,
       [{ pieces: [{ text: "<reply>She tries the vault.</reply>" }, { call: "world_apply", args: { note: "open the vault", closing: true } }] }, { pieces: [{ text: "It stays shut." }] }],
       { tools: [apply], gate: holding },
@@ -79,7 +79,7 @@ describe("around a tool call", () => {
 
 describe("a model that fails", () => {
   test("an error no try can help ends the work as failed, in the provider's words, and the failed message leaves the transcript", async () => {
-    const { runner, recorder, clock } = rigAgent(author, [{ pieces: [{ text: "Half a thou" }], end: { error: "400: Fixture provider error: a bad request." } }]);
+    const { runner, recorder, clock } = await rigAgent(author, [{ pieces: [{ text: "Half a thou" }], end: { error: "400: Fixture provider error: a bad request." } }]);
 
     const outcome = await clock.settle(runner.start({ messages: [user("Speak.")] }).done);
 
@@ -91,7 +91,7 @@ describe("a model that fails", () => {
   });
 
   test("a stream that drops half way ends the work as failed", async () => {
-    const { runner, clock } = rigAgent(author, [{ pieces: [{ text: "Half a thou" }], end: "cut" }]);
+    const { runner, clock } = await rigAgent(author, [{ pieces: [{ text: "Half a thou" }], end: "cut" }]);
     const outcome = await clock.settle(runner.start({ messages: [user("Speak.")] }).done);
     expect(outcome.status).toBe("failed");
     expect(outcome.error).not.toBe("");
@@ -101,7 +101,7 @@ describe("a model that fails", () => {
     const failing = (text: string): Answer => ({ pieces: [{ text }], end: { error: "Fixture provider error: overloaded." } });
     const released: string[] = [];
     async function failed(channel: TextChannel, answer: Answer): Promise<void> {
-      const { runner, clock } = rigAgent(author, [answer], { channel });
+      const { runner, clock } = await rigAgent(author, [answer], { channel });
       const outcome = await clock.settle(runner.start({ messages: [user("Speak.")] }).done);
       expect(outcome.status).toBe("failed");
     }

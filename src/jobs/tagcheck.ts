@@ -179,22 +179,20 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
         const seats = core.seats;
         const owner = { user, session: scope.session };
         // Its session's seat; where its database cannot be opened, one in memory, as a job's.
-        held =
-          seats === undefined
-            ? undefined
-            : await seats.hold(owner, settings.durable).catch(async (error: unknown) => {
-                if (env.durable === undefined) throw error;
-                env.log.error("A tag check's database could not be opened; its turns run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
-                return seats.memory(owner, settings.durable);
-              });
+        held = await seats.hold(owner, settings.durable).catch(async (error: unknown) => {
+          if (env.durable === undefined) throw error;
+          env.log.error("A tag check's database could not be opened; its turns run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
+          return seats.memory(owner, settings.durable);
+        });
+        const turns = held.seat.teamLoops();
         const chosen = await core.models.agentModel({ user, scope, connectionId: connection.id, model: null });
         model = chosen.model.id;
         for (let i = 0; i < settings.checkTurns && !signal.aborted; i++) {
           // Each turn a fresh one: an agent of its own, in a session of its own, let go when it ends.
           const agent: AgentRef = { id: core.ids(), definition: TAG_CHECK, parent: ref.id, job: ask.id };
           const session = core.ids();
-          const loop = await held?.seat.teamLoops().own(agent);
-          const runner = new AgentRunner({ agent, trace, model: chosen.model, streamFn: chosen.streamFn, connection: connection.name, session, thinkingLevel: chosen.thinkingLevel, instructions, terms: callTerms(settings), texts: { continueAfterRule: () => "" }, turn: budget, operation: "tag-check", ...(loop !== undefined ? { loop } : {}) });
+          const loop = await turns.own(agent);
+          const runner = new AgentRunner({ agent, trace, model: chosen.model, streamFn: chosen.streamFn, connection: connection.name, session, thinkingLevel: chosen.thinkingLevel, instructions, terms: callTerms(settings), texts: { continueAfterRule: () => "" }, turn: budget, operation: "tag-check", loop });
           const work = runner.start({ messages: [userMessage(played[i % played.length] ?? "", env.clock.now())] });
           const stop = (): void => work.stop();
           signal.addEventListener("abort", stop, { once: true });

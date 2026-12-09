@@ -16,6 +16,7 @@ import { firedRule, type Rule } from "../files/rules";
 import { itemKey, writtenKey } from "../files/tree";
 import { Budget, RunTrace } from "../loop";
 import type { ModelSource } from "../model/source";
+import type { Seats } from "../durable/seats";
 import type { SessionBook } from "../sessions/book";
 import { Judges } from "./judge";
 import type { Judged } from "../loop/rules";
@@ -104,6 +105,8 @@ export interface RuleTestDeps {
   models: ModelSource;
   connections: ModelsApi;
   ids(): string;
+  /** The harness's seats: a test's judges run on a seat in memory of its own, so nothing of them is kept in the session's database. */
+  seats: Seats;
 }
 
 /** One agent's record in a past turn: who it was, and its transcript's lines. */
@@ -226,6 +229,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
     const run = d.ids();
     const trace = new RunTrace(d.hub.tee(env.trace, at, () => settings.liveBacklog), at, run, env.clock, d.hub.hold(run));
     const rules = createRuleRun({ scope: at, rules: [rule], read: async () => [rule], facts: createFacts(env.facts, () => ({})), patternTime: settings.patternTime });
+    const held = await d.seats.memory({ user: at.user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: `rule-test-${run}` }, settings.durable);
     const judges = new Judges({
       env,
       trace,
@@ -240,6 +244,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
       author: async (agent) => connectionOf(d.connections, at, (await guidance.definition(leadRef.definition)) ?? (await guidance.definition(agent.definition)) ?? {}, env.log, settings),
       track: () => () => undefined,
       late: () => undefined,
+      loop: (agent) => held.seat.teamLoops().own(agent),
     });
     d.hub.started({ run, scope: at, what: "turn", agents: [], started: env.clock.now() });
     try {
@@ -257,6 +262,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
       for (const { agent, judged } of await Promise.all(asked)) if (judged !== undefined) firings.push({ ...judged.fired.firing, agent, action: judged.deliver === "briefing" ? "briefing" : "remind" });
       await judges.settled();
     } finally {
+      held.release();
       d.hub.ended(run);
       await env.trace.flush();
     }

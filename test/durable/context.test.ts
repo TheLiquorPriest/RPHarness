@@ -1,14 +1,18 @@
 // What the request hook does to Pi's context of a conversation before a request goes out (4.88):
 // the opening laid as the one plain system message it is, first where it stands first, and not at
 // all where it holds nothing; an update of the opening laid in the notices' words in its place, where
-// pi-ai would lay its own; and a result Pi made up for a call with none laid in the runner's words.
-// The notices are the shipped file's. Every other text is invented.
+// pi-ai would lay its own; a result Pi made up for a call with none, and one Pi Durable ended as cut
+// off, laid in the runner's words, and no block of Pi Durable's diagnostics laid at all; each message
+// of the request with the entry it came from. The notices are the shipped file's. Every other text
+// is invented.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInitialSystemMessage, type Message, type SystemMessage, type Tool } from "@earendil-works/pi-ai";
+import { createInitialSystemMessage, getSystemMessageText, type Message, type SystemMessage, type Tool } from "@earendil-works/pi-ai";
+import type { ContextView, EntryRecord } from "@earendil-works/pi-durable";
+import type { JsonValue } from "../../src/contract";
 import { joined } from "../../src/agents/attachments";
-import { baselineLaid, madeUpWorded, type OpeningKey, updatesWorded } from "../../src/durable/context";
+import { baselineLaid, madeUpWorded, type OpeningKey, requestLaid, updatesWorded } from "../../src/durable/context";
 import { parsePart } from "../../src/files/parts";
 
 const NOTICES_TEXT = readFileSync(join(import.meta.dir, "..", "..", "guidance", ".prompts", "notices.md"), "utf8");
@@ -83,4 +87,52 @@ test("a result Pi made up for a call with no result is laid in the runner's word
   expect(laid[1]).toMatchObject({ content: [{ type: "text", text: "Fixture: file_read was cut short." }], isError: true });
   expect(laid[3]).toMatchObject({ content: [{ type: "text", text: "Fixture: file_read was stopped." }], isError: true });
   expect(madeUpWorded([answer("c-1", "length"), made("c-1")], {})[1]).toMatchObject({ content: [] });
+});
+
+/** A context as Pi derives it, each row an entry and what it contributes, the messages in their order (each row's, in order, where none are given). */
+function viewOf(rows: { id: number; kind: string; model?: Message[]; data?: JsonValue }[], messages?: Message[]): ContextView {
+  const entries = rows.map((row) => ({ id: row.id, conversationId: 1, kind: row.kind, ...(row.model !== undefined ? { model: row.model } : {}), ...(row.data !== undefined ? { data: row.data } : {}) })) as unknown as EntryRecord[];
+  const contributions = rows.map((row) => row.model ?? []);
+  return { head: undefined, entries, contributions, messages: messages ?? contributions.flat() };
+}
+
+const WORDS = { unfinished: ({ tool }: { tool: string }) => `Fixture: ${tool} was stopped.`, cutShort: ({ tool }: { tool: string }) => `Fixture: ${tool} was cut short.` };
+const answerOf = (...ids: string[]): Message => ({ role: "assistant", content: ids.map((id) => ({ type: "toolCall" as const, id, name: "file_read", arguments: {} })), api: "rig", provider: "rig", model: "scripted", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse", timestamp: 0 });
+const resultOf = (id: string, text: string): Message => ({ role: "toolResult", toolCallId: id, toolName: "file_read", content: [{ type: "text", text }], isError: false, timestamp: 0 });
+
+test("the request is Pi's context laid as the runner laid it: its opening first, Pi's own words for a call cut off and their block of diagnostics nowhere, each message with the entry it came from", () => {
+  const baseline: Message = { role: "system", content: "", toolsAdded: TOOLS, timestamp: 5 };
+  const harness = "<harness>\nFixture: Pi's own words for the call.\n</harness>";
+  const cut: Message = { role: "toolResult", toolCallId: "c-1", toolName: "file_read", content: [{ type: "text", text: harness }], isError: true, timestamp: 0 };
+  const fitted: Message = { role: "toolResult", toolCallId: "c-2", toolName: "file_read", content: [{ type: "text", text: "Fixture log." }, { type: "text", text: harness }], isError: false, timestamp: 0 };
+  const carried = resultOf("c-3", "Fixture: what Pi Durable kept for the cut call.");
+  const view = viewOf([
+    { id: 1, kind: "rph.input", model: [user("Go.")] },
+    { id: 2, kind: "pi.system", model: [baseline] },
+    { id: 3, kind: "pi.assistant", model: [answerOf("c-1", "c-2")] },
+    { id: 4, kind: "pi.tool-result", model: [cut], data: { diagnostics: [{ severity: "error", code: "interrupted", message: "Fixture." }] } },
+    { id: 5, kind: "pi.tool-result", model: [fitted], data: { diagnostics: [{ severity: "info", code: "image", message: "Fixture." }] } },
+    { id: 6, kind: "rph.carried-work", model: [answerOf("c-3"), carried], data: { cut: [1] } },
+  ]);
+  const { messages, sources } = requestLaid(view, { first: true, opening: "Fixture keeper: you keep the log.", keyOf, notices: NOTICES, words: WORDS });
+  expect<unknown>(messages[0]).toEqual(createInitialSystemMessage("Fixture keeper: you keep the log.", TOOLS));
+  expect(messages.map((message) => message.role)).toEqual(["system", "user", "assistant", "toolResult", "toolResult", "assistant", "toolResult"]);
+  expect(messages[3]).toMatchObject({ content: [{ type: "text", text: "Fixture: file_read was stopped." }], isError: true });
+  expect(messages[4]).toMatchObject({ content: [{ type: "text", text: "Fixture log." }] });
+  expect(messages[6]).toMatchObject({ content: [{ type: "text", text: "Fixture: file_read was stopped." }], isError: true });
+  expect(JSON.stringify(messages)).not.toContain("<harness>");
+  expect(sources.map((source) => (source === undefined ? undefined : "entry" in source ? Number(source.entry) : `of ${source.of}`))).toEqual([undefined, 1, 3, 4, 5, 6, 6]);
+});
+
+test("the writer's opening, which follows its prompt, is laid where Pi's baseline stands, and an update after it in the notices' words", () => {
+  const view = viewOf([
+    { id: 1, kind: "rph.input", model: [preset, user("I climb the stairs.")] },
+    { id: 2, kind: "pi.system", model: [system(PARTS)] },
+    { id: 3, kind: "pi.system", model: [system({ contract: null })] },
+  ]);
+  const { messages } = requestLaid(view, { first: false, keyOf, notices: NOTICES, words: WORDS });
+  expect(messages.map((message) => message.role)).toEqual(["system", "user", "system", "system"]);
+  expect<unknown>(messages[2]).toEqual(createInitialSystemMessage(getSystemMessageText(system(PARTS)), undefined));
+  const lines = NOTICES?.format === "lines" ? NOTICES : undefined;
+  expect(messages[3]).toMatchObject({ content: lines?.line("file_off", { path: ".prompts/reply-contract.md", part: "reply-contract" }) });
 });

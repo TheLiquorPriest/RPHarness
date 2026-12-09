@@ -16,14 +16,23 @@
 //   carries goes on to pi-ai as it is.
 // - A result Pi made up for a call that has none (`details.reason: "missing_result"`, Pi's
 //   `MISSING_RESULT_TEXT`) is laid in the runner's words for a call cut short at the length limit,
-//   where the answer that made it stopped there, and else for a call stopped before it finished.
+//   where the answer that made it stopped there, and else for a call stopped before it finished; so
+//   is a result Pi Durable ended itself as cut off (its diagnostics' codes, or a place an earlier
+//   build's carried work marks so), and every result is laid without the block Pi Durable renders its
+//   diagnostics in.
 //
-// Each is read from Pi's structure, never from Pi's words. Nothing here keeps state: the same
-// context gives the same request.
+// Each is read from Pi's structure and the record, never from Pi's words. Nothing here keeps state:
+// the same context gives the same request. `requestLaid` does all of it at once, each message laid
+// with where it came from in the record, so that what the window puts in place over the request can
+// be made edits of the entries (`edits.ts`).
 import { createInitialSystemMessage, getSystemMessageText, type Message, type SystemMessage, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { joined } from "../agents/attachments";
 import { changesText } from "../files/stack";
 import type { FileChange, PromptPart } from "../files/api";
+import { type ContextView, type EntryRecord, SystemEntry } from "@earendil-works/pi-durable";
+import { CARRIED_WORK } from "./carried-work";
+import { type LaidRequest, type Source, sourcesOf } from "./edits";
+import { INPUT } from "./view";
 
 /** What a key of the opening's sections stands for, for the words of its update. */
 export type OpeningKey =
@@ -90,18 +99,24 @@ export function updatesWorded(messages: readonly Message[], keyOf: (key: string)
       out.push(message);
       continue;
     }
-    let sections: Record<string, string | null> = message.sections;
-    // Pi's pair for an order that changed: every section taken out, then each put back. A key put back by the next update is no part switched off.
-    const values = Object.values(sections);
-    const next = later.slice(at + 1).find((one) => one.role === "system");
-    if (values.length > 0 && values.every((value) => value === null) && next !== undefined && sectioned(next)) sections = Object.fromEntries(Object.entries(sections).filter(([key]) => !Object.hasOwn(next.sections, key)));
-    const text = updateText(sections, keyOf, notices);
-    const { sections: _sections, ...rest } = message;
-    const tools = (message.toolsAdded?.length ?? 0) > 0 || (message.toolsRemoved?.length ?? 0) > 0;
-    if (text === "" && !tools) continue;
-    out.push({ ...rest, content: text });
+    const worded = updateWorded(message, later.slice(at + 1), keyOf, notices);
+    if (worded !== undefined) out.push(worded);
   }
   return out;
+}
+
+/** One update of the opening in the notices' words, its tool changes kept, `later` the messages after it; none where it says nothing and changes no tool. */
+function updateWorded(message: SystemMessage & { sections: Record<string, string | null> }, later: readonly Message[], keyOf: (key: string) => OpeningKey | undefined, notices: PromptPart | undefined): Message | undefined {
+  let sections: Record<string, string | null> = message.sections;
+  // Pi's pair for an order that changed: every section taken out, then each put back. A key put back by the next update is no part switched off.
+  const values = Object.values(sections);
+  const next = later.find((one) => one.role === "system");
+  if (values.length > 0 && values.every((value) => value === null) && next !== undefined && sectioned(next)) sections = Object.fromEntries(Object.entries(sections).filter(([key]) => !Object.hasOwn(next.sections, key)));
+  const text = updateText(sections, keyOf, notices);
+  const { sections: _sections, ...rest } = message;
+  const tools = (message.toolsAdded?.length ?? 0) > 0 || (message.toolsRemoved?.length ?? 0) > 0;
+  if (text === "" && !tools) return undefined;
+  return { ...rest, content: text };
 }
 
 /** Whether a result is one Pi made up for a call that has none. */
@@ -126,4 +141,101 @@ export function madeUpWorded(messages: readonly Message[], words: NoResultWords)
     const text = (stopped === "length" ? words.cutShort : words.unfinished)?.({ tool: message.toolName });
     return { ...message, content: text !== undefined && text !== "" ? [{ type: "text" as const, text }] : [], isError: true };
   });
+}
+
+/** The codes of Pi Durable's own ends of a call cut off before its tool finished (a crash, a stop, a run ended at an open): laid in the runner's words for a call stopped before it finished. */
+const CUT_CODES: Record<string, true> = { interrupted: true, restart_limit: true, aborted: true, abandoned: true };
+
+/** A field of an entry's data, where its data is an object. */
+function fieldOf(entry: EntryRecord | undefined, name: string): unknown {
+  const data = entry?.data;
+  return typeof data === "object" && data !== null && !Array.isArray(data) && name in data ? data[name] : undefined;
+}
+
+/** The codes of the diagnostics Pi Durable kept with a result's entry; none where it kept none. */
+function diagnosticsOf(entry: EntryRecord | undefined): string[] {
+  const diagnostics = fieldOf(entry, "diagnostics");
+  if (!Array.isArray(diagnostics)) return [];
+  return diagnostics.flatMap((one: unknown) => (typeof one === "object" && one !== null && "code" in one && typeof one.code === "string" ? [one.code] : []));
+}
+
+/** Whether `message` stands at a place its carried entry marks as a result Pi Durable had ended as cut off (`data.cut`, as the carry of an earlier build's work writes it). */
+function carriedCut(entry: EntryRecord | undefined, message: Message): boolean {
+  if (entry === undefined || (entry.kind !== INPUT && entry.kind !== CARRIED_WORK)) return false;
+  const cut = fieldOf(entry, "cut");
+  return Array.isArray(cut) && cut.includes(entry.model?.indexOf(message) ?? -1);
+}
+
+/** A result Pi Durable kept with its diagnostics, without the block it rendered them in after the tool's own content (`<harness>…</harness>`): no word of Pi's reaches a model. */
+function withoutDiagnostics(message: ToolResultMessage): ToolResultMessage {
+  const last = message.content.at(-1);
+  if (last?.type !== "text" || !last.text.startsWith("<harness>\n") || !last.text.endsWith("\n</harness>")) return message;
+  return { ...message, content: message.content.slice(0, -1) };
+}
+
+/** How the request hook lays Pi's context of a conversation (`requestLaid`). */
+export interface LayOptions {
+  /** The agent's opening comes first in its requests (every agent's but the writer's, whose opening follows its prompt where it was written). */
+  first: boolean;
+  /** The opening's text where it is not the text of Pi's baseline (the runner's own opening block, until the opening is laid as Pi's sections); absent: the baseline's. */
+  opening?: string;
+  /** What a key of the opening's sections stands for, for the words of an update. */
+  keyOf(key: string): OpeningKey | undefined;
+  notices: PromptPart | undefined;
+  /** The runner's words for a call with no result, or one Pi Durable ended as cut off. */
+  words: NoResultWords;
+}
+
+/**
+ * Pi's context of a conversation laid as its request goes out, each message with where it came from
+ * in the record (`Source`): the baseline laid as the opening block, first where the agent's opening
+ * comes first (`baselineLaid`), its text the runner's where it gives one; each later update of the
+ * opening in the notices' words (`updatesWorded`); each result Pi made up for a call with none in the
+ * runner's words (`madeUpWorded`); each result Pi Durable ended as cut off (by its diagnostics, or
+ * marked so where an earlier build's work was carried) in the runner's words for a call stopped before
+ * it finished, and every result without the block Pi Durable rendered its diagnostics in. Read from
+ * Pi's structure and the record alone: the same context gives the same request.
+ */
+export function requestLaid(view: ContextView, options: LayOptions): LaidRequest {
+  const sources = sourcesOf(view);
+  const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+  // The baseline: the first system entry Pi wrote in the range, after its head marker where it has one.
+  const head = view.head?.id;
+  const at = view.entries.findIndex((entry) => entry.kind === SystemEntry.kind && (head === undefined || entry.id > head));
+  const baseline = at < 0 ? undefined : view.contributions[at]?.find((message): message is SystemMessage => message.role === "system");
+  const baselineAt = baseline === undefined ? -1 : view.messages.indexOf(baseline);
+  const messages: Message[] = [];
+  const from: Source[] = [];
+  let stopped: string | undefined;
+  let openingAt = 0;
+  view.messages.forEach((message, i) => {
+    const source = sources[i];
+    if (i === baselineAt) {
+      openingAt = messages.length;
+      return;
+    }
+    if (message.role === "assistant") stopped = message.stopReason;
+    let laid: Message | undefined = message;
+    if (baselineAt >= 0 && i > baselineAt && sectioned(message)) laid = updateWorded(message, view.messages.slice(i + 1), options.keyOf, options.notices);
+    else if (message.role === "toolResult") {
+      const entry = source !== undefined && "entry" in source ? entries.get(source.entry) : undefined;
+      const codes = diagnosticsOf(entry);
+      const cut = madeUp(message) ? (stopped === "length" ? "short" : "stopped") : codes.some((code) => CUT_CODES[code] === true) || carriedCut(entry, message) ? "stopped" : undefined;
+      if (cut !== undefined) {
+        const text = (cut === "short" ? options.words.cutShort : options.words.unfinished)?.({ tool: message.toolName });
+        laid = { ...message, content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true };
+      } else if (codes.length > 0) laid = withoutDiagnostics(message);
+    }
+    if (laid === undefined) return;
+    messages.push(laid);
+    from.push(source);
+  });
+  const text = options.opening ?? (baseline !== undefined ? getSystemMessageText(baseline) : "");
+  const opening = createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
+  if (opening !== undefined) {
+    const place = options.first ? 0 : openingAt;
+    messages.splice(place, 0, opening);
+    from.splice(place, 0, undefined);
+  }
+  return { messages, sources: from };
 }

@@ -49,7 +49,7 @@ import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type RunAbout, type Seat } from "./seat";
-import { type HeldSeat, type SeatOwner, type SeatSettings, type Seats, telemetryFile } from "./seats";
+import { type HeldSeat, type HoldFor, type SeatOwner, type SeatSettings, type Seats, telemetryFile } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
 
@@ -371,7 +371,8 @@ class StandingRecord implements SessionRecord {
   }
 
   async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; about?: () => RunAbout | undefined }): Promise<BegunStretch> {
-    const held = await this.#hold();
+    // Held by the stretch's work until it ends or is left.
+    const held = await this.#hold("work");
     const id = crypto.randomUUID();
     const state = stateOf(held.seat);
     // Live before it is written, so no settle of this process takes it for one an earlier process left.
@@ -550,8 +551,8 @@ class StandingRecord implements SessionRecord {
   }
 
   /** The seat held, settled at its open: a stretch an earlier process left `working` is marked `cut` before anything else reads the record. */
-  async #hold(): Promise<HeldSeat> {
-    const held = await this.#seats.hold(this.#owner, this.#settings());
+  async #hold(holdFor: HoldFor = "step"): Promise<HeldSeat> {
+    const held = await this.#seats.hold(this.#owner, this.#settings(), holdFor);
     try {
       const state = stateOf(held.seat);
       state.settled ??= this.#settleOn(held.seat).then((settled) => void state.unanswered.push(...settled));

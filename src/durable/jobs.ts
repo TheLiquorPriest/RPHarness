@@ -273,7 +273,8 @@ export interface FoundJob {
 export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
   if (!(await Bun.file(await port.file(owner)).exists())) return undefined;
-  const held = await seats.hold(owner, settings);
+  // Held for the job's run that goes on with it: work.
+  const held = await seats.hold(owner, settings, "work");
   try {
     const context = held.seat.own;
     const kept = await held.seat.harness.snapshot(JOBS, job, context);
@@ -317,7 +318,7 @@ export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, 
  * what its first agent's run is, kept with it, for what a host is shown of it should a restart leave it.
  */
 export async function seatJob(seats: Seats, port: DurablePort | undefined, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob, goesOn?: { work: boolean }, onto?: HeldSeat, about?: () => RunAbout): Promise<SeatedJob> {
-  const held = found?.held ?? onto ?? (await seats.hold(owner, settings));
+  const held = found?.held ?? onto ?? (await seats.hold(owner, settings, "work"));
   const key = keyOf(owner);
   const working = port !== undefined ? (WORKING.get(port) ?? new Set<string>()) : new Set<string>();
   if (port !== undefined) WORKING.set(port, working);

@@ -236,7 +236,7 @@ export class Talks {
     const settings = await readSettings(guidance, env, scope);
     let held: HeldSeat;
     try {
-      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
+      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable, "work");
     } catch (error) {
       // A copy not made, a record behind or one pi durable would not move on: the talk fails in its line. Any other failure goes as it did.
       const notices = lines(await guidance.part("tool-notices").catch(() => undefined));

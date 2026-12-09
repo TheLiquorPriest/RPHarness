@@ -923,7 +923,7 @@ export class Turn {
     /** Why the session's database could not be opened for this turn, told once the run has begun. */
     let unkept: SeatUnkept | undefined;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-    this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
+    this.#seat = await seats.hold(owner, settings.durable, "work").catch((error: unknown) => {
       // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
       if (error instanceof SeatHeld) throw error;
       env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });

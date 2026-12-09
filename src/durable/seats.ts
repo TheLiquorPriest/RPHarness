@@ -86,8 +86,18 @@ export interface HeldSeat {
 interface Open {
   seat: Promise<Seat>;
   holds: number;
+  /** Of its holds, those of work (`HoldFor` `work`): what the harness's close closes the seat under, once every other hold is let go. */
+  work: number;
   timer: Timer | undefined;
 }
+
+/**
+ * What a hold is for: the work of a turn, a talk, a job or a piece of a standing session (`work`),
+ * which the harness's close stops or leaves where it stands, so its seat is closed under it once
+ * nothing else holds it; or a step that lets go of it once done (`step`: a read, a write, a stop
+ * that opens a database to stop a run there), which the close waits for.
+ */
+export type HoldFor = "work" | "step";
 
 /** Every seat of the process, by its database's real path. */
 const OPEN = new Map<string, Open>();
@@ -281,10 +291,10 @@ export class Seats {
    * its database where the host gives a port, else in memory. A hold that fails is known for one
    * (`failedOpen`), with the database's path where it was found.
    */
-  async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+  async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step"): Promise<HeldSeat> {
     if (this.#port === undefined) return this.memory(owner, settings);
     try {
-      return await this.#holding(this.#port, owner, settings);
+      return await this.#holding(this.#port, owner, settings, holdFor);
     } catch (error) {
       if (typeof error === "object" && error !== null) FAILED_OPENS.set(error, this.#files.get(ownerKey(owner)));
       throw error;
@@ -301,7 +311,7 @@ export class Seats {
     const key = ownerKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined };
       opening.seat = this.#open({
         memory: true,
         telemetry: this.#telemetryOf(settings, undefined, false),
@@ -358,7 +368,7 @@ export class Seats {
     };
   }
 
-  async #holding(port: DurablePort, owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+  async #holding(port: DurablePort, owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor): Promise<HeldSeat> {
     this.latest = settings;
     const readOnly = port.readOnly === true;
     const file = realFile(await port.file(owner), !readOnly);
@@ -379,7 +389,7 @@ export class Seats {
     }
     let open = OPEN.get(file);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined };
       const opened = this.#open({
         file,
         telemetry: this.#telemetryOf(settings, file, readOnly),
@@ -425,11 +435,13 @@ export class Seats {
     clearTimeout(held.timer);
     held.timer = undefined;
     held.holds += 1;
+    if (holdFor === "work") held.work += 1;
     let seat: Seat;
     try {
       seat = await held.seat;
     } catch (error) {
       held.holds -= 1;
+      if (holdFor === "work") held.work -= 1;
       throw error;
     }
     let released = false;
@@ -437,6 +449,9 @@ export class Seats {
       if (released) return;
       released = true;
       held.holds -= 1;
+      if (holdFor === "work") held.work -= 1;
+      // The close waits for every step's hold to be let go.
+      if (this.#closing && holdFor === "step") this.#wake();
       if (held.holds > 0 || OPEN.get(file) !== held) return;
       // While the harness closes, a seat nothing holds is closed at once: nothing of it stays open past the close, whenever its last hold began.
       if (this.#closing) {
@@ -574,10 +589,12 @@ export class Seats {
 
   /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */
   /**
-   * Closes every seat over a database this harness opened, and waits until none is open: one still
-   * held is closed at its last hold's release, as is one a hold opens while the close goes on or after
-   * it (an owner's stop that opens a database to stop a run there), so nothing of the harness holds a
-   * database once this resolves. Asked again, it does the same for what was opened since.
+   * Closes every seat over a database this harness opened, and waits until none is open. A seat a
+   * step holds (a read, an owner's stop that opens a database to stop a run there) is closed once the
+   * step lets it go, as is one a step opens while the close goes on or after it; one only work holds
+   * (work the harness's close has already stopped or left where it stands) is closed under it, as a
+   * restart leaves it. So nothing of the harness holds a database once this resolves. Asked again,
+   * it does the same for what was opened since.
    */
   async close(): Promise<void> {
     this.#closing = true;
@@ -587,7 +604,7 @@ export class Seats {
     for (;;) {
       for (const file of this.#mine) {
         const open = OPEN.get(file);
-        if (open !== undefined && open.holds === 0) this.#drop(file, open);
+        if (open !== undefined && open.holds === open.work) this.#drop(file, open);
       }
       const held = [...this.#mine].some((file) => OPEN.has(file));
       const released = held ? new Promise<void>((resolve) => this.#released.add(resolve)) : undefined;

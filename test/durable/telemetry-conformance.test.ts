@@ -1,6 +1,6 @@
 // Pi's own conformance cases for a telemetry adapter (pi-telemetry's `createTelemetryAdapterConformance`),
 // held on the two recorders a seat opens Pi with where the host keeps no telemetry: chord's SQLite
-// recorder of the file beside a database, over this harness's own SQLite adapter on Bun
+// recorder of the file beside a database, over Pi's SQLite adapter on a connection the harness prepares
 // (`src/durable/sqlite.ts`), opened as a seat opens it, with the settings' defaults; and Pi's context in
 // memory, the one a seat in memory opens. The recorder's spans are read back as Pi's own test of it
 // reads them, and its metrics are left out as Pi leaves them there: it keeps measurements by interval,
@@ -14,7 +14,7 @@ import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { InMemoryTelemetryContext, type RecordedTelemetrySpan, type SpanAttributes, type SpanStatus } from "@earendil-works/pi-telemetry";
 import { createTelemetryAdapterConformance, type TelemetryAdapterFixture } from "@earendil-works/pi-telemetry/testing";
 import { telemetryFile } from "../../src/durable/seats";
-import { openBunSqlite } from "../../src/durable/sqlite";
+import { openSeatDatabase } from "../../src/durable/sqlite";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -32,10 +32,10 @@ interface SpanRow {
   rowid: number;
 }
 
-/** Chord's recorder of a file beside a database, over the harness's adapter, as a seat opens it. */
+/** Chord's recorder of a file beside a database, over Pi's SQLite adapter, as a seat opens it. */
 async function recorder(): Promise<TelemetryAdapterFixture> {
   const dir = await mkdtemp(join(tmpdir(), "rph-telemetry-conformance-"));
-  const db = openBunSqlite(telemetryFile(join(dir, "rph.sqlite")), { synchronous: DEFAULT_SETTINGS.durable.synchronous, shared: true });
+  const db = openSeatDatabase(telemetryFile(join(dir, "rph.sqlite")), { synchronous: DEFAULT_SETTINGS.durable.synchronous, shared: true });
   const kept = DEFAULT_SETTINGS.durable.telemetry;
   const telemetry = await createSqliteTelemetry(db, { retentionMs: kept.keepDays * DAY, maxQueuedSpans: kept.queuedSpans });
   return {
@@ -72,7 +72,7 @@ async function recorder(): Promise<TelemetryAdapterFixture> {
   };
 }
 
-describe("chord's SQLite telemetry recorder on the harness's Bun adapter", () => {
+describe("chord's SQLite telemetry recorder on Pi's SQLite adapter, prepared as a seat opens it", () => {
   for (const conformance of createTelemetryAdapterConformance(recorder).filter((conformance) => conformance.group !== "metrics")) it(`${conformance.group}: ${conformance.name}`, () => conformance.run());
 });
 

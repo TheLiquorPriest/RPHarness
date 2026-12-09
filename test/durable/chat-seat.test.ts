@@ -7,7 +7,7 @@
 // opens it, begins as a copy of its nearest ancestor's, unless the chat has earlier databases of its
 // own to carry. The other process is this file run again. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -144,7 +144,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
 
   /** What a process killed while it copies a database leaves at `making`: the copy as far as it went, and its hot journal. The killed process is a script run for it. */
   async function killedCopying(making: string): Promise<void> {
-    const script = `const { Database } = require("bun:sqlite"); const db = new Database(${JSON.stringify(making)}); db.exec("PRAGMA journal_mode = DELETE"); db.exec("PRAGMA cache_size = 1"); db.exec("CREATE TABLE t (x BLOB)"); db.exec("BEGIN"); for (let n = 0; n < 200; n += 1) db.run("INSERT INTO t VALUES (randomblob(4096))"); console.log("cut"); setInterval(() => undefined, 60000);`;
+    const script = `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(${JSON.stringify(making)}); db.exec("PRAGMA journal_mode = DELETE"); db.exec("PRAGMA cache_size = 1"); db.exec("CREATE TABLE t (x BLOB)"); db.exec("BEGIN"); for (let n = 0; n < 200; n += 1) db.exec("INSERT INTO t VALUES (randomblob(4096))"); console.log("cut"); setInterval(() => undefined, 60000);`;
     await mkdir(dirname(making), { recursive: true });
     const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
     const reader = child.stdout.getReader();
@@ -175,9 +175,9 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
     const marked = (chat: string): boolean => {
       const copy = join(dir, `${chat}-telemetry-read.sqlite`);
       copyFileSync(`${fileOf(chat)}.telemetry`, copy);
-      const db = new Database(copy);
+      const db = new DatabaseSync(copy);
       try {
-        return db.query("SELECT name FROM sqlite_master WHERE name = 'fixture_source'").get() !== null;
+        return db.prepare("SELECT name FROM sqlite_master WHERE name = 'fixture_source'").get() !== undefined;
       } finally {
         db.close();
         rmSync(copy, { force: true });
@@ -188,7 +188,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
       await (await source.seat.harness.conversation(await source.seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "Fixture: before the branch.\n" } } }, BACKGROUND_CONTEXT);
       source.release();
       // The source's telemetry, told apart from any other by a mark of the test's.
-      const mark = new Database(`${fileOf("c-1")}.telemetry`);
+      const mark = new DatabaseSync(`${fileOf("c-1")}.telemetry`);
       mark.exec("CREATE TABLE fixture_source (x)");
       mark.close();
       // Killed in the copy: the copy as far as it went, and its journal.

@@ -25,6 +25,7 @@
 // a seat in memory one in memory that goes with it. A file that cannot be opened or written leaves the
 // work going on with none kept there, and is logged; records dropped are logged at the seat's close.
 // A chat's database has one beside it, for the chat; the carry's copies of earlier databases have none.
+import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { openTelemetryStore } from "@earendil-works/chord/telemetry-sqlite/node";
 import { InMemoryTelemetryContext, type TelemetryContext, type TelemetryStore } from "@earendil-works/pi-telemetry";
@@ -40,7 +41,7 @@ import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owner
 import { type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import type { SpentAside } from "../loop/types";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
-import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
+import { copyDatabase, copyEarlier, copyShared, openSeatDatabase, SeatHeld } from "./sqlite";
 import { causeWords, errorWords } from "../model/words";
 
 /** A wait for a database a stop ended: an `AbortError` with the code a stopped run carries, and no words of its own. */
@@ -345,10 +346,10 @@ export class Seats {
       }
       const path = telemetryFile(file);
       const log = this.#log;
-      let db: ReturnType<typeof openBunSqlite> | undefined;
+      let db: NodeSqliteDatabase | undefined;
       try {
         // Paced as its database is (`durable.*`), and never held alone, so that a host that only looks reads it while it is written.
-        db = openBunSqlite(path, { synchronous: settings.synchronous, shared: true, ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}), ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}) });
+        db = openSeatDatabase(path, { synchronous: settings.synchronous, shared: true, ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}), ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}) });
         const recorder = await createSqliteTelemetry(db, { retentionMs: kept.keepDays * DAY, maxQueuedSpans: kept.queuedSpans });
         const opened = db;
         // Said once, when it fails: nothing more is stored in the file until the harness starts again.

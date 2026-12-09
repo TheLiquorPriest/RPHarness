@@ -1,17 +1,57 @@
-// A root session's database on Bun's own SQLite (build 2's design, §3): chord's portable facade
-// (`SqliteDatabase`), which pi durable's `SqliteStorage` is built over, kept as chord's own Node
-// adapter keeps it: one connection, every operation in call order behind one queue, a transaction
-// holding the queue until it settles, prepared statements cached by their text, WAL with
-// `synchronous = NORMAL`, and a checkpoint of the WAL into the file at close. A database made now
-// is given its page size before anything is written to it, WAL included: SQLite fixes the size
-// with the first page it writes, and a database that is there keeps its own. Its WAL and shared
-// memory files are SQLite's own to remove when the last connection closes cleanly: the SQLite macOS
-// ships keeps them by default (persistent WAL), so that is turned off on every connection, and a
-// clean close leaves the database file alone.
-import { constants, Database, type Statement } from "bun:sqlite";
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+// How a database of the durable layer is opened and copied: a root session's (a chat's, a job's, a
+// talk's), the telemetry file beside it, and the copies made of them. Each is a `DatabaseSync` of
+// `node:sqlite` that this file opens and prepares, handed to Pi's own adapter class, chord's
+// `NodeSqliteDatabase` (one connection, every operation in call order behind its queue, a transaction
+// holding the queue until it settles, prepared statements cached by their text, a checkpoint of the log
+// at close), which pi durable's `SqliteStorage` is built over. No adapter of the harness's own stands
+// between them: Pi's class is what a seat, the kit and the carry hold. Nothing of the durable layer
+// opens a database through Bun's own SQLite binding; Bun's two bindings run on one SQLite library in
+// the process (one `sqlite_source_id`, and a lock one holds refuses the other). It needs a Bun whose
+// `node:sqlite` frees the file at `close()`, which is Bun 1.4.4 and after: in 1.4.0 to 1.4.3 a closed
+// connection stayed open, its lock held and its `-wal` left, until every statement prepared on it was
+// collected, and Pi's class caches the statements it prepares.
+//
+// What stays the harness's is what Pi's open function and class cannot do, each with its case:
+// - The open and what it sets (`openSeatDatabase`). Pi's open function (`openNodeSqliteDatabase`) has no
+//   option for a page size, none for `synchronous` (it always runs `synchronous = NORMAL`) and none for
+//   a hold, and its first statement fixes the page size at SQLite's own. Its class's constructor takes
+//   a connection that is already prepared and sets nothing back (read back after the storage opened and
+//   after commits). So the connection is opened here, in this order: no wait for a lock; on a new file
+//   its page size and `auto_vacuum = INCREMENTAL` (a file that is there keeps its own: the forget gives
+//   its room back with `incremental_vacuum`, which a file made without it takes as nothing); the hold
+//   (`locking_mode = EXCLUSIVE`); WAL; the hold taken at once (`BEGIN EXCLUSIVE`); the wait for a lock
+//   as the user's setting gives it; `synchronous` as the user's setting gives it; `secure_delete = ON`
+//   (Pi's open leaves SQLite's own, which does not overwrite what is deleted); the checkpoint pages
+//   (`durable.checkpointPages`; none: only at close).
+// - The refusal by its name (`SeatHeld`, `seat_held`). Where another process holds the file, node:sqlite
+//   says `ERR_SQLITE_ERROR` (`errcode` 5), a word for any SQLite fault, and Pi's open function waits its
+//   busy timeout twice over before it says so (about ten seconds at its default). Here the wait is none
+//   until the hold is taken, so a second process is refused at once, and by the same code whether the
+//   holder is this build or an earlier one.
+// - The open to read alone (`readOnly`). Pi's `mode: "read-only"` cannot open a database a clean close
+//   left (no `-wal`, no `-shm`: `unable to open database file`), so a reader opens the file to write,
+//   held alone as a writer is, and wraps it in the class's `"read-only"` mode: its transaction is
+//   `BEGIN`, where a read-write wrapper's `BEGIN IMMEDIATE` fails under `query_only` (half of pi
+//   durable's own read cases did). The seat then sets `query_only` once pi durable's storage has opened.
+// - The copy between two commits (`copyInto`). Pi's class has no copy; a `VACUUM INTO` asked through its
+//   own queue waits for the transaction under way and runs before the next.
+// - The three copies of a file, which open the file themselves and so are not the class's to make:
+//   `copyEarlier` (an earlier build's database and its log, copied byte for byte and never opened),
+//   `copyDatabase` (a database nothing of this process holds, held alone while it is copied) and
+//   `copyShared` (a database beside its writer).
+//
+// A clean close leaves only the database file. The SQLite macOS ships keeps a database's `-wal` and
+// `-shm` by default (persistent WAL), which the harness's own adapter turned off with a file control on
+// each connection; `node:sqlite` has none, and does not need it: Bun's node:sqlite clears persistent
+// WAL itself at every open, and Pi's class folds the log into the file at close (`wal_checkpoint
+// (TRUNCATE)`). The telemetry file, which a reader that may not write opens, is left as one file by a
+// `journal_mode = DELETE` at its close (`seats.ts`). `test/durable/sqlite-files.test.ts` holds that a
+// seat's database and the telemetry file beside it leave nothing else after a clean close, and that a
+// database a killed process left is recovered at the next open.
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
+import { DatabaseSync } from "node:sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 
 /** How a database is opened: SQLite's own pacing and safety, as the user's `durable` settings give them. */
 export interface SqliteOptions {
@@ -92,162 +132,78 @@ export class SeatMigrationRefused extends Error {
   }
 }
 
+/** Whether SQLite refused for a lock another connection holds (`SQLITE_BUSY` or `SQLITE_LOCKED`, whatever their extended code). */
 function isBusy(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  return code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || (error instanceof Error && /database is locked|SQLITE_BUSY/i.test(error.message));
+  if (typeof error !== "object" || error === null || !("errcode" in error) || typeof error.errcode !== "number") return false;
+  const primary = error.errcode & 0xff;
+  return primary === 5 || primary === 6;
 }
 
-/** Runs operations in call order: one waits for every operation before it, an asynchronous one until it settles. */
-class Line {
-  #tail: Promise<unknown> = Promise.resolve();
-  #pending = 0;
+/** What is said of a file that is not there where a reader or a copy is not to make one (`DatabaseSync` makes what is missing). */
+function missing(path: string): Error {
+  return new Error(`unable to open database file: ${path}`);
+}
 
-  run<T>(operation: () => T | Promise<T>): Promise<T> {
-    if (this.#pending === 0) {
-      try {
-        const done = operation();
-        if (!(done instanceof Promise)) return Promise.resolve(done);
-        return this.#hold(done);
-      } catch (error) {
-        return Promise.reject(error);
-      }
+/** The databases opened to read alone, which a copy lets write its file for the time it takes (`copyInto`). */
+const READERS = new WeakSet<NodeSqliteDatabase>();
+
+/**
+ * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one: Pi's
+ * `NodeSqliteDatabase` over a `DatabaseSync` prepared here. One made now has pages of `pageBytes`,
+ * where given, and gives back the room of what is taken out of it (`auto_vacuum = INCREMENTAL`). It is
+ * held alone for as long as it is open (`locking_mode = EXCLUSIVE`, taken at once): a second process's
+ * open is refused with `SeatHeld`. What it deletes is overwritten with zeros (`secure_delete`).
+ * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
+ * another process holds is refused the same. Its opener makes it `query_only` once pi durable's
+ * storage has opened it (which checks its schema in a transaction that changes nothing of a database
+ * of this pi durable). SQLite cannot open a WAL database it may not write to once its `-wal` and
+ * `-shm` are gone, as a clean close leaves it, so a reader opens it to write.
+ */
+export function openSeatDatabase(path: string, options: SqliteOptions): NodeSqliteDatabase {
+  const readOnly = options.readOnly === true;
+  if (readOnly) {
+    if (!existsSync(path)) throw missing(path);
+  } else mkdirSync(dirname(path), { recursive: true });
+  const made = !existsSync(path);
+  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now, whichever statement meets its lock first.
+  const raw = new DatabaseSync(path, { timeout: 0 });
+  try {
+    if (made && options.pageBytes !== undefined) raw.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
+    // Set before its first page, as its page size is: the room of what a forget takes out of it is given back as it goes (`PRAGMA incremental_vacuum`).
+    if (made && !readOnly && options.shared !== true) raw.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    if (options.shared !== true) raw.exec("PRAGMA locking_mode = EXCLUSIVE");
+    if (!readOnly) raw.exec("PRAGMA journal_mode = WAL");
+    if (options.shared !== true) {
+      raw.exec("BEGIN EXCLUSIVE");
+      raw.exec("COMMIT");
     }
-    this.#pending += 1;
-    const done = this.#tail.then(operation);
-    return this.#release(done);
+  } catch (error) {
+    raw.close();
+    throw isBusy(error) ? new SeatHeld(path) : error;
   }
-
-  #hold<T>(done: Promise<T>): Promise<T> {
-    this.#pending += 1;
-    return this.#release(done);
-  }
-
-  #release<T>(done: Promise<T>): Promise<T> {
-    const settled = done.finally(() => {
-      this.#pending -= 1;
-    });
-    this.#tail = settled.then(
-      () => undefined,
-      () => undefined,
-    );
-    return settled;
-  }
+  raw.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
+  raw.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
+  // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row). Set here at every open, so no SQLite build's own default matters: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
+  raw.exec("PRAGMA secure_delete = ON");
+  raw.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
+  const db = new NodeSqliteDatabase(raw, readOnly ? "read-only" : "read-write");
+  if (readOnly) READERS.add(db);
+  return db;
 }
 
-class Executor implements SqliteExecutor {
-  constructor(
-    protected readonly db: Database,
-    protected readonly statements: Map<string, Statement>,
-    private readonly gate: (operation: () => unknown) => Promise<unknown>,
-  ) {}
-
-  exec(sql: string): Promise<void> {
-    return this.gate(() => {
-      this.db.exec(sql);
-    }) as Promise<void>;
-  }
-
-  run(sql: string, ...params: SqliteValue[]): Promise<void> {
-    return this.gate(() => {
-      this.statement(sql).run(...params);
-    }) as Promise<void>;
-  }
-
-  runCounted(sql: string, ...params: SqliteValue[]): Promise<number> {
-    return this.gate(() => Number(this.statement(sql).run(...params).changes)) as Promise<number>;
-  }
-
-  get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
-    return this.gate(() => (this.statement(sql).get(...params) as T | null) ?? undefined) as Promise<T | undefined>;
-  }
-
-  all<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
-    return this.gate(() => this.statement(sql).all(...params) as T[]) as Promise<T[]>;
-  }
-
-  protected statement(sql: string): Statement {
-    let statement = this.statements.get(sql);
-    if (statement === undefined) {
-      statement = this.db.prepare(sql);
-      this.statements.set(sql, statement);
-    }
-    return statement;
-  }
-}
-
-export class BunSqliteDatabase extends Executor implements SqliteDatabase {
-  readonly #line: Line;
-  #closed = false;
-  /** Whether nothing is changed from now on: a transaction then only reads, and takes no write lock. */
-  #queryOnly = false;
-
-  constructor(db: Database) {
-    const line = new Line();
-    super(db, new Map(), (operation) => line.run(operation));
-    this.#line = line;
-  }
-
-  /** Nothing of the database is changed from now on (`query_only`): a statement that would change it fails. */
-  queryOnly(): void {
-    this.db.exec("PRAGMA query_only = 1");
-    this.#queryOnly = true;
-  }
-
-  transaction<T>(callback: (transaction: SqliteExecutor) => Promise<T>): Promise<T> {
-    return this.#line.run(async () => {
-      this.db.exec(this.#queryOnly ? "BEGIN" : "BEGIN IMMEDIATE");
-      const scope = { active: true };
-      const inside = new Executor(this.db, this.statements, async (operation) => {
-        if (!scope.active) throw new Error("A transaction's handle was used after the transaction ended.");
-        return operation();
-      });
-      try {
-        const result = await callback(inside);
-        scope.active = false;
-        this.db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        scope.active = false;
-        try {
-          this.db.exec("ROLLBACK");
-        } catch (rollback) {
-          throw new AggregateError([error, rollback], "A transaction failed and could not be rolled back.");
-        }
-        throw error;
-      }
-    });
-  }
-
-  /**
-   * A copy of the database as its last commit left it, written whole to `to` (`VACUUM INTO`: a plain
-   * database, in rollback mode, with no `-wal` beside it), in this connection's line: after the
-   * transaction under way, before the next, so no commit is torn and none waits longer than the copy.
-   * A reader's lets the copy write its file, and changes nothing of its own.
-   */
-  copyInto(to: string): Promise<void> {
-    return this.#line.run(() => {
-      if (this.#queryOnly) this.db.exec("PRAGMA query_only = 0");
-      try {
-        this.db.run("VACUUM INTO ?", [to]);
-      } finally {
-        if (this.#queryOnly) this.db.exec("PRAGMA query_only = 1");
-      }
-    });
-  }
-
-  close(): Promise<void> {
-    return this.#line.run(() => {
-      if (this.#closed) return;
-      this.#closed = true;
-      for (const statement of this.statements.values()) statement.finalize();
-      this.statements.clear();
-      try {
-        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      } finally {
-        this.db.close();
-      }
-    });
-  }
+/**
+ * A copy of the database as its last commit left it, written whole to `to` (`VACUUM INTO`: a plain
+ * database, in rollback mode, with no `-wal` beside it), in the connection's own queue: after the
+ * transaction under way, before the next, so no commit is torn and none waits longer than the copy.
+ * A reader's lets the copy write its file, and changes nothing of its own.
+ */
+export function copyInto(db: NodeSqliteDatabase, to: string): Promise<void> {
+  if (!READERS.has(db)) return db.run("VACUUM INTO ?", to);
+  const copy = db.exec(`PRAGMA query_only = 0; VACUUM INTO '${to.replaceAll("'", "''")}'; PRAGMA query_only = 1`);
+  return copy.catch(async (error: unknown) => {
+    await db.exec("PRAGMA query_only = 1");
+    throw error;
+  });
 }
 
 /** An earlier build's database that changed while it was copied (a process of that build writing it): the harness's own finding, a code and its path, which the host words. */
@@ -309,10 +265,10 @@ export function copyEarlier(path: string, to: string, hashed = true): string | v
     for (const suffix of parts) rmSync(`${to}${suffix}`, { force: true });
     throw new EarlierChanged(path);
   }
+  if (!existsSync(to)) throw missing(to);
   // The copy's own: its log folded in, and the copy made a file of one piece (no log of its own), which a read alone can open as `copyInto`'s copies are.
-  const db = new Database(to, { readwrite: true, create: false });
+  const db = new DatabaseSync(to);
   try {
-    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     db.exec("PRAGMA journal_mode = DELETE");
   } finally {
@@ -328,10 +284,9 @@ export function copyEarlier(path: string, to: string, hashed = true): string | v
  * but that SQLite folds what a crash left in its `-wal` into it, as every open of it would.
  */
 export function copyDatabase(path: string, to: string): void {
-  const db = new Database(path, { readwrite: true, create: false });
+  if (!existsSync(path)) throw missing(path);
+  const db = new DatabaseSync(path, { timeout: 0 });
   try {
-    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-    db.exec("PRAGMA busy_timeout = 0");
     try {
       db.exec("PRAGMA locking_mode = EXCLUSIVE");
       db.exec("BEGIN EXCLUSIVE");
@@ -339,7 +294,7 @@ export function copyDatabase(path: string, to: string): void {
     } catch (error) {
       throw isBusy(error) ? new SeatHeld(path) : error;
     }
-    db.run("VACUUM INTO ?", [to]);
+    db.prepare("VACUUM INTO ?").run(to);
   } finally {
     db.close();
   }
@@ -351,53 +306,10 @@ export function copyDatabase(path: string, to: string): void {
  */
 export function copyShared(path: string, to: string): void {
   if (!existsSync(path)) return;
-  const db = new Database(path, { readwrite: true, create: false });
+  const db = new DatabaseSync(path);
   try {
-    db.run("VACUUM INTO ?", [to]);
+    db.prepare("VACUUM INTO ?").run(to);
   } finally {
     db.close();
   }
-}
-
-/**
- * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
- * made now has pages of `pageBytes`, where given, and gives back the room of what is taken out of it
- * (`auto_vacuum = INCREMENTAL`). It is held alone for as long as it is open
- * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
- * What it deletes is overwritten with zeros (`secure_delete`).
- * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
- * another process holds is refused the same. Its opener makes it `queryOnly` once pi durable's
- * storage has opened it (which checks its schema in a transaction that changes nothing of a
- * database of this pi durable). SQLite cannot open a WAL database it may not write to once its
- * `-wal` and `-shm` are gone, as a clean close leaves it, so a reader opens it to write.
- */
-export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDatabase {
-  const readOnly = options.readOnly === true;
-  if (!readOnly) mkdirSync(dirname(path), { recursive: true });
-  const made = !existsSync(path);
-  const db = new Database(path, { readwrite: true, create: !readOnly });
-  // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now, whichever statement meets its lock first.
-  db.exec("PRAGMA busy_timeout = 0");
-  try {
-    if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
-    // Set before its first page, as its page size is: the room of what a forget takes out of it is given back as it goes (`PRAGMA incremental_vacuum`).
-    if (made && !readOnly && options.shared !== true) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
-    if (options.shared !== true) db.exec("PRAGMA locking_mode = EXCLUSIVE");
-    if (!readOnly) db.exec("PRAGMA journal_mode = WAL");
-    if (options.shared !== true) {
-      db.exec("BEGIN EXCLUSIVE");
-      db.exec("COMMIT");
-    }
-  } catch (error) {
-    db.close();
-    throw isBusy(error) ? new SeatHeld(path) : error;
-  }
-  db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
-  db.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
-  // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row). Set here at every open, so no SQLite build's own default matters: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
-  db.exec("PRAGMA secure_delete = ON");
-  db.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
-  return new BunSqliteDatabase(db);
 }

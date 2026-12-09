@@ -4,13 +4,19 @@
 // reads the cache: one read of it against one write of it. When a read is due and whether a
 // request can be replayed are pi-ai's own rules (`getCacheWarmingDelayMs`,
 // `isCacheWarmingReplayable`), unless the user's `calls.cacheWarmMarginSeconds` names the margin;
-// whether one pays for itself is not asked of pi-ai's prices: the user's `calls.cacheWarm` says
-// whether they are made. One read for each request that went out. The agent's next request lets go
+// whether one pays for itself is asked of pi-ai's own reckoning (`evaluateCacheWarming`) where the
+// user's `calls.cacheWarmWhen` is `pays`, as the read falls due: on the request's size as its
+// provider counted it where its answer has come, else as the layer counted it, against
+// `calls.cacheWarmMinSavingUsd`; in pi-ai's streaming phase, since every read is made while the run
+// that sent the request is under way, so pi-ai's chance of a request while idle is never asked and
+// stays its own. Where nobody knows the model's price the read is made as it always is. The user's
+// `calls.cacheWarm` says whether any are made. One read for each request that went out. The agent's next request lets go
 // of a read not yet made; the end of its session stops one under way; an agent whose work has
 // ended by the time one is due is read no more. Nothing of it is silent: the agent's run is told
-// of each read with what it used (`warm`), and once a session that none can be made (`warm_unmade`).
+// of each read with what it used (`warm`), of each reckoning (`warm_judged`), and once a session that
+// none can be made (`warm_unmade`) or reckoned (`warm_unjudged`).
 import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { getCacheWarmingDelayMs, getCacheWarmingRequestOptions, isCacheWarmingReplayable } from "@earendil-works/pi-ai";
+import { evaluateCacheWarming, getCacheWarmingDelayMs, getCacheWarmingRequestOptions, isCacheWarmingReplayable } from "@earendil-works/pi-ai";
 import type { UsageCost } from "../contract";
 import type { LayerEvent } from "./source";
 import { errorWords } from "./words";
@@ -38,6 +44,11 @@ export interface Warmable {
   options: SimpleStreamOptions;
   /** Makes the read under the options given, to its end. */
   read(options: SimpleStreamOptions): Promise<AssistantMessage>;
+  /**
+   * Made only where pi-ai reckons it saves at least `least` US dollars (`calls.cacheWarmWhen: pays`), on the request's size in
+   * tokens as `size` gives it: its provider's count where its answer has come, else the layer's. Absent: always.
+   */
+  pays?: { least: number; size(): { tokens: number; counted: "reported" | "estimated" } };
   /** Whether the agent's work is still under way. */
   working(): boolean;
   /** Where the agent's run is told. */
@@ -56,6 +67,8 @@ export class Warmer {
   readonly #held = new Map<string, Held>();
   /** The sessions told that no read can be made of their requests: each is told once. */
   readonly #told = new Set<string>();
+  /** The sessions told that a read could not be reckoned, its model having no known price: each is told once. */
+  readonly #unjudged = new Set<string>();
 
   constructor(deps: WarmDeps) {
     this.#d = deps;
@@ -91,6 +104,7 @@ export class Warmer {
 
   async #read(request: Warmable, held: Held, after: number): Promise<void> {
     if (!request.working()) return;
+    if (request.pays !== undefined && !this.#pays(request, request.pays)) return;
     const stop = new AbortController();
     held.reading.add(stop);
     const from = this.#d.now();
@@ -111,6 +125,26 @@ export class Warmer {
     }
   }
 
+  /**
+   * Whether a read pays, by pi-ai's reckoning, told to the agent's run: made where it saves at least `least`, and where
+   * nobody knows the model's price, made as it always is, which its session is told once. The streaming phase alone is
+   * reckoned in: every read falls while the run that sent the request is under way.
+   */
+  #pays(request: Warmable, pays: NonNullable<Warmable["pays"]>): boolean {
+    const { tokens, counted } = pays.size();
+    const judged = evaluateCacheWarming(request.model, tokens, "streaming", { minimumExpectedSavings: pays.least });
+    if (!request.priced || !judged.economicsAvailable) {
+      if (!this.#unjudged.has(request.session)) {
+        this.#unjudged.add(request.session);
+        request.heard({ kind: "warm_unjudged", why: "unpriced" });
+      }
+      return true;
+    }
+    const made = judged.action === "warm";
+    request.heard({ kind: "warm_judged", made, tokens, counted, warmCost: judged.warmCost, missCost: judged.missCost, savings: judged.expectedSavings, least: pays.least });
+    return made;
+  }
+
   /** A session ended: each read due for it is let go, and each under way is stopped. */
   ended(session: string): void {
     const held = this.#held.get(session);
@@ -120,6 +154,7 @@ export class Warmer {
       this.#held.delete(session);
     }
     this.#told.delete(session);
+    this.#unjudged.delete(session);
   }
 
   /** Every session's: the layer is closing. */

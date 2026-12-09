@@ -94,7 +94,9 @@ export type LayerEvent =
   | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
   /** A warm read was made: its provider's counts (`input` without what the cache read and wrote), and where its model is priced or its provider billed it, what it cost as pi-ai reckoned it. */
   | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; cost?: UsageCost; ms: number; after: number; error?: string }
-  | { kind: "warm_unmade"; why: "unreplayable" };
+  | { kind: "warm_unmade"; why: "unreplayable" }
+  /** Under `calls.cacheWarmWhen: pays`, a read that fell due was reckoned (made or let go), or, once a session, could not be (its model has no known price) and was made. */
+  | Extract<TraceEvent, { kind: "warm_judged" | "warm_unjudged" }>;
 
 /**
  * What a run knows of its agent's requests that the layer places its cache marks and its warm read

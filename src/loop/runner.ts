@@ -1534,6 +1534,8 @@ export class AgentRunner {
           // What its request asked of the provider's cache, as it went out: its call's end says it.
           else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
           else if (event.kind === "warm") this.#warmed(stint, event);
+          // The reckoning of a read that is made is the read's own work's, before its records; one let go is this agent's.
+          else if (event.kind === "warm_judged" && event.made) this.#o.trace.event({ ...this.agent, id: `${this.agent.id}-warm`, parent: this.agent.id }, stint.parent, event);
           else this.#emit(stint, event);
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).

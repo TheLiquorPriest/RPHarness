@@ -225,8 +225,8 @@ export interface CallAsk {
   cacheRetention: CacheRetention;
   /** How the marks pi-ai places are fitted as the request goes out (cache.ts): a mark at the shared front, and under `auto` the short lifetime for the mark that moves. Absent: they stand as placed. */
   marks?: MarkFit;
-  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds. Absent: none is made. */
-  warm?: { working(): boolean; margin?: number; by?: string };
+  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds; with `pays`, the least saving it must be reckoned to bring (`calls.cacheWarmWhen: pays`). Absent: none is made. */
+  warm?: { working(): boolean; margin?: number; by?: string; pays?: { least: number } };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
@@ -769,9 +769,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   /** Its hold on its connection's throttle, and what it spent as its provider reported it, which the hold settles with. */
   let hold: Hold | undefined;
   let spent: number | undefined;
+  /** The request's size as its provider counted it (what it sent, read and wrote to the cache), where its answer has come: what a warm read of it is reckoned on. */
+  let reported: number | undefined;
   const spending = (answer: AssistantMessage): void => {
     const { input, cacheRead, cacheWrite, output } = answer.usage;
     if (input + cacheRead + cacheWrite + output > 0) spent = input + cacheRead + cacheWrite + output;
+    if (input + cacheRead + cacheWrite > 0) reported = input + cacheRead + cacheWrite;
   };
   const secrets = (): Promise<string[]> => deps.book.secretValues().catch(() => []);
   /** Pi's verdict on the answer the latest try ended with, as pi-ai gave it, before any of its words are rewritten or cut (`isContextOverflow`, given the model's window): a request too long for its model. Handed on with the facts (`FailureFacts.overflow`). */
@@ -989,6 +992,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         priced: limits.cost !== null,
         options,
         working: warm.working,
+        ...(warm.pays !== undefined ? { pays: { least: warm.pays.least, size: () => (reported !== undefined ? { tokens: reported, counted: "reported" as const } : { tokens: promptTokens(messages, ratio, settings.pictureTokens), counted: "estimated" as const }) } } : {}),
         heard,
         read: async (reading) => {
           const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
@@ -1261,7 +1265,8 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}) };
   const working = settings.cacheWarm ? cache?.working : undefined;
   const margin = settings.cacheWarmMargin;
-  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}) } } : {}) };
+  const pays = settings.cacheWarmWhen === "pays" ? { pays: { least: settings.cacheWarmMinSaving } } : {};
+  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}), ...pays } } : {}) };
 }
 
 /**

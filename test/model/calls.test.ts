@@ -291,6 +291,25 @@ describe("a call that failed before any piece of its answer came", () => {
     expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 400, overflow: true } }]);
   });
 
+  test("a refusal's category, which pi-ai's answer does not carry, is read from Anthropic's own events and handed on with the facts; one that names none hands on none", async () => {
+    for (const category of ["fixture", null]) {
+      const events = [
+        { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: "message_delta", delta: { stop_reason: "refusal", stop_details: { type: "refusal", category, explanation: "Fixture words." } }, usage: { output_tokens: 3 } },
+        { type: "message_stop" },
+      ];
+      const made = rig({ script: () => eventStream(anthropicStream(events)) });
+      r = made;
+      const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+      const heard: LayerEvent[] = [];
+      const options: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
+      await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, options));
+      expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 200, stop: "refusal", ...(category !== null ? { category } : {}) } }]);
+      await made.done();
+      r = undefined;
+    }
+  });
+
   test("a 5xx or a 429 whose words Pi calls an overflow is a request too long for its model: never made again here", async () => {
     for (const status of [500, 429]) {
       await anthropicFailure(() => failed(status, { type: "error", error: { type: "api_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
@@ -332,7 +351,7 @@ describe("a call that failed before any piece of its answer came", () => {
     const heard: LayerEvent[] = [];
     const once: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
     expect(await sent(once)).toEqual([0]);
-    expect(heard.filter((event) => event.kind !== "cache")).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+    expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "priced")).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
   });
 
   test("a call stopped before its request went out tells its run it was no call; one whose request went out does not", async () => {
@@ -345,11 +364,11 @@ describe("a call that failed before any piece of its answer came", () => {
     stop.abort(new Error("The job was cancelled."));
     const stopped: SimpleStreamOptions & LayerOptions = { signal: stop.signal, heard: (event) => heard.push(event) };
     expect((await made.clock.settle(call(agent, ASK, stopped))).stopReason).toBe("aborted");
-    expect([heard, made.sent.length]).toEqual([[{ kind: "call_unmade" }], 0]);
+    expect([heard.filter((event) => event.kind !== "priced"), made.sent.length]).toEqual([[{ kind: "call_unmade" }], 0]);
     heard.length = 0;
     const sent: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event) };
     expect((await made.clock.settle(call(agent, ASK, sent))).stopReason).toBe("stop");
-    expect([heard.filter((event) => event.kind !== "cache"), made.sent.length]).toEqual([[], 1]);
+    expect([heard.filter((event) => event.kind !== "cache" && event.kind !== "priced"), made.sent.length]).toEqual([[], 1]);
     // As it went, its run was told what it asked of the provider's cache: the setting's short lifetime, Anthropic's own five minutes for marks that name none.
     expect(heard.find((event) => event.kind === "cache")).toMatchObject({ kind: "cache", asked: "short", lifetime: 300_000 });
   });
@@ -399,6 +418,8 @@ describe("a call its connection can't make", () => {
     const unnamed = await made.layer.api.save(USER, { name: "No model", provider: "anthropic", auth: "key" }, ANTHROPIC_KEY);
     const answer = async (connectionId: string): Promise<string | undefined> => (await call(await made.layer.agentModel({ user: USER, connectionId, model: null, effort: "off" }), ASK)).errorMessage;
     expect(await answer(keyless.id)).toBe('The connection "Claude" has no key: add one on the Connections page.');
+    // Its answer says why by its code too.
+    expect((await call(await made.layer.agentModel({ user: USER, connectionId: keyless.id, model: null, effort: "off" }), ASK)).diagnostics?.map((d) => [d.type, d.details])).toEqual([["no_key", { connection: "Claude" }]]);
     await expect(made.layer.agentModel({ user: USER, connectionId: unnamed.id, model: null })).rejects.toThrow('The connection "No model" names no model');
     // A connection named that is no longer there: the default stands in, with its own model.
     expect((await made.layer.agentModel({ user: USER, connectionId: "gone", model: null })).model.id).toBe("claude-sonnet-4-5");
@@ -422,7 +443,7 @@ describe("a call its connection can't make", () => {
     const heard: LayerEvent[] = [];
     const options: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event) };
     expect((await call(agent, ASK, options)).errorMessage).toBeUndefined();
-    expect(heard.filter((event) => event.kind !== "cache")).toEqual([{ kind: "connection_stand_in", named: named.id, used: "Claude" }]);
+    expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "priced")).toEqual([{ kind: "connection_stand_in", named: named.id, used: "Claude" }]);
     expect(r.sent.map((sent) => [new URL(sent.url).host, bodyOf(sent).model])).toEqual([["api.anthropic.com", "claude-sonnet-4-5"]]);
   });
 
@@ -522,5 +543,78 @@ describe("a call that ends on the model's own message", () => {
     expect(deepseek).toEqual({ url: "https://api.deepseek.com/beta/chat/completions", last: { role: "assistant", content: "Wren looks up at the tower and", prefix: true } });
     const local = await sentFor(chatAnswer, { name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY);
     expect(local).toEqual({ url: "http://127.0.0.1:8080/v1/chat/completions", last: { role: "assistant", content: "Wren looks up at the tower and" } });
+  });
+});
+
+describe("a number of thinking tokens the user set, on Anthropic's API", () => {
+  /**
+   * What a call at high effort on a model that thinks to a number sends of its room and its thinking
+   * (`max_tokens`/`budget_tokens`), under the settings `global`, its room bound by the call's own
+   * (the model's longest reply 64,000), or by the model's longest reply.
+   */
+  const sentAt = async (bound: "call" | "model", room: number, global: string): Promise<string> => {
+    const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))), global });
+    r = made;
+    const saved = await made.layer.api.save(USER, claude("claude-haiku-4-5", bound === "model" ? { limits: { "claude-haiku-4-5": { maxTokens: room } } } : {}), ANTHROPIC_KEY);
+    await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" }), ASK, { reasoning: "high", ...(bound === "call" ? { maxTokens: room } : {}) });
+    const body = bodyOf(made.sent[0]!) as { max_tokens: unknown; thinking?: { budget_tokens?: unknown } };
+    await made.done();
+    r = undefined;
+    return `${String(body.max_tokens)}/${String(body.thinking?.budget_tokens)}`;
+  };
+  const set = (high: number): string => `calls:\n  thinkingBudgets:\n    high: ${high}\n`;
+
+  test("under the call's own room and under the model's longest reply: sent as set where the room holds it beside what a reply keeps, under the least a provider takes or not; held back to what the room holds; where that is under the least, the call is made as with none set", async () => {
+    for (const bound of ["call", "model"] as const) {
+      // Held in full: 6,000 at 7,025, and 900 (under the least) at 3,000.
+      expect([bound, await sentAt(bound, 7_025, set(6_000))]).toEqual([bound, "7025/6000"]);
+      expect([bound, await sentAt(bound, 3_000, set(900))]).toEqual([bound, "3000/900"]);
+      // Held back to what the room holds beside the 1,024 a reply keeps.
+      expect([bound, await sentAt(bound, 3_000, set(6_000))]).toEqual([bound, "3000/1976"]);
+      expect([bound, await sentAt(bound, 20_000, set(20_000))]).toEqual([bound, "20000/18976"]);
+      // 1,500 holds 476, under the least: the request is the one with nothing set, for 6,000 and for 900 alike.
+      const unset = await sentAt(bound, 1_500, "");
+      expect([bound, unset]).toEqual([bound, bound === "call" ? "17884/16384" : "1500/476"]);
+      expect([bound, await sentAt(bound, 1_500, set(6_000))]).toEqual([bound, unset]);
+      expect([bound, await sentAt(bound, 1_500, set(900))]).toEqual([bound, unset]);
+    }
+  });
+});
+
+describe("the wait a refused call's response asked for", () => {
+  test("is handed on with the facts on every kind beside Anthropic's: Google's, read where the layer's own fetch sees its response, and a chat-completions server's", async () => {
+    const asked = (body: unknown): Script => () => new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", "retry-after": "7" } });
+    const facts = async (connection: ConnectionInput, key: string, script: Script): Promise<LayerEvent[]> => {
+      const made = rig({ script });
+      r = made;
+      const saved = await made.layer.api.save(USER, connection, key);
+      const heard: LayerEvent[] = [];
+      await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { retries: 0, heard: (event) => heard.push(event) } as SimpleStreamOptions & LayerOptions);
+      await made.done();
+      r = undefined;
+      return heard.filter((event) => event.kind === "call_facts");
+    };
+    expect(await facts({ name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, SERVER_KEY, asked({ error: { code: 429, message: "Resource has been exhausted.", status: "RESOURCE_EXHAUSTED" } }))).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+    expect(await facts({ name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY, asked({ error: { message: "Rate limited" } }))).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+  });
+});
+
+describe("Mistral's wait for a response's headers", () => {
+  test("is as long as a timer can be: pi-ai's own sixty seconds no longer end a call that waits on its model", async () => {
+    // pi-ai waits for Mistral's headers on a timer of the process's own (`AbortSignal.timeout`), which no clock of the test's moves: the wait it asks for is read where it is asked.
+    const waits: number[] = [];
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (ms: number): AbortSignal => {
+      waits.push(ms);
+      return timeout.call(AbortSignal, ms);
+    };
+    try {
+      r = rig({ script: () => eventStream(chatStream([chunk({ role: "assistant", content: "Yes." }), chunk({}, "stop")])) });
+      const saved = await r.layer.api.save(USER, { name: "Mistral", provider: "mistral", auth: "key", model: "ministral-14b-latest" }, SERVER_KEY);
+      await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    } finally {
+      AbortSignal.timeout = timeout;
+    }
+    expect(waits).toEqual([2_147_483_647]);
   });
 });

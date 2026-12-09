@@ -135,6 +135,15 @@ describe("signing in to Anthropic", () => {
     expect((await r.layer.api.signIn(USER).state("anthropic")).until).toBe(expiresOf(r, "anthropic"));
   });
 
+  test("a token that can't be renewed fails the call before it is sent, in words that say to sign in again, and by its code", async () => {
+    tokenEndpoint((sent) => (bodyOf(sent).grant_type === "refresh_token" ? failed(400, { error: "invalid_grant", error_description: "Refresh token revoked" }) : json({ access_token: "sk-ant-oat01-first", refresh_token: "sk-ant-ort01-first", expires_in: 60 })));
+    const { r, connection } = await signInRig();
+    await signIn(r);
+    const answer = await call(await r.layer.agentModel({ user: USER, connectionId: connection, model: null, effort: "off" }), ASK);
+    expect([answer.errorMessage, answer.diagnostics?.map((d) => [d.type, d.details])]).toEqual(["The Anthropic sign-in couldn't be renewed: sign in again on the Connections page.", [["signin_unrenewed", { connection: "Claude sign-in", provider: "anthropic" }]]]);
+    expect(r.sent).toEqual([]);
+  });
+
   test("a code from another flow, or one the endpoint refuses, is refused in words, and the flow must start again", async () => {
     tokenEndpoint(() => failed(400, { error: "invalid_grant", error_description: "Invalid authorization code" }));
     const { r } = await signInRig();
@@ -197,7 +206,8 @@ describe("signing in to Anthropic", () => {
     await r.layer.api.signIn(USER).out("anthropic");
     expect(await r.layer.api.signIn(USER).state("anthropic")).toEqual({ provider: "anthropic", signedIn: false, until: null, flow: null, ended: null });
     expect(JSON.stringify(r.store.secretsDoc)).not.toContain("sk-ant-");
-    expect((await call(await r.layer.agentModel({ user: USER, connectionId: connection, model: null, effort: "off" }), ASK)).errorMessage).toBe('There is no sign-in to Anthropic, which the connection "Claude sign-in" uses: sign in on the Connections page.');
+    const answer = await call(await r.layer.agentModel({ user: USER, connectionId: connection, model: null, effort: "off" }), ASK);
+    expect([answer.errorMessage, answer.diagnostics?.map((d) => [d.type, d.details])]).toEqual(['There is no sign-in to Anthropic, which the connection "Claude sign-in" uses: sign in on the Connections page.', [["no_signin", { connection: "Claude sign-in", provider: "anthropic" }]]]);
     expect(r.sent).toEqual([]);
   });
 });

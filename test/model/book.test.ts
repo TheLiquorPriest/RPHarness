@@ -167,7 +167,8 @@ describe("what was stored for one server goes to no other", () => {
     // Another path at the same origin is another place: a save that gives none of them again keeps them there, waiting.
     expect(await r.layer.api.save(USER, { ...fields, id: saved.id, baseUrl: "https://proxy.example.com/v2" })).toMatchObject({ key: { set: true, waiting: true }, headers: [{ name: "x-gateway-token", set: true }] });
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
-    expect((await call(agent, ASK)).errorMessage).toBe(MOVED_WAITS);
+    const waited = await call(agent, ASK);
+    expect([waited.errorMessage, waited.diagnostics?.map((d) => [d.type, d.details])]).toEqual([MOVED_WAITS, [["connection_waits", { connection: "Proxy" }]]]);
     await expect(r.layer.api.models(USER, saved.id)).rejects.toThrow(MOVED_WAITS);
     expect(r.sent).toEqual([]);
     expect(r.store.secretsDoc).toMatchObject({ keys: { [saved.id]: SERVER_KEY }, headers: { [saved.id]: { "x-gateway-token": GATEWAY } }, places: { [saved.id]: placeOf("openai-compatible", "https://proxy.example.com/v1") } });
@@ -545,9 +546,9 @@ describe("the documents by user", () => {
       ["127.0.0.1:8080", "harbour-local", null],
     ]);
 
-    // A connection's id is one user's alone: the other user's, named by his agent, is no connection of his, and his own default stands in; a model made for one user's agent goes on no connection of the other's.
+    // A connection's id is one user's alone: the other user's, named by his agent, is no connection of his, and his own default stands in; an agent's stream function goes on its own user's connection whatever model it is handed, never the other's.
     expect((await r.layer.agentModel({ user: USER, connectionId: theirs.id, model: null })).model.id).toBe("claude-sonnet-4-5");
-    expect((await call({ ...theirAgent, streamFn: myAgent.streamFn }, ASK)).errorMessage).toBe("This model wasn't made by the model layer, so the call has no connection to go on: ask the layer for the agent's model.");
-    expect(r.sent).toHaveLength(2);
+    expect((await call({ ...theirAgent, streamFn: myAgent.streamFn }, ASK)).errorMessage).toBeUndefined();
+    expect(r.sent.slice(2).map((sent) => [new URL(sent.url).host, bodyOf(sent).model, sent.headers["x-api-key"] ?? null])).toEqual([["api.anthropic.com", "claude-sonnet-4-5", KEY]]);
   });
 });

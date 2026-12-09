@@ -11,6 +11,7 @@
 // of each read with what it used (`warm`), and once a session that none can be made (`warm_unmade`).
 import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { getCacheWarmingDelayMs, getCacheWarmingRequestOptions, isCacheWarmingReplayable } from "@earendil-works/pi-ai";
+import type { UsageCost } from "../contract";
 import type { LayerEvent } from "./source";
 import { errorWords } from "./words";
 
@@ -31,6 +32,8 @@ export interface Warmable {
   /** How long before that the read is made, in milliseconds; absent: pi-ai's own rule. */
   margin?: number;
   model: Model<Api>;
+  /** Whether anybody knows `model`'s price: a read is then told with its cost. */
+  priced: boolean;
   /** The options the request went out with: what a read is replayable by, and what it is made with but for its one token and its signal. */
   options: SimpleStreamOptions;
   /** Makes the read under the options given, to its end. */
@@ -91,16 +94,18 @@ export class Warmer {
     const stop = new AbortController();
     held.reading.add(stop);
     const from = this.#d.now();
-    const told = (usage: { input: number; cacheRead: number; cacheWrite: number; output: number }, error?: string): void => {
+    const told = (usage: { input: number; cacheRead: number; cacheWrite: number; output: number }, cost: UsageCost | undefined, error?: string): void => {
       // A read stopped because its session ended is told to nobody: its run is over.
-      if (!stop.signal.aborted) request.heard({ kind: "warm", model: request.model.id, usage, ms: this.#d.now() - from, after, ...(error !== undefined ? { error } : {}) });
+      if (!stop.signal.aborted) request.heard({ kind: "warm", model: request.model.id, usage, ...(cost !== undefined ? { cost } : {}), ms: this.#d.now() - from, after, ...(error !== undefined ? { error } : {}) });
     };
     try {
       const answer = await request.read(getCacheWarmingRequestOptions(request.options, stop.signal));
-      const { input, cacheRead, cacheWrite, output } = answer.usage;
-      told({ input, cacheRead, cacheWrite, output }, answer.stopReason === "error" || answer.stopReason === "aborted" ? (answer.errorMessage ?? "") : undefined);
+      const { input, cacheRead, cacheWrite, output, cost } = answer.usage;
+      const billed = cost.totalFromProvider === true;
+      const costs = request.priced || billed ? { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } : undefined;
+      told({ input, cacheRead, cacheWrite, output }, costs, answer.stopReason === "error" || answer.stopReason === "aborted" ? (answer.errorMessage ?? "") : undefined);
     } catch (error) {
-      told({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, errorWords(error));
+      told({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, request.priced ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } : undefined, errorWords(error));
     } finally {
       held.reading.delete(stop);
     }

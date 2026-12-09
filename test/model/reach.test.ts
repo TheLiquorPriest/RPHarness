@@ -182,7 +182,8 @@ describe("redirects", () => {
     const listing = await made.layer.api.save(USER, { name: "Moved", provider: "openai-compatible", auth: "key", ...moved }, SERVER_KEY);
     const redirected = "the server answered with a redirect to another address, which isn't followed, so that the connection's key and headers never go with it: give the connection the address it moved to.";
     await expect(made.layer.api.models(USER, listing.id)).rejects.toThrow(`The server didn't list its models: ${redirected}`);
-    expect((await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK)).errorMessage).toBe(`The call wasn't made: ${redirected}`);
+    const refused = await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK);
+    expect([refused.errorMessage, refused.diagnostics?.map((d) => d.type)]).toEqual([`The call wasn't made: ${redirected}`, ["redirected"]]);
     const offered = KINDS.filter((kind) => kind.ownAddress !== true);
     expect(offered.map((kind) => kind.id)).toEqual(["anthropic", "openai", "openrouter", "deepseek", "xai", "groq", "mistral", "openai-compatible", "anthropic-compatible"]);
     for (const kind of offered) {
@@ -195,12 +196,52 @@ describe("redirects", () => {
     expect(reached).toEqual([]);
   });
 
-  test("a provider whose calls can't go through the layer's own fetch, which would follow one, takes no address but its own", async () => {
+  test("a Google connection takes no address but its provider's own", async () => {
     r = rig();
     await expect(r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY)).rejects.toThrow(
-      "A Google Gemini connection goes to its provider's own address: its calls can't be kept from following a redirect, which would take its key elsewhere. Leave the address out.",
+      "A Google Gemini connection goes to its provider's own address. Leave the address out.",
     );
     expect(r.store.writes).toEqual([]);
+  });
+
+  test("a Google call goes out through the layer's own fetch: a redirect from Google's address is refused, the call ends on the code `redirected`, and its key goes nowhere else", async () => {
+    const reached: string[] = [];
+    const away = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => (reached.push(`${req.method} ${new URL(req.url).pathname}`), new Response("{}")) });
+    const mover = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${away.port}${new URL(req.url).pathname}` } }) });
+    after.push(() => {
+      away.stop(true);
+      mover.stop(true);
+    });
+    // Google's own address answers with the redirect: its requests are taken to the server that moved.
+    const asked: string[] = [];
+    const real = globalThis.fetch;
+    const toMover = (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      asked.push(url.host);
+      return real(`http://127.0.0.1:${mover.port}${url.pathname}${url.search}`, input instanceof Request ? new Request(input, init) : init);
+    };
+    r = rig({ fetch: Object.assign(toMover, { preconnect: real.preconnect }) });
+    const saved = await r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, SERVER_KEY);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    // The process's own fetch refuses while the call is made: a request that went out another way fails here, and reaches no network.
+    const refused: string[] = [];
+    globalThis.fetch = Object.assign(
+      async (input: Parameters<typeof globalThis.fetch>[0]): Promise<Response> => {
+        refused.push(input instanceof Request ? input.url : String(input));
+        throw new Error("A request went out through the process's own fetch.");
+      },
+      { preconnect: real.preconnect },
+    );
+    let answer: Awaited<ReturnType<typeof call>>;
+    try {
+      answer = await call(agent, ASK);
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(refused).toEqual([]);
+    expect([answer.stopReason, answer.diagnostics?.map((d) => d.type)]).toEqual(["error", ["redirected"]]);
+    expect(asked).toEqual(["generativelanguage.googleapis.com"]);
+    expect(reached).toEqual([]);
   });
 });
 
@@ -219,6 +260,22 @@ describe("a stream that goes silent", () => {
     expect(answer.errorMessage).toBe('The model went silent: nothing came from its server for 5 minutes after its answer began, so the stream was ended. The setting "Silent answer ends after" on the Settings page says how long an answer may go silent.');
     // What had come before the silence is kept: the answer's first block, never ended.
     expect(answer.content).toEqual([{ type: "text", text: "The mill is closed." }]);
+  });
+
+  test("on a Google connection too: its call goes out through the layer's own fetch, and is ended once its answer has begun and nothing more comes for the wait", async () => {
+    const held = heldStream();
+    r = rig({ script: () => held.response });
+    const saved = await r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, KEY);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    const stream = await agent.streamFn(agent.model, normalizeContext({ messages: ASK }), {});
+    const events = stream[Symbol.asyncIterator]();
+    await held.send(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "The mill is closed." }], role: "model" }, index: 0 }], modelVersion: "gemini-2.5-flash" })}\r\n\r\n`);
+    await untilText(events);
+    r.clock.advance(5 * 60_000);
+    const answer = await stream.result();
+    expect([answer.stopReason, answer.errorMessage]).toEqual(["error", 'The model went silent: nothing came from its server for 5 minutes after its answer began, so the stream was ended. The setting "Silent answer ends after" on the Settings page says how long an answer may go silent.']);
+    expect(answer.content).toEqual([{ type: "text", text: "The mill is closed." }]);
+    expect(r.sent.map((s) => new URL(s.url).host)).toEqual(["generativelanguage.googleapis.com"]);
   });
 
   test("a model slow to begin is left to begin within its wait, a keep-alive counts as life once it has begun, and the wait is the one its setting gives", async () => {

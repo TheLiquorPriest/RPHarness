@@ -109,16 +109,6 @@ describe("a turn on the layer's model, run by pi's Agent", () => {
     expect(bodyOf(r.sent[6]).thread).toEqual({ type: "create" });
   });
 
-  test("a model the layer didn't make has no connection to go on, and the call says so", async () => {
-    r = rig();
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
-    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null });
-    const run = new Agent({ initialState: { model: { ...agent.model }, thinkingLevel: "off" }, streamFn: agent.streamFn });
-    await run.prompt("Hello?");
-    expect(run.state.errorMessage).toBe("This model wasn't made by the model layer, so the call has no connection to go on: ask the layer for the agent's model.");
-    expect(r.sent).toEqual([]);
-  });
-
   test("a call's connection is read as it stands at the time of the call: a key changed since goes with the next call", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
     const claude = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" } as const;

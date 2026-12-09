@@ -1,4 +1,5 @@
-// Counts model calls, tool rounds and tokens against the limits the user set (§10.11): one agent's,
+// Counts model calls, tool rounds and tokens against the limits the user set (§10.11), and what the
+// calls cost beside them, which no limit reads: one agent's,
 // or a whole turn's or job's shared by all its agents; for a job another job's agents started, the
 // starter's too; for the run of a piece of a session's work, the turn it is tagged with while that
 // turn's own run is open; and for every job, what all of the user's jobs spent in the user's day. A turn's
@@ -19,14 +20,70 @@ export function emptyUsage(): Usage {
   return { calls: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
 }
 
-/** Adds `usage` into `into`. */
-export function addUsage(into: Usage, usage: Usage): void {
+/**
+ * Adds `usage` into `into`. What the calls cost is summed where they were priced; a usage with calls
+ * and no cost is of calls no price was known for, so where the other side has a cost they are its
+ * `unpriced` (and where neither has one, nothing is known of either's cost). `ended` is how many of
+ * `into`'s calls had ended before this one (all of them unless a count holds calls still under way,
+ * as a budget's does: `Budget.begin`), the calls a first cost finds unpriced.
+ */
+export function addUsage(into: Usage, usage: Usage, ended = into.calls): void {
+  const { cost } = usage;
+  if (cost !== undefined) {
+    const was = into.cost;
+    const unpriced = (was === undefined ? ended : (was.unpriced ?? 0)) + (cost.unpriced ?? 0);
+    const billed = cost.totalFromProvider === true && (was === undefined ? ended === 0 : was.totalFromProvider === true);
+    into.cost = {
+      input: (was?.input ?? 0) + cost.input,
+      output: (was?.output ?? 0) + cost.output,
+      cacheRead: (was?.cacheRead ?? 0) + cost.cacheRead,
+      cacheWrite: (was?.cacheWrite ?? 0) + cost.cacheWrite,
+      total: (was?.total ?? 0) + cost.total,
+      ...(billed ? { totalFromProvider: true as const } : {}),
+      ...(unpriced > 0 ? { unpriced } : {}),
+    };
+  } else if (into.cost !== undefined && usage.calls > 0) into.cost = { ...into.cost, unpriced: (into.cost.unpriced ?? 0) + usage.calls };
   into.calls += usage.calls;
   into.input += usage.input;
   into.cacheRead += usage.cacheRead;
   into.cacheWrite += usage.cacheWrite;
   into.output += usage.output;
   if (usage.reasoning !== undefined) into.reasoning = (into.reasoning ?? 0) + usage.reasoning;
+}
+
+/** A usage without its cost: what a count that holds limits alone is given (`BudgetCount.limits`). */
+function costless(usage: Usage): Usage {
+  if (usage.cost === undefined) return usage;
+  const { cost: _cost, ...counts } = usage;
+  return counts;
+}
+
+/**
+ * What a count holds beyond what it held before (`before`, an earlier state of the same count): its
+ * calls and tokens, and the cost of its calls since, where any of them was priced. Its calls with no
+ * price are those of `used`'s unpriced calls that came since (all of `before`'s calls were, where it
+ * had no cost); a total billed by the providers stays billed.
+ */
+export function usageSince(used: Usage, before: Usage): Usage {
+  const counts: Usage = { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}) };
+  const cost = used.cost;
+  if (cost === undefined) return counts;
+  const was = before.cost;
+  const unpriced = (cost.unpriced ?? 0) - (was === undefined ? before.calls : (was.unpriced ?? 0));
+  // None of the calls since was priced: nothing is known of what they cost.
+  if (counts.calls - unpriced <= 0 && cost.total === (was?.total ?? 0)) return counts;
+  return {
+    ...counts,
+    cost: {
+      input: cost.input - (was?.input ?? 0),
+      output: cost.output - (was?.output ?? 0),
+      cacheRead: cost.cacheRead - (was?.cacheRead ?? 0),
+      cacheWrite: cost.cacheWrite - (was?.cacheWrite ?? 0),
+      total: cost.total - (was?.total ?? 0),
+      ...(cost.totalFromProvider === true ? { totalFromProvider: true as const } : {}),
+      ...(unpriced > 0 ? { unpriced } : {}),
+    },
+  };
 }
 
 /**
@@ -38,8 +95,12 @@ export function addUsage(into: Usage, usage: Usage): void {
  * against every limit on tokens sent (`limits.cachedWeight`; 1 when absent); `under`, a budget
  * whose limits hold here too and which what is counted here counts into, for as long as it answers
  * one, asked at each count and each check (a turn's, over the run of a piece of work tagged with
- * that turn while the turn's own run is open); and `ended`, told as each call counted into it ends,
- * whoever's call it is (`callEnded`): what keeps a record of its count keeps it then.
+ * that turn while the turn's own run is open); `ended`, told as each call counted into it ends,
+ * whoever's call it is (`callEnded`): what keeps a record of its count keeps it then; and `limits`, a
+ * count that exists to hold limits alone (a turn's limits, a job's `counted`, and every budget another
+ * counts into through `under`): calls and tokens, all a limit reads, and never a cost, whatever is
+ * counted into it or it is made from. What a thing cost is told where its own spending is: a turn's
+ * own count, a job's `usage`, a piece's own run, an agent's, the day's book.
  */
 export interface BudgetCount {
   used?: Usage;
@@ -48,6 +109,7 @@ export interface BudgetCount {
   cachedWeight?: number;
   under?: () => Budget | undefined;
   ended?: () => void;
+  limits?: true;
 }
 
 /** What the next call is asked about its answer's room. */
@@ -84,13 +146,19 @@ export class Budget {
   readonly #under: (() => Budget | undefined) | undefined;
   readonly #ended: (() => void) | undefined;
   #rounds: number;
+  /** It holds limits alone: no cost is summed into it (`BudgetCount.limits`). */
+  readonly #limitsOnly: boolean;
+  /** The calls counted here as they began (`begin`) whose end is still to be counted. */
+  #flying = 0;
 
   /** Each limit absent is no limit. */
   constructor(per: LimitHit["per"], max: Readonly<Partial<Record<Counted, number>>>, over?: Budget, count: BudgetCount = {}) {
     this.per = per;
     this.#max = max;
     this.#over = over;
-    this.used = count.used ?? emptyUsage();
+    this.#limitsOnly = count.limits === true;
+    // A count it is made from brings its calls and tokens, and no cost where it holds limits alone.
+    this.used = count.used === undefined ? emptyUsage() : this.#limitsOnly ? costless(count.used) : count.used;
     this.#rounds = count.rounds ?? 0;
     this.#spent = count.spent;
     this.#under = count.under;
@@ -112,7 +180,7 @@ export class Budget {
 
   /** What the runs it goes on from counted, added to what it has counted: a turn's, as soon as its earlier runs' marks are read. */
   carry(earlier: { used: Usage; rounds: number }): void {
-    addUsage(this.used, earlier.used);
+    this.#add(earlier.used);
     this.#rounds += earlier.rounds;
   }
 
@@ -188,23 +256,58 @@ export class Budget {
     return { room: bounds.length > 0 ? Math.min(...bounds) : undefined };
   }
 
-  /** Counts a call's usage here, where this budget keeps its own count, and in every budget it counts into: gives those budgets, as the line stood. */
-  count(usage: Usage): readonly Budget[] {
+  /**
+   * Counts a call as it begins, before anything of what it spent is known, here and in every budget
+   * this one counts into now: their limits hold it from then on. Answers those budgets, the line as it
+   * stood: the call's end makes the count its own there (`end`), wherever this budget counts by then.
+   */
+  begin(): readonly Budget[] {
     const line = this.#line();
-    Budget.countIn(line, usage);
+    for (const budget of line) {
+      if (budget.#spent !== undefined) continue;
+      budget.used.calls += 1;
+      budget.#flying += 1;
+    }
     return line;
   }
 
-  /** Counts `usage` into the budgets an earlier count went into (`count`'s answer), whatever they count into now: what is given back of a count goes where that count went. */
-  static countIn(line: readonly Budget[], usage: Usage): void {
-    for (const budget of line) if (budget.#spent === undefined) addUsage(budget.used, usage);
+  /**
+   * A call begun in `begun` (`begin`'s answer) has ended, having spent `usage` (its `calls` 1, or 0 for
+   * a call that was never made). In each budget it began in, the count made as it began becomes the
+   * call's own, or is given back; what it spent counts where this budget counts now. A budget it began
+   * in and no longer counts into keeps the call and none of its tokens; one it counts into now and did
+   * not begin in takes its tokens, and no call. Only budgets that hold limits alone are entered or left
+   * so (`under`), and they hold no cost. Answers every budget the call's end counted into.
+   */
+  end(usage: Usage, begun: readonly Budget[]): readonly Budget[] {
+    const now = this.#line();
+    for (const budget of begun) {
+      if (budget.#spent !== undefined) continue;
+      budget.used.calls -= 1;
+      budget.#flying -= 1;
+      budget.#add(now.includes(budget) ? usage : { ...emptyUsage(), calls: usage.calls });
+    }
+    for (const budget of now) if (budget.#spent === undefined && !begun.includes(budget)) budget.#add({ ...usage, calls: 0 });
+    return [...new Set([...now, ...begun])];
+  }
+
+  /** Counts a usage of no call begun here (a warm read, its `calls` 0) here, where this budget keeps its own count, and in every budget it counts into now: its tokens, and its cost beside them where a count keeps cost. Gives those budgets, as the line stood. */
+  count(usage: Usage): readonly Budget[] {
+    const line = this.#line();
+    for (const budget of line) if (budget.#spent === undefined) budget.#add(usage);
+    return line;
+  }
+
+  /** Adds `usage` to this budget's own count: its cost too, unless it holds limits alone; the calls still under way are no calls a first cost finds unpriced. */
+  #add(usage: Usage): void {
+    addUsage(this.used, this.#limitsOnly ? costless(usage) : usage, this.used.calls - this.#flying);
   }
 
   /**
    * A call counted here has ended and been counted: each budget it was counted into that listens
    * (`BudgetCount.ended`) is told, once, nearest first. Those of this budget's line as it stands,
-   * then those of `also`, the line the call was counted into as it began, where something was given
-   * back there.
+   * then those of `also`, the line the call was counted into as it began, whose count of it its end
+   * settled too (`end`).
    */
   callEnded(also: readonly Budget[] = []): void {
     const told = new Set<Budget>();

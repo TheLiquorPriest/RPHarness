@@ -37,7 +37,7 @@ async function answers(streams: string[]): Promise<{ answer: AssistantMessage; s
   const heard: LayerEvent[] = [];
   const options: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event) };
   const answer = await made.clock.settle(call(agent, ASK, options));
-  return { answer, sent: made.sent.length, heard: heard.filter((event) => event.kind !== "cache") };
+  return { answer, sent: made.sent.length, heard: heard.filter((event) => event.kind !== "cache" && event.kind !== "priced") };
 }
 
 const ANSWER = chatStream([chunk({ role: "assistant", content: "It came in at noon." }), chunk({}, "stop")]);

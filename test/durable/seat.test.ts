@@ -42,7 +42,8 @@ async function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAg
 if (process.env.SEAT_CHILD !== undefined) {
   // The process that is killed: it runs the agent until its second request (or, `SEAT_CHILD_IN=tool`, into its tool), says so, and waits there.
   const seat = await open(process.env.SEAT_CHILD);
-  const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
+  // It says what its run is, as a turn's does, so the next open keeps the run to be taken up.
+  const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT, () => ({ run: "run-1", what: "turn", scope: { user: "u-1", chat: CHAT, session: "s1", turn: "t1" }, agent: { id: "lead-1", definition: "lead" } }));
   const inTool = process.env.SEAT_CHILD_IN === "tool";
   const said = (): void => void process.stdout.write("asked\n");
   const rig = await killedAgent(loop, [{ pieces: [{ call: "note_read", args: { note: "lamp room" }, id: "n-1" }] }, () => {

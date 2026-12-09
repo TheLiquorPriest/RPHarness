@@ -52,6 +52,8 @@ export class RunRecords {
     await Promise.all(this.#chains.values());
     const prefix = chat === undefined ? `${RUNS}/` : `${RUNS}/${chatSegment(chat)}/`;
     const out: WaitView[] = [];
+    // A run is listed once: a job whose agent stands has its own session's stretch as its work.
+    const listed = new Set<string>();
     for (const key of await this.#store.list({ user }, prefix)) {
       const [chatPart, sessionPart] = key.slice(`${RUNS}/`.length).split("/");
       if (chatPart === undefined || sessionPart === undefined) continue;
@@ -61,7 +63,8 @@ export class RunRecords {
       const here = open(owner);
       for (const entry of kept as unknown as RunEntry[]) {
         const wait = waitOf(entry, here);
-        if (wait === undefined) continue;
+        if (wait === undefined || listed.has(entry.run)) continue;
+        listed.add(entry.run);
         out.push({ run: entry.run, scope: entry.scope, what: entry.what, agent: entry.agent, wait, since: entry.since });
       }
     }

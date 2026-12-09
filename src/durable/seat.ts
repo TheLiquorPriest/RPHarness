@@ -54,7 +54,9 @@ interface SeatRunOptions {
    * up (`run`): a turn's, a piece's, a talk's, a job's first agent's. Those it ends are the runs
    * beneath a call (a helper, a reader, a fork, a kept agent), whose call a restart answered as cut
    * off, and the runs apart from any call (the writer, a judge, a tag check, a compaction's), whose
-   * next run is made in a conversation of its own.
+   * next run is made in a conversation of its own. `earlier`: a run no work of this build began, which
+   * it ends whoever would take it up: one on the model an earlier build gave every conversation, and
+   * one whose conversation has no record of what its run is (a build before this one wrote none).
    */
   ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
   /** Told the runs of the seat at work or waiting, each time that list changes, for the record a host's read of what waits finds after the seat has closed (`RunEntry`). */
@@ -351,15 +353,17 @@ export class Seat {
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
       // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
       const earlier = await this.#earlier(conversation, context);
-      // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own.
-      if (!earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined)) {
-        const about = await this.harness.snapshot(ABOUT, String(conversation), context);
-        if (about !== undefined) this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
+      // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
+      const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
+      const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
+      if (about !== undefined) {
+        this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
         continue;
       }
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
-      ended?.(conversation, kind, earlier);
+      // One with no record of what it is was begun by no work of this build (a build before it wrote none): it is ended as an earlier build's is, and what it was part of goes on from its own record.
+      ended?.(conversation, kind, earlier || takeable);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
     this.harness.resume();

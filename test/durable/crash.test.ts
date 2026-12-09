@@ -15,8 +15,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunScope } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
-import { asEarlierBuild, modelsNamed, rewritten, rowsOf } from "./earlier";
-import { CHAT, type HostToolFixture, request, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
+import { asEarlierBuild, asLineBefore, modelsNamed, rewritten, rowsOf, runsUnderWay } from "./earlier";
+import { all } from "../standing/support";
+import { CHAT, type HostToolFixture, type RecordedRequest, request, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
@@ -35,20 +36,35 @@ const HANGS: HostToolFixture = {
 };
 const CALLS = { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] };
 
-type Shape = "turn" | "talk" | "job" | "halted";
+type Shape = "turn" | "talk" | "job" | "halted" | "judge";
 
 /** No wait between tries and no try again of a refusal, so one refusal halts the turn. */
 const ONCE = "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n";
 const REFUSED = { pieces: [{ thinking: "Fixture thought." }], end: { error: "This request was blocked as it seems to violate the provider's Terms of Service. Fixture words.", stop: "refusal" } };
 /** The words the open logs a run an earlier build left at work with. */
 const EARLIER_ENDED = "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.";
+/** A rule a judge asks of every reply of the keeper's: its run is one apart from any call. */
+const QUESTION = "Does it promise a reward?";
+const JUDGED = `---\ndescription: Fixture - a reward promised.\nagents: [keeper]\nscope: [text]\nquestion: ${QUESTION}\ninterrupt: always\n---\nFixture rule: no reward is promised here.\n`;
 
 if (process.env.CRASH_CHILD !== undefined) {
   // The process that is killed: it starts the shape's run, which calls the tool that never finishes; `halted`: a turn refused once, which halts, and the process closes RPH and ends. `CRASH_EARLIER`: as the build before the seat ran on the real model.
   const shape = process.env.CRASH_SHAPE as Shape;
   if (process.env.CRASH_EARLIER !== undefined) asEarlierBuild();
-  const s = await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [shape === "halted" ? REFUSED : CALLS], ...(shape === "halted" ? { config: ONCE } : {}) });
-  if (shape === "halted") {
+  if (shape === "judge") {
+    // The keeper answers; the judge's model call on its reply never does.
+    const judged = (r: RecordedRequest) => {
+      if (!all(r).includes(QUESTION)) return { pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] };
+      process.stdout.write("asked\n");
+      return new Promise<never>(() => undefined);
+    };
+    const s = await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER, ".rules/fixture-reward.md": JUDGED }, answers: Array(5).fill(judged) });
+    void s.turn(request("t1", { lead: "keeper" }));
+  }
+  const s = shape === "judge" ? undefined : await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [shape === "halted" ? REFUSED : CALLS], ...(shape === "halted" ? { config: ONCE } : {}) });
+  if (s === undefined) {
+    // The judge's child waits to be killed.
+  } else if (shape === "halted") {
     const { outcome } = await s.turn(request("t1", { lead: "keeper" }));
     if (outcome.status !== "failed") throw new Error(`The halted turn ended ${outcome.status}.`);
     await s.harness.close();
@@ -221,6 +237,47 @@ if (process.env.CRASH_CHILD !== undefined) {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
       // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission).
       expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a turn's run the build before this one left at work, with no record of what it is, is ended as the scene's database is opened, in the earlier build's words: nothing waits for it, and the turn goes on from its record", async () => {
+    const dir = await crashed("turn");
+    asLineBefore(dir);
+    const file = databaseOf(dir, "s1");
+    const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
+    try {
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+      expect(await s.harness.resumable(request("t1").scope)).toMatchObject({ cause: "restart", parked: false });
+      expect(s.logged.filter((line) => line.message === EARLIER_ENDED)).toHaveLength(1);
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+      const turn = s.turn(request("t1", { lead: "keeper", resume: {} }));
+      expect(await settles(turn)).toBe(true);
+      expect((await turn).outcome).toMatchObject({ status: "released", resumed: { after: "restart" } });
+      expect(await settles(s.harness.close())).toBe(true);
+      expect(runsUnderWay(file)).toBe(0);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a judge's run the build before this one left at work, apart from any call and with no record of what it is, is ended as the scene's database is opened, in the earlier build's words, and is under way no more: the scene's next turn is answered", async () => {
+    const dir = await crashed("judge");
+    asLineBefore(dir);
+    const file = databaseOf(dir, "s1");
+    const answered = (r: RecordedRequest) => (all(r).includes(QUESTION) ? { pieces: [{ text: "No." }] } : { pieces: [{ text: "<reply>Fixture: the lamp is lit.</reply>" }] });
+    const s = await stageAt(dir, { durable: true, files: { ".agents/keeper.md": KEEPER, ".rules/fixture-reward.md": JUDGED }, answers: Array(10).fill(answered) });
+    try {
+      const turn = s.turn(request("t2", { lead: "keeper", parent: "t1" }));
+      expect(await settles(turn)).toBe(true);
+      expect((await turn).outcome.status).toBe("released");
+      // The judge's run, and the lead's beside it where it was still under way, each in the earlier build's words; none is left parked.
+      expect(s.logged.filter((line) => line.message === EARLIER_ENDED).length).toBeGreaterThanOrEqual(1);
+      expect(s.logged.filter((line) => line.message === ENDED)).toEqual([]);
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+      expect(await settles(s.harness.close())).toBe(true);
+      expect(runsUnderWay(file)).toBe(0);
     } finally {
       await s.close();
     }

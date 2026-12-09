@@ -912,7 +912,7 @@ export class Standing implements StandingApi {
     const job = wakerCause !== undefined && wakerCause.run.own === session.key ? wakerCause.run.team : undefined;
     // Any other is run by a run of its own, made for it here, which works where its waking words were said.
     const where: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: pick.session, turn };
-    // What its run is, once its agent is made, for what a host is shown of it should a restart leave it to be taken up: a run of its own's (not a job's, which its job's record shows).
+    // What its run is, once its agent is made, for what a host is shown of it should a restart leave it to be taken up: a run of its own's, or the job's whose agent stands, which goes on with it; without it, the open ends the run as one no work of this build began.
     let about: (() => RunAbout | undefined) | undefined;
     const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id), about: () => about?.() });
     await record.take(
@@ -995,6 +995,7 @@ export class Standing implements StandingApi {
       }
       stretch.ref = made.ref;
       if (own !== undefined) about = () => ({ run: ownId(), what: "stretch", scope: where, agent: made.ref });
+      else if (job !== undefined && wakerCause !== undefined) about = () => ({ run: wakerCause.run.ids.job ?? wakerCause.run.ids.run, what: "job", scope: wakerCause.run.scope, agent: made.ref });
       stretch.runner = made.runner;
       warm = made.warmAfter === true;
       const { trace } = run;

@@ -171,6 +171,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     pictures: (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit),
+    // Once the close has begun no seat is held for new work, and once it is done no database is opened: what asked is told the harness has closed.
+    refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
     settings: async (owner) => {
       const scope: Scope | UserScope = owner.chat !== undefined ? { user: owner.user, chat: owner.chat, session: owner.session } : { user: owner.user };
       return (await readSettings(loadGuidance(env.files, scope), env, scope)).durable;
@@ -360,7 +362,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
    */
   const endParkedTurn = async (scope: Scope): Promise<void> => {
     const turn = scope.turn;
-    if (turn === undefined || env.durable === undefined || !seats.kept) return;
+    // Once the harness has closed nothing is at work, and no database is opened to look.
+    if (turn === undefined || env.durable === undefined || !seats.kept || seats.ended) return;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     // A database the host has removed holds nothing: the list that names its runs is let go.
     if (!existsSync(await env.durable.file(owner))) {
@@ -753,8 +756,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       leftStops.open = false;
       await leftStops.settled();
       await book.settled();
-      // And every database a stop or a read opened while the close went on is closed: nothing of the harness holds one once it is done.
-      await seats.close();
+      // And every database a stop or a read opened while the close went on is closed: nothing of the harness holds one once it is done, and none is opened after.
+      await seats.close(true);
       await seats.records?.close();
     },
   };

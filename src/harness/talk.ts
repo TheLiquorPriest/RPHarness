@@ -446,6 +446,8 @@ export class Talks {
         return true;
       }
       if (thread?.left === true && thread.conversation === undefined) return false;
+      // Once the harness has closed nothing is at work, and no database is opened to look.
+      if (this.#d.seats.ended) return false;
       // No run of it in this process: one a restart left parked is stopped where its database keeps it, and so is one going on there.
       const record = await this.#record(scope);
       if (record === undefined) return false;

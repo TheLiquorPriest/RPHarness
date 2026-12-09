@@ -262,6 +262,8 @@ export class StandingRecords implements SessionRecords {
   }
 
   async stopParked(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    // Once the harness has closed nothing is at work, and no database is opened to look.
+    if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, key);
     // A session with no database has nothing parked: none is made by looking.
     if (!existsSync(await this.#port.file(owner))) return false;

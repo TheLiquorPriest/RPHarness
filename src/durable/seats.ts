@@ -145,8 +145,12 @@ export class Seats {
   /** Where what is at work or waits on each database is kept, for a read of what waits with the database closed; none: nowhere. */
   readonly records: RunRecords | undefined;
 
-  /** The harness is closing: a seat is closed at its last hold's release, never kept idle. */
+  /** The harness is closing: a seat is closed at its last hold's release, never kept idle, and no seat is held for new work. */
   #closing = false;
+  /** The harness has closed: no database is opened again. */
+  #ended = false;
+  /** What a hold is refused with once the harness is closing (new work) or closed (anything): the harness's own error for it. */
+  readonly #refused: ((owner: SeatOwner) => Promise<Error>) | undefined;
   /** Who waits for a hold to be let go while the harness closes. */
   readonly #released = new Set<() => void>();
 
@@ -169,14 +173,15 @@ export class Seats {
 
   /**
    * `port`: the host's place for each root session's database; none, and every seat is in memory.
-   * `models`: each user's pi-ai models (the model source's `models`). `records`: where what is at work
+   * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
    * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own. `settings`: the settings a database is opened with where its
    * holder read none (before any run of the process read them, as after a restart), read for its
    * owner at the open, so a run cut off is counted against the limit its owner set
    * (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it first.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; settings?: (owner: SeatOwner) => Promise<SeatSettings>; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; settings?: (owner: SeatOwner) => Promise<SeatSettings>; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error> } = {}) {
     this.#pictures = means.pictures;
+    this.#refused = means.refused;
     this.#port = port;
     // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
     this.#telemetry = means.telemetry !== undefined ? guardedLive(means.telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
@@ -305,6 +310,8 @@ export class Seats {
    */
   async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step"): Promise<HeldSeat> {
     if (this.#port === undefined) return this.memory(owner, settings);
+    // Once the harness is closing no seat is held for new work, and once it has closed no database is opened at all.
+    if (this.#ended || (this.#closing && holdFor === "work")) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
     try {
       return await this.#holding(this.#port, owner, settings, holdFor);
     } catch (error) {
@@ -604,20 +611,25 @@ export class Seats {
   }
 
   /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */
-  /** The harness's close begins: from now a seat is closed at its last hold's release, and a step's `letGo` answers once its database is closed. */
+  /** The harness's close begins: from now a seat is closed at its last hold's release, a step's `letGo` answers once its database is closed, and no seat is held for new work. */
   begin(): void {
     this.#closing = true;
+  }
+
+  /** Whether the harness has closed: nothing opens a database now. */
+  get ended(): boolean {
+    return this.#ended;
   }
 
   /**
    * Closes every seat over a database this harness opened, and waits until none is open. A seat a
    * step holds (a read, an owner's stop that opens a database to stop a run there) is closed once the
-   * step lets it go, as is one a step opens while the close goes on or after it; one only work holds
-   * (work the harness's close has already stopped or left where it stands) is closed under it, as a
-   * restart leaves it. So nothing of the harness holds a database once this resolves. Asked again,
-   * it does the same for what was opened since.
+   * step lets it go, as is one a step opens while the close goes on; one only work holds (work the
+   * harness's close has already stopped or left where it stands) is closed under it, as a restart
+   * leaves it. So nothing of the harness holds a database once this resolves. Asked again, it does the same for what was opened since. `last`: the harness's close is
+   * done with it, and no database is opened again.
    */
-  async close(): Promise<void> {
+  async close(last = false): Promise<void> {
     this.#closing = true;
     const memory = [...this.#memory].filter(([, open]) => open.holds === 0);
     for (const [key] of memory) this.#memory.delete(key);
@@ -637,6 +649,7 @@ export class Seats {
     // What the seats told of their runs is kept before the close is done.
     await this.records?.settled();
     this.#files.clear();
+    if (last) this.#ended = true;
   }
 }
 

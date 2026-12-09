@@ -1471,7 +1471,10 @@ export interface Harness {
    * with `HarnessClosed` (from `rp-harness/helpers`; `code` `harness_closed`, `entry` the member's
    * name as written here: `live.tell`, `jobs.start`). A read of the jobs takes up nothing a restart
    * left: it answers as the host's store keeps them. His word to a question is refused as `closed`
-   * (`ApprovalDelivery`).
+   * (`ApprovalDelivery`). Once its close has begun, no session's database is opened for new work;
+   * once it has resolved, none is opened at all and none is held: a read that would open one fails
+   * with `HarnessClosed` (`entry` `database`), and a stop (`talks.stop`, `live.stopSession`) answers
+   * false, as nothing is at work. Every other read answers as before.
    */
   close(): Promise<void>;
 }

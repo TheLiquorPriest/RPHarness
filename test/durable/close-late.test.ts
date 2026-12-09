@@ -117,6 +117,35 @@ test("a parked job is not taken up by a list asked once the close has begun: the
   }
 }, 30_000);
 
+test("once the close has resolved nothing opens a database: a read of a talk is refused as closed, a talk's stop and a session's stop answer that nothing is at work, a turn is told the application stopped and a job's start is refused; every database stays free", async () => {
+  const model = silent(2);
+  const s = await stage({ durable: true, files: FILES, answers: Array(8).fill(model.answer) });
+  try {
+    void s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
+    await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: is the gate shut?");
+    await model.all;
+    await s.harness.close();
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    const read = await s.harness.talks!.read(THREAD).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(read).toBeInstanceOf(HarnessClosed);
+    expect(read).toMatchObject({ code: "harness_closed", entry: "database" });
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    expect(await s.harness.talks!.stop(THREAD)).toBe(false);
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    expect(await s.harness.live.stopSession(USER, CHAT, "warden")).toBe(false);
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    expect((await s.harness.answer({ ...request("t9", { lead: "keeper" }), scope: { ...request("t9").scope, session: "s9" } }, new WatchedSink(), new AbortController().signal)).error).toMatchObject({ code: "closed" });
+    expect(await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s8" }, { agent: "keeper", brief: "Fixture: count the lamps." }).catch((error: unknown) => error)).toMatchObject({ code: "harness_closed" });
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    expect([...new Bun.Glob("**/sessions/{s8,s9}/rph.sqlite").scanSync({ cwd: s.dir })]).toEqual([]);
+  } finally {
+    await s.close();
+  }
+}, 30_000);
+
 for (const what of ["talk", "piece"] as const) {
   for (const two of [false, true]) {
     test(`${two ? "two stops" : "a stop"} of a ${what}'s run asked as the close begins, the store refusing every write of a stop, ${two ? "each answer" : "answers"} once its database is closed again`, async () => {

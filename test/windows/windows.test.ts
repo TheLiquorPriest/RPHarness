@@ -2,10 +2,11 @@
 // its parts and their versions, a lock and the owner's amendment of it, members added and removed, and
 // its conversation, whose words go to its owner and writers and never to a reader; a scene's window
 // read as two lines stand; a window laid out for a member and for nobody else; a window read whole by
-// a host, every version whole; the turn's reply draft as the window `reply`; and a window a call names
-// by a name that moved. Every text is invented.
+// a host, every version whole; the turn's reply draft as the window `reply`; a window a call or a host
+// names by a name that moved; and a window kept before a name moved, whose members written by the old
+// name are the new one. Every text is invented.
 import { expect, test } from "bun:test";
-import type { SharedWindowView } from "../../src/contract";
+import type { AgentRef, SharedWindowView } from "../../src/contract";
 import { movesOf } from "../../src/files/moved";
 import { ReplyDraft } from "../../src/reply/draft";
 import { windowReader } from "../../src/windows";
@@ -218,4 +219,52 @@ test("a call that names a window by a name that moved finds the new window from 
   // `camp*` moves a pattern: a window a call names by a name it matches keeps that name.
   ok(await shared.make(GM, "campside", { life: "turn" }));
   expect([shared.role(GM, "campside"), shared.role(GM, "fireside")]).toEqual(["owner", undefined]);
+});
+
+test("a host reads a window by a name that moved, as the host's table gives it at the read", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  ok(await shared.make(GM, "hearth", { life: "scene", parts: [{ name: "fire", text: "The fire is low." }] }));
+  await f.settled();
+  const files = { ...f.files, moved: async () => ({ windows: { campfire: "hearth" } }) };
+  const read = windowReader({ files, places: async (scope) => PLACES(scope.turn ?? "t1"), line: () => lineOf(() => ["t1"]) });
+  const view = await read({ user: "u1", chat: "c1", session: "s1", turn: "t1" }, "campfire");
+  expect([view?.name, view?.parts.map((part) => part.name)]).toEqual(["hearth", ["fire"]]);
+});
+
+test("a window kept before a name moved: a member written by the old name is the new one, for a role, for whom a line wakes and for a change of members, and a session still kept under its old key keeps its role", async () => {
+  const f = folder();
+  const CHIEF: AgentRef = { id: "chief-1", definition: "chief", key: "chief" };
+  const SLUICER: AgentRef = { id: "sluicer-1", definition: "sluicer", key: "sluicer" };
+  // Made before the move: the chief's, with the sluicer's session and every pilot as its writers; and one the sluicer made.
+  const before = windows(f, "t1", () => ["t1", "t2"]);
+  ok(await before.shared.make(CHIEF, "lock", { life: "scene", members: [{ who: "@sluicer", as: "writer" }, { who: "pilot", as: "writer" }], parts: [{ name: "gate", text: "The gate is shut." }] }));
+  ok(await before.shared.make(SLUICER, "sluice", { life: "scene" }));
+  await f.settled();
+  // After it, `sluicer` is `lockkeeper` and `pilot` is `navigator`.
+  const { shared } = windows(f, "t2", () => ["t1", "t2"], { moves: movesOf({ definitions: { sluicer: "lockkeeper", pilot: "navigator" } }) });
+  const NEW: AgentRef = { id: "lockkeeper-1", definition: "lockkeeper", key: "lockkeeper" };
+  const KEPT: AgentRef = { id: "lockkeeper-2", definition: "lockkeeper", key: "sluicer" };
+  const HELPER: AgentRef = { id: "lockkeeper-3", definition: "lockkeeper" };
+  const NAVIGATOR: AgentRef = { id: "navigator-1", definition: "navigator" };
+  ok(await shared.read(NEW, "lock"));
+  expect([shared.role(NEW, "lock"), shared.role(KEPT, "lock"), shared.role(NAVIGATOR, "lock"), shared.role(HELPER, "lock")]).toEqual(["writer", "writer", "writer", undefined]);
+  ok(await shared.write(NEW, "lock", "gate", { text: "The gate is open." }));
+  ok(await shared.write(NAVIGATOR, "lock", "gate", { old: "open", new: "wide open", all: false }));
+  // A line wakes the session by the new name, and never the speaker, by either name.
+  expect(await shared.say(CHIEF, "lock", "Who opened the gate?")).toEqual({ hear: ["lockkeeper"] });
+  expect(await shared.say(KEPT, "lock", "I did.")).toEqual({ hear: ["chief"] });
+  expect(await shared.say(NEW, "lock", "I did.")).toEqual({ hear: ["chief"] });
+  // A change of members names a member by either name.
+  ok(await shared.members(CHIEF, "lock", { add: [{ who: "@lockkeeper", as: "reader" }] }));
+  expect(ok(await shared.read(KEPT, "lock")).members).toEqual({ owner: "@chief", writers: ["pilot"], readers: ["@lockkeeper"] });
+  expect(shared.role(KEPT, "lock")).toBe("reader");
+  ok(await shared.members(CHIEF, "lock", { remove: ["@sluicer", "navigator"] }));
+  expect(ok(await shared.read(CHIEF, "lock")).members).toEqual({ owner: "@chief", writers: [], readers: [] });
+  expect([shared.role(NEW, "lock"), shared.role(KEPT, "lock"), shared.role(NAVIGATOR, "lock")]).toEqual([undefined, undefined, undefined]);
+  // The sluicer's window is the session's by the new name, whose owner it stays by either name.
+  ok(await shared.read(NEW, "sluice"));
+  expect(shared.role(NEW, "sluice")).toBe("owner");
+  expect(await shared.members(NEW, "sluice", { remove: ["@lockkeeper"] })).toMatchObject({ refused: "owner_stays", owner: "@sluicer" });
+  expect(await shared.members(KEPT, "sluice", { add: [{ who: "@lockkeeper", as: "writer" }] })).toMatchObject({ refused: "owner_stays", owner: "@sluicer" });
 });

@@ -398,6 +398,7 @@ describe("read", () => {
         "agents/k2/agent.yml": 'description: "The second keeper."\n',
         "agents/k2/config.yml": "- one\n- two\n",
         "agents/k2/tools.yml": 'tools:\n  no_such: "reach"\nfamilies:\n  nowhere: "out"\n',
+        "agents/k2/skills.yml": 'skills:\n  "": "when"\n',
       },
     });
     const g = loadGuidance(b.host.files, scope);
@@ -420,6 +421,7 @@ describe("read", () => {
       ["agents/k1/tools.yml", 1, '`tools` maps each name to its state, one `name: "state"` line each. As written it is left out.'],
       ["agents/k1/tools.yml", 4, "`as.wizard` is no section of `tools.yml`. Its sections are `as.<way>` (session, helper, fork, job, job-helper, reader or talk), `for.<purpose>` and `playing.user`. It is left out."],
       ["agents/k2/config.yml", 1, "`config.yml` holds keys, each `name: value` on a line of its own or nested under one. As written, none of it is read."],
+      ["agents/k2/skills.yml", 2, "`skills` has an entry with no name. It is left out."],
       ["agents/k2/tools.yml", 2, "`tools` names no_such, and there is no tool of that name. It is left out."],
       ["agents/k2/tools.yml", 4, "`families` names nowhere, and there is no family of tools of that name. It is left out."],
     ]);
@@ -639,5 +641,51 @@ describe("a name that moved", () => {
     expect(scribe.speaks).toEqual(["play/*", "@warden", "hut"]);
     expect([await maySpeak(scribe, ["play/east"]), await maySpeak(scribe, ["hut"]), await maySpeak(scribe, ["tent"])]).toEqual([true, true, false]);
     expect((await g.rules()).find((rule) => rule.name === "tide")?.agents).toEqual(["warden"]);
+  });
+
+  test("its three wording folders kept under the old name are the new name's: his own rule reaches the agent in ours' place, as the Rules view says, and his own part and tool text are what it reads", async () => {
+    const always = (text: string) => `---\ndescription: The tide at the lock.\nagents: all\n---\n${text}\n`;
+    const whole = (name: string) => `---\nname: ${name}\ndescription: Keeps the lock of the point.\ntools: []\nreads: [rules]\n---\nThe ${name}.\n`;
+    b = await bench({
+      shipped: {
+        ".agents/lockkeeper.md": whole("lockkeeper"),
+        ".agents/ferryman.md": whole("ferryman"),
+        ".rules/tide.md": always("Ours: the tide is high tonight."),
+        ".prompts/tool-notices.md": "---\nformat: lines\n---\nfailed: {{tool}} failed.\n",
+        ".tools/task.md": "Our task.\n",
+      },
+      global: {
+        ".rules/sluicer/tide.md": always("His: the sluice stands open tonight."),
+        ".prompts/sluicer/tool-notices.md": "---\nformat: lines\n---\nfailed: The sluice jammed on {{tool}}.\n",
+        ".tools/sluicer/task.md": "His task, at the sluice.\n",
+      },
+    });
+    const g = loadGuidance(moving(b, { definitions: { sluicer: "lockkeeper" } }), scope);
+    const rules = async (agent: string) => (await g.stack(agent)).entries.flatMap((entry) => (entry.kind === "rule" ? [entry.text?.trim()] : []));
+    expect(await rules("lockkeeper")).toEqual(["His: the sluice stands open tonight."]);
+    expect(await rules("ferryman")).toEqual(["Ours: the tide is high tonight."]);
+    expect((await g.rules()).find((rule) => rule.path === "@global/.rules/sluicer/tide.md")).toMatchObject({ name: "lockkeeper/tide", inForce: true });
+    const as = g.as("lockkeeper");
+    const notices = await as.part("tool-notices");
+    expect(notices?.format === "lines" ? notices.line("failed", { tool: "task" }) : undefined).toBe("The sluice jammed on task.");
+    const task = await as.tool("task");
+    expect(task?.format === "template" ? task.render().text.trim() : undefined).toBe("His task, at the sluice.");
+    expect(said(await g.problems(), "@global/")).toEqual([]);
+  });
+
+  test("a wording file kept under the old name beside one of the new name at its level is said and not read: the new one's is", async () => {
+    b = await bench({
+      shipped: { ".prompts/tool-notices.md": "---\nformat: lines\n---\nfailed: {{tool}} failed.\n" },
+      global: {
+        ".prompts/sluicer/tool-notices.md": "---\nformat: lines\n---\nfailed: The old sluice jammed on {{tool}}.\n",
+        ".prompts/lockkeeper/tool-notices.md": "---\nformat: lines\n---\nfailed: The new lock jammed on {{tool}}.\n",
+      },
+    });
+    const g = loadGuidance(moving(b, { definitions: { sluicer: "lockkeeper" } }), scope);
+    const notices = await g.as("lockkeeper").part("tool-notices");
+    expect(notices?.format === "lines" ? notices.line("failed", { tool: "task" }) : undefined).toBe("The new lock jammed on task.");
+    expect(said(await g.problems(), "@global/")).toEqual([
+      ["@global/.prompts/sluicer/tool-notices.md", undefined, "`@global/.prompts/sluicer/tool-notices.md` is kept under sluicer, which is lockkeeper now, and `@global/.prompts/lockkeeper/tool-notices.md` stands at the same level. This one is not read."],
+    ]);
   });
 });

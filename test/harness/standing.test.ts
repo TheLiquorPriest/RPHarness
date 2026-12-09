@@ -389,19 +389,19 @@ test("a stretch that plays a character by the host's id, refused a piece that pl
 
 test("a stretch whose request hook throws on its seat ends failed with the cause whole, and its session is free: the next words said to it are worked", async () => {
   const GM_TIDES = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [tide_table]\n---\nFixture GM: rule on what you are asked.\n";
-  // After the tide table has run, the file port's `layers` is asked three times before the stretch's
-  // next request: twice by the rule engine (for the tool's answer, then after the step's tools), which
-  // keeps a failure of its own reading as a problem of its files and goes on, and then by the runner's
-  // request hook, which reads the agents' files afresh to tell the stretch what of them changed. That
-  // third call fails, once, as a full disk would: it is the first call whose failure nothing catches.
-  const disk = { layers: -1 };
+  // From the moment the tide table runs until the stretch's run has ended, every `layers` call of the
+  // file port fails, as a full disk would. The rule engine keeps a failure of its own reading as a
+  // problem of its files and goes on; the runner's request hook, which reads the agents' files afresh to
+  // tell the stretch what of them changed, lets its failure through, and that is the one the stretch
+  // ends on.
+  const disk = { full: false };
   const failing = (files: FilesPort): FilesPort =>
     new Proxy(files, {
       get(target, key, receiver) {
         const value = Reflect.get(target, key, receiver) as unknown;
         if (key !== "layers" || typeof value !== "function") return value;
         return (...args: unknown[]) => {
-          if (disk.layers >= 0 && (disk.layers += 1) === 3) throw new Error("Fixture: the disk is full.");
+          if (disk.full) throw new Error("Fixture: the disk is full.");
           return (value as (...given: unknown[]) => unknown).apply(target, args);
         };
       },
@@ -413,7 +413,7 @@ test("a stretch whose request hook throws on its seat ends failed with the cause
         tier: "read",
         description: "Fixture: gives the tide table.",
         run: async () => {
-          disk.layers = 0;
+          disk.full = true;
           return said("Fixture tides: high water at six.");
         },
       },
@@ -424,7 +424,12 @@ test("a stretch whose request hook throws on its seat ends failed with the cause
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
   const ended = s.trace.of("run_ended").length;
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: look at the tide.")).toBe("woken");
-  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  // The disk is mended as the stretch's run ends.
+  await s.trace.seen(() => {
+    if (s.trace.of("run_ended").length < ended + 1) return false;
+    disk.full = false;
+    return true;
+  });
   expect(s.trace.of("run_ended").at(-1)?.event.outcome).toMatchObject({ status: "failed", error: { code: "failed", detail: "Fixture: the disk is full." } });
   expect(s.logged.filter((line) => line.message === "A standing session's stretch failed.").map((line) => line.fields?.["error"])).toEqual(["Fixture: the disk is full."]);
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "failed", error: "Fixture: the disk is full." } });

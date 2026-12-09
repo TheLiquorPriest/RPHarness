@@ -1,9 +1,13 @@
-// A name that moved (`4.01-definitions.md`, section 7), as a turn reads it: a request that names its
-// lead by the old name plays the new definition, and its ref, its records and its opening go by the
-// new name. The host's table of names, the definitions and every word here are invented.
+// A name that moved (`4.01-definitions.md`, section 7), as a turn and the folder host read it: a
+// request that names its lead by the old name plays the new definition, and its ref, its records and
+// its opening go by the new name; a standing session kept under the old name keeps its own folder,
+// and reads and writes what it kept there; and the host reads a window by the old name. The host's
+// table of names, the definitions and every word here are invented.
 import { afterEach, expect, test } from "bun:test";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { FilesPort } from "../../src/contract";
-import { request, type Stage, stage, textOf } from "./support";
+import { CHARACTER, CHAT, request, type Stage, stage, textOf, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -12,6 +16,18 @@ afterEach(async () => {
 });
 
 const CAPTAIN = "---\nname: captain\ndescription: Fixture lead.\nmodel: default\ntools: []\ngiven: [prompt:*]\n---\nFixture captain: you run the turn.\n";
+const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say, window]\ngiven: [prompt:*]\n---\nFixture chief: you run the turn.\n";
+const KEEPER = (name: string): string => `---\nname: ${name}\ndescription: Fixture keeper of the lamp.\nmodel: default\nstanding: true\ntools: [file_read, file_write]\n---\nFixture keeper: you keep the lamp.\n`;
+
+/** The text a tool call's answer came back with. */
+function answered(s: Stage, id: string): string {
+  return (s.trace.of("tool_ended").find((record) => record.event.callId === id)?.event.result.content ?? []).map((part) => (part.type === "text" ? part.text : "")).join("");
+}
+
+/** The host's table of names that moved, as the folder host keeps it. */
+async function moves(s: Stage, table: object): Promise<void> {
+  await writeFile(join(s.dir, "host", "moved.json"), JSON.stringify(table), "utf8");
+}
 
 test("a turn's request that names its lead by a name that moved plays the new definition: its ref, its records and its opening go by the new name", async () => {
   const moved = (files: FilesPort): FilesPort => ({ ...files, moved: async () => ({ definitions: { chief: "captain" } }) });
@@ -22,4 +38,53 @@ test("a turn's request that names its lead by a name that moved plays the new de
   expect(s.trace.of("run_ended").map((record) => record.agent?.definition)).toEqual(["captain"]);
   // Its opening is the new definition's, made from its file.
   expect((s.model.requests[0]?.messages ?? []).map((message) => textOf(message)).join("\n")).toContain("Fixture captain: you run the turn.");
+});
+
+test("a session kept under a name that moved keeps its own folder: what it kept under the old name it reads and writes there after the move; once a folder stands under the new name, that one is its own", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/keeper.md": KEEPER("keeper") },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@keeper", text: "Fixture words: note the oil.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "file_write", args: { path: "workspace/agents/keeper/notes.md", op: "write", text: "Fixture notes: the lamp needs oil." }, id: "w-1" }] },
+      { pieces: [{ text: "Noted." }] },
+      { pieces: [{ text: "<reply>Fixture reply: the keeper takes note.</reply>" }] },
+      { pieces: [{ call: "file_read", args: { path: "workspace/agents/keeper/notes.md" }, id: "r-1" }, { call: "file_write", args: { path: "workspace/agents/keeper/notes.md", op: "write", text: "Fixture notes: the lamp is filled." }, id: "w-2" }] },
+      { pieces: [{ text: "The lamp is filled." }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  // The name moves: the host's table says so, and the definition is kept under the new name.
+  await moves(s, { definitions: { keeper: "warden" } });
+  await rm(join(s.dir, "files", ".agents", "keeper.md"));
+  await writeFile(join(s.dir, "files", ".agents", "warden.md"), KEEPER("warden"), "utf8");
+
+  const ended = s.trace.of("run_ended").length;
+  expect(await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: fill the lamp.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  // It went on under its kept key as the new definition; what it kept it read, and it wrote there again.
+  expect(s.trace.of("stretch_began").map((record) => [record.agent?.key, record.agent?.definition])).toEqual([
+    ["keeper", "keeper"],
+    ["keeper", "warden"],
+  ]);
+  expect(answered(s, "r-1")).toContain("Fixture notes: the lamp needs oil.");
+  const kept = join(s.dir, "files", "chats", CHARACTER, CHAT, "workspace", "agents");
+  expect(await readFile(join(kept, "keeper", "notes.md"), "utf8")).toBe("Fixture notes: the lamp is filled.");
+  // The host gives the folder kept under the old name as its own, until one stands under the new name.
+  const scope = { user: USER, chat: CHAT, session: "s1", turn: "t1" };
+  const agent = { id: "keeper-1", definition: "warden", key: "keeper" };
+  expect((await s.env.files.places(scope, agent)).own).toBe("workspace/agents/keeper/");
+  await mkdir(join(kept, "warden"), { recursive: true });
+  expect((await s.env.files.places(scope, agent)).own).toBe("workspace/agents/warden/");
+});
+
+test("the host reads a window by a name that moved: the new one is found", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF },
+    answers: [{ pieces: [{ call: "window", args: { make: { name: "campfire", life: "scene", parts: [{ name: "fire", text: "Fixture: the fire is low." }] } }, id: "m-1" }] }, { pieces: [{ text: "<reply>Fixture reply: the fire is lit.</reply>" }] }],
+  }));
+  await moves(s, { windows: { campfire: "hearth" } });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  const scope = { user: USER, chat: CHAT, session: "s1", turn: "t1" };
+  const read = await s.harness.windows.read(scope, "campfire");
+  expect([read?.name, read?.parts.map((part) => part.versions.at(-1)?.text)]).toEqual(["hearth", ["Fixture: the fire is low."]]);
 });

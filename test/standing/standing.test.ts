@@ -564,4 +564,17 @@ describe("a standing session's life", () => {
     const fresh = rig({ moved: { definitions: { keeper: "warden" } } });
     expect(await fresh.standing.resolve(fresh.scope, "keeper", undefined)).toEqual({ key: "warden" });
   });
+
+  test("a window's member written by a name that moved reaches the session kept under the old name, whichever name the window gives; with none kept, the new name's", async () => {
+    const heard = async (hear: string, kept: boolean) => {
+      const r = rig({ moved: { definitions: { keeper: "warden" } } });
+      if (kept) keptUnder(r, "keeper");
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      const got = await words(r, { window: "lamp", hear: [hear] } as never, "Fixture words: the lamp?", { cause, wait: true });
+      return [got.kind === "window" ? got.answers.map((one) => one.by) : got, r.inputs.map((input) => [input.key, input.definition])];
+    };
+    expect(await heard("warden", true)).toEqual([["keeper"], [["keeper", "warden"]]]);
+    expect(await heard("keeper", true)).toEqual([["keeper"], [["keeper", "warden"]]]);
+    expect(await heard("keeper", false)).toEqual([["warden"], [["warden", "warden"]]]);
+  });
 });

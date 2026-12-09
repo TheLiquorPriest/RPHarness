@@ -710,4 +710,27 @@ describe("a name that moved", () => {
     expect([(await g.definition("keeper"))?.name, (await g.definition("warden"))?.name, (await g.definition("beacon"))?.name, (await g.definition("lamp"))?.name]).toEqual(["keeper", "warden", "beacon", "warden"]);
     expect((await g.problems()).filter((one) => one.path === "")).toEqual([{ path: "", message: "The names that moved name each other in a circle (warden, keeper, beacon). None of them is read as moved." }]);
   });
+
+  test("kept at one level under more than one name it bore, with none under the name it bears, is read from the name it bore last, whichever the listing gives first; each other is said and not read; and so for a skill", async () => {
+    b = await bench({
+      shipped: { ".agents/beacon/agent.yml": 'description: "Keeps the beacon."\n', ".agents/oak/agent.yml": 'description: "Keeps the oak of the point."\n' },
+      global: {
+        ".agents/keeper/config.yml": 'effort: "low"\n',
+        ".agents/warden/config.yml": 'effort: "high"\n',
+        ".agents/yew/config.yml": 'effort: "low"\n',
+        ".agents/ash/config.yml": 'effort: "high"\n',
+        ".skills/tides/SKILL.md": skill("tides", "The old reckoning of the tides."),
+        ".skills/neaps/SKILL.md": skill("neaps", "The newer reckoning of the tides."),
+      },
+    });
+    const g = loadGuidance(moving(b, { definitions: { keeper: "warden", warden: "beacon", yew: "ash", ash: "oak" }, skills: { tides: "neaps", neaps: "tide-tables" } }), scope);
+    const [beacon, oak] = await Promise.all([g.definition("beacon"), g.definition("oak")]);
+    expect([beacon?.effort, beacon?.keys.key("config", "effort")?.source.path, oak?.effort, oak?.keys.key("config", "effort")?.source.path]).toEqual(["high", "@global/.agents/warden/config.yml", "high", "@global/.agents/ash/config.yml"]);
+    expect((await g.skill("tide-tables"))?.description).toBe("The newer reckoning of the tides.");
+    expect(said(await g.problems(), "@global/").sort()).toEqual([
+      ["@global/.agents/keeper/config.yml", undefined, "`@global/.agents/keeper/config.yml` is kept under keeper, which is beacon now, and `@global/.agents/warden/config.yml` stands at the same level. This one is not read."],
+      ["@global/.agents/yew/config.yml", undefined, "`@global/.agents/yew/config.yml` is kept under yew, which is oak now, and `@global/.agents/ash/config.yml` stands at the same level. This one is not read."],
+      ["@global/.skills/tides/SKILL.md", undefined, "`@global/.skills/tides/SKILL.md` is kept under tides, which is tide-tables now, and `@global/.skills/neaps/SKILL.md` stands at the same level. This one is not read."],
+    ]);
+  });
 });

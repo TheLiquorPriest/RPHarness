@@ -21,7 +21,7 @@ import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { machineEnv } from "../hosts/disk";
 import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -140,7 +140,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     ...(env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
-  const machine = new NodeExecutionEnv({ cwd: process.cwd() });
+  const machine = machineEnv();
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
   // The harness's picture processor and the model layer's draw: what `picture_draw` works with in every run.
   const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images };

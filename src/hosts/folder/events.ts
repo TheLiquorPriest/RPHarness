@@ -11,12 +11,12 @@
 // its own records (`sessions/<session>/`, its list of tools). `events.jsonl` and `trace.jsonl` are
 // logs that only grow: each is written again whole without those lines, in the same order as the
 // lines appended to it, so no line is lost between, and moved over the old one. The job records are
-// the store's, which the forget takes out through it; the files of the tree are taken out by whoever
-// removes the folders the forget names.
+// the store's, which the forget takes out through it. Its own records of their turns go too, and the
+// folders and files of the tree the forget names, exactly those.
 
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { Clock, RunScope, Scope, TurnEvents } from "../../contract/index";
 import type { Appender, Serial } from "./disk";
 import { readLines, safeId, sha256, writeWhole } from "./disk";
@@ -90,11 +90,32 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appen
       const sessions = new Set(taken.sessions);
       const jobs = new Set(taken.jobs);
       const records = site.chatRecords(scope.chat);
-      await appender.rewrite(eventsPath(site, at), (value) => !ofForgotten(value, sessions, jobs));
+      const told = await appender.rewrite(eventsPath(site, at), (value) => !ofForgotten(value, sessions, jobs));
       const traced = await appender.rewrite(tracePath(site, at), (value) => !ofForgotten(value, sessions, jobs));
       const runs = new Set(traced.flatMap((value) => (typeof value === "object" && value !== null && typeof (value as { run?: unknown }).run === "string" ? [(value as { run: string }).run] : [])));
       for (const run of runs) await rm(deltasPath(site, at, run), { force: true });
       for (const session of sessions) await rm(join(records, "sessions", safeId("session", session)), { recursive: true, force: true });
+      // Its own records of their turns (the prompt it was given for each, where it found it): a turn id another session also played, whose lines stay, keeps its record, which is that session's.
+      const turnOf = (value: unknown): string[] => {
+        const turn = typeof value === "object" && value !== null ? (value as { scope?: { turn?: unknown } }).scope?.turn : undefined;
+        return typeof turn === "string" ? [turn] : [];
+      };
+      const stays = new Set((await readLines(eventsPath(site, at))).flatMap(turnOf));
+      for (const turn of new Set(told.flatMap(turnOf))) if (!stays.has(turn)) await rm(site.turnRecords(scope.chat, turn), { recursive: true, force: true });
+      // The tree: exactly the folders and files the forget named, each inside the chat's folder.
+      const base = await site.chatFolder(at);
+      const inside = (path: string): string | undefined => {
+        const full = resolve(base, path);
+        return full.startsWith(`${base}${sep}`) ? full : undefined;
+      };
+      for (const folder of taken.folders) {
+        const full = inside(folder);
+        if (full !== undefined) await rm(full, { recursive: true, force: true });
+      }
+      for (const file of taken.files) {
+        const full = inside(file);
+        if (full !== undefined) await rm(full, { force: true });
+      }
     },
   };
 }

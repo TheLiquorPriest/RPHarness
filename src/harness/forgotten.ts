@@ -14,8 +14,9 @@ import type { Environment } from "../contract";
 import { forgetRoots } from "../durable/sessions";
 import { forgetFields } from "../files/preview";
 import { dropKeptTurns, keptTurns } from "../prompt/memory";
+import { TRANSCRIPTS } from "./requests";
 import type { SessionListing } from "../sessions/listing";
-import { forgetStanding } from "../standing/standing";
+import { forgetStanding, standingAgentsOf } from "../standing/standing";
 import { forgetMemories } from "./sessions";
 import { forgetTalks } from "./talk";
 
@@ -23,6 +24,9 @@ import { forgetTalks } from "./talk";
 export interface Taken {
   sessions: ReadonlySet<string>;
   jobs: ReadonlySet<string>;
+  /** The tree's folders and files of them, which the host removes (`ForgetTaken`). */
+  folders?: readonly string[];
+  files?: readonly string[];
 }
 
 /** What reaching the host's keeping needs, and what this process keeps of a session in memory to let go of. */
@@ -79,7 +83,7 @@ export async function heldOutside(keeping: Keeping, user: string, chat: string, 
 export async function takeOutside(keeping: Keeping, user: string, chat: string, taken: Taken): Promise<void> {
   keeping.inProcess?.(user, chat, taken.sessions);
   await inStore(keeping, user, chat, taken, false);
-  await keeping.env.events.forgotten?.({ user, chat }, { sessions: [...taken.sessions], jobs: [...taken.jobs] });
+  await keeping.env.events.forgotten?.({ user, chat }, { sessions: [...taken.sessions], jobs: [...taken.jobs], folders: [...(taken.folders ?? [])], files: [...(taken.files ?? [])] });
 }
 
 /** Each folder of the tree the taken sessions keep their files in, by the path the host's files port gives for it, each once. */
@@ -87,4 +91,25 @@ export async function foldersOf(files: Environment["files"], user: string, chat:
   const out = new Set<string>();
   for (const session of sessions) out.add((await files.places({ user, chat, session })).session);
   return [...out];
+}
+
+/**
+ * Each file of the tree that belongs to the taken sessions and lies in a folder that stays: a
+ * standing session's stretch is a piece of the run that woke it, so what its agent did, its
+ * transcript and its kept requests, is written in that run's turn folder, a session's that stays
+ * (`transcripts/<definition>-<handle>…`). Found before anything is taken, by its name, in every
+ * transcripts folder of the chat; none under a folder the forget names already.
+ */
+export async function filesOf(env: Pick<Environment, "files" | "store">, user: string, chat: string, sessions: ReadonlySet<string>, folders: readonly string[]): Promise<string[]> {
+  const agents = await standingAgentsOf(env.store, user, chat, sessions);
+  const [first] = sessions;
+  if (agents.length === 0 || first === undefined) return [];
+  const names = agents.map(({ definition, handle }) => new RegExp(`^${`${definition}-${handle}`.replace(/[^A-Za-z0-9_-]/g, "-")}(-[0-9]+)?\\.`));
+  const found = await env.files.find({ user, chat, session: first }, { by: "glob", pattern: `**/${TRANSCRIPTS}*`, limit: Number.POSITIVE_INFINITY });
+  if (found.status !== "found") return [];
+  return found.hits
+    .filter((hit) => hit.type === "file" && !folders.some((folder) => hit.path.startsWith(folder)))
+    .filter((hit) => names.some((name) => name.test(hit.path.slice(hit.path.lastIndexOf("/") + 1))))
+    .map((hit) => hit.path)
+    .sort();
 }

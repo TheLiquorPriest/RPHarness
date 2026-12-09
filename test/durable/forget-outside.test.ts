@@ -7,8 +7,7 @@
 // the tree that holds files of what was forgotten, and once those are removed no file holds the
 // session's words. The other session keeps all of its own. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { RecordedRequest, Reply } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
@@ -98,7 +97,7 @@ test("a forget takes out of the host's store and the folder host's own files eve
   expect((await s.env.store.list({ user: USER }, "usage/")).sort()).toEqual(spend);
 }, 60_000);
 
-test("the plan and the forget name every folder of the tree that holds the session's files, and with those removed no file of the tree holds its words", async () => {
+test("the plan and the forget name every folder of the tree that holds the session's files, the folder host removes exactly those, and no file of the tree holds its words", async () => {
   const s = await played();
   const files = join(s.dir, "files");
   const plan = await s.harness.sessions.forget(scope("s1", "s1-t1"), { plan: true });
@@ -109,10 +108,9 @@ test("the plan and the forget name every folder of the tree that holds the sessi
   // The session's own folder and each of its jobs' sessions' folders.
   expect(deed.folders).toHaveLength(1 + deed.jobs.length);
   const s2Before = holding(files, "s2");
-  expect(Object.keys(holding(files, "s1")).length).toBeGreaterThan(0);
-  // The folder host gives each folder by its path in the chat's level of the tree.
+  // The folder host gives each folder by its path in the chat's level of the tree, and removed each as it was told the forget.
   const level = dirname(await s.env.durable!.file({ user: USER, chat: CHAT }));
-  for (const folder of deed.folders) await rm(join(level, folder), { recursive: true, force: true });
+  for (const folder of deed.folders) expect(existsSync(join(level, folder))).toBe(false);
   await s.harness.close();
   expect(holding(files, "s1")).toEqual({});
   expect(holding(files, "s2")).toEqual(s2Before);

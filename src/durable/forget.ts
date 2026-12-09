@@ -75,13 +75,16 @@ interface Note {
   earlier?: { session: string; path: string; bytes: number; mtime: number }[];
   sessions?: string[];
   jobs?: string[];
+  /** The tree's folders and files of what it takes (`ForgetTaken`), for the host to remove when the forget is finished. */
+  folders?: string[];
+  files?: string[];
 }
 
 /** What finishing a forget is told: the clock, where to log, and what takes out of the host's keeping what the harness kept for the sessions and jobs it took, outside the database (none: nothing is kept there). */
 export interface ForgetHooks {
   now: () => number;
   log: Log;
-  outside?: (taken: { sessions: string[]; jobs: string[] }) => Promise<void>;
+  outside?: (taken: { sessions: string[]; jobs: string[]; folders: string[]; files: string[] }) => Promise<void>;
 }
 
 /** Each session's root, by the session (the host's store); each job's own session, and the session it was started in where its record names one, by the job's id. */
@@ -265,7 +268,7 @@ async function finish(seat: Seat, session: string, note: Note, hooks: ForgetHook
       }
     }, seat.own);
   }
-  await hooks.outside?.({ sessions: note.sessions ?? [session], jobs: note.jobs ?? [] });
+  await hooks.outside?.({ sessions: note.sessions ?? [session], jobs: note.jobs ?? [], folders: note.folders ?? [], files: note.files ?? [] });
   let ms: number | undefined;
   if (removing) {
     const began = performance.now();
@@ -320,6 +323,8 @@ export interface ForgetOptions extends ForgetHooks {
   outsideHolds: boolean;
   /** The folders of the tree that hold files of what it takes, by the paths the host gave. */
   folders: string[];
+  /** The files of what it takes that lie in folders that stay, by the paths the host gave. */
+  files: string[];
   /** The chat's database's size in bytes with its log, as it stands. */
   bytes: () => number;
 }
@@ -372,9 +377,9 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   }
   const sessions = [...taken];
   const jobs = [...options.taken.jobs];
-  const counts = { session, ...footprint, sessions, jobs, folders: options.folders };
+  const counts = { session, ...footprint, sessions, jobs, folders: options.folders, files: options.files };
   if (options.plan) return { ...counts, done: false, earlier: paths, ...extra };
-  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs };
+  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs, folders: options.folders, files: options.files };
   await seat.harness.commit(async (tx) => {
     for (const one of mine) await tx.retireDoc(KEYS, one.key);
     const doc = await tx.doc(FORGETTING, session, null);

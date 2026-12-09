@@ -1737,6 +1737,12 @@ export async function forgetStanding(store: StorePort, user: string, chat: strin
   return count;
 }
 
+/** The agents of the chat's standing sessions among `sessions`, as their files are named: each one's definition and its handle (`<definition>-<handle>`, a second agent of one stretch `-<n>` after it). */
+export async function standingAgentsOf(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>): Promise<{ definition: string; handle: string }[]> {
+  const known = keysOf(await store.get({ user }, chatKeys(chat)));
+  return Object.entries(known).flatMap(([key, one]) => (sessions.has(standingSession(key)) ? [{ definition: one.definition, handle: safeKey(key) }] : []));
+}
+
 function keysOf(value: JsonValue | undefined): Record<string, { definition: string; plays?: string }> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as unknown as Record<string, { definition: string; plays?: string }>) : {};
 }

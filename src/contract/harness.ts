@@ -519,8 +519,10 @@ export interface ForgetTaken {
   sessions: string[];
   /** Every job the forget takes, by its id: each job those sessions started, a job's job among them; their records go from the host's store. */
   jobs: string[];
-  /** Every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these. */
+  /** Every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these and the `files`. */
   folders: string[];
+  /** Every file of the tree that belongs to what the forget takes and lies in a folder that stays, by its path as the host's `FilesPort.find` gives it: a standing session's transcripts and kept requests, written in the turn's folder of the session whose turn woke it. The harness removes none of them, and a host removes exactly these with the `folders`. */
+  files: string[];
   earlier: string[];
   /** The chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
   rewrite?: { ms: number; before: number; after: number };

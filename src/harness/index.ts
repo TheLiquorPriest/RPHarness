@@ -30,7 +30,7 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { foldersOf, heldOutside, takeOutside } from "./forgotten";
+import { filesOf, foldersOf, heldOutside, takeOutside } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -132,7 +132,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       standing.forgotten(user, chat, sessions);
     },
   };
-  seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs) });
+  seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs), folders: taken.folders, files: taken.files });
   // The carry of a chat's earlier databases at its open is a run of its own, with no agent, told at each root from its start to its end to the host's trace and the chat's live view (`carry`).
   const carries = new Map<string, { run: string; seq: number }>();
   seats.carrying = ({ user, chat }, progress) => {
@@ -434,12 +434,15 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
             earlier: (user, chat) => seats.earlier(user, chat, seats.latest),
             forget: async (scope, plan) => {
               if (scope.chat === undefined) return { session: scope.session, refused: "none" as const, earlier: [] };
+              // Values of parts its turns rendered that are not written yet land first, so the forget finds and takes them.
+              await fields.settled();
               const uncarried = await book.unkept(scope);
               const owners = await ownersOf(env.store, scope.user, scope.chat);
               const taken = takenBy(scope.session, owners);
               const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, taken);
               const folders = await foldersOf(env.files, scope.user, scope.chat, taken.sessions);
-              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, ...(uncarried !== undefined ? { uncarried } : {}) });
+              const files = await filesOf(env, scope.user, scope.chat, taken.sessions, folders);
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, ...(uncarried !== undefined ? { uncarried } : {}) });
             },
             compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
           }

@@ -6,8 +6,8 @@
 // earlier build kept in a database its chat's could not carry is said so. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFileSync, rmSync } from "node:fs";
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFileSync, existsSync, rmSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CHARACTER, CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
@@ -130,8 +130,10 @@ test("a forget of a session that stands only in an earlier database its chat cou
   expect(await s.harness.sessions.forget(scope, { plan: true })).toMatchObject({ session: "st-gm", done: false, earlier: [standing], uncarried });
   expect(await s.harness.sessions.forget(scope)).toMatchObject({ session: "st-gm", done: true, earlier: [standing], uncarried });
   const stateOf = async () => (await s.harness.sessions.earlier(USER, CHAT)).find((one) => one.session === "st-gm")?.state;
-  expect(await stateOf()).toEqual({ forgotten: expect.any(Number) });
-  // Made whole again, the earlier database is still never carried: what was forgotten stays forgotten.
+  // The folder host removed the session's folder, the earlier database in it with it.
+  expect(existsSync(standing)).toBe(false);
+  // Put back whole, the earlier database is still never carried: what was forgotten stays forgotten.
+  await mkdir(dirname(standing), { recursive: true });
   await writeFile(standing, whole);
   await s.restart(true);
   expect(await stateOf()).toEqual({ forgotten: expect.any(Number) });
@@ -139,7 +141,7 @@ test("a forget of a session that stands only in an earlier database its chat cou
   expect(await s.harness.sessions.forget(scope)).toEqual({ session: "st-gm", refused: "none", earlier: [standing] });
 });
 
-test("a forget of a session whose earlier build's database stands names that database, which still holds the session's records, and once its file is gone names none", async () => {
+test("a forget of a session whose earlier build's database stands names that database, which the folder host removes with the session's folder; after it none is named", async () => {
   dir = await mkdtemp(join(tmpdir(), "rph-forget-"));
   await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
   const earlier = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s2", "rph.sqlite");
@@ -150,8 +152,7 @@ test("a forget of a session whose earlier build's database stands names that dat
   await s.harness.jobs.cancel(USER, "id-54");
   expect(await s.harness.sessions.forget(scope, { plan: true })).toMatchObject({ session: "s2", done: false, earlier: [earlier] });
   expect(await s.harness.sessions.forget(scope)).toMatchObject({ session: "s2", done: true, earlier: [earlier] });
-  // Forgotten, the session's earlier database still stands, and is named.
-  expect(await s.harness.sessions.forget(scope)).toEqual({ session: "s2", refused: "none", earlier: [earlier] });
-  await rm(earlier);
+  // The folder host removed the session's folder, its earlier database with it: none is named after.
+  expect(existsSync(earlier)).toBe(false);
   expect(await s.harness.sessions.forget(scope)).toEqual({ session: "s2", refused: "none", earlier: [] });
 });

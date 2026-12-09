@@ -1,0 +1,182 @@
+// The whole of the user's place after a forget (task 4.112, `SessionsApi.forget`), read as bytes:
+// the chat's database and its log, every key and value of the host's store, the folder host's own
+// records, and every file of the tree, after the folder host has done what it is told. No word of
+// what was forgotten is left in any of them; every word of what stays is still somewhere. A new
+// place the harness writes a session's words to, and no forget takes, fails it. Three shapes:
+// A: s1 forgotten, s2 and s10 kept, their turns interleaved; s1 with thinking, a host tool, a
+//    helper, a job its lead started that starts a job of its own, a job the user started for it, a
+//    talk, a compaction.
+// B: s1 forked at t1 (s3) and at t2 (s4), each fork played on, then s1 forgotten.
+// C: a standing session (st-gm) woken by s1's turn, thinking, writing into s1's window, a payload
+//    in its inbox; st-gm forgotten, s1 kept.
+// Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import type { Scope } from "../../src/contract";
+import type { RecordedRequest } from "../../src/testing/rig";
+import { CHAT, request, said, type Stage, stage, USER, WatchedSink } from "../harness/support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close().catch(() => undefined);
+  open = undefined;
+});
+
+const NAMES: Record<string, string> = { s1: "one", s2: "two", s10: "ten", s3: "three", s4: "four", gm: "gm" };
+const mark = (who: string, kind: string): string => `QZ${who}-${kind}-mark`;
+const scope = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
+const def = (name: string, tools: string, extra = ""): string => `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\ntools: [${tools}]\n${extra}given:\n  - prompt:*\n---\nFixture ${name}: you do the work you are given and answer between <reply> and </reply> when you lead.\n`;
+
+function walk(dir: string, out: string[] = []): string[] {
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) walk(path, out);
+    else out.push(path);
+  }
+  return out;
+}
+
+/** Each file of the whole place holding any of `markers`, with the markers it holds. */
+function holding(dir: string, markers: readonly string[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const path of walk(dir)) {
+    const bytes = readFileSync(path);
+    const found = markers.filter((one) => bytes.includes(one));
+    if (found.length > 0) out[relative(dir, path)] = found;
+  }
+  return out;
+}
+
+async function jobsDone(s: Stage, at: number): Promise<void> {
+  await s.trace.seen(() => {
+    const states = new Map<string, string>();
+    for (const record of s.trace.records) if (record.event.kind === "job") states.set(record.event.job.id, record.event.job.state);
+    return states.size >= at && [...states.values()].every((state) => ["done", "failed", "cancelled"].includes(state));
+  });
+}
+
+/** Forgets, closes, and reads the whole place: nothing of `gone` anywhere, each of `kept` somewhere. */
+async function forgottenWhole(s: Stage, at: Scope, gone: readonly string[], kept: readonly string[]): Promise<void> {
+  expect(Object.keys(holding(s.dir, gone)).length).toBeGreaterThan(0);
+  expect(await s.harness.sessions.forget(at)).toMatchObject({ session: at.session, done: true });
+  await s.harness.close();
+  expect(holding(s.dir, gone)).toEqual({});
+  const left = new Set(Object.values(holding(s.dir, kept)).flat());
+  expect(kept.filter((one) => !left.has(one))).toEqual([]);
+}
+
+const KINDS_A = ["prompt-t1", "prompt-t2", "prompt-t3", "thinking", "args", "result", "brief", "helper", "agentjob", "jobanswer", "jobjobbrief", "jobjobanswer", "userjob", "userjobanswer", "talkmsg", "talkanswer", "summary", "reply-t1", "reply-t2", "reply-t3"];
+
+function routerA(asked: RecordedRequest) {
+  const system = JSON.stringify(asked.messages[0]);
+  const all = JSON.stringify(asked.messages);
+  const who = (["ten", "two", "one"] as const).find((n) => all.includes(`QZ${n}-`)) ?? "one";
+  const m = (kind: string) => mark(who, kind);
+  const role = system.includes("Fixture chief") ? "chief" : system.includes("Fixture keeper") ? "keeper" : system.includes("Fixture scribe") ? "scribe" : "other";
+  if (role === "other") return { pieces: [{ text: m("summary") }] };
+  if (role === "scribe") return { pieces: [{ text: all.includes(m("jobjobbrief")) ? m("jobjobanswer") : m("helper") }] };
+  if (role === "keeper") {
+    if (all.includes(m("talkmsg"))) return { pieces: [{ text: m("talkanswer") }] };
+    if (all.includes(m("userjob"))) return { pieces: [{ text: m("userjobanswer") }] };
+    if (all.includes(m("agentjob")) && !all.includes(m("jobjobbrief"))) return { pieces: [{ call: "job_start", args: { agent: "scribe", brief: m("jobjobbrief") } }] };
+    return { pieces: [{ text: m("jobanswer") }] };
+  }
+  const last = JSON.stringify(asked.messages.filter((message) => message.role === "user").at(-1));
+  const turn = ["t3", "t2", "t1"].find((one) => last.includes(m(`prompt-${one}`))) ?? "t1";
+  if (who === "one" && turn === "t1") {
+    if (!all.includes(m("args"))) return { pieces: [{ thinking: m("thinking") }, { call: "zqone_tool", args: { note: m("args") } }] };
+    if (!all.includes(m("brief"))) return { pieces: [{ call: "task", args: { agent: "scribe", pieces: [{ brief: m("brief") }] } }] };
+    if (!all.includes(m("agentjob"))) return { pieces: [{ call: "job_start", args: { agent: "keeper", brief: m("agentjob") } }] };
+  }
+  return { pieces: [{ text: `<reply>${m(`reply-${turn}`)}</reply>` }] };
+}
+
+test("A: s1 forgotten among s2 and s10, with a helper, jobs, a job's job, the user's job, a talk and a compaction: nothing of s1 anywhere in the user's place", async () => {
+  const s = (open = await stage({
+    durable: true,
+    answers: Array.from({ length: 300 }, () => routerA),
+    files: { ".agents/chief.md": def("chief", "zqone_tool, task, todo, job_start"), ".agents/keeper.md": def("keeper", "job_start"), ".agents/scribe.md": def("scribe", "") },
+    tools: { zqone_tool: { tier: "read", description: "Fixture: notes a thing.", parameters: { type: "object", properties: { note: { type: "string" } } }, run: async () => said(mark("one", "result")) } },
+  }));
+  let jobs = 0;
+  for (const turn of ["t1", "t2", "t3"]) {
+    for (const session of ["s1", "s2", "s10"]) {
+      const parent = turn === "t1" ? {} : { parent: `t${Number(turn[1]) - 1}`, carry: "continuing" as const };
+      expect((await s.turn(request(turn, { lead: "chief", scope: scope(session, turn), ...parent, prompt: [{ role: "user", content: mark(NAMES[session]!, `prompt-${turn}`) }] }))).outcome.status).toBe("released");
+      if (session === "s1" && turn === "t1") jobs += 2;
+    }
+    if (turn === "t2") {
+      await s.harness.jobs.start(scope("s1", "t2"), { agent: "keeper", brief: mark("one", "userjob") });
+      jobs += 1;
+      await jobsDone(s, jobs);
+      for (const session of ["s1", "s2"]) await s.harness.talk!({ user: USER, chat: CHAT, session }, "keeper", mark(NAMES[session]!, "talkmsg"), new WatchedSink());
+      await s.harness.sessions.compact({ user: USER, chat: CHAT, session: "s1" });
+    }
+  }
+  await jobsDone(s, jobs);
+  const kept = [...["prompt-t1", "prompt-t2", "prompt-t3", "reply-t1", "reply-t2", "reply-t3"].flatMap((kind) => [mark("two", kind), mark("ten", kind)]), mark("two", "talkmsg")];
+  await forgottenWhole(s, scope("s1", "t1"), KINDS_A.filter((kind) => kind !== "summary").map((kind) => mark("one", kind)), kept);
+}, 240_000);
+
+function routerB(asked: RecordedRequest) {
+  const last = JSON.stringify(asked.messages.filter((message) => message.role === "user").at(-1));
+  const hit = /QZ(\w+)-prompt-(\w+)-mark/.exec(last);
+  return { pieces: [{ text: `<reply>${hit ? mark(hit[1]!, `reply-${hit[2]}`) : "Fixture."}</reply>` }] };
+}
+
+test("B: s1 forked at two turns, each fork played on, then forgotten: nothing of the turns only s1 played anywhere, what the forks stand on kept", async () => {
+  const s = (open = await stage({ durable: true, answers: Array.from({ length: 60 }, () => routerB), files: { ".agents/chief.md": def("chief", "todo") } }));
+  const play = async (session: string, turn: string, parent?: string) => expect((await s.turn(request(turn, { lead: "chief", scope: scope(session, turn), ...(parent !== undefined ? { parent, carry: "continuing" as const } : {}), prompt: [{ role: "user", content: mark(NAMES[session]!, `prompt-${turn}`) }] }))).outcome.status).toBe("released");
+  await play("s1", "t1");
+  await play("s1", "t2", "t1");
+  await s.harness.sessions.fork(scope("s1", "t1"), { user: USER, chat: CHAT, session: "s3" });
+  await play("s3", "b1", "t1");
+  await play("s1", "t3", "t2");
+  await s.harness.sessions.fork(scope("s1", "t2"), { user: USER, chat: CHAT, session: "s4" });
+  await play("s4", "b2", "t2");
+  await play("s1", "t4", "t3");
+  await play("s3", "b3", "b1");
+  const gone = ["prompt-t3", "reply-t3", "prompt-t4", "reply-t4"].map((kind) => mark("one", kind));
+  const kept = [mark("one", "reply-t1"), mark("one", "reply-t2"), mark("three", "reply-b1"), mark("three", "reply-b3"), mark("four", "reply-b2")];
+  await forgottenWhole(s, scope("s1", "t1"), gone, kept);
+}, 120_000);
+
+const MAKE = { make: { name: "table", life: "scene", members: [{ who: "@gm", as: "writer" }], parts: [{ name: "notes", text: "Nothing ruled yet." }] } };
+
+test("C: a standing session woken by s1's turn, thinking in it and writing into s1's window, forgotten: nothing of its own anywhere, s1 whole", async () => {
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/chief.md": def("chief", "say, window"), ".agents/gm.md": "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [window_write]\n---\nFixture GM: rule on what you are asked.\n" },
+    answers: [
+      { pieces: [{ call: "window", args: MAKE, id: "w-1" }] },
+      { pieces: [{ call: "say", args: { to: "@gm", text: mark("one", "say"), wait: true }, id: "s-1" }] },
+      { pieces: [{ thinking: mark("gm", "think") }, { call: "window_write", args: { window: "table", part: "notes", text: mark("gm", "ruling") }, id: "ww-1" }] },
+      { pieces: [{ thinking: mark("gm", "think2") }, { text: mark("gm", "answer") }] },
+      { pieces: [{ text: `<reply>${mark("one", "reply-t1")}</reply>` }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief", scope: scope("s1", "t1"), prompt: [{ role: "user", content: mark("one", "prompt-t1") }] }))).outcome.status).toBe("released");
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", mark("gm", "payload"), { wake: false })).toBe("inbox");
+  // Its ruling written into s1's window, and its answer to s1's lead, are s1's now; its own thinking and its inbox are its own.
+  await forgottenWhole(s, scope("st-gm", "t1"), ["think", "think2", "payload"].map((kind) => mark("gm", kind)), [mark("gm", "ruling"), mark("gm", "answer"), mark("one", "say"), mark("one", "reply-t1")]);
+}, 120_000);
+
+test("a forgotten session's window is read by no read of the contract, in the same process and after a restart", async () => {
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/chief.md": def("chief", "window") },
+    answers: [
+      { pieces: [{ call: "window", args: { make: { name: "table", life: "scene", members: [], parts: [{ name: "notes", text: mark("one", "window") }] } }, id: "w-1" }] },
+      { pieces: [{ text: `<reply>${mark("one", "reply-t1")}</reply>` }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief", scope: scope("s1", "t1"), prompt: [{ role: "user", content: mark("one", "prompt-t1") }] }))).outcome.status).toBe("released");
+  const read = async () => JSON.stringify((await s.harness.windows.read(scope("s1", "t1"), "table")) ?? null);
+  expect(await read()).toContain(mark("one", "window"));
+  expect(await s.harness.sessions.forget(scope("s1", "t1"))).toMatchObject({ done: true });
+  expect(await read()).not.toContain(mark("one", "window"));
+  await s.restart(true);
+  expect(await read()).not.toContain(mark("one", "window"));
+}, 60_000);

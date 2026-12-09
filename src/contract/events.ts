@@ -252,9 +252,11 @@ export interface TurnEvents {
   /**
    * A forget took these sessions and jobs of the chat (`SessionsApi.forget`): the host takes out of
    * what it keeps of its own every record of them it was told or traced (their events, their trace
-   * and its streamed text, their jobs' events), so that nothing it keeps holds their words. Told
-   * after the chat's database no longer holds them, and told again where a forget cut off is
-   * finished: what is already gone is passed over. A host without it keeps what it was told.
+   * and its streamed text, their jobs' events, its own records of their turns), so that nothing it
+   * keeps holds their words, and removes from the tree exactly the `folders` and `files` the forget
+   * named (`ForgetTaken`). Told after the chat's database no longer holds them, and told again where
+   * a forget cut off is finished: what is already gone is passed over. A host without it keeps what
+   * it was told, and removes the named folders and files itself.
    */
-  forgotten?(scope: UserScope & { chat: string }, taken: { sessions: string[]; jobs: string[] }): Promise<void>;
+  forgotten?(scope: UserScope & { chat: string }, taken: { sessions: string[]; jobs: string[]; folders: string[]; files: string[] }): Promise<void>;
 }

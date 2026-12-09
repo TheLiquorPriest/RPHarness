@@ -56,6 +56,7 @@ import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
 import type { PictureMeans } from "../tools/picture";
 import { Images, type PicturePlaces } from "./images";
+import { type ScriptPlaces, Scripts } from "./scripts";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
 export { DEFAULT_SETTINGS, type Settings } from "./settings";
@@ -80,6 +81,13 @@ export interface CreateHarnessOptions extends HarnessOptions {
    * no worker can start, pictures are fitted on the harness's own thread, which the log says once.
    */
   pictures?: PicturePlaces;
+  /**
+   * Where code mode's two files lie (4.96), for a host that ships the harness inside one built file:
+   * `module`, `quickjs-wasi`'s `quickjs.wasm`; `worker`, the file the host built from
+   * `@earendil-works/pi-codemode/worker`. Each a path, or one relative to the built file. Where none is
+   * given, each is where the installed packages resolve it.
+   */
+  codemode?: ScriptPlaces;
 }
 
 function turnKey(scope: Scope): string {
@@ -144,6 +152,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const listing = new SessionListing(env.store, env.log);
   // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
   const images = new Images(env.log, options.pictures);
+  // The one sandbox agents' scripts run in, made at the first script, where the owner has switched code mode on (4.96).
+  const scripts = new Scripts(options.codemode);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, telemetry, (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit));
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
@@ -603,6 +613,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       await book.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.
       await seats.close();
+      // Every script still running in the sandbox is ended: the seats' close ended each one's call, so none is left but one no call holds.
+      await scripts.close();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

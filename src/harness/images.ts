@@ -25,7 +25,7 @@ import type { Clock, Log } from "../contract";
 const WASM = "@earendil-works/pi-images/pi-images.wasm";
 
 /** A place a host gave, read as a path, never an address (a `#` or a `?` in a folder's name is part of it): one not whole is read from the built file's folder. */
-function fromBundle(place: string): string {
+export function fromBundle(place: string): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), place);
 }
 

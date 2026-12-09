@@ -15,7 +15,7 @@ import { alive, ctx, FIXTURE_SERVER, lineOf, quiet, secrets, textOf, toolNamed, 
 const SECRET = "fixture-secret-value-7731";
 const guidance = { tool: async () => undefined } as unknown as Guidance;
 const terms: McpTerms = { commandTimeout: 5_000, httpTimeout: 5_000, answerMax: 1 << 20, secrets, startMs: 10_000, callMs: 5_000 };
-const harbor: McpServer = { name: "harbor", runs: { command: FIXTURE_SERVER }, env: { FIXTURE_SECRET: "harbor-key" }, path: ".tools/mcp.json", level: "global" };
+const harbor: McpServer = { name: "harbor", runs: { command: FIXTURE_SERVER }, env: { FIXTURE_SECRET: [{ secret: "harbor-key" }] }, path: ".tools/mcp.json", level: "global" };
 
 let servers: McpServers | undefined;
 let state: SwitchState = "on";

@@ -7,6 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { Server } from "bun";
 import type { JsonObject, JsonValue, SwitchesPort, SwitchState } from "../../src/contract";
+import { externalList } from "../../src/external/list";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
 import type { McpServer } from "../../src/files/mcp";
@@ -96,6 +97,15 @@ async function signedIn() {
   expect(await servers.signIns.start(USER, vault)).toEqual({ waits: [authorization.origin] });
   expect(authorization.asked).toEqual([]);
   expect((await servers.signIns.state(USER, vault)).calls).toEqual([{ origin: authorization.origin, state: "waiting" }]);
+  // The list has the server with its sign-in, the origin as a thing to switch on of its own, and a server his file switches off, said so.
+  const tide: McpServer = { name: "tide", runs: { command: "tide" }, env: {}, off: true, path: ".tools/mcp.json", level: "global" };
+  const files = { scope: { user: USER }, rules: async () => [], manifestFiles: async () => [], hooks: async () => [], mcpServers: async () => [vault, tide].map((one) => ({ name: one.name, path: one.path, level: one.level, server: one, written: McpServers.target(one), problems: [] })) } as unknown as Guidance;
+  const listed = await externalList(files, switches, servers);
+  expect(listed.map((entry) => [entry.kind, entry.name, entry.runs, entry.state, entry.signIn?.needed ?? null, entry.problem ?? null])).toEqual([
+    ["mcp-server", "vault", McpServers.target(vault), "on", true, null],
+    ["mcp-sign-in", "vault", authorization.origin, "waiting", null, null],
+    ["mcp-server", "tide", "tide", "waiting", null, "switched off in its file (`enabled: false`)"],
+  ]);
 
   // Switched on, the sign-in goes on: the address to open, and the pasted address it ended at finishes it.
   switched.set(`mcp-sign-in ${vault.name} ${authorization.origin}`, "on");
@@ -125,11 +135,23 @@ test("a refused token whose renewal would call an origin switched off since wait
   expect(authorization.asked.length).toBe(before);
 });
 
+test("a sign-in his file gives its own client and callback port goes back to that port, and registers no client", async () => {
+  const authorization = authorizationServer();
+  const vault: McpServer = { name: "vault", runs: { address: protectedServer(authorization.origin), headers: {}, oauth: { clientId: "harbor-client", callbackPort: 33418 } }, env: {}, path: ".tools/mcp.json", level: "global" };
+  servers = new McpServers({ switches: { state: async () => "on" }, secret: async () => undefined, log: quiet, kept: () => ({ load: async () => undefined, save: async () => {} }) });
+  const started = await servers.signIns.start(USER, vault);
+  if (!("flow" in started)) throw new Error(`It did not start: ${JSON.stringify(started)}.`);
+  expect(started.redirect).toBe("http://127.0.0.1:33418/callback");
+  expect(new URL(started.url).searchParams.get("client_id")).toBe("harbor-client");
+  expect(authorization.asked).not.toContain("/register");
+  await servers.signIns.cancel(USER, started.flow);
+});
+
 test("a sign-in is refused while the server's own switch is not on, and for a server that asks for none", async () => {
   const kept = new Map<string, JsonObject>();
   servers = new McpServers({ switches: { state: async () => "waiting" }, secret: async () => undefined, log: quiet, kept: () => ({ load: async (key) => kept.get(key), save: async () => {} }) });
   const vault: McpServer = { name: "vault", runs: { address: "http://localhost:1/mcp", headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
   await expect(servers.signIns.start(USER, vault)).rejects.toThrow('The server "vault" is not switched on: switch it on, then sign in.');
-  const keyed: McpServer = { name: "keyed", runs: { address: "http://localhost:1/mcp", headers: { Authorization: "keyed-token" } }, env: {}, path: ".tools/mcp.json", level: "global" };
+  const keyed: McpServer = { name: "keyed", runs: { address: "http://localhost:1/mcp", headers: { Authorization: [{ secret: "keyed-token" }] } }, env: {}, path: ".tools/mcp.json", level: "global" };
   await expect(servers.signIns.start(USER, keyed)).rejects.toThrow('The server "keyed" asks for no sign-in.');
 });

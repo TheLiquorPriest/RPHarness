@@ -19,7 +19,7 @@
 // repository carries adds; without it pi-mcp sends a sign-in's requests through the global fetch.
 
 import type { AuthProvider } from "@earendil-works/pi-mcp";
-import { completeMcpSignIn, createMcpAuthProvider, listenForLoopbackSignIn, type McpOAuthServerStore, type McpOAuthState, type McpSignInRedirect, type OAuthCallbackServer, responseFromRedirectUrl, startMcpSignIn, waitForLoopbackSignIn } from "@earendil-works/pi-mcp/oauth";
+import { completeMcpSignIn, createMcpAuthProvider, listenForLoopbackSignIn, type McpOAuthServerStore, type McpOAuthSettings, type McpOAuthState, type McpSignInRedirect, type OAuthCallbackServer, responseFromRedirectUrl, startMcpSignIn, waitForLoopbackSignIn } from "@earendil-works/pi-mcp/oauth";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
 import type { JsonObject, Log, ServerSignInStart, ServerSignInState, SwitchesPort } from "../../contract";
 import type { McpServer } from "../../files/mcp";
@@ -42,13 +42,24 @@ export class SignInWaits extends TypeError {
   }
 }
 
-/** A server that may sign in: one reached at an address whose file gives no `Authorization` header. */
-export function signsIn(server: McpServer): server is McpServer & { runs: { address: string; headers: Record<string, string> } } {
-  return "address" in server.runs && !Object.keys(server.runs.headers).some((name) => name.toLowerCase() === "authorization");
+/** Where a sign-in that is pasted says the browser goes back to: his file's callback, with its port where `callbackPort` gives it, or the plain one. */
+function pastedRedirect(settings: McpOAuthSettings): string {
+  if (settings.callbackUrl === undefined && settings.callbackPort === undefined) return PASTED_REDIRECT;
+  const url = new URL(settings.callbackUrl ?? PASTED_REDIRECT);
+  if (url.port !== "" || settings.callbackPort === undefined) return settings.callbackUrl ?? PASTED_REDIRECT;
+  url.port = String(settings.callbackPort);
+  return url.href;
+}
+
+type Reached = McpServer & { runs: Extract<McpServer["runs"], { address: string }> };
+
+/** A server that may sign in: one reached at an address whose file gives its sign-in (`oauth`), or no `Authorization` header. */
+export function signsIn(server: McpServer): server is Reached {
+  return "address" in server.runs && (server.runs.oauth !== undefined || !Object.keys(server.runs.headers).some((name) => name.toLowerCase() === "authorization"));
 }
 
 /** The key a server's sign-in is kept under, as Pi keys it: its namespace, then its address. */
-function keyOf(server: McpServer & { runs: { address: string } }): string {
+function keyOf(server: Reached): string {
   return `${mcpNamespace(server.name)}|${server.runs.address}`;
 }
 
@@ -60,7 +71,8 @@ function errorText(error: unknown): string {
 interface Flow {
   id: string;
   user: string;
-  server: McpServer & { runs: { address: string; headers: Record<string, string> } };
+  server: Reached;
+  settings: McpOAuthSettings;
   redirectUrl: string;
   authorization: McpSignInRedirect;
   stop: AbortController;
@@ -78,6 +90,8 @@ export interface SignInsDeps {
   needs(user: string, server: McpServer): boolean;
   /** Takes every secret a server's sign-in holds out of words. */
   clean(text: string, secrets: readonly string[]): string;
+  /** A secret's value, for the client secret his file names. */
+  secret(user: string, name: string): Promise<string | undefined>;
 }
 
 export class SignIns {
@@ -89,6 +103,8 @@ export class SignIns {
   readonly #seen = new Map<string, Set<string>>();
   /** The secrets each kept sign-in holds, as last loaded or saved, by the user and its key: what is taken out of words. */
   readonly #held = new Map<string, string[]>();
+  /** The secrets a server's client secret was last given from, by the user and its key. */
+  readonly #given = new Map<string, string[]>();
   readonly #locks = new Map<string, Promise<unknown>>();
   /** The origin the fetch of a server's sign-in last refused, by the user and its key, until it is taken. */
   readonly #refused = new Map<string, string>();
@@ -97,13 +113,15 @@ export class SignIns {
     this.#d = deps;
   }
 
-  /** The secrets a server's kept sign-in holds, as last read or written. */
+  /** The secrets a server's kept sign-in holds, as last read or written, and its client secret as last given. */
   secretsOf(user: string, server: McpServer): readonly string[] {
-    return signsIn(server) ? (this.#held.get(`${user}\0${keyOf(server)}`) ?? []) : [];
+    if (!signsIn(server)) return [];
+    const at = `${user}\0${keyOf(server)}`;
+    return [...(this.#held.get(at) ?? []), ...(this.#given.get(at) ?? [])];
   }
 
   /** The store pi-mcp keeps a server's sign-in in: the secrets document, its renewals one at a time. */
-  #store(user: string, server: McpServer & { runs: { address: string } }): McpOAuthServerStore {
+  #store(user: string, server: Reached): McpOAuthServerStore {
     const key = keyOf(server);
     const at = `${user}\0${key}`;
     const kept = this.#d.kept(user);
@@ -142,7 +160,7 @@ export class SignIns {
    * origin, or to an origin whose `mcp-sign-in` switch is on; never a redirect. Anything else is refused,
    * nothing sent, and the origin kept as one the sign-in waits for.
    */
-  fetchFor(user: string, server: McpServer & { runs: { address: string } }): typeof fetch {
+  fetchFor(user: string, server: Reached): typeof fetch {
     const own = new URL(server.runs.address).origin;
     const seen = this.#seenOf(user, server);
     const guarded = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -172,7 +190,7 @@ export class SignIns {
     return origin;
   }
 
-  #seenOf(user: string, server: McpServer & { runs: { address: string } }): Set<string> {
+  #seenOf(user: string, server: Reached): Set<string> {
     const at = `${user}\0${keyOf(server)}`;
     let seen = this.#seen.get(at);
     if (seen === undefined) {
@@ -182,10 +200,42 @@ export class SignIns {
     return seen;
   }
 
+  /** Pi's settings of a server's sign-in, as his file's `oauth` gives them, its client secret given its value; one not set is thrown. */
+  async #settings(user: string, server: Reached): Promise<McpOAuthSettings> {
+    const oauth = server.runs.oauth;
+    if (oauth === undefined) return {};
+    let clientSecret: string | undefined;
+    if (oauth.clientSecret !== undefined) {
+      const given: string[] = [];
+      clientSecret = "";
+      for (const part of oauth.clientSecret) {
+        if ("text" in part) clientSecret += part.text;
+        else {
+          const value = await this.#d.secret(user, part.secret);
+          if (value === undefined) throw new Error(`the secret ${part.secret} it is given as oauth.clientSecret is not set`);
+          given.push(value);
+          clientSecret += value;
+        }
+      }
+      this.#given.set(`${user}\0${keyOf(server)}`, given);
+    }
+    return {
+      ...(oauth.clientId !== undefined ? { clientId: oauth.clientId } : {}),
+      ...(clientSecret !== undefined ? { clientSecret } : {}),
+      ...(oauth.callbackPort !== undefined ? { callbackPort: oauth.callbackPort } : {}),
+      ...(oauth.callbackUrl !== undefined ? { callbackUrl: oauth.callbackUrl } : {}),
+      ...(oauth.scope !== undefined ? { scope: oauth.scope } : {}),
+      ...(oauth.clientName !== undefined ? { clientName: oauth.clientName } : {}),
+      ...(oauth.clientRegistration !== undefined ? { clientRegistration: oauth.clientRegistration } : {}),
+      ...(oauth.authServerMetadataUrl !== undefined ? { authServerMetadataUrl: new URL(oauth.authServerMetadataUrl) } : {}),
+    };
+  }
+
   /** The auth provider of a server that signs in, for its transport: it sends the kept token and renews it, through the same fetch; it never opens a browser. */
-  providerFor(user: string, server: McpServer): AuthProvider | undefined {
+  async providerFor(user: string, server: McpServer): Promise<AuthProvider | undefined> {
     if (!signsIn(server)) return undefined;
-    return createMcpAuthProvider({ serverUrl: server.runs.address, store: this.#store(user, server), settings: () => ({}), clientName: CLIENT_NAME, fetch: this.fetchFor(user, server), onChallenge: () => {} });
+    const settings = await this.#settings(user, server);
+    return createMcpAuthProvider({ serverUrl: server.runs.address, store: this.#store(user, server), settings: () => settings, clientName: CLIENT_NAME, fetch: this.fetchFor(user, server), onChallenge: () => {} });
   }
 
   /** Where a server's sign-in stands. */
@@ -215,10 +265,16 @@ export class SignIns {
     for (const flow of [...this.#flows.values()]) if (flow.user === user && flow.server.name === server.name) await this.#end(flow);
     this.#ended.delete(at);
     const store = this.#store(user, server);
-    const listening = options.listen === true && options.redirect === undefined ? await listenForLoopbackSignIn({ serverUrl: server.runs.address, store, settings: {} }) : undefined;
-    const redirectUrl = options.redirect ?? listening?.redirectUrl ?? PASTED_REDIRECT;
+    let settings: McpOAuthSettings;
+    try {
+      settings = await this.#settings(user, server);
+    } catch (error) {
+      throw new Error(`Signing in to "${server.name}" failed: ${errorText(error)}`);
+    }
+    const listening = options.listen === true && options.redirect === undefined ? await listenForLoopbackSignIn({ serverUrl: server.runs.address, store, settings }) : undefined;
+    const redirectUrl = options.redirect ?? listening?.redirectUrl ?? pastedRedirect(settings);
     const stop = new AbortController();
-    const signIn = { serverUrl: server.runs.address, store, settings: {}, clientName: CLIENT_NAME, redirectUrl, fetch: this.fetchFor(user, server), signal: stop.signal };
+    const signIn = { serverUrl: server.runs.address, store, settings, clientName: CLIENT_NAME, redirectUrl, fetch: this.fetchFor(user, server), signal: stop.signal };
     let started;
     try {
       started = await startMcpSignIn(signIn);
@@ -232,7 +288,7 @@ export class SignIns {
       await this.#d.letGo(user, server);
       return { signedIn: true };
     }
-    const flow: Flow = { id: crypto.randomUUID(), user, server, redirectUrl, authorization: started, stop, ...(listening !== undefined ? { callback: listening.callback } : {}) };
+    const flow: Flow = { id: crypto.randomUUID(), user, server, settings, redirectUrl, authorization: started, stop, ...(listening !== undefined ? { callback: listening.callback } : {}) };
     this.#flows.set(flow.id, flow);
     if (listening !== undefined) {
       // The browser on this machine comes back to the listener, and the flow finishes by itself.
@@ -257,7 +313,7 @@ export class SignIns {
     if (this.#flows.get(flow.id) !== flow) throw new Error("That sign-in is no longer open: start it again.");
     const at = `${flow.user}\0${keyOf(flow.server)}`;
     try {
-      await completeMcpSignIn({ serverUrl: flow.server.runs.address, store: this.#store(flow.user, flow.server), settings: {}, clientName: CLIENT_NAME, redirectUrl: flow.redirectUrl, fetch: this.fetchFor(flow.user, flow.server), signal: flow.stop.signal, authorization: flow.authorization, response });
+      await completeMcpSignIn({ serverUrl: flow.server.runs.address, store: this.#store(flow.user, flow.server), settings: flow.settings, clientName: CLIENT_NAME, redirectUrl: flow.redirectUrl, fetch: this.fetchFor(flow.user, flow.server), signal: flow.stop.signal, authorization: flow.authorization, response });
     } catch (error) {
       const why = error instanceof SignInWaits ? `${error.origin} is not switched on.` : this.#clean(flow.user, flow.server, errorText(error));
       this.#ended.set(at, `Signing in to "${flow.server.name}" failed: ${why}`);

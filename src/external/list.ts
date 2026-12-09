@@ -28,7 +28,7 @@ export async function externalList(guidance: Guidance, switches: SwitchesPort | 
     mcp.map(async (read): Promise<ExternalEntry[]> => {
       const runs = read.written ?? "";
       // Besides what its file lacks, a server that could not be started or reached when last needed says why.
-      const problems = [...read.problems, ...(read.server !== undefined ? [servers.problem(user, read.server)].filter((p): p is string => p !== undefined) : [])];
+      const problems = [...read.problems, ...(read.server?.off === true ? ["switched off in its file (`enabled: false`)"] : []), ...(read.server !== undefined ? [servers.problem(user, read.server)].filter((p): p is string => p !== undefined) : [])];
       const entry: ExternalEntry = { kind: "mcp-server", name: read.name, runs, path: read.path, level: read.level, state: await stateOf("mcp-server", read.name, runs), ...(problems.length > 0 ? { problem: problems.join(" ") } : {}) };
       if (read.server === undefined || !signsIn(read.server)) return [entry];
       // A server that signs in: where its sign-in stands, and each origin it calls besides its own, a thing to switch on of its own.

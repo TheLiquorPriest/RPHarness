@@ -21,7 +21,7 @@
 // server that waits, the words of every answer (pi-mcp's `toLlmContent`, `toMcpModelContent` and
 // `limitMcpContent` write words of their own and cut at a size of their own, so none is used).
 
-import { type CallToolResult, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, normalizeMcpInputSchema, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
+import { type CallToolResult, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, normalizeMcpInputSchema, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolCtx, ToolResult } from "../../contract";
 import type { Guidance } from "../../files/api";
@@ -110,6 +110,7 @@ export class McpServers {
     this.signIns = new SignIns({
       switches: deps.switches,
       kept,
+      secret: deps.secret,
       log: deps.log,
       letGo: (user, server) => this.letGo(user, server),
       needs: (user, server) => this.#needed.has(McpServers.key(user, server)),
@@ -136,6 +137,11 @@ export class McpServers {
     return "command" in server.runs ? server.runs.command : server.runs.address;
   }
 
+  /** How long a request of the server may go without a word from it: its file's own `timeout`, else `mcp.callTimeoutSeconds`. */
+  static callMs(server: McpServer, terms: McpTerms): number {
+    return server.timeout !== undefined ? server.timeout * 1000 : terms.callMs;
+  }
+
   /** Why the server could not be started or reached when it was last tried, if it could not. */
   problem(user: string, server: McpServer): string | undefined {
     return this.#failed.get(McpServers.key(user, server));
@@ -152,15 +158,15 @@ export class McpServers {
         const value = process.env[name];
         if (value !== undefined) passed[name] = value;
       }
-      const stdio = new StdioTransport({ command: "/bin/sh", args: ["-c", runs.command], inheritEnv: false, env: { ...passed, ...values }, maxMessageBytes: terms.answerMax });
+      const stdio = new StdioTransport({ command: "/bin/sh", args: ["-c", runs.command], ...(runs.cwd !== undefined ? { cwd: runs.cwd } : {}), inheritEnv: false, env: { ...passed, ...values }, maxMessageBytes: terms.answerMax });
       stderr = () => stdio.stderr;
       transport = stdio;
     } else {
       // A server that signs in is reached through its sign-in's fetch, which refuses every origin not switched on, and sends its kept token.
-      const auth = signsIn(server) ? { fetch: this.signIns.fetchFor(user, server), authProvider: this.signIns.providerFor(user, server) } : { fetch: refusingRedirects };
+      const auth = signsIn(server) ? { fetch: this.signIns.fetchFor(user, server), authProvider: await this.signIns.providerFor(user, server) } : { fetch: refusingRedirects };
       transport = new StreamableHttpTransport({ url: runs.address, headers: values, maxMessageBytes: terms.answerMax, ...auth });
     }
-    const client = new McpClient({ name: "rp-harness", version: "1", capabilities: {}, connectTimeoutMs: terms.startMs, requestTimeoutMs: terms.callMs });
+    const client = new McpClient({ name: "rp-harness", version: "1", capabilities: {}, connectTimeoutMs: terms.startMs, requestTimeoutMs: McpServers.callMs(server, terms), ...(server.protocol === STATELESS_PROTOCOL_VERSION ? { protocol: server.protocol } : {}) });
     const why = (error: unknown): string => {
       const said = stderr().trim();
       return error instanceof McpConnectionClosedError && said !== "" ? `it ended: ${said.slice(-STDERR_KEPT)}` : errorText(error);
@@ -210,12 +216,20 @@ export class McpServers {
     if (kept === undefined) {
       const named = "command" in server.runs ? server.env : server.runs.headers;
       const values: Record<string, string> = {};
-      for (const [field, secret] of Object.entries(named)) {
-        const value = await this.#secret(user, secret);
-        if (value === undefined) return { failed: `the secret ${secret} it is given as ${field} is not set` };
+      const given: string[] = [];
+      for (const [field, parts] of Object.entries(named)) {
+        let value = "";
+        for (const part of parts) {
+          if ("text" in part) value += part.text;
+          else {
+            const secret = await this.#secret(user, part.secret);
+            if (secret === undefined) return { failed: `the secret ${part.secret} it is given as ${field} is not set` };
+            given.push(secret);
+            value += secret;
+          }
+        }
         values[field] = value;
       }
-      const given = Object.values(values);
       const secrets = (): string[] => [...given, ...this.signIns.secretsOf(user, server)];
       const clean = (text: string): string => redact(text, secrets(), terms.secrets);
       const running = this.#start(user, server, values, terms, clean);
@@ -322,7 +336,7 @@ export class McpServers {
     try {
       result = await running.running.client.callTool(own, isObject(args) ? args : {}, {
         signal: ctx.signal,
-        timeoutMs: terms.callMs,
+        timeoutMs: McpServers.callMs(server, terms),
         // What the server reports of its progress is shown in the live view, its words cleaned; no model reads it.
         onProgress: (progress) => ctx.onUpdate({ content: [], details: { server: server.name, progress: progress.progress, ...(progress.total !== undefined ? { total: progress.total } : {}), ...(progress.message !== undefined ? { message: clean(progress.message) } : {}) } }),
       });
@@ -336,7 +350,7 @@ export class McpServers {
         return answer(words("server_sign_in", { tool, server: server.name, ...(origin !== undefined ? { origin } : {}) }), true);
       }
       // Nothing from its server, neither an answer nor word of its progress, for the setting's time: given up.
-      if (error instanceof McpTimeoutError) return answer(words("server_silent", { tool, seconds: terms.callMs / 1000 }), true);
+      if (error instanceof McpTimeoutError) return answer(words("server_silent", { tool, seconds: McpServers.callMs(server, terms) / 1000 }), true);
       // A server that ended in the call, or was stopped for an answer past the read limit, is said; it is started again at the next call.
       if (error instanceof McpConnectionClosedError) return answer(words("server_stopped", { tool, server: server.name }), true);
       throw new Error(clean(`The MCP server ${server.name} failed the call: ${errorText(error)}`));

@@ -6,11 +6,12 @@
 // The servers are real processes and the limits are real time: what is held is how the harness meets
 // them, so no clock of the tests' own stands in.
 import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
 import type { Server } from "bun";
 import type { HostTool, JsonValue, SwitchesPort } from "../../src/contract";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
-import type { McpServer } from "../../src/files/mcp";
+import { type McpServer, parseMcp } from "../../src/files/mcp";
 import { alive, ctx, ends, FIXTURE_SERVER, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
 
 const SECRET = "fixture-secret-value-7731";
@@ -18,7 +19,7 @@ const ON: SwitchesPort = { state: async () => "on" };
 const guidance = { tool: async () => undefined } as unknown as Guidance;
 const terms = (more: Partial<McpTerms> = {}): McpTerms => ({ commandTimeout: 5_000, httpTimeout: 5_000, answerMax: 1 << 20, secrets, startMs: 10_000, callMs: 5_000, ...more });
 
-const started = (name = "harbor"): McpServer => ({ name, runs: { command: FIXTURE_SERVER }, env: { FIXTURE_SECRET: "harbor-key" }, path: ".tools/mcp.json", level: "global" });
+const started = (name = "harbor"): McpServer => ({ name, runs: { command: FIXTURE_SERVER }, env: { FIXTURE_SECRET: [{ secret: "harbor-key" }] }, path: ".tools/mcp.json", level: "global" });
 
 let servers: McpServers | undefined;
 let http: Server<undefined> | undefined;
@@ -80,6 +81,18 @@ test("a call stopped with its run ends as stopped", async () => {
   const stop = new AbortController();
   setTimeout(() => stop.abort(), 200);
   await expect(toolNamed(tools, "slow").run({ ms: 3_000 }, ctx(stop.signal))).rejects.toThrow();
+  await pidsOf(tools);
+});
+
+test("a server of Pi's shape, as his file writes it: its variable names its secret with text around it, and its own timeout stands over mcp.callTimeoutSeconds", async () => {
+  const text = JSON.stringify({ mcpServers: { harbor: { command: process.execPath, args: [join(import.meta.dir, "fixtures", "mcp-server.ts")], env: { FIXTURE_SECRET: "Bearer ${harbor-key}" }, timeout: 0.3 } } });
+  const { servers: read, problems } = parseMcp({ status: "read", path: ".tools/mcp.json", level: "global", kind: "yours", text, start: 1, end: 1, lines: 1, bytes: Buffer.byteLength(text), hash: "0".repeat(64), modified: 0 });
+  expect(problems).toEqual([]);
+  const server = read[0]?.server;
+  if (server === undefined) throw new Error("The server was not read.");
+  const tools = await keep().tools(USER, [server], guidance, terms({ callMs: 60_000 }), words);
+  expect(textOf(await toolNamed(tools, "env").run({}, ctx()))).toBe("secret=Bearer [secret] leak=none");
+  expect(lineOf(await toolNamed(tools, "slow").run({ ms: 2_000 }, ctx()))).toEqual(["server_silent", { tool: toolNamed(tools, "slow").name, seconds: 0.3 }]);
   await pidsOf(tools);
 });
 
@@ -152,7 +165,7 @@ function serveAt(answer: (method: string, params: Record<string, JsonValue>, hea
   return `http://localhost:${http.port}/mcp`;
 }
 
-const reached = (address: string): McpServer => ({ name: "beacon", runs: { address, headers: { "x-fixture-key": "beacon-key" } }, env: {}, path: ".tools/mcp.json", level: "global" });
+const reached = (address: string): McpServer => ({ name: "beacon", runs: { address, headers: { "x-fixture-key": [{ secret: "beacon-key" }] } }, env: {}, path: ".tools/mcp.json", level: "global" });
 
 test("a server reached at its address is sent its secret as its header, and the secret is taken out of the answer", async () => {
   const address = serveAt((method, params, headers) => {

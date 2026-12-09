@@ -20,7 +20,7 @@ import type { HostTool, JsonObject, JsonValue, ToolContent, ToolCtx, ToolResult 
 import type { Guidance } from "../../files/api";
 import type { McpServer } from "../../files/mcp";
 import { answer, argumentsOf, toolTextOf, type Words } from "../../tools/kit";
-import type { McpServers, McpTerms } from "./servers";
+import { McpServers, type McpTerms } from "./servers";
 
 /** The family the three tools are found under. */
 const FAMILY = "mcp";
@@ -87,14 +87,14 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
       return await ask();
     } catch (error) {
       if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
-      if (error instanceof McpTimeoutError) return answer(d.words("server_silent", { tool, seconds: d.terms.callMs / 1000 }), true);
+      if (error instanceof McpTimeoutError) return answer(d.words("server_silent", { tool, seconds: McpServers.callMs(server, d.terms) / 1000 }), true);
       if (error instanceof McpConnectionClosedError) return answer(d.words("server_stopped", { tool, server: server.name }), true);
       if (error instanceof McpError && error.code === NOT_FOUND && uri !== undefined) return answer(d.words("no_resource", { tool, server: server.name, uri: clean(uri) }), true);
       throw new Error(clean(`The MCP server ${server.name} failed ${tool}: ${errorText(error)}`));
     }
   };
 
-  const options = (ctx: ToolCtx) => ({ signal: ctx.signal, timeoutMs: d.terms.callMs });
+  const options = (ctx: ToolCtx, server: McpServer) => ({ signal: ctx.signal, timeoutMs: McpServers.callMs(server, d.terms) });
 
   /** A list of the resources, or of their templates: one page of one server, or every page of every server. */
   const lister = async (tool: string, key: "resources" | "resourceTemplates"): Promise<HostTool> => {
@@ -116,11 +116,11 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
             let items: (Resource | ResourceTemplate)[];
             let nextCursor: string | undefined;
             if (key === "resources") {
-              const page = await reached.client.listResourcesPage(cursor, options(ctx));
+              const page = await reached.client.listResourcesPage(cursor, options(ctx, reached.server));
               items = page.resources;
               nextCursor = page.nextCursor;
             } else {
-              const page = await reached.client.listResourceTemplatesPage(cursor, options(ctx));
+              const page = await reached.client.listResourceTemplatesPage(cursor, options(ctx, reached.server));
               items = page.resourceTemplates;
               nextCursor = page.nextCursor;
             }
@@ -134,7 +134,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
           const reached = await d.servers.reach(ctx.scope.user, server, d.terms);
           if (!("client" in reached)) continue;
           try {
-            const items = key === "resources" ? await reached.client.listResources(options(ctx)) : await reached.client.listResourceTemplates(options(ctx));
+            const items = key === "resources" ? await reached.client.listResources(options(ctx, server)) : await reached.client.listResourceTemplates(options(ctx, server));
             for (const item of items) if (!isAppResource(item)) all.push(listed(server.name, item, reached.clean));
           } catch (error) {
             if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
@@ -167,7 +167,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
         reached.clean,
         ctx,
         async () => {
-          const read = await reached.client.readResource(uri, options(ctx));
+          const read = await reached.client.readResource(uri, options(ctx, reached.server));
           const content: ToolContent[] = [];
           for (const part of read.contents) {
             if ("text" in part) content.push({ type: "text", text: reached.clean(part.text) });

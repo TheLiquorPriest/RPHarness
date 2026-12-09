@@ -15,37 +15,37 @@ export const RPH_TELEMETRY_SCHEMA = defineTelemetrySchema({
   version: 1,
   spans: {
     "rph.run": {
-      description: "One run of the harness (a turn, a job, a talk, a standing session's stretch), from the first of its agents' work on a seat to its end. Ids only.",
+      description: "One run of the harness: a turn, a job, a talk or a stretch of a standing session, from its agents' first work to its end. Ids only.",
       parents: { kind: "root_or_external" },
       startAttributes: {
-        "run.id": { type: "string", required: true, description: "The run's id, as its trace records name it.", cardinality: "high" },
+        "run.id": { type: "string", required: true, description: "The run's id, as the trace's records name it.", cardinality: "high" },
         "run.kind": { type: "string", required: false, values: ["turn", "job", "talk", "stretch"], description: "What the run is." },
         "turn.id": { type: "string", required: false, description: "The turn the run answers or was started by.", cardinality: "high" },
       },
       endAttributes: {
-        "run.status": { type: "string", description: "How the run ended (its outcome's status)." },
+        "run.status": { type: "string", description: "How the run ended." },
       },
       status: { default: "ok", errorWhen: "The run failed." },
     },
     "rph.call": {
-      description: "A model call the harness makes for no run and no database (a request passed through, a connection's test), on the host's telemetry; pi-ai's span of the call is beneath it.",
+      description: "A model call the harness makes outside any run: a request passed through, or a connection's test. The span of the call itself is beneath it.",
       parents: { kind: "root_or_external" },
       startAttributes: {
         "call.kind": { type: "string", required: true, values: ["pass", "test"], description: "What the call is: a request passed through, or a connection's test." },
       },
       endAttributes: {},
-      status: { default: "ok", errorWhen: "The call threw." },
+      status: { default: "ok", errorWhen: "The call failed." },
     },
     "rph.agent": {
-      description: "One run of an agent's work on its conversation, under its run's span; Pi's trace of the work is linked to it.",
+      description: "One agent's work on its conversation, under its run's span. The trace of the work itself is linked to it.",
       parents: { kind: "any" },
       startAttributes: {
         "agent.id": { type: "string", required: true, description: "The agent's handle in its run.", cardinality: "high" },
-        operation: { type: "string", required: false, description: "What the agent's calls are for (the trace's `agent_started.operation`)." },
-        "conversation.id": { type: "number", required: true, description: "The agent's conversation in Pi Durable.", cardinality: "high" },
+        operation: { type: "string", required: false, description: "What the agent's calls are for." },
+        "conversation.id": { type: "number", required: true, description: "The id of the agent's conversation in its session's database.", cardinality: "high" },
       },
       endAttributes: {},
-      status: { default: "ok", errorWhen: "The agent's work threw." },
+      status: { default: "ok", errorWhen: "The agent's work failed." },
     },
   },
 });

@@ -749,14 +749,14 @@ index 45be26d820bb38ab85340e7afb8cb4682db2e6b7..90f6f29a0f2f62e6f06ed9757c14f2bf
  //# sourceMappingURL=estimate.js.map
 \ No newline at end of file
 diff --git a/dist/models.js b/dist/models.js
-index 47387260b0b5d21c25934c8e78f42fe21c80aa30..ea7ab07d093561d9547ed63e29608e87e89172b9 100644
+index 47387260b0b5d21c25934c8e78f42fe21c80aa30..68c3a9fd714d83765e418d5a6c03df3a31e2ced5 100644
 --- a/dist/models.js
 +++ b/dist/models.js
 @@ -12,6 +12,8 @@ export { ModelsError } from "./auth/resolve.js";
  export { AI_TELEMETRY_SCHEMA } from "./telemetry.js";
  export { getModelType, isModelType } from "./utils/model-operations.js";
  const KNOWN_MODEL_TYPES = { chat: true, image: true, classifier: true };
-+/** The usage a picture call's span ends with where its provider reported none. */
++/** The usage a picture call's or a classification's span ends with where its provider reported none. */
 +const NO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
  /** Models from stores and remote sources may have types that only newer versions know. */
  function hasKnownModelType(model) {
@@ -775,3 +775,92 @@ index 47387260b0b5d21c25934c8e78f42fe21c80aa30..ea7ab07d093561d9547ed63e29608e87
          try {
              assertImageModel(model);
              const provider = this.requireProvider(model);
+@@ -520,6 +529,13 @@ class ModelsImpl {
+         }
+     }
+     async classify(model, context, options) {
++        // Observed as a request is: a `pi.ai.request` span with its stop, usage and cost.
++        const observed = observeModelRequest(model, options, false);
++        const result = await this.#classify(model, context, options);
++        observed.onResult({ ...result, usage: result.usage ?? NO_USAGE });
++        return result;
++    }
++    async #classify(model, context, options) {
+         try {
+             assertClassifierModel(model);
+             assertClassifierInputSupported(model, context);
+diff --git a/dist/cache-warming.d.ts b/dist/cache-warming.d.ts
+index d93b9ade9a913dc14e1822349fa7a301c7a23ef0..fadca41b409b1b8a1e710709c2c247828074bc6a 100644
+--- a/dist/cache-warming.d.ts
++++ b/dist/cache-warming.d.ts
+@@ -48,6 +48,15 @@ export declare function isCacheWarmingReplayable(model: Model<Api>, options: Sim
+  * conversation's provider thread state (the refresh repeats the last request).
+  */
+ export declare function getCacheWarmingRequestOptions<T extends SimpleStreamOptions>(options: T, signal: AbortSignal): T;
++/**
++ * What a host may give in place of the numbers this module fixes: the least expected saving at which a refresh is sent
++ * (`CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS` when absent), and the chance of a real request while the agent sits idle
++ * (`CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY` when absent).
++ */
++export interface CacheWarmingOptions {
++    minimumExpectedSavings?: number;
++    idleContinuationProbability?: number;
++}
+ /** Decide whether refreshing the cache entry of a `promptTokens`-token request pays for itself in `phase`. */
+-export declare function evaluateCacheWarming(model: Model<Api>, promptTokens: number, phase: CacheWarmingPhase): CacheWarmingDecision;
++export declare function evaluateCacheWarming(model: Model<Api>, promptTokens: number, phase: CacheWarmingPhase, options?: CacheWarmingOptions): CacheWarmingDecision;
+ //# sourceMappingURL=cache-warming.d.ts.map
+\ No newline at end of file
+diff --git a/dist/cache-warming.js b/dist/cache-warming.js
+index a8d20590fee1d1adc82dae66230c92bc9d03620c..13d65be74ef342e43f7f012b3a7278127489e9ea 100644
+--- a/dist/cache-warming.js
++++ b/dist/cache-warming.js
+@@ -49,12 +49,12 @@ export function getCacheWarmingRequestOptions(options, signal) {
+     return { ...options, maxTokens: 1, disableContinuation: true, maxRetries: 0, signal };
+ }
+ /** Decide whether refreshing the cache entry of a `promptTokens`-token request pays for itself in `phase`. */
+-export function evaluateCacheWarming(model, promptTokens, phase) {
++export function evaluateCacheWarming(model, promptTokens, phase, options) {
+     const cacheHitCost = price(model, { cacheRead: promptTokens });
+     const cacheMissCost = price(model, model.cost.cacheWrite > 0 ? { cacheWrite: promptTokens } : { input: promptTokens });
+     const warmCost = price(model, { cacheRead: promptTokens, output: 1 });
+     const missCost = Math.max(0, cacheMissCost - cacheHitCost);
+-    const continuationProbability = phase === "idle" ? CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY : 1;
++    const continuationProbability = phase === "idle" ? (options?.idleContinuationProbability ?? CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY) : 1;
+     const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
+     const expectedSavings = continuationProbability * missCost - warmCost;
+     return {
+@@ -64,7 +64,7 @@ export function evaluateCacheWarming(model, promptTokens, phase) {
+         continuationProbability,
+         expectedSavings,
+         economicsAvailable,
+-        action: expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS ? "warm" : "stop",
++        action: expectedSavings >= (options?.minimumExpectedSavings ?? CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS) ? "warm" : "stop",
+     };
+ }
+ function price(model, tokens) {
+diff --git a/dist/api/openai-decisions.js b/dist/api/openai-decisions.js
+index b8ddef0302d7535ba4229434be121151dc77f870..1349b632e16e25a2a2ef5b51f2e4e1bdffe5acbb 100644
+--- a/dist/api/openai-decisions.js
++++ b/dist/api/openai-decisions.js
+@@ -7,7 +7,7 @@ import { isRecord, parseClassifierUsage, postClassifierRequest, requiredNumber,
+  * The state is sent as JSON text. With images, the input becomes one user message with the state
+  * as `input_text` followed by `input_image` data URLs. Questions map to Decisions types:
+  * `choice` to `choice`, `score` to `score`, and `bool` to `predicate`. Predicates have no
+- * criteria field, so the meanings of true and false are appended to the instructions.
++ * criteria field, so the meanings of true and false are appended to the instructions as given.
+  *
+  * Only OpenAI API keys work: Sign in with ChatGPT tokens are rejected on this route.
+  */
+@@ -15,10 +15,7 @@ const LABEL = "OpenAI Decisions";
+ /** The endpoint accepts at most this many image parts per request. */
+ const MAX_IMAGES = 128;
+ function predicateInstructions(question) {
+-    const meanings = [
+-        question.criteria.true ? `True means: ${question.criteria.true}` : "",
+-        question.criteria.false ? `False means: ${question.criteria.false}` : "",
+-    ].filter(Boolean);
++    const meanings = [question.criteria.true, question.criteria.false].filter(Boolean);
+     return meanings.length > 0 ? `${question.instructions}\n\n${meanings.join("\n")}` : question.instructions;
+ }
+ function wireQuestion(name, question) {

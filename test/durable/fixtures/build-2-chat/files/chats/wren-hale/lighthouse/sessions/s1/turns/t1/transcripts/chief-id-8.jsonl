@@ -1,0 +1,4 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"todo-1","name":"todo","args":{"items":[{"text":"Fixture: check the lamp's wick"}]}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"todo-1","tool":"todo","args":{"items":[{"text":"Fixture: check the lamp's wick"}]}}
+{"at":0,"type":"result","callId":"todo-1","tool":"todo","result":{"content":[{"type":"text","text":"1 open, 0 done."}]},"clean":true}
+{"at":0,"type":"message","call":2,"text":"<reply>Fixture: she climbs to the gallery.</reply>","toolCalls":[],"stop":"stop"}

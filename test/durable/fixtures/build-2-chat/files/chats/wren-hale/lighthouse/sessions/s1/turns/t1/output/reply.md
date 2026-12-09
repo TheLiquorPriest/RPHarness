@@ -1,0 +1,1 @@
+Fixture: she climbs to the gallery.

@@ -1,0 +1,1 @@
+Fixture: the lamp room is cold.

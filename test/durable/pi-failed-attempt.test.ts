@@ -1,6 +1,7 @@
 // The hook this repository's patch gives Pi Durable 1.8.0 (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`):
-// the generation's `onFailedAttempt`, asked about every failed attempt before Pi's own retry policy, whose answer
-// makes the next attempt after its delay and under its input, or ends the run. Tested as Pi tests its generation
+// the generation's `onFailedAttempt`, asked about every failed attempt before Pi's own retry policy, an overflow before
+// it compacts (`pi-compaction.test.ts` holds that part), whose answer makes the next attempt after its delay and under
+// its input, or ends the run. Tested as Pi tests its generation
 // (a faux provider, a Harness on memory storage, the run's entries read back), so that a move of the pin that loses
 // a hunk of the patch fails here. A request the host died during is held through a real restart: the storage stops
 // answering under a generation that is streaming, as a process that dies does, and a new Harness opens it. Every text is
@@ -89,13 +90,13 @@ describe("onFailedAttempt", () => {
     await harness.close(context);
   });
 
-  test("is asked about an overflow that compaction does not take, and Pi's policy never retries one", async () => {
+  test("is asked about an overflow that compaction cannot take, saying so, and Pi's policy never retries one", async () => {
     const overflow = fauxAssistantMessage([], { stopReason: "error", errorMessage: "prompt is too long: 33037 tokens > 32000 maximum" });
     const asked = await chat(() => ({ retry: true, delayMs: 0 }), { retry: { enabled: false }, compaction: { enabled: false } });
     asked.faux.setResponses([overflow, fauxAssistantMessage("fits")]);
     asked.harness.resume();
     expect((await (await asked.root.submit({ type: "input", content: "hi" }, context)).wait(context)).status).toBe("done");
-    expect(asked.asked.map((failure) => failure.overflow)).toEqual([true]);
+    expect(asked.asked.map((failure) => [failure.overflow, failure.compactable])).toEqual([[true, false]]);
     await asked.harness.close(context);
 
     const policy = await chat(undefined, { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 }, compaction: { enabled: false } });
@@ -175,7 +176,7 @@ describe("onFailedAttempt", () => {
     second.harness.resume();
     const settled = await (await second.harness.submission(id, context))!.wait(context);
     expect(settled.status).toBe("done");
-    expect(second.asked.map((failure) => [failure.attempt, failure.interrupted, failure.overflow, failure.message?.stopReason])).toEqual([[1, true, false, "aborted"]]);
+    expect(second.asked.map((failure) => [failure.attempt, failure.interrupted, failure.overflow, failure.compactable, failure.message?.stopReason])).toEqual([[1, true, false, false, "aborted"]]);
     expect(first.asked).toEqual([]);
     expect(sent).toEqual(["Go on from the restart."]);
     const entries = await allEntries(second.root);

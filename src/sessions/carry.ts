@@ -206,8 +206,9 @@ export async function carriedFields(input: CarriedInput): Promise<Fields | undef
  */
 function summedAmong(all: readonly PathTurn[], turns: readonly PathTurn[], compacted: CompactedEntry | undefined): { entry: JsonObject; last: number } | undefined {
   if (compacted?.turns === undefined || !said(compacted.summary)) return undefined;
-  const names = new Set(compacted.turns);
-  const summed = all.filter((turn) => names.has(turn.entry.turn));
+  // It stands for every turn it does not leave to be read: its own, and those of each summary before it on the path, which it took in.
+  const shown = new Set(turns.map((turn) => turn.entry.id));
+  const summed = all.filter((turn) => !shown.has(turn.entry.id));
   if (summed.length === 0) return undefined;
   const from = summed[0]!.n;
   const to = summed.at(-1)!.n;

@@ -73,3 +73,39 @@ test("a summary of two turns played while a scene's earlier database could not b
   expect(work).not.toContain("Intent 5.");
   expect(work).not.toContain("Intent 6.");
 });
+
+/** Plays `turns` uncarried (each after the one before, the first after t2), a compaction asked after each turn named in `compactAfter`; then the earlier database mended, the chat opened again, and `next` played. What `next` carries. */
+async function playedWithSummaries(turns: readonly number[], compactAfter: readonly number[], next: number, summaries: readonly string[]): Promise<string> {
+  dir = await mkdtemp(join(tmpdir(), "rph-carry-compaction-"));
+  await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
+  const earlier = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite");
+  const whole = await Bun.file(earlier).bytes();
+  await writeFile(earlier, "Fixture: not a database.");
+  // Each compaction is made at the start of the turn after the one it was asked after.
+  const answers = turns.flatMap((n, at) => [...(at > 0 && compactAfter.includes(turns[at - 1]!) ? [said(summaries[compactAfter.indexOf(turns[at - 1]!)]!)] : []), played(n)]);
+  const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\ncompaction:\n  keepTurns: 1\n", answers: [...answers, played(next)] }));
+  const at = (id: string, parent: string) => turn(id, { scope: { user: USER, chat: CHAT, session: "s1", turn: id }, parent });
+  let parent = "t2";
+  for (const n of turns) {
+    expect((await s.turn(at(`t${n}`, parent))).outcome.status).toBe("released");
+    parent = `t${n}`;
+    if (compactAfter.includes(n)) await s.harness.sessions.compact({ user: USER, chat: CHAT, session: "s1" });
+  }
+  await s.harness.close();
+  await writeFile(earlier, whole);
+  await s.restart(true);
+  expect((await s.turn(at(`t${next}`, parent))).outcome.status).toBe("released");
+  return carried(s.model.requests.at(-1)!);
+}
+
+test("two summaries made while a scene's earlier database could not be read, the second taking in the first: once it is carried, the second stands where all their turns stood and says it covers every one", async () => {
+  const work = await playedWithSummaries([5, 6, 7, 8, 9], [6, 8], 10, ["Fixture summary: the fifth turn.", "Fixture summary: the fifth to the seventh turns."]);
+  expect(inOrder(work, ["Fixture ruling: the climb holds.", "Fixture ruling: the jump fails.", "## Turn 3 to turn 5, in short", "Fixture summary: the fifth to the seventh turns.", "Intent 8.", "Intent 9."])).toBe(true);
+  for (const gone of ["Intent 5.", "Intent 6.", "Intent 7.", "Fixture summary: the fifth turn."]) expect(work).not.toContain(gone);
+});
+
+test("three summaries made while a scene's earlier database could not be read: once it is carried, every turn is read itself or under the last, which says the whole stretch it stands for", async () => {
+  const work = await playedWithSummaries([5, 6, 7, 8, 9, 10, 11], [6, 8, 10], 12, ["Fixture summary: the fifth turn.", "Fixture summary: the fifth to the seventh turns.", "Fixture summary: the fifth to the ninth turns."]);
+  expect(inOrder(work, ["Fixture ruling: the climb holds.", "Fixture ruling: the jump fails.", "## Turn 3 to turn 7, in short", "Fixture summary: the fifth to the ninth turns.", "Intent 10.", "Intent 11."])).toBe(true);
+  for (const gone of ["Intent 5.", "Intent 6.", "Intent 7.", "Intent 8.", "Intent 9."]) expect(work).not.toContain(gone);
+});

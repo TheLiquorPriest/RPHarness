@@ -70,8 +70,8 @@ test("the lines this lane words say what is so and ask for nothing", async () =>
   }
 });
 
-/** The header fields of a part or a tool file that something reads: its description and format, a tool's arguments and what it is doing for a person, and the fields code reads of one part by name. */
-const READ: Record<string, true> = { description: true, format: true, arguments: true, doing: true, yes: true, record: true, views: true, tags: true, intent_file: true };
+/** The header fields of a part or a tool file that something reads: its description and format, a tool's arguments and what it is doing for a person, and the fields code reads of one part by name (those of `.prompts/classifier.md` where a rule's question is put to a classifier: the name it is sent under, what each answer means, and the names of the texts judged). */
+const READ: Record<string, true> = { description: true, format: true, arguments: true, doing: true, yes: true, record: true, views: true, tags: true, intent_file: true, name: true, means_yes: true, means_no: true, reply: true, text: true, thinking: true };
 
 function headerOf(text: string): Record<string, unknown> {
   if (!text.startsWith("---\n")) return {};

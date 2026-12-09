@@ -79,6 +79,7 @@ test("a standing session's piece: every call its provider reported is heard, onc
   let chief = 0;
   let watch = 0;
   const s = (open = await stage({
+    durable: true,
     ratios: heard,
     files: { ".agents/chief.md": lead(["say"]), ".agents/watch.md": "---\nname: watch\ndescription: Fixture watch.\nmodel: default\nstanding: true\ntools: []\n---\nFixture watch: you keep your post.\n" },
     answers: Array(6).fill((req: RecordedRequest) => {

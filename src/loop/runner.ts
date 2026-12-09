@@ -34,7 +34,8 @@
 import type { AgentEvent, AgentMessage, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
-import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
+import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
@@ -47,7 +48,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
@@ -1549,6 +1550,8 @@ export class AgentRunner {
           // What its request asked of the provider's cache, as it went out: its call's end says it.
           else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
           else if (event.kind === "warm") this.#warmed(stint, event);
+          // The reckoning of a read that is made is the read's own work's, before its records; one let go is this agent's.
+          else if (event.kind === "warm_judged" && event.made) this.#o.trace.event({ ...this.agent, id: `${this.agent.id}-warm`, parent: this.agent.id }, stint.parent, event);
           else this.#emit(stint, event);
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).
@@ -2589,6 +2592,16 @@ export class AgentRunner {
 
   #emit(stint: Stint, event: TraceEvent): void {
     this.#o.trace.event(this.agent, stint.parent, event);
+  }
+
+  /** A call made for this agent beside its runs (a classifier's answer to a question about what it wrote) spent `usage`: kept with its conversation's spend, where its seat keeps one, under the model it was asked of. */
+  spentAside(usage: PiUsage, aside: SpentAside): void {
+    this.#pi.spent?.(usage, aside);
+  }
+
+  /** The span a call made for this agent beside its runs is observed under, where its seat keeps telemetry. */
+  callTelemetry(): TelemetrySpan | undefined {
+    return this.#pi.callTelemetry?.();
   }
 
   /**

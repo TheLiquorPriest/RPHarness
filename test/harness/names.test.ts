@@ -40,6 +40,7 @@ function resultOf(s: Stage, callId: string): string {
 
 test("say by name, a window's member by name, delegate by name and the owner's words by name all reach the one session keyed by the host's id", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
     around: cast(["Tamsin Reed"]),
     answers: [
@@ -69,6 +70,7 @@ test("say by name, a window's member by name, delegate by name and the owner's w
 
 test("a name the host finds nobody for makes no session: say, a window's member, listen and the owner's words are each answered with the nearest names, the list said once", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
     around: cast(["Tamsin Reed", "Tamar Reid", "Tim Redd"]),
     answers: [
@@ -102,6 +104,7 @@ test("a name the host finds nobody for makes no session: say, a window's member,
 
 test("a host that gives no nearest names: the answers carry none, and still no session is made", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
     around: cast(),
     answers: [
@@ -124,6 +127,7 @@ test("a host that gives no nearest names: the answers carry none, and still no s
 
 test("a speaks: line that names a character by name lets words to that character's session by its id through, and a session of a definition that plays nobody keeps its name as its key", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": SPEAKER, ".agents/character.md": CHARACTER, ".agents/gm.md": GM },
     around: cast(["Tamsin Reed"]),
     answers: [
@@ -145,6 +149,7 @@ test("a speaks: line that names a character by name lets words to that character
 test("words into a window go to each member the host finds and are answered by each; a member whose name now finds nobody is given nothing, and the speaker reads the line a say to that name alone is answered with", async () => {
   let known = true;
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER, ".agents/gm.md": GM },
     around: (env) => ({
       ...env,

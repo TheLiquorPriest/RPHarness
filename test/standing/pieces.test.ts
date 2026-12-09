@@ -29,6 +29,7 @@ test("the chat's count of agents at work at once holds across its runs: pieces w
   const asked: Record<string, number> = { watch: 0, keeper: 0, scout: 0 };
   let chief = 0;
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/watch.md": standing("watch"), ".agents/keeper.md": standing("keeper"), ".agents/scout.md": standing("scout"), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 2\n" },
     answers: Array(12).fill((r: RecordedRequest) => {
       const system = whose(r);
@@ -75,6 +76,7 @@ test("the chat's count of agents at work at once holds across its runs: pieces w
 test.failing("the turn's reply is reached and released, once, from a piece of a lead whose definition stands, not from an agent of the turn's own run; the lead's first request of the next turn holds its work of the first (fails today: a lead runs in the turn's own run, and no piece of its session begins)", async () => {
   const lead: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": "---\nname: chief\ndescription: Fixture lead that stands.\nmodel: default\nstanding: true\ntools: []\n---\nFixture chief: you run the turn.\n" },
     answers: Array(4).fill((r: RecordedRequest) => {
       lead.push(r);
@@ -114,6 +116,7 @@ async function keeperAt(lead: { text: string; wake: boolean }) {
   const keeper: RecordedRequest[] = [];
   let chief = 0;
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/keeper.md": standing("keeper") },
     answers: Array(8).fill((r: RecordedRequest) => {
       if (whose(r).includes("Fixture keeper:")) {

@@ -49,8 +49,9 @@
 // match on what is being written stops the call) and `hold: true` (on a tool's arguments, the text
 // comes back instead of running the tool); `question:`, with `scope:` (`text`, `thinking` or
 // `reply`), `interrupt: always` (the agent waits for the answer before its next call; left out, it
-// goes on) and `judge:` (the connection of the judging model, over the `rules.judge` setting and the
-// agent's own); `at:` (`turn-start`, `run-end`, `before-compaction`), with or without `fact:`; `every:`,
+// goes on), `judge:` (the connection of the judging model, over the `rules.judge` setting and the
+// agent's own) and `bar:` (how likely yes must be, from 0 to 1, where a classifier answers it, over the
+// `rules.classifier.bar` setting); `at:` (`turn-start`, `run-end`, `before-compaction`), with or without `fact:`; `every:`,
 // a number of turns, with or without `fact:`. `repeat:` is `once per turn` when left out, or
 // `once per session`, `after N turns`, `always`. A pattern on a tool's result looks at its text,
 // then its reports, then a line `marked <mark>` for each of its marks.
@@ -528,7 +529,7 @@ export interface FileChange {
 // ---------------------------------------------------------------- rules
 
 /** The header fields of a rule. Anything else in its header is reported. */
-export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", "condition", "case", "scope", "question", "judge", "at", "fact", "command", "every", "repeat", "interrupt", "hold", "skills"] as const;
+export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", "condition", "case", "scope", "question", "judge", "bar", "at", "fact", "command", "every", "repeat", "interrupt", "hold", "skills"] as const;
 
 // ---------------------------------------------------------------- facts
 
@@ -654,6 +655,8 @@ export interface Question {
   interrupt: boolean;
   /** The connection the rule's own header names for the judging model. */
   judge?: string;
+  /** How likely yes must be, from 0 to 1, for a classifier's answer to fire the rule: the rule's own `bar:`. */
+  bar?: number;
 }
 
 /**

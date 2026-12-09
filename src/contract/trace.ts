@@ -12,7 +12,7 @@ import type { ToolResult } from "./tools";
 import type { HaltCause, LimitHit, Release, RunOutcome, Sampling, TurnKind } from "./turn";
 import type { ApprovalAnswer, LanePermission } from "./approvals";
 import type { Switchable, SwitchState } from "./switches";
-import type { DrawFailure } from "./models";
+import type { ClassifyFailure, DrawFailure } from "./models";
 
 /**
  * Why a tool call never ran, as a fact on its end record (C1's note), so the record says why after
@@ -417,6 +417,17 @@ export type TraceEvent =
    * its own, under the handle `<agent>-warm` with the operation `warm`: one call for each read.
    */
   | { kind: "warm_unmade"; why: "unreplayable" }
+  /**
+   * Under `calls.cacheWarmWhen: pays`, a warm read that fell due was reckoned by pi-ai's own reckoning of whether it pays
+   * (`evaluateCacheWarming`, its streaming phase: the run that sent the request is under way): made (`made`) where the
+   * saving it is reckoned to bring (`savings`, US dollars: the cache's miss avoided, `missCost`, less the read's own cost,
+   * `warmCost`) reaches `least` (`calls.cacheWarmMinSavingUsd`), else let go. `tokens`: the request's size it was reckoned
+   * on, the provider's own count of it (`reported`) where its answer had come, else the layer's (`estimated`). A read made
+   * is told as its own work's (`<agent>-warm`), before that work's records; one let go, as the agent's, and nothing is sent.
+   */
+  | { kind: "warm_judged"; made: boolean; tokens: number; counted: "reported" | "estimated"; warmCost: number; missCost: number; savings: number; least: number }
+  /** Under `calls.cacheWarmWhen: pays`, a warm read could not be reckoned (`unpriced`: nobody knows its model's price), so it is made as it always is. Told once for an agent's session. */
+  | { kind: "warm_unjudged"; why: "unpriced" }
   /** A tool call began; `via` when it was reached through `tool_use`. */
   | { kind: "tool_started"; callId: string; tool: string; args: JsonValue; via?: "tool_use" }
   /** Part of a tool's answer, while it runs. */
@@ -448,6 +459,14 @@ export type TraceEvent =
   | { kind: "rule_failed"; rule: string; path: string; why: "command"; detail: string }
   /** A question rule's question cannot be put (§5.4, §17.2): the judging model's part is missing, off or names no `yes:`, its connection is none, or it has no model. Shown each time it would be asked, never taken as a "no". `detail`: what is missing, in words. */
   | { kind: "rule_failed"; rule: string; path: string; why: "judge"; detail: string }
+  /**
+   * A question rule's question was answered by the classifier named for rules' questions (`rules.classifier.*`): how
+   * likely yes is (`probability`, 0 to 1), against the bar it is read by (`bar`: the rule's own `bar:`, else
+   * `rules.classifier.bar`), and whether the rule fired, at or above it. Told as the classifier's work's, after its call.
+   */
+  | { kind: "rule_classified"; rule: string; path: string; probability: number; bar: number; fired: boolean }
+  /** A question rule's question could not be answered by the classifier named for it (`failure`), so it is put to the judging model as it is with none named, which follows. Told as the asking agent's, once for each question. */
+  | { kind: "rule_unclassified"; rule: string; path: string; failure: ClassifyFailure }
   /**
    * A rule's moment came and its condition held, but its command did not run (C5): it waits for the
    * owner to switch it on from the host's command line, by the name `thing` gives (`rpe allow

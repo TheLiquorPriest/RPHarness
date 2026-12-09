@@ -227,8 +227,8 @@ export interface CallAsk {
   marks?: MarkFit;
   /** The agent's opening, as its requests lay it at the head of the system prompt (`CacheShape.opening`): what Bedrock's turns keep in the system where the first message's line is deleted. */
   opening?: string;
-  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds. Absent: none is made. */
-  warm?: { working(): boolean; margin?: number; by?: string };
+  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds; `when`, the settings it is judged by as they stand when it falls due (`Warmable.when`). Absent: none is made. */
+  warm?: { working(): boolean; margin?: number; by?: string; when(): Promise<"off" | "always" | { least: number }> };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
@@ -337,6 +337,8 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   if (connection === null) throw new Error(choice.connectionId === null ? "There is no default connection: add one on the Connections page, or pick one for this agent." : "This call's connection is no longer there: pick another on the Connections page.");
   const kind = kindOf(connection.provider);
   if (kind === undefined) throw new Error(`The connection "${connection.name}" names a provider that isn't offered.`);
+  // A provider of classifiers alone answers rules' questions and no agent: refused by its code, which a host words.
+  if (!kind.writes) throw new UnmadeCall({ code: "writes_none", data: { connection: connection.name, provider: kind.id }, words: `The connection "${connection.name}" only classifies. It answers rules' questions and writes nothing, so it cannot do this work: name a connection that writes.` });
   const id = choice.model ?? connection.model;
   if (id === undefined || id === "") throw new Error(`The connection "${connection.name}" names no model, and neither does this agent: pick one on the Connections page or in the agent's settings.`);
   const { model, limits } = modelOn(deps.pi, kind, connection, id);
@@ -735,6 +737,12 @@ export function emptyAnswer(model: Model<Api>, stopReason: "error" | "aborted", 
   return { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason, errorMessage: words, timestamp: at };
 }
 
+/** The answer a call ends on where it threw before it was made: one its connection could not make says why by its code too (`UnmadeCall`). */
+export function thrownAnswer(model: Model<Api>, error: unknown, aborted: boolean, at: number): AssistantMessage {
+  const made = emptyAnswer(model, aborted ? "aborted" : "error", errorWords(error), at);
+  return error instanceof UnmadeCall ? { ...made, diagnostics: [{ type: error.unmade.code, timestamp: at, details: error.unmade.data }] } : made;
+}
+
 /** Ends `out` with an answer that ended in an error or a stop. */
 export function endWith(out: AssistantMessageEventStream, error: AssistantMessage): void {
   out.push({ type: "error", reason: error.stopReason === "aborted" ? "aborted" : "error", error });
@@ -765,9 +773,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   /** Its hold on its connection's throttle, and what it spent as its provider reported it, which the hold settles with. */
   let hold: Hold | undefined;
   let spent: number | undefined;
+  /** The request's size as its provider counted it (what it sent, read and wrote to the cache), where its answer has come: what a warm read of it is reckoned on. */
+  let reported: number | undefined;
   const spending = (answer: AssistantMessage): void => {
     const { input, cacheRead, cacheWrite, output } = answer.usage;
     if (input + cacheRead + cacheWrite + output > 0) spent = input + cacheRead + cacheWrite + output;
+    if (input + cacheRead + cacheWrite > 0) reported = input + cacheRead + cacheWrite;
   };
   const secrets = (): Promise<string[]> => deps.book.secretValues().catch(() => []);
   /** Pi's verdict on the answer the latest try ended with, as pi-ai gave it, before any of its words are rewritten or cut (`isContextOverflow`, given the model's window): a request too long for its model. Handed on with the facts (`FailureFacts.overflow`). */
@@ -988,6 +999,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         priced: limits.cost !== null,
         options,
         working: warm.working,
+        when: warm.when,
+        size: () => (reported !== undefined ? { tokens: reported, counted: "reported" as const } : { tokens: promptTokens(messages, ratio, settings.pictureTokens), counted: "estimated" as const }),
         heard,
         read: async (reading) => {
           const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
@@ -1249,9 +1262,9 @@ function samplingOf(options: SimpleStreamOptions): Sampling {
  * while the chat is in play and the mark that moves with every call is given the short one, and
  * the short one of everything otherwise. With a lifetime asked and `calls.cacheFront` on, the
  * request takes a mark at its shared front; with `calls.cacheWarm` on and a run that says whether
- * its agent still works, a warm read is set as it goes out.
+ * its agent still works, a warm read is set as it goes out, judged when it falls due by the settings `now` reads then.
  */
-export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
+export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings, now: () => Promise<ModelSettings> = async () => settings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
   const set = own === undefined && cache?.oneCall === true ? "none" : retentionOf(settings, connection, own);
   const long = set === "auto" && cache?.inPlay === true;
   const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
@@ -1260,8 +1273,12 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}), ...(cache?.opening !== undefined && cache.opening !== "" ? { opening: cache.opening } : {}) };
   const working = settings.cacheWarm ? cache?.working : undefined;
   const margin = settings.cacheWarmMargin;
+  const when = async (): Promise<"off" | "always" | { least: number }> => {
+    const then = await now();
+    return !then.cacheWarm ? "off" : then.cacheWarmWhen === "pays" ? { least: then.cacheWarmMinSaving } : "always";
+  };
   // The marks are fitted on every request that asks a cache: a request that ends on a prefill is marked before it whatever else is asked.
-  return { cacheRetention, marks, ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}) } } : {}) };
+  return { cacheRetention, marks, ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}), when } } : {}) };
 }
 
 /**
@@ -1278,7 +1295,7 @@ export interface Given {
 }
 
 /** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */
-export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings): CallAsk {
+export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings, now: () => Promise<ModelSettings>): CallAsk {
   const { identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload } = options;
   const carried = Object.fromEntries(Object.entries({ identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload }).filter(([, v]) => v !== undefined)) as CallAsk["carried"];
   return {
@@ -1288,7 +1305,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     sampling: samplingOf(options),
     ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
     serialTools: shape.connection.serialTools === true,
-    ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings),
+    ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings, now),
     ...(options.cache?.opening !== undefined ? { opening: options.cache.opening } : {}),
     ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
@@ -1313,14 +1330,15 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
     const out = createAssistantMessageEventStream();
     void (async () => {
       try {
-        const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
+        const scope = choice.scope ?? { user: choice.user };
+        const terms = await termsOf(deps, scope);
         // The shape last, and confirmed against the connections as the book holds them after its last await, with nothing awaited between that and the request: a connection removed while the call was made ready is met as one removed before it.
         let shape = await agentShapeOf(deps, choice);
         while (!deps.book.holds(shape.connection.id)) shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
-        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
+        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings, () => deps.settings(scope)), terms, options.signal, options.telemetry), out);
       } catch (error) {
-        endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
+        endWith(out, thrownAnswer(model, error, options.signal?.aborted === true, deps.now()));
       }
     })();
     return out;

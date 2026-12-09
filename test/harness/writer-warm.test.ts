@@ -81,8 +81,8 @@ async function until(holds: () => boolean): Promise<void> {
 }
 
 /** A stage on one Anthropic connection, the user's default, over `provider`'s fetch. */
-async function staged(served: Provider, config?: string, scribe = SCRIBE): Promise<Stage> {
-  const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": scribe }, fetch: served.fetch, answers: [], ...(config !== undefined ? { config } : {}) }));
+async function staged(served: Provider, config?: string, scribe = SCRIBE, more: Partial<Parameters<typeof stage>[0]> = {}): Promise<Stage> {
+  const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": scribe }, fetch: served.fetch, answers: [], ...(config !== undefined ? { config } : {}), ...more }));
   const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
   await s.harness.models.setDefault(USER, saved.id);
   return s;
@@ -165,7 +165,7 @@ test("a warm read's spend is kept with its writer's conversation in Pi's ledger,
 
 test("a writer that stands is read once more between its `write_reply` calls the same way: its last stretch's request", async () => {
   const served = provider();
-  const s = await staged(served, undefined, SCRIBE.replace("tools: []\n", "standing: true\ntools: []\n"));
+  const s = await staged(served, undefined, SCRIBE.replace("tools: []\n", "standing: true\ntools: []\n"), { durable: true });
   const { turn } = await heldBetweenParts(s, served);
 
   s.clock.advance(DUE);

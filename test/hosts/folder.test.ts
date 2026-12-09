@@ -1,6 +1,6 @@
 // The folder host: the contract kit run against it; what it does beyond the kit's reach (links,
 // what is outside the view, dropping an agent's writes, the session's tools, its records); and the
-// kit failing hosts wrapped to break the jail.
+// kit failing hosts wrapped to break the jail, or to answer differently from one turn to the next.
 
 import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -435,7 +435,7 @@ describe("the folder host's users", () => {
   });
 });
 
-describe("the kit fails a host that breaks the jail, or shows one user another's data", () => {
+describe("the kit fails a host that breaks the jail, shows one user another's data, or answers differently from one turn to the next", () => {
   const root = join(import.meta.dir, "..", "..");
 
   async function runKit(file: string): Promise<{ code: number; output: string }> {
@@ -472,5 +472,12 @@ describe("the kit fails a host that breaks the jail, or shows one user another's
     expect(output).toMatch(/\(fail\) .*a find stopped by its limit, by a file's size or by a line's length says so/);
     expect(output).toMatch(/\(fail\) .*a find with no cap over more files than the host's own cap gives every hit or says it stopped/);
     expect(output).toMatch(/\b2 fail\b/);
+  }, 30_000);
+
+  test("an agent's definition read differently each time, so its requests lose their cached start", async () => {
+    const { code, output } = await runKit("./test/hosts/leaky-turns.kit.ts");
+    expect(code).not.toBe(0);
+    expect(output).toMatch(/\(fail\) .*> start > three turns of a lead given the chat's prompt keep their cached start/);
+    expect(output).toMatch(/\b1 fail\b/);
   }, 30_000);
 });

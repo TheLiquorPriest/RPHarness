@@ -12,6 +12,7 @@ import { readModelSettings } from "../../src/harness/settings";
 import { type AgentOutcome, AgentRunner, type LoopTool, RunTrace } from "../../src/loop";
 import type { AgentModel, ModelLayer, ModelTexts } from "../../src/model";
 import { createModelLayer } from "../../src/model";
+import type { ClassifierPart } from "../../src/model/classify";
 import { FakeClock } from "../../src/testing/rig";
 import { scope, seated, terms, texts, TraceRecorder } from "../loop/support";
 
@@ -317,6 +318,8 @@ export const TEST_PROMPT = "Answer with one word.";
 export const SIGNIN_LINE = "You are Claude Code, Anthropic's official CLI for Claude.";
 /** The installation id the rig's layers make for OpenAI's sign-in. */
 export const DEVICE = "0f8e6a52-1c3b-4d7a-9e2f-5b6c7d8e9f01";
+/** How a classifier is put a question, the test's own: a connection that only classifies is tested by it. Invented. */
+export const CLASSIFIER_PART: ClassifierPart = { name: "fixture_question", meansYes: "Fixture: yes.", meansNo: "Fixture: no.", keys: { reply: "reply", text: "text", thinking: "thinking" }, instructions: (fields) => `Fixture: ${String(fields["question"])}` };
 
 /** A model layer over a store of its own, its HTTP scripted, its ids counted, its clock and its timers the rig's, its settings read from config files the test writes. */
 export function rig(options: RigOptions = {}): Rig {
@@ -334,8 +337,8 @@ export function rig(options: RigOptions = {}): Rig {
   };
   const log: Log = { debug: said, info: said, warn: said, error: said };
   let ids = 0;
-  // The texts a host reads from its files; the test's own here: the sign-in line as shipped, the host's mark where a test gives one, no words for tools as text unless a test gives them, and no first message laid before the assistant's.
-  const texts: ModelTexts = { signinLine: SIGNIN_LINE, markNote: options.markNote, testPrompt: TEST_PROMPT, emptyAnswer: undefined, picturesAnswer: undefined, toolsText: undefined, firstMessage: async () => undefined };
+  // The texts a host reads from its files; the test's own here: the sign-in line as shipped, the host's mark where a test gives one, no words for tools as text unless a test gives them, no first message laid before the assistant's, and a classifier's part of the test's own.
+  const texts: ModelTexts = { signinLine: SIGNIN_LINE, markNote: options.markNote, testPrompt: TEST_PROMPT, emptyAnswer: undefined, picturesAnswer: undefined, toolsText: undefined, firstMessage: async () => undefined, classifier: CLASSIFIER_PART };
   const layer = createModelLayer({
     store,
     now: clock.now,

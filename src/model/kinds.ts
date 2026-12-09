@@ -1,4 +1,5 @@
-// The providers a connection can name: every chat provider pi-ai has (`builtinProviders()`), in
+// The providers a connection can name: every chat provider pi-ai has (`builtinProviders()`) and every
+// provider of classifiers alone, which writes nothing and answers rules' questions (`writes`), in
 // pi-ai's order and under pi-ai's names, then the two compatible servers of the user's own. What
 // each takes is read from pi-ai: how a connection of it may sign its calls (a key where its own
 // key setup is there, `auth.apiKey.login`; a sign-in where it has one, `auth.oauth`), the APIs its
@@ -61,6 +62,8 @@ export interface ProviderKind {
   embeddings?: EmbeddingWire;
   /** Its catalogue's address where it names values a connection's settings fill (`{CLOUDFLARE_ACCOUNT_ID}`), cut after the last of them (`settingsAddress`). */
   addressTemplate?: string;
+  /** It writes: its catalogue lists chat models, or it fetches one. One that does not is a provider of classifiers alone: a connection of it answers rules' questions and no agent. */
+  writes: boolean;
 }
 
 export const SAMPLING_NAMES: readonly SamplingName[] = ["temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "seed", "stop"];
@@ -147,8 +150,8 @@ function compatibleProviders(): Provider[] {
 
 /** The compatible kinds, the product's own. */
 const COMPATIBLE: readonly ProviderKind[] = [
-  { id: "openai-compatible", name: "OpenAI-compatible", auth: ["key", "none"], apis: ["openai-completions", "openai-responses"], needsBaseUrl: true, takesAddress: true, compatible: { borrows: "openai" }, embeddings: EMBEDDINGS["openai-compatible"] },
-  { id: "anthropic-compatible", name: "Anthropic-compatible", auth: ["key", "none"], apis: ["anthropic-messages"], needsBaseUrl: true, takesAddress: true, compatible: { borrows: "anthropic" } },
+  { id: "openai-compatible", name: "OpenAI-compatible", auth: ["key", "none"], apis: ["openai-completions", "openai-responses"], needsBaseUrl: true, takesAddress: true, writes: true, compatible: { borrows: "openai" }, embeddings: EMBEDDINGS["openai-compatible"] },
+  { id: "anthropic-compatible", name: "Anthropic-compatible", auth: ["key", "none"], apis: ["anthropic-messages"], needsBaseUrl: true, takesAddress: true, writes: true, compatible: { borrows: "anthropic" } },
 ];
 
 /** A pi-ai provider's chat catalogue, read as `Models` reads it: one that throws has none. */
@@ -167,10 +170,20 @@ function apisOf(models: readonly Model<Api>[]): Api[] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([api]) => api);
 }
 
-/** A pi-ai provider as a kind a connection may name; none for one with no chat model to call and no catalogue it fetches (a provider of classifiers alone). */
+/** Whether a pi-ai provider classifies: it has a classifier, and its catalogue lists classifier models. */
+function classifiesAlone(provider: Provider): boolean {
+  try {
+    return provider.classify !== undefined && (provider.getAllModels?.() ?? []).some((m) => m.type === "classifier");
+  } catch {
+    return false;
+  }
+}
+
+/** A pi-ai provider as a kind a connection may name: one with chat models to call or a catalogue it fetches, or a provider of classifiers alone (4.94), which writes nothing; none for any other. */
 function kindOfProvider(provider: Provider): ProviderKind | undefined {
   const models = catalogueOf(provider);
-  if (models.length === 0 && provider.refreshModels === undefined) return undefined;
+  const writes = models.length > 0 || provider.refreshModels !== undefined;
+  if (!writes && !classifiesAlone(provider)) return undefined;
   const apis = apisOf(models);
   const auth: ConnectionAuth[] = [...(provider.auth.apiKey?.login !== undefined ? ["key" as const] : []), ...(provider.auth.oauth !== undefined ? ["signin" as const] : [])];
   if (auth.length === 0) return undefined;
@@ -185,6 +198,7 @@ function kindOfProvider(provider: Provider): ProviderKind | undefined {
     apis,
     needsBaseUrl: provider.baseUrl === undefined && models.length > 0 && models.every((m) => m.baseUrl === ""),
     takesAddress: !apis.some((api) => Object.hasOwn(NO_FETCH, api)),
+    writes,
     ...(embeddings !== undefined ? { embeddings } : {}),
     ...(template !== undefined ? { addressTemplate: template } : {}),
   };
@@ -371,8 +385,8 @@ export function askedBeside(provider: string, settings: Readonly<Record<string, 
   return Object.keys(settings).filter((name) => !inAddress.has(name) && (asked === undefined || asked.includes(name)));
 }
 
-/** What the Connections page is told of a kind (`ProviderOffer`): a key offered only where its setup has a way that ends with one, and what that way asks beside it. Whether it draws is the user's pi-ai's to say (draw.ts `kindDraws`), which the layer adds. */
-export async function offerOf(kind: ProviderKind): Promise<Omit<ProviderOffer, "draws">> {
+/** What the Connections page is told of a kind (`ProviderOffer`): a key offered only where its setup has a way that ends with one, and what that way asks beside it. Whether it draws or classifies is the user's pi-ai's to say (draw.ts `kindDraws`, classify.ts `kindClassifies`), which the layer adds. */
+export async function offerOf(kind: ProviderKind): Promise<Omit<ProviderOffer, "draws" | "classifies">> {
   const way = kind.auth.includes("key") ? await keyWayOf(kind) : undefined;
   return {
     id: kind.id,
@@ -381,6 +395,7 @@ export async function offerOf(kind: ProviderKind): Promise<Omit<ProviderOffer, "
     apis: [...kind.apis],
     needsBaseUrl: kind.needsBaseUrl,
     embeds: kind.embeddings !== undefined,
+    writes: kind.writes,
     settings: (way?.settings ?? []).map((s) => ({ name: s.name, ...settingWordsOf(s.name) })),
   };
 }

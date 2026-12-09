@@ -17,6 +17,13 @@ export const RULES = worded(
     // §5.4: the judging model for `question:` rules is a connection the user chooses, in the global
     // config alone. None by default: the Author's connection (Appendix D.1), until you choose another.
     judge: { key: "rules.judge", takes: { type: "text" }, default: null, orNone: true, none: "the Author's connection", perConnection: false, levels: ["shipped", "global"], at: "judge" },
+    // 4.94: nothing is asked of a classifier, and nothing spent on one, until he names its connection and its model, as
+    // a picture's are named; in the global config alone, as the judging model is.
+    classifierConnection: { key: "rules.classifier.connection", takes: { type: "text" }, default: null, orNone: true, none: "questions go to the judging model", perConnection: false, levels: ["shipped", "global"], at: "classifier.connection" },
+    classifierModel: { key: "rules.classifier.model", takes: { type: "text" }, default: null, orNone: true, none: "questions go to the judging model", perConnection: false, levels: ["shipped", "global"], at: "classifier.model" },
+    classifierApi: { key: "rules.classifier.api", takes: { type: "text" }, default: null, orNone: true, none: "as the list of models says", perConnection: false, levels: ["shipped", "global"], at: "classifier.api" },
+    // At 0.5 a rule fires where yes is more likely than no, which is what the judging model's one word says: a rule means the same whichever answers it. A probability past 0 or 1 means nothing.
+    classifierBar: { key: "rules.classifier.bar", takes: { type: "number", least: 0, most: 1 }, default: 0.5, perConnection: false, at: "classifier.bar" },
     // A rule's command answers yes or no about the moment; ten seconds is long for that and short of holding a turn up.
     commandTimeout: { key: "rules.commandTimeoutSeconds", takes: { type: "whole", least: 1 }, default: 10, perConnection: false, at: "ruleCommandTimeout", ms: true },
   },

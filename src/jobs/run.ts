@@ -421,7 +421,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
   const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
-  /** The last runner of each agent of the job, by its id, kept after its work ended: what its documents hold for the job's run is read through it (`AgentRunner.todo`). */
+  /** The last runner of each agent of the job, by its id, kept after its work ended: what its documents hold for the job's run is read through it (`AgentRunner.todo`), and a classifier's spend on a question about what it wrote, answered after its work ended, is kept with its conversation. */
   const runners = new Map<string, AgentRunner>();
   /** Tracks a run of the job's while it works, so that a stop or the job's time reaches it; a run made ready after the job was stopped, or after its time ran out, is stopped, or held at that limit, at once: nothing of it is sent. */
   const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
@@ -481,6 +481,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     track,
     keep: (agent) => runs.keep(agent),
     loop: (agent) => loops().own(agent),
+    // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, whenever it is answered; it stops with the job.
+    runner: (agent) => runners.get(agent.id),
+    signal: () => halt.signal,
     // A job has no briefing to hold a rule's text for.
     late: (agent, judged) => env.log.info("A rule's question was answered yes after its agent's work had ended; its text went to no agent.", { job: ask.id, agent: agent.id, rule: judged.fired.firing.rule }),
   });

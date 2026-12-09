@@ -13,16 +13,18 @@
 // fetched through `refreshModels` as pi-ai refreshes a dynamic provider. Its auth is pi-ai's
 // `ApiKeyAuth`, resolved at each call from the user's documents (book.ts); a call it cannot sign
 // carries what it found to its stream (unmade.ts). Its models of every type (`getAllModels`) are its
-// chat models and its kind's image models as pi's catalogue lists them, and it draws
-// (`generateImages`) on pi-ai's own provider of its kind, as it streams (draw.ts).
+// chat models (none for a provider of classifiers alone, which writes nothing) and its kind's image and
+// classifier models as pi's catalogue lists them; it draws (`generateImages`) and classifies
+// (`classify`) on pi-ai's own provider of its kind, as it streams (draw.ts, classify.ts).
 import type { Api, AssistantMessageEventStream, AuthContext, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
 import type { BareConnection, Connection, Signing } from "./book";
 import type { CallDeps, ConnectionCall, Given } from "./call";
 import { providerIdOf } from "./book";
-import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, shapeOf, termsOf } from "./call";
+import { CONNECTION_CALL, NO_KEY, askOf, endWith, makeCall, modelOn, shapeOf, termsOf, thrownAnswer } from "./call";
 import type { ProviderKind } from "./kinds";
+import { classifiesOn } from "./classify";
 import { drawsOn } from "./draw";
 import { keyWayOf } from "./kinds";
 import { unmadeAuth, unmadeIn } from "./unmade";
@@ -116,7 +118,7 @@ async function callOf(deps: CallDeps, connection: Connection, model: Model<Api>,
   const choice = { user: deps.user, connectionId: connection.id, model: model.id, ...(options?.reasoning !== undefined ? { effort: options.reasoning } : {}) };
   const shape = await shapeOf(deps, choice);
   const terms = await termsOf(deps, { user: deps.user });
-  return { shape, ask: askOf(options ?? {}, choice, shape, terms.settings), terms };
+  return { shape, ask: askOf(options ?? {}, choice, shape, terms.settings, () => deps.settings({ user: deps.user })), terms };
 }
 
 /** A connection of a kind pi-ai offers, as one of pi-ai's providers (see the head of this file). */
@@ -138,6 +140,8 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
   let models: Model<Api>[] | undefined;
   const modelsOf = (): Model<Api>[] => {
     if (models !== undefined) return models;
+    // A provider of classifiers alone writes nothing: it lists no chat model, not even one its connection names.
+    if (!kind.writes) return (models = []);
     const ids = new Set<string>();
     if (kind.compatible === undefined) for (const m of deps.pi.getModels(kind.id)) ids.add(m.id);
     if (connection.model !== undefined && connection.model !== "") ids.add(connection.model);
@@ -155,7 +159,7 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
         const shape = model.baseUrl !== call.shape.model.baseUrl && given.has(model.baseUrl) ? { ...call.shape, model: { ...call.shape.model, baseUrl: model.baseUrl } } : call.shape;
         await makeCall(deps, shape, context, call.ask, call.terms, options?.signal, out, signed);
       } catch (error) {
-        endWith(out, emptyAnswer(model, options?.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
+        endWith(out, thrownAnswer(model, error, options?.signal?.aborted === true, deps.now()));
       }
     })();
     return out;
@@ -165,9 +169,10 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     name: connection.name,
     auth: { apiKey: { name: connection.name, resolve: ({ signal }) => resolve(signal) } },
     getModels: modelsOf,
-    // Its kind's image models as pi's catalogue lists them, on this connection: at its address where it gives one and its kind takes one (`draw.ts`).
-    getAllModels: () => [...modelsOf(), ...deps.pi.getModelsOfType("image", kind.id).map((m) => ({ ...m, provider: id, baseUrl: kind.takesAddress ? (connection.baseUrl ?? m.baseUrl) : m.baseUrl }))],
+    // Its kind's image and classifier models as pi's catalogue lists them, on this connection: at its address where it gives one and its kind takes one (`draw.ts`, `classify.ts`).
+    getAllModels: () => [...modelsOf(), ...(["image", "classifier"] as const).flatMap((type) => deps.pi.getModelsOfType(type, kind.id).map((m) => ({ ...m, provider: id, baseUrl: kind.takesAddress ? (connection.baseUrl ?? m.baseUrl) : m.baseUrl })))],
     generateImages: drawsOn(deps, connection, kind, given),
+    classify: classifiesOn(deps, connection, kind, given),
     ...(kind.compatible !== undefined
       ? {
           refreshModelsAuth: "configured" as const,

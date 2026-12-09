@@ -52,14 +52,14 @@ async function until(holds: () => boolean): Promise<void> {
   for (let waited = 0; waited < 2_000 && !holds(); waited++) await new Promise((done) => setTimeout(done, 5));
 }
 
-/** A call begun on the rig, its request gone out, its run's hearing kept: `working` says whether its agent still works. */
-async function begin(rigged: Rig, more: { working?: () => boolean; session?: string; effort?: "off" | "high" } = {}): Promise<{ heard: LayerEvent[]; done: Promise<unknown> }> {
-  const saved = await rigged.layer.api.save(USER, claude, KEY);
+/** A call begun on the rig, its request gone out, its run's hearing kept: `working` says whether its agent still works; `connection` and `ask` stand in for Claude's connection and the fixture's request. */
+async function begin(rigged: Rig, more: { working?: () => boolean; session?: string; effort?: "off" | "high"; connection?: ConnectionInput; ask?: Message[] } = {}): Promise<{ heard: LayerEvent[]; done: Promise<unknown> }> {
+  const saved = await rigged.layer.api.save(USER, more.connection ?? claude, KEY);
   const agent = await rigged.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: more.effort ?? "off" });
   const heard: LayerEvent[] = [];
   const options: SimpleStreamOptions & LayerOptions = { sessionId: more.session ?? "agent-session-1", heard: (event) => heard.push(event), cache: { working: more.working ?? (() => true) }, ...(agent.thinkingLevel !== "off" ? { reasoning: agent.thinkingLevel } : {}) };
   const before = rigged.sent.length;
-  const done = call(agent, ASK, options);
+  const done = call(agent, more.ask ?? ASK, options);
   await until(() => rigged.sent.length > before);
   return { heard, done };
 }
@@ -161,4 +161,88 @@ test("a model that thinks to a budget cannot be replayed with one token: no read
   expect([...one.heard, ...two.heard].filter((event) => event.kind === "warm_unmade")).toEqual([{ kind: "warm_unmade", why: "unreplayable" }]);
   gate.open();
   await Promise.all([one.done, two.done]);
+});
+
+// Kept warm only where it pays (`calls.cacheWarmWhen: pays`, 4.94): pi-ai's own reckoning of a read against a write, on
+// the model's prices, in its streaming phase. On the earlier catalogue's 3.75 a million written and 0.3 read, a read
+// saves about 3.15 dollars a million tokens of the request, less its one token: a request of about 28,000 tokens
+// saves about 0.09, past pi-ai's least of 0.05; the fixture's few tokens save nothing.
+const PAYS = "calls:\n  cacheWarmWhen: pays\n";
+/** A request of about 28,000 tokens at the layer's count. */
+const LONG: Message[] = [{ role: "system", content: "Fixture harbour lore. ".repeat(4_600), timestamp: 1 }, ASK[1]!];
+const judgedOf = (heard: readonly LayerEvent[]) => heard.filter((event) => event.kind === "warm_judged");
+
+test("kept warm only where it pays, a read that pays is made and one that does not is let go, each reckoned on the model's prices and told", async () => {
+  for (const [ask, made] of [[LONG, true], [ASK, false]] as const) {
+    const gate = held();
+    const rigged = rig({ script: gate.script, global: PAYS });
+    r = rigged;
+    const { heard, done } = await begin(rigged, { ask });
+    rigged.clock.advance(DUE);
+    await until(() => judgedOf(heard).length === 1 && (!made || warms(heard).length === 1));
+    await settle();
+    const [judged] = judgedOf(heard);
+    expect(judged).toMatchObject({ kind: "warm_judged", made, counted: "estimated", least: 0.05 });
+    expect(judged!.savings).toBeCloseTo(judged!.missCost - judged!.warmCost, 12);
+    expect(judged!.savings >= 0.05).toBe(made);
+    expect({ made, sent: rigged.sent.length, warms: warms(heard).length }).toEqual({ made, sent: made ? 2 : 1, warms: made ? 1 : 0 });
+    gate.open();
+    await done;
+    await rigged.done();
+  }
+  r = undefined;
+});
+
+test("kept warm only where it pays, the provider's own count of the request stands over the layer's once its answer has come, and a higher least lets go of what pays less", async () => {
+  const answered: Script = async (sent) => {
+    const body = sent.body as { max_tokens?: number };
+    if (body.max_tokens === 1) return eventStream(anthropicStream(anthropicTurn({ text: "A", usage: { input: 3, output: 1, cacheRead: 30_000 } })));
+    return eventStream(anthropicStream(anthropicTurn({ text: "At the quay.", usage: { input: 3, output: 5, cacheWrite: 30_000 } })));
+  };
+  for (const [global, made] of [[PAYS, true], [`${PAYS}  cacheWarmMinSavingUsd: 0.5\n`, false]] as const) {
+    const rigged = rig({ script: answered, global });
+    r = rigged;
+    const { heard, done } = await begin(rigged);
+    await done;
+    rigged.clock.advance(DUE);
+    await until(() => judgedOf(heard).length === 1 && (!made || warms(heard).length === 1));
+    expect(judgedOf(heard)).toEqual([expect.objectContaining({ made, tokens: 30_003, counted: "reported", least: made ? 0.05 : 0.5 })]);
+    expect(warms(heard)).toHaveLength(made ? 1 : 0);
+    await rigged.done();
+  }
+  r = undefined;
+});
+
+test("kept warm only where it pays, a model nobody knows the price of is read as it always is, and its session is told once that the read could not be reckoned", async () => {
+  const unpriced: ConnectionInput = { name: "Harbour", provider: "anthropic", auth: "key", model: "claude-harbour-1", limits: { "claude-harbour-1": { contextWindow: 200_000, maxTokens: 8_000 } } };
+  const gate = held();
+  r = rig({ script: gate.script, global: PAYS });
+  const one = await begin(r, { connection: unpriced });
+  r.clock.advance(DUE);
+  await until(() => warms(one.heard).length === 1);
+  const two = await begin(r, { connection: unpriced });
+  r.clock.advance(DUE);
+  await until(() => warms(two.heard).length === 1);
+  expect([...one.heard, ...two.heard].filter((event) => event.kind === "warm_unjudged")).toEqual([{ kind: "warm_unjudged", why: "unpriced" }]);
+  expect(judgedOf([...one.heard, ...two.heard])).toEqual([]);
+  gate.open();
+  await Promise.all([one.done, two.done]);
+});
+
+test("a read is judged by the settings as they stand when it falls due: set while every read was made and due once only those that pay are, it is reckoned and let go; due once warm reads are off, none is made", async () => {
+  for (const [then, reckoned] of [[PAYS, [false]], ["calls:\n  cacheWarm: false\n", []]] as const) {
+    const gate = held();
+    const rigged = rig({ script: gate.script });
+    r = rigged;
+    const { heard, done } = await begin(rigged);
+    rigged.configs.global = then;
+    rigged.clock.advance(DUE);
+    await until(() => judgedOf(heard).length === reckoned.length);
+    await settle();
+    expect({ reckoned: judgedOf(heard).map((event) => event.kind === "warm_judged" && event.made), sent: rigged.sent.length, warms: warms(heard).length }).toEqual({ reckoned: [...reckoned], sent: 1, warms: 0 });
+    gate.open();
+    await done;
+    await rigged.done();
+  }
+  r = undefined;
 });

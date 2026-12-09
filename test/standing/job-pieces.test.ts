@@ -1,0 +1,186 @@
+// A job and the pieces of standing sessions' work its words wake (the patch's design, 4.44's rulings):
+// its first agent gives its place in the chat's line back once its work is over, while the job waits
+// on what it woke; its time does not run while it waits in that line, for its own session's piece as
+// for its first agent; and a piece its words woke is its work, held to its limits and stopped by its
+// stop, while the open turn that piece is tagged with does not count it. Every name and text is
+// invented.
+import { expect, test } from "bun:test";
+import type { JobView } from "../../src/contract";
+import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
+import { CHAT, type HostToolFixture, request, type Stage, stage, USER } from "../harness/support";
+import { whose } from "./support";
+
+function chief(tools: string): string {
+  return `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\n---\nFixture chief: you run the turn.\n`;
+}
+
+function scout(tools: string): string {
+  return `---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: [${tools}]\n---\nFixture scout: walk where you are sent.\n`;
+}
+
+/** A standing definition of a fixture: its name, the tools it holds, and the words its requests are known by. */
+function standing(name: string, tools = ""): string {
+  return `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\nstanding: true\ntools: [${tools}]\n---\nFixture ${name}: you keep your post.\n`;
+}
+
+const TOOLS: Record<string, HostToolFixture> = { lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: "Fixture: the lamp is lit." }] }) } };
+const NAMES = ["keeper", "watch", "scout", "chief"] as const;
+type Name = (typeof NAMES)[number];
+const SCOPE = request("t1").scope;
+/** The states a job ends in. */
+const OVER: Partial<Record<JobView["state"], true>> = { done: true, failed: true, cancelled: true, "off-path": true, interrupted: true };
+
+const call = (tool: string, args: Record<string, unknown>, id: string): Answer => ({ pieces: [{ call: tool, args: args as never, id }] });
+const words = (text: string): Answer => ({ pieces: [{ text }] });
+
+/** Each fixture's answers in turn, by the words its definition opens with: the stage's model asked in any order. */
+function by(scripts: Partial<Record<Name, Answer[]>>, asked: RecordedRequest[] = []): Answer[] {
+  const next: Partial<Record<Name, number>> = {};
+  const answer: Answer = (r) => {
+    asked.push(r);
+    const name = whom(r);
+    const at = next[name] ?? 0;
+    next[name] = at + 1;
+    const script = scripts[name]?.[at];
+    if (script === undefined) throw new Error(`Fixture ${name} was asked more than its script holds.`);
+    return typeof script === "function" ? script(r) : script;
+  };
+  return Array(64).fill(answer);
+}
+
+function whom(r: RecordedRequest): Name {
+  const system = whose(r);
+  return NAMES.find((name) => system.includes(`Fixture ${name}:`)) ?? "chief";
+}
+
+/** Waits until `key`'s agent has called its model `n` times. */
+function calling(s: Stage, key: string, n = 1): Promise<unknown> {
+  return s.trace.seen(() => s.trace.of("call_started").filter((record) => record.agent?.key === key).length >= n);
+}
+
+/** Waits until `key`'s agent has ended, and gives how it ended. */
+async function ended(s: Stage, key: string): Promise<{ status: string; limit?: unknown }> {
+  const of = () => s.trace.of("agent_ended").filter((record) => record.agent?.key === key);
+  await s.trace.seen(() => of().length > 0);
+  const last = of().at(-1)!.event;
+  return { status: last.status, ...(last.limit !== undefined ? { limit: last.limit } : {}) };
+}
+
+/** Starts a job of the chat, under the turn t1. */
+async function started(s: Stage, agent: string, brief: string, limits?: JobView["limits"]): Promise<string> {
+  const job = await s.harness.jobs.start(SCOPE, { agent, brief, ...(limits !== undefined ? { limits } : {}) });
+  if ("refused" in job) throw new Error(`The job was refused: ${job.refused}`);
+  return job.id;
+}
+
+/** Waits until the job has ended, and gives its view. */
+async function over(s: Stage, id: string): Promise<JobView> {
+  await s.trace.seen((record) => record.event.kind === "job" && record.event.job.id === id && OVER[record.event.job.state] === true);
+  const view = await s.harness.jobs.get(USER, id);
+  if (view === undefined) throw new Error(`The job ${id} is not found.`);
+  return view;
+}
+
+/** Lets the event loop turn until `holds` does, the clock standing. */
+async function until(s: Stage, holds: () => Promise<boolean> | boolean): Promise<void> {
+  for (let tries = 0; tries < 100; tries += 1) {
+    if (await holds()) return;
+    await s.clock.idle();
+  }
+  throw new Error("What was waited for never came to pass.");
+}
+
+test("with one place in the chat's line, a job whose agent says to a session and ends gives its place back: the session's piece works, and the piece and the job both end", async () => {
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper"), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
+    answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [words("Fixture keeper: the lamp is trimmed.")] }),
+  });
+
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.");
+
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  expect(await over(s, id)).toMatchObject({ state: "done" });
+});
+
+test("a job's time does not run while its agent waits in the chat's line: held there past its time, it works once the place is free and ends at no limit", async () => {
+  const watch = gate();
+  const s = await stage({
+    files: { ".agents/watch.md": standing("watch"), ".agents/scout.md": scout(""), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
+    answers: by({ watch: [{ pieces: [{ hold: watch }, { text: "Fixture watch: all is quiet." }] }], scout: [words("Fixture scout: the path is clear.")] }),
+  });
+  expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture words: watch the shore.")).toBe("woken");
+  await calling(s, "watch");
+  const id = await started(s, "scout", "Fixture brief: walk the cliff path.", { time: 60 });
+  await s.trace.seen((record) => record.event.kind === "run_started" && record.event.run === "job");
+  await s.clock.idle();
+
+  s.clock.advance(120_000);
+  watch.open();
+
+  const view = await over(s, id);
+  expect(view.state).toBe("done");
+  expect(view.limit).toBeUndefined();
+});
+
+test("a job's time does not run while the piece of its own session waits in the chat's line: held there past its time, it works once the place is free and the job ends at no limit", async () => {
+  const watch = gate();
+  const s = await stage({
+    files: { ".agents/watch.md": standing("watch"), ".agents/keeper.md": standing("keeper"), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
+    answers: by({ watch: [{ pieces: [{ hold: watch }, { text: "Fixture watch: all is quiet." }] }], keeper: [words("Fixture keeper: the lamp is trimmed.")] }),
+  });
+  expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture words: watch the shore.")).toBe("woken");
+  await calling(s, "watch");
+  const id = await started(s, "keeper", "Fixture brief: trim the lamp.", { time: 60 });
+  // The job's agent stands: its session's piece is the job's work, waiting for the place the watch holds.
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).some((view) => view.key === "keeper" && view.state !== "idle"));
+  await s.clock.idle();
+
+  s.clock.advance(120_000);
+  watch.open();
+
+  const view = await over(s, id);
+  expect(view.state).toBe("done");
+  expect(view.limit).toBeUndefined();
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+});
+
+test("a piece a job's words woke is the job's work: it counts toward the job's limits and ends at them, and the open turn it is tagged with does not count it", async () => {
+  const lead = gate();
+  const s = await stage({
+    files: { ".agents/chief.md": chief("lamp_check"), ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check"), "config.yml": "limits:\n  turn:\n    calls: 2\n" },
+    tools: TOOLS,
+    answers: by({
+      chief: [{ pieces: [{ hold: lead }, { call: "lamp_check", args: {}, id: "c-1" }] }, words("<reply>Fixture reply: the lamp is seen to.</reply>")],
+      scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")],
+      keeper: [call("lamp_check", {}, "k-1"), words("Fixture keeper: never said.")],
+    }),
+  });
+  const turn = s.turn(request("t1", { lead: "chief" }));
+  await calling(s, "chief");
+
+  // The job's two calls and the piece's first make the job's three: the piece's next request is not made.
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.", { calls: 3 });
+  expect(await ended(s, "keeper")).toEqual({ status: "limit", limit: expect.objectContaining({ limit: "calls", per: "job", max: 3 }) });
+  await over(s, id);
+
+  // The turn counted its lead's calls alone: its second is made.
+  lead.open();
+  expect((await turn).outcome).toMatchObject({ status: "released", usage: { calls: 2 } });
+});
+
+test("a piece a job's words woke is stopped by the job's stop", async () => {
+  const held = gate();
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper") },
+    answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [{ pieces: [{ hold: held }, { text: "Fixture keeper: never said." }] }] }),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.");
+  await calling(s, "keeper");
+  // The job's agent has ended: the job waits on the piece its words woke.
+  await s.trace.seen((record) => record.agent?.definition === "scout" && record.event.kind === "agent_ended");
+
+  await s.harness.jobs.cancel(USER, id);
+
+  expect(await ended(s, "keeper")).toEqual({ status: "stopped" });
+  expect(await over(s, id)).toMatchObject({ state: "cancelled" });
+});

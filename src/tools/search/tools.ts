@@ -9,7 +9,7 @@
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
 import { check } from "../../loop/check";
-import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
+import { answer, argumentsOf, DATA, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
 import { plainRank, type Rank } from "./rank";
 import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
 import { takes } from "./takes";
@@ -142,6 +142,17 @@ function declarationOf(tool: ReachableTool, words: Words): string {
   return [tool.description.trim(), argumentLines.join("\n")].filter((part) => part !== "").join("\n\n");
 }
 
+/** What a search's answer gives a program: the tools it found (each with the line and the arguments its answer names), how many more it held back, the tools that wait to be switched on, and those now loaded. */
+const SEARCH_DATA = DATA.object(
+  {
+    found: DATA.list(DATA.object({ name: DATA.string, family: DATA.string, line: DATA.string, parameters: { type: "object" } }, ["name", "family", "line", "parameters"])),
+    more: DATA.count,
+    waiting: DATA.list(DATA.object({ name: DATA.string, tools: DATA.strings }, ["name", "tools"])),
+    loaded: DATA.strings,
+  },
+  ["found", "more", "waiting", "loaded"],
+);
+
 export function toolSearch(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_SEARCH);
   const guides = deps.guidesGiven ?? guidesInMemory();
@@ -154,6 +165,7 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
     description: own?.description ?? "",
     ...(own?.describedWith !== undefined ? { describedWith: own.describedWith } : {}),
     parameters: argumentsOf({ words: { type: "string" }, limit: { type: "integer", minimum: 1 }, guide: { type: "string" } }, [], own),
+    dataSchema: SEARCH_DATA,
     // A tool it loaded, found again by its name as a search finds it, when its agent's work is taken up.
     finds: async (name, agent, scope) => {
       const at = await new Reach(await handedReach(deps, agent), deps.switches, scope.user).named(name);
@@ -169,7 +181,7 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
       // A guide asked for is given whole each time it is asked; a name with none is said so.
       const guide = named === "" ? undefined : ((await guideOf(named, reach, view, deps.guidance, words)) ?? { said: words("guide_none", { name: named }), of: undefined });
       const guideDetails: Record<string, JsonValue> = guide === undefined ? {} : { guide: named, given: guide.of ?? null };
-      if (asked === "") return { ...answer(guide?.said, guide?.of === undefined), details: guideDetails };
+      if (asked === "") return { ...answer(guide?.said, guide?.of === undefined), details: guideDetails, data: { found: [], more: 0, waiting: [], loaded: [] } };
       const asideGuide = guide?.said === undefined || guide.said === "" ? [] : [guide.said];
       const standings = await Promise.all(reach.tools.map((tool) => view.standing(tool)));
       // A tool that waits to be switched on is found by the same words, and named as waiting rather than offered.
@@ -216,13 +228,19 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
       const fresh = read.flatMap(({ family, text }) => (text === undefined ? [] : [{ family, text }]));
       if (fresh.length > 0) await guides.add(ctx.agent, fresh.map(({ family }) => family));
       const guideLines = [...fresh.map(({ family, text }) => words("guide", { family, guide: text })), ...families.filter((family) => guided.has(family)).map((family) => words("guide_given", { family }))].filter((line): line is string => line !== undefined && line !== "");
+      const data: JsonValue = {
+        found: shown.map((tool) => ({ name: tool.name, family: tool.family, line: tool.description.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "", parameters: tool.parameters })),
+        more: found.length - shown.length,
+        waiting: [...waiting.values()],
+        loaded: [...loading, ...again].map((tool) => tool.name),
+      };
       const details: JsonValue = { found: shown.map((tool) => tool.name), waiting: [...waiting.values()].map((thing) => thing.name), guides: fresh.map(({ family }) => family), ...(loading.length > 0 ? { loaded: loading.map((tool) => tool.name) } : {}), ...guideDetails };
       if (shown.length === 0 && waiting.size === 0) {
         const none = [...asideGuide, ...[words("none_found", { words: asked })].filter((line): line is string => line !== undefined && line !== "")];
-        return { ...answer(none.length === 0 ? undefined : none.join("\n\n")), details };
+        return { ...answer(none.length === 0 ? undefined : none.join("\n\n")), details, data };
       }
       const said = [...asideGuide, ...(lines.length === 0 ? [] : [lines.join("\n")]), ...guideLines];
-      return { ...answer(said.length === 0 ? undefined : said.join("\n\n")), details, ...(loading.length > 0 ? { load: loading } : {}) };
+      return { ...answer(said.length === 0 ? undefined : said.join("\n\n")), details, data, ...(loading.length > 0 ? { load: loading } : {}) };
     },
   };
 }

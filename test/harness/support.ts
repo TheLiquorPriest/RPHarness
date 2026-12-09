@@ -12,7 +12,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
-import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
+import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonSchema, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -121,6 +121,8 @@ export interface HostToolFixture {
   parallel?: true;
   /** The lanes a call of it writes to (`HostTool.lanes`). */
   lanes?: HostTool["lanes"];
+  /** The schema of the data its answers give (`HostTool.dataSchema`). */
+  dataSchema?: JsonSchema;
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -301,12 +303,15 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const calls = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.switchable !== undefined ? [[name, tool.switchable] as const] : [])));
   // Nor of a tool's lanes, which are code: the stage gives each tool that gives them its own.
   const lanes = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.lanes !== undefined ? [[name, tool.lanes] as const] : [])));
+  // Nor of the schema of a tool's data, which the code that makes the host gives.
+  const dataSchemas = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.dataSchema !== undefined ? [[name, tool.dataSchema] as const] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
         const given = lanes.get(tool.name);
-        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}) };
+        const dataSchema = dataSchemas.get(tool.name);
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}) };
       }),
   };
   const env: Environment = {

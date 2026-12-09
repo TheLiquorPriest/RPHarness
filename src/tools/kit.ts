@@ -101,6 +101,18 @@ export function answer(text: string | undefined, error = false): LoopToolResult 
   return { content: text === undefined ? [] : [{ type: "text", text }], ...(error ? { error: true as const } : {}) };
 }
 
+/** The parts a tool's data schema is made of (`LoopTool.dataSchema`): JSON Schema, as Pi checks a tool's data by it. */
+export const DATA = {
+  string: { type: "string" },
+  number: { type: "number" },
+  count: { type: "integer", minimum: 0 },
+  boolean: { type: "boolean" },
+  strings: { type: "array", items: { type: "string" } },
+  /** An object of these properties, the `required` ones always there. */
+  object: (properties: Readonly<Record<string, JsonObject>>, required: readonly string[] = []): JsonObject => ({ type: "object", properties: { ...properties }, required: [...required] }),
+  list: (items: JsonObject): JsonObject => ({ type: "array", items }),
+};
+
 /** An object schema for a tool's arguments, each property carrying the description its file gives, where it gives one. */
 export function argumentsOf(properties: Readonly<Record<string, JsonObject>>, required: readonly string[], text: ToolText | undefined): JsonSchema {
   const described: Record<string, JsonValue> = {};

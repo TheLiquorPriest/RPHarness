@@ -107,6 +107,8 @@ export interface LoopHeldTool extends Declaration {
   sequential?: true;
   /** A call a crash cut off may simply run again (`LoopTool.replay`). */
   replay?: "safe";
+  /** The schema of the data its answers give a program that calls it (`LoopTool.dataSchema`). */
+  dataSchema?: JsonSchema;
   /** The arguments its schema leaves out of what the agent is handed, dropped from a call that sends them anyway (`LoopTool.leftOut`). */
   leftOut?: readonly string[];
   /** The arguments the harness added to its schema (`whole`, `into`), taken out of a call before its tool runs (`LoopTool.added`). */
@@ -288,6 +290,8 @@ export interface LoopTool {
    * such a call is answered as cut off, and never runs again.
    */
   replay?: "safe";
+  /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
+  dataSchema?: JsonSchema;
   /**
    * Carries a call of another tool (`tool_use`): the tool it carries runs through
    * `AgentRunner.runAs`, gated, ruled on and traced as itself, so the carrier itself is never gated

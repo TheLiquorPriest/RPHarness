@@ -2952,6 +2952,7 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
     general: tool.general ?? { description: tool.description, parameters: tool.parameters },
     ...(tool.sequential === true ? { sequential: true as const } : {}),
     ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+    ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}),
     ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
     ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),
   };

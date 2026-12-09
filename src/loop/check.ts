@@ -11,7 +11,7 @@
 //
 // And what of a call's arguments reaches its tool: none its agent was handed the tool without
 // (`handedOnly`), whichever engine runs the call.
-import { compile, type CoercingValidator, type JsonSchema } from "@earendil-works/pi-schema";
+import { compile, type CoercingValidator, type JsonSchema, type Validator } from "@earendil-works/pi-schema";
 import { formats } from "@earendil-works/pi-schema/formats";
 import type { JsonObject, JsonValue } from "../contract";
 import type { LoopHeldTool } from "./types";
@@ -57,6 +57,24 @@ export function check(schema: JsonSchema, args: JsonValue): Checked {
     misfits.push({ argument, missing: value === undefined || value === null });
   }
   return { misfits };
+}
+
+/** Where a tool's data did not fit its schema (a JSON Pointer, "" for the whole), and by which of the schema's keywords (`required` where an answer gave none). */
+export type DataMisfit = { at: string; kind: string };
+
+/** The check of data compiled for each schema, as Pi compiles it: no coercion. */
+const dataChecks = new WeakMap<object, Validator>();
+
+/** Pi's check of a tool's data against its schema (`structuredOutputSchema`), as it makes it before it commits an answer: where it did not fit, or none. */
+export function dataMisfit(schema: JsonObject, data: JsonValue): DataMisfit | undefined {
+  let validator = dataChecks.get(schema);
+  if (validator === undefined) {
+    validator = compile(schema, { formats, unresolvedRefs: "reject" });
+    dataChecks.set(schema, validator);
+  }
+  if (validator.check(data)) return undefined;
+  const [first] = validator.errors(data);
+  return { at: first?.path ?? "", kind: first?.keyword ?? "type" };
 }
 
 /**

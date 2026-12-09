@@ -6,8 +6,8 @@
 // may know) and renders an entry's secrets in its text (§9.6); these tools mark who may know each
 // entry, which is how the lead and the GM see every one. One call takes at most the user's
 // `tools.perCall` entries or hits.
-import type { LoreEntry } from "../../contract";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
+import type { JsonValue, LoreEntry } from "../../contract";
+import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, lineCount, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 
@@ -88,6 +88,9 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
   };
 }
 
+/** What `lore_search` gives a program: its hits as their lines name them (`meaning` found by meaning). */
+const LORE_SEARCH_DATA = DATA.object({ hits: DATA.list(DATA.object({ id: DATA.string, title: DATA.string, source: DATA.string, snippet: DATA.string, meaning: DATA.boolean }, ["id", "title", "source", "snippet"])) }, ["hits"]);
+
 export function loreSearch(deps: BaseToolsDeps): OwnTool {
   const own = deps.texts.get("lore_search");
   return {
@@ -99,6 +102,7 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, sources: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 } }, ["query"], own),
+    dataSchema: LORE_SEARCH_DATA,
     async run(args, ctx) {
       const at = await inChat(deps.guidance, ctx, "lore_search");
       if ("answer" in at) return at.answer;
@@ -108,11 +112,10 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
       const query = { text: text(given, "query") ?? "", ...(sources.length > 0 ? { sources } : {}), ...(limit !== undefined ? { limit } : {}) };
       const [words, found] = await Promise.all([wordsOf(deps.guidance), deps.env.lore.search(at.scope, query, ctx.agent)]);
       const hits = found.slice(0, limit ?? deps.perCall);
-      if (hits.length === 0) return answer(words("none_found"));
-      return linesAnswer(
-        hits.map((hit) => words("lore_hit", { id: hit.id, title: hit.title, source: hit.source, snippet: hit.snippet, ...(hit.how === "meaning" ? { meaning: true } : {}) })),
-        "\n",
-      );
+      const fields = hits.map((hit) => ({ id: hit.id, title: hit.title, source: hit.source, snippet: hit.snippet, ...(hit.how === "meaning" ? { meaning: true as const } : {}) }));
+      const data: JsonValue = { hits: fields };
+      if (hits.length === 0) return { ...answer(words("none_found")), data };
+      return { ...linesAnswer(fields.map((hit) => words("lore_hit", hit)), "\n"), data };
     },
   };
 }

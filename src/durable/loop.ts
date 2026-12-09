@@ -197,7 +197,7 @@ export class DurableLoop implements AgentLoop {
     if (pictures > 0) this.#pictures.set(callId, pictures);
     // A search's tools loaded for its agent are offered to its model from its next request, as Pi offers tools a tool loads.
     const loaded = ran.load?.map((one) => one.name) ?? [];
-    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}), ...(loaded.length > 0 ? { control: { addTools: loaded } } : {}) };
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}), ...(loaded.length > 0 ? { control: { addTools: loaded } } : {}) };
   }
 
   /**
@@ -238,6 +238,7 @@ export class DurableLoop implements AgentLoop {
     return {
       output: message.content,
       isError: answer.isError,
+      ...dataOf(result, answer.isError),
       ...(answer.details !== undefined ? { details: answer.details } : {}),
       ...(result.usage !== undefined ? { usage: result.usage } : {}),
       ...(answer.terminate ? { control: { terminate: true } } : {}),
@@ -269,7 +270,7 @@ export class DurableLoop implements AgentLoop {
   /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */
   async executeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
     const ran = await this.#calls.execute(parent, tool, args, signal);
-    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
   }
 
   /** After a found tool's call nested under the carrier's call `parent` (Pi's `afterTool`): the runner's steps after it, under the carrier's call, whose answer the carrier gives. */
@@ -277,7 +278,7 @@ export class DurableLoop implements AgentLoop {
     if (code === "interrupted" || code === "restart_limit") await this.#calls.cut(parent, tool);
     const answer = await this.#calls.after(parent, tool, args, endingOf(result, code), signal);
     // What the model reads of it is kept with its record too, where its carrier, run again after a restart, reads it.
-    return { output: answer.content, isError: answer.isError, details: { [FOUND_READ]: answer.content as unknown as JsonValue, ...(answer.details !== undefined ? { [FOUND_DETAILS]: answer.details } : {}) } };
+    return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), details: { [FOUND_READ]: answer.content as unknown as JsonValue, [FOUND_FAILED]: answer.isError, ...(answer.details !== undefined ? { [FOUND_DETAILS]: answer.details } : {}) } };
   }
 
   /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
@@ -601,8 +602,20 @@ function endingOf(result: ToolExecutionResult, code: string | undefined, given?:
   return { not: code === "tool_unavailable" ? "unavailable" : code === "invalid_arguments" ? "invalid" : code === "blocked" ? "blocked" : "failed" };
 }
 
+/**
+ * The data a tool's answer gave (Pi's `structuredOutput`), passed on beside what the steps after the
+ * call made of its words, which never touch it; none where those steps made a failure of an answer its
+ * tool did not fail.
+ */
+function dataOf(result: ToolExecutionResult, isError: boolean): { structuredOutput?: JsonValue } {
+  if (result.structuredOutput === undefined || (isError && result.isError !== true)) return {};
+  return { structuredOutput: result.structuredOutput };
+}
+
 /** What a found tool's call keeps of what the model read of it, with its record (`NestedToolExecutionResult.details`): the read, and the tool's own details. */
 export const FOUND_READ = "rph.read";
+/** Whether a found tool's call failed as the steps after it answered it, kept beside its read: what its carrier gives the model. */
+export const FOUND_FAILED = "rph.failed";
 export const FOUND_DETAILS = "rph.details";
 
 /** The code of the diagnostic Pi's `fit-images` says a result's pictures were fitted with: its words are Pi's, and the runner says it in its own (`pictures_fitted`). */

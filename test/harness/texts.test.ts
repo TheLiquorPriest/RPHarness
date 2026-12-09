@@ -14,6 +14,8 @@
 // stretch of the chat read, and a gap check whose evidence is kept in the turn's folder.
 import { afterEach, expect, test } from "bun:test";
 import type { ApprovalsPort, JsonObject, JsonValue, TurnRequest } from "../../src/contract";
+import { renderSystemMessageUpdate } from "@earendil-works/pi-ai";
+import { madeUpWorded, type OpeningKey, updatesWorded } from "../../src/durable/context";
 import { chunk } from "../model/support";
 import { CHARACTER, CHAT, type ChatFixture, PROMPT, request, said, type Stage, stage, USER, type WatchedSink } from "./support";
 
@@ -378,4 +380,19 @@ test("the check finds a text that came from nowhere", () => {
   expect(unaccounted([{ messages: [{ role: "tool", content: "The reply went out." }] }], [...known, "out"])).toEqual([]);
   const [found] = unaccounted([{ messages: [{ role: "tool", content: "The reply went out. (no tool output)" }] }], [...known, "out"]);
   expect(found?.left).toContain("(no tool");
+});
+
+test("Pi's own words for an update of the opening and for a call with no result are found by the check, and the request hook lays neither", () => {
+  const update = renderSystemMessageUpdate({ role: "system", content: "", sections: { "def:body": "Fixture keeper, changed.", contract: null }, timestamp: 0 });
+  const missing = "Tool result unavailable: history ends before this call completed.";
+  const found = unaccounted([{ messages: [{ role: "system", content: update }, { role: "tool", content: missing }] }], ["Fixture keeper, changed."]);
+  expect(found.map(({ left }) => left).join("\n")).toContain("Updated system prompt section");
+  expect(found.map(({ left }) => left).join("\n")).toContain("Removed system prompt section");
+  expect(found.map(({ left }) => left).join("\n")).toContain("history ends before this call completed");
+
+  const keyOf = (key: string): OpeningKey | undefined => (key === "def:body" ? { kind: "part", path: ".agents/keeper.md", part: "body", level: "chat" } : key === "contract" ? { kind: "part", path: ".prompts/reply-contract.md", part: "reply-contract", level: "shipped" } : undefined);
+  const worded = updatesWorded([{ role: "system", content: "", sections: { "def:body": "Fixture keeper." }, timestamp: 0 }, { role: "user", content: "Go.", timestamp: 0 }, { role: "system", content: "", sections: { "def:body": "Fixture keeper, changed.", contract: null }, timestamp: 0 }], keyOf, undefined);
+  const answered = madeUpWorded([{ role: "toolResult", toolCallId: "c-1", toolName: "file_read", content: [{ type: "text", text: missing }], isError: true, details: { reason: "missing_result" }, timestamp: 0 }], {});
+  const laid = JSON.stringify([...worded, ...answered]);
+  for (const words of ["Updated system prompt section", "Removed system prompt section", "history ends before this call completed"]) expect(laid).not.toContain(words);
 });

@@ -33,7 +33,7 @@ export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" |
  * of skills, for an agent that can load one; `always` its whole text in the agent's opening; `off`
  * neither, and not to be loaded; `when` not listed, loaded by name, and put before the agent by a
  * rule that names it; `brief` a few lines of the skill (its `brief:`) in every call of the agent, its
- * whole text on load. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
+ * whole text on load. An agent's files' `skills` (a folder's `skills.yml`, a whole file's `skills:`) say which.
  */
 export type SkillMode = "off" | "listed" | "always" | "when" | "brief";
 

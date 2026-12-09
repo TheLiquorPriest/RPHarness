@@ -396,13 +396,12 @@ export function fileCases(ctx: KitContext<"files">): void {
   });
 
   test("the read of how skills stand before each definition finds, over this host's files, a header's mode for a skill and the rule that names it", async () => {
-    const quiet = (): void => {};
-    const read = await definitionSkills({ files: ctx.env.files, log: { debug: quiet, info: quiet, warn: quiet, error: quiet } }, ctx.scope);
+    const read = await definitionSkills({ files: ctx.env.files }, ctx.scope);
     expect(read.find((one) => one.definition === "kit-keeper" && one.skill === "kit-tides")).toEqual({
       definition: "kit-keeper",
       skill: "kit-tides",
       mode: "when",
-      from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md" },
+      from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md", line: 4 },
       rules: [{ name: "kit-tides-start", path: "@global/.rules/kit-tides-start.md", level: "global", trigger: "moment" }],
       phases: [],
     });

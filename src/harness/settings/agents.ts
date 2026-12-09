@@ -1,30 +1,24 @@
 // Each agent's connection, model, effort and limits, by its definition (§2.1 point 5, 17 Nov: "each
-// agent's effort and limits included"; Q5: its connection and model read as its effort is), under
-// `agents.<definition>` in a config file, read at every level. A value a level sets stands over the
-// profile in force (`profiles.ts`) and the definition's own header (`model:`, `effort:`, `limits:`).
-// `~` lifts what farther levels set: for the connection the agent is then as the profile, else its
-// header, says; for the model and the effort it is at its connection's (the effort set for its
-// connection, else the connection's own), the profile's and the header's lifted; for a limit, the
-// header's is lifted. With none set, the profile's, then the header's, holds. `seconds` and
-// `callSeconds` stand for the header's `time` and `callTime`, in seconds as the header writes them.
-// The order is put together in `profiles.ts` (`agentConnection`, `agentModel`, `agentEffort`).
+// agent's effort and limits included"; Q5: its connection and model read as its effort is), as they
+// were set under `agents.<definition>` in a config file. They are declared here for the Settings list
+// and for the agents' files, each with where it lives now (`file`, `4.01-definitions.md`, section
+// 8.1): no config file is read for them (`GROUPS`); what an agent runs on is read from its own files
+// by the one order (`../runs-on.ts`). `seconds` and `callSeconds` stand for the header's `time` and
+// `callTime`, in seconds as the header writes them. How they were read, the order of today, is kept
+// as the comparison's reference alone (`profiles.ts`).
 //
-// Beside them, the effort every agent on a connection thinks at, by the connection's name or id
-// (`connections.<connection>.effort`; plan §20: "low effort on the floor model, set per connection,
-// the shipped definitions unchanged"): it stands over each definition's `effort:`, and an agent's own
-// setting and the profile in force stand over it. Not under `models`: a host keeps the model layer's
-// connections there.
+// Beside them, and read from a config file still, the effort every agent on a connection thinks at,
+// by the connection's name or id (`connections.<connection>.effort`; plan §20: "low effort on the
+// floor model, set per connection, the shipped definitions unchanged"): it stands over ours, and an
+// agent's own files and the profile in force stand over it. Not under `models`: a host keeps the
+// model layer's connections there.
 //
-// And how each skill stands before a definition's agents (`agents.<definition>.skills`, series
-// 1.2.1's design of agents, item 5): a mapping of skills' names, `*` for the rest, each to a mode.
-// The levels merge it skill by skill, so each skill's nearest level decides it; with none set, the
-// definition's `skills:` holds (`skillStanding` in `src/files/definitions.ts` puts the two in order).
-//
-// And an agent of a definition as a job's first agent (release 1.2.2's design, section 7): the
-// profile it runs on there (`agents.<definition>.jobs.profile`), over its own settings and the
-// profile in force, field by field as `profiles.ts` orders them; and how many jobs whose first agent
-// is of that definition run at once (`agents.<definition>.jobs.atOnce`): one past it waits for a
-// place, as one past `jobs.atOnce` does, and `jobs.atOnce` still counts every job.
+// And, declared alike, how each skill stands before a definition's agents
+// (`agents.<definition>.skills`, series 1.2.1's design of agents, item 5), now an agent's `skills.yml`;
+// the profile an agent of a definition runs on as a job's first agent (`agents.<definition>.jobs.profile`,
+// now its `as.job` section's `profile`); and how many jobs whose first agent is of that definition run
+// at once (`agents.<definition>.jobs.atOnce`, now its `config.yml`'s `jobs.atOnce`): one past it waits
+// for a place, as one past `jobs.atOnce` does, and `jobs.atOnce` still counts every job.
 
 import type { Effort } from "../../contract";
 import { SKILL_MODES } from "../../files/api";

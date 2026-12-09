@@ -1,8 +1,9 @@
 // The settings that hold each model call (§10.2 l.1165, §10.11, Appendix D.1 l.2419, l.2421): the
 // least room an answer is given, under which no call is made (`limits.minAnswerTokens`); the
 // characters per token every estimate before a provider counts is made at (`tokens.charsPerToken`);
-// and an agent definition's own sampling (`agents.<definition>.sampling`), on every call of that
-// agent, none set by default, so each provider's own defaults hold. The Author's own sampling is its
+// and, declared here for the list and for the agents' files (`file`), an agent's own sampling
+// (`agents.<definition>.sampling`), which an agent's `config.yml` sets now and no config file is read
+// for (`GROUPS`); none set, each provider's own defaults hold. The Author's own sampling is its
 // definition's; a preset's goes only where the reply's settings say.
 
 import { CALLS_WORDS } from "./calls-words";

@@ -145,9 +145,19 @@ export function unreadProblem(one: Unread): FileProblem | undefined {
   return { path: one.file, level: one.level, ...(one.line !== undefined ? { line: one.line } : {}), message };
 }
 
-/** Each unread key, logged once with its key as written, its value, its file and where it lives now. */
+/** The unread keys each log was told of, by file and key: each is said once to a log, not at every read of the settings. */
+const said = new WeakMap<Log, Set<string>>();
+
+/** Each unread key not yet told to `log`, logged once with its key as written, its value, its file and where it lives now. */
 export function logUnread(log: Log, unread: readonly Unread[]): void {
-  for (const one of unread) log.warn(WORDS.log, { setting: one.key.join("."), value: one.value, file: one.file, ...(one.now !== undefined ? { now: one.now } : {}) });
+  let told = said.get(log);
+  if (told === undefined) said.set(log, (told = new Set()));
+  for (const one of unread) {
+    const key = `${one.level}\n${one.file}\n${one.key.join(".")}`;
+    if (told.has(key)) continue;
+    told.add(key);
+    log.warn(WORDS.log, { setting: one.key.join("."), value: one.value, file: one.file, ...(one.now !== undefined ? { now: one.now } : {}) });
+  }
 }
 
 /** The unread keys of a scope's config files, by what its host carried. */

@@ -30,7 +30,7 @@ import type { ConnectionList, DefinitionLimitsView, Effort, RunAs, RunSource, Ru
 import type { AgentDefinition, DefinitionKeys, Guidance, Settled } from "../files/api";
 import { EVERY_SKILL } from "../files/definitions";
 import { LIMITS, SAMPLING } from "../files/folder";
-import { sectionsOf } from "../files/order";
+import { Keys, sectionsOf } from "../files/order";
 import { type ProfileField, type ProfileFolder, profileRow } from "../files/profiles";
 import { connectionNamed } from "../model/runs-on";
 import type { RunConnection, Settings, Sourced } from "./settings";
@@ -47,12 +47,11 @@ export interface Order {
   readonly efforts: Readonly<Record<string, Effort>>;
 }
 
-/** The order of one run of an agent, from its files as `guidance` reads them for that run; undefined where it has no definition. */
-export async function readOrder(guidance: Guidance, agent: string, run: RunAs, settings: Pick<Settings, "profile" | "efforts">): Promise<{ order: Order; definition: AgentDefinition } | undefined> {
+/** The order of one run of an agent, from its files as `guidance` reads them for that run, with its definition as read for it; an agent with no definition in force, on no keys. */
+export async function readOrder(guidance: Guidance, agent: string, run: RunAs, settings: Pick<Settings, "profile" | "efforts">): Promise<{ order: Order; definition: AgentDefinition | undefined }> {
   const [definition, profiles] = await Promise.all([guidance.definition(agent, run), guidance.profiles()]);
-  if (definition === undefined) return undefined;
-  const of = { name: definition.name, ...(definition.lane !== undefined ? { lane: definition.lane } : {}), ...(definition.tier !== undefined ? { tier: definition.tier } : {}) };
-  return { order: { keys: definition.keys, agent: of, run, profiles, profile: settings.profile, efforts: settings.efforts }, definition };
+  const of = definition === undefined ? { name: agent } : { name: definition.name, ...(definition.lane !== undefined ? { lane: definition.lane } : {}), ...(definition.tier !== undefined ? { tier: definition.tier } : {}) };
+  return { order: { keys: definition?.keys ?? new Keys({ places: [] }, run), agent: of, run, profiles, profile: settings.profile, efforts: settings.efforts }, definition };
 }
 
 function keyed(settled: Settled): RunSource {

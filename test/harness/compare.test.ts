@@ -158,6 +158,22 @@ test("the lead given a session reads its session's profile, which today it never
   ]);
 });
 
+test("a talk is one run, for the agent the user talks with and for the connection its run's limits are read from: its agent's connection, model and effort agree, and a job's profile bears on neither", async () => {
+  // Today the agent the user talks with was made in the general run, while the connection its run's limits were read from was
+  // resolved as a job's first agent's, so a job's profile bore on the limits of a connection the agent might not run on. The one
+  // run of a talk reads no `as.job`: that no longer applies.
+  const global = { "config.yml": `${QUIET_TABLE}agents:\n  scribe:\n    jobs:\n      profile: night\n`, ...QUIET_FOLDERS, ".agents/scribe/config.yml": 'as:\n  job:\n    profile: "night"\n' };
+  expect(await differences({ global }, "scribe", [{ ways: ["talk"] }])).toEqual([]);
+  b = await bench({ shipped: OURS, global });
+  const compare = await comparing(loadGuidance(b.host.files, scope), { files: b.host.files, log: LOG }, scope, LIST);
+  const on = async (run: RunAs) => {
+    const { now } = await compare.one("scribe", run);
+    return [now.connection.value?.name ?? null, now.model.value, now.effort.value];
+  };
+  expect(await on({ ways: ["talk"] })).toEqual(["Lantern", "lantern-model", "low"]);
+  expect(await on({ ways: ["job"] })).toEqual(["Harbour", "night-model", "xhigh"]);
+});
+
 test("every run either order reads a source of its own in is compared: the general run, each way, each session key and as a job's, each purpose, playing the user, a weighty purpose, each on the fallback connection; of those, only the runs of keys today has no form for differ, each named", async () => {
   b = await bench({
     shipped: OURS,

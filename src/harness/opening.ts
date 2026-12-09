@@ -5,7 +5,7 @@
 // R-66); each held tool's description, which its
 // declaration carries in the cached front; the skills' index, for an agent that can call
 // `skill_load`, of the skills listed for it, then the whole text of each that is always before it
-// (its definition's `skills:` and the setting `agents.<definition>.skills` say how each stands);
+// (its files' `skills`, as read for its run, say how each stands);
 // the workflows' index, for an agent whose fixed list holds `workflow`, of the workflows in force
 // that say when they fit; what its definition's `opening:` names, as the host answered when the
 // session opened; and then what the briefing is handed, with the situations that add it. A pinned
@@ -66,7 +66,7 @@ export interface OpeningOf {
   tools: readonly HeldTool[];
   /** Whether a name is a tool's: a family of that name has no guide of its own. */
   isTool(name: string): boolean;
-  /** How skills stand before it as the user's settings say (`agents.<definition>.skills`), over its definition's `skills:`; none where they say nothing. */
+  /** How skills stand before it in its run, as its files say for that run (`RunMeans.skills`; in the general run, its definition's `skills`); none where they say nothing, and every skill is listed. */
   skills: SkillChoices | undefined;
   /** A sub-agent's body fields (`fieldsOf`); none for a lead, whose block holds for the session. */
   fields?: Fields;
@@ -195,7 +195,7 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
     const file = await guidance.tool(tool.name);
     if (file !== undefined) fronted(filePart("description", `tools/${tool.name}`, file.source, toolTextOf(file)?.description ?? tool.description));
   }
-  const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? [], definition?.toolStates), (skill) => skillStanding(skill, definition?.skills, o.skills).mode);
+  const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? [], definition?.toolStates), (skill) => skillStanding(skill, o.skills).mode);
   const skillsPart = skills === "" ? undefined : await guidance.part(SKILLS_PART);
   if (skillsPart !== undefined) parts.push(filePart("skills", `prompts/${SKILLS_PART}`, skillsPart.source, skills));
   // The workflows that say when they fit, for an agent whose fixed list holds the tool that loads one: after the skills, as the session opens.
@@ -342,7 +342,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
   // The skills and the workflows in the block stand as the session opened it, and the briefing says when either list no longer does. Its own folder is named where its host gives it one.
   const own = await ownFolderOf(env.files, o.scope, o.lead, held);
-  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: settings.agents[definition.name]?.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
+  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: definition.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {

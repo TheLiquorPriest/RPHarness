@@ -27,14 +27,14 @@ import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
-import { connectionOf, definitionRun, template } from "./means";
+import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
 import { unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
@@ -241,11 +241,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     const { guidance, settings, registry } = await registryOf(scope);
     const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
     const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
-    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
+    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, {})).form;
     const tools = definition === undefined ? [] : await worded(registry.hold(definition.tools).tools, guidance.as(agent));
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
-    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
+    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
     return { block, tools, settings, registry };
   };
   // A lead's opening as its session holds it, where the session in the scope is open: what its runs send until Apply now or a new session.
@@ -314,10 +314,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         let lead = run.halted?.lead;
         if (lead === undefined) {
           const name = file.log.turn(run.turn)?.lead ?? "";
-          const definition = (await guidance.definition(name)) ?? { name };
-          const list = await layer.api.list(scope.user).catch(() => undefined);
-          const now = list === undefined ? undefined : definitionRun(list, settings, definition);
-          lead = { definition: name, connection: now?.connection?.name ?? agentConnection(settings, definition).value ?? "default", model: now?.model ?? "" };
+          const now = await runMeans({ connections: layer.api, scope, log: env.log, guidance, settings }, name, {});
+          lead = { definition: name, connection: now.connection.name ?? "default", model: now.resolved.model.value ?? "" };
         }
         return resumableOf(file.log, scope, run, lead, whole);
       });
@@ -414,18 +412,17 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     jobs,
 
     definitions: {
-      // Each with what it runs on and is held to at the scope, as a run of it resolves them (`definitionRun`): its own settings, the profile in force, its connection's effort setting, its header; with where each comes from.
+      // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
       list: async (scope) => {
         const guidance = loadGuidance(env.files, scope);
         const [views, connections, settings] = await Promise.all([guidance.definitions(), layer.api.list(scope.user), readSettings(guidance, env, scope)]);
         return Promise.all(
           views.map(async (view) => {
-            const definition = await guidance.definition(view.name);
-            const limits = definition === undefined ? undefined : agentLimits(settings, definition);
-            const run = definitionRun(connections, settings, view);
+            const means = await runMeans({ connections: { list: async () => connections }, scope, log: env.log, guidance, settings }, view.name, {});
+            const run = definitionRun(means.resolved);
             // The level its model is really sent: the nearest it has where it has none as high as the one set.
             const sent = run.connection === null || run.effort === null ? null : await layer.sentEffort({ user: scope.user, scope, connectionId: run.connection.id, model: isConnectionOwn(run.from.model) ? null : run.model, effort: run.effort });
-            return { ...view, runsOn: { ...run, sent, ...(limits !== undefined ? { limits: limitsWritten(limits) } : {}) } };
+            return { ...view, runsOn: { ...run, sent, ...(means.limits !== undefined ? { limits: limitsWritten(means.limits) } : {}) } };
           }),
         );
       },
@@ -450,7 +447,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const made = new Map<string, Opening>();
         for (const lead of leads) {
           const definition = await guidance.definition(lead);
-          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, connection: await connectionOf(layer.api, scope, definition, env.log, settings), contract, slice });
+          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, connection: await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, lead, {}), contract, slice });
           if (opened === undefined || opened === "no-tags") env.log.warn("Apply now could not make a lead's opening block afresh; its next run makes it.", { agent: lead, why: opened === undefined ? "no-definition" : opened });
           else made.set(lead, opened);
         }

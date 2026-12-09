@@ -22,8 +22,8 @@
 // What has no chat in view (a connection's test, a sign-in, a request passed through) reads its
 // settings at the levels every chat shares, through a read that names only the user (`UserScope`).
 
-import type { Effort, Environment, FilesPort, JsonObject, JsonValue, LayerLevel, Log, MergeLevels, Scope, SettingTakes, UserScope } from "../../contract";
-import type { AgentDefinition, DefinitionLimits, Guidance } from "../../files/api";
+import type { Effort, Environment, FilesPort, JsonObject, JsonValue, LayerLevel, Log, MergeLevels, Sampling, Scope, SettingTakes, UserScope } from "../../contract";
+import type { Guidance } from "../../files/api";
 import { normalized } from "../../files/header";
 import type { CallTerms } from "../../loop/types";
 import { retryTermsOf } from "../../model/failure";
@@ -52,10 +52,26 @@ import { TALK } from "./talk";
 import { TRACE, TRACE_GONE } from "./trace";
 import { USAGE } from "./usage";
 
-export { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunAt, type RunConnection, type RunOf, type Sourced } from "./profiles";
+export { isConnectionOwn, type RunConnection, type Sourced } from "./profiles";
 
-/** The groups of settings RPH reads, in the order the list gives them. A new group is one line here. */
-export const GROUPS = [LIMITS, AGENTS, PROFILES, STANDING, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
+/** Every group of settings, in the order the list gives them: what a config file sets, and what an agent's own files now hold (each such entry's `file`), which the list shows where it lives. A new group is one line here, and in `GROUPS` where a config file sets it. */
+export const LISTED = [LIMITS, AGENTS, PROFILES, STANDING, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
+
+/** A group less its entries an agent's own files now hold (`SettingDef.file`): what a config file still sets of it. */
+type Unfiled<G extends Group> = { readonly [N in keyof G as G[N] extends { readonly file: object } ? never : N]: G[N] };
+
+function unfiled<const G extends Group>(group: G): Unfiled<G> {
+  return frozen(Object.fromEntries(Object.entries(group).filter(([, entry]) => entry.file === undefined))) as Unfiled<G>;
+}
+
+/**
+ * The groups of settings RPH reads from config files: every listed group, less what an agent's own
+ * files now hold (`4.01-definitions.md`, section 8.1): an agent's own keys (`agents.<definition>.*`),
+ * its sampling, a profile's rows and a standing session's profile (`standing.*`), which what an
+ * agent runs on reads from its files (`runs-on.ts`). A config file that still sets one is told so
+ * (`carried.ts`). The profile in force and each connection's effort stay settings.
+ */
+export const GROUPS = [LIMITS, unfiled(AGENTS), unfiled(PROFILES), USAGE, JOBS, MODELS, unfiled(CALLS), REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
 
 /** Keys the harness once read and reads no longer, each with what holds in its place. */
 const GONE: Readonly<Record<string, string>> = { ...TRACE_GONE };
@@ -65,8 +81,8 @@ export function listOf(groups: readonly Group[]): readonly ListedSetting[] {
   return frozen(groups.flatMap((group) => Object.values(group).map(({ at: _at, ms: _ms, noneKept: _kept, advise: _advise, ...listed }) => listed)));
 }
 
-/** Every setting RPH reads, as a config file writes it, each with its name and what it is for. */
-export const SETTINGS: readonly ListedSetting[] = listOf(GROUPS);
+/** Every setting RPH lists, as a config file writes it, each with its name and what it is for: an agent's own, which its files now hold, with where it lives. */
+export const SETTINGS: readonly ListedSetting[] = listOf(LISTED);
 
 // ---------------------------------------------------------------- what the settings read as
 
@@ -510,14 +526,13 @@ export function interruptFor(settings: Settings, connection: { id: string | null
  * l.2421): the characters per token every estimate before a provider counts is made at, the least
  * room an answer is given, the weight of a token read again from the cache, the tool calls an answer
  * runs at once where the definition sets none, the loop's count of the same call in a row, how a
- * call that failed is made again, and, for an agent of a definition, that definition's own sampling,
- * on each call whose own settings give none. An agent of no definition (a judging call, the writer of
+ * call that failed is made again, and the agent's own sampling where its run has one (`RunMeans.sampling`,
+ * read from its files), on each call whose own settings give none. An agent of no definition (a judging call, the writer of
  * a narrator's reply, which takes the preset's) has no sampling of its own. With the harness's ratios
  * and the user the agent acts for, its counts are made at the ratio each connection's own reports
  * show, its last `tokens.ratioCalls` calls, and each call its provider reports is told to them.
  */
-export function callTerms(settings: Settings, definition?: string, counted?: { ratios: Ratios | undefined; user: string }): CallTerms {
-  const own = definition !== undefined && Object.hasOwn(settings.sampling, definition) ? settings.sampling[definition] : undefined;
+export function callTerms(settings: Settings, sampling?: Sampling, counted?: { ratios: Ratios | undefined; user: string }): CallTerms {
   const ratios = counted?.ratios?.forUser(counted.user, () => settings.tokens.ratioCalls);
   return {
     charsPerToken: settings.tokens.charsPerToken,
@@ -526,25 +541,9 @@ export function callTerms(settings: Settings, definition?: string, counted?: { r
     cachedWeight: settings.cachedWeight,
     toolsAtOnce: settings.toolsAtOnce,
     ...(settings.repeats !== undefined ? { repeats: settings.repeats } : {}),
-    ...(own !== undefined && Object.keys(own).length > 0 ? { sampling: { ...own } } : {}),
+    ...(sampling !== undefined && Object.keys(sampling).length > 0 ? { sampling: { ...sampling } } : {}),
     retry: retryTermsOf(settings.model),
   };
-}
-
-/**
- * The limits an agent of a definition is held to (§2.1 point 5): each its header's `limits:` sets,
- * with each one a level sets for it (`agents.<definition>.limits.<limit>`, `seconds` and
- * `callSeconds` for the header's `time` and `callTime`) standing over the header's, `~` lifting it.
- * `time` and `callTime` in milliseconds. Undefined where none holds.
- */
-export function agentLimits(settings: Pick<Settings, "agents">, definition: Pick<AgentDefinition, "name" | "limits">): DefinitionLimits | undefined {
-  const out: Record<string, number> = { ...definition.limits };
-  const own = Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name]?.limits : undefined;
-  for (const [limit, value] of Object.entries(own ?? {})) {
-    if (value === null) delete out[limit];
-    else if (value !== undefined) out[limit] = value;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 /** The user's counts for the jobs on one connection, under the setting's key that names it (its name or its id). */

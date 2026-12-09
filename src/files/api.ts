@@ -303,7 +303,7 @@ export interface AgentDefinition {
    */
   starts?: string[];
   limits: DefinitionLimits;
-  /** How each skill stands before its agents (`skills:`), by the skill's name, `*` for every skill it does not name. Absent where its header has no such line: every skill is listed, as the setting `agents.<definition>.skills` leaves it. */
+  /** How each skill stands before its agents in its run (its files' `skills`: a folder's `skills.yml`, a whole file's `skills:`), by the skill's name, `*` for every skill it does not name. Absent where its files say nothing: every skill is listed. */
   skills?: SkillChoices;
   /** The definition `write_reply` hands the prose to when this agent calls it (§10.6), by name as its header writes it. Absent when its header names none: code names no writer of its own. */
   writer?: string;
@@ -347,10 +347,10 @@ export interface AgentDefinition {
 /** The header fields of a skill. Anything else in its header is reported. */
 export const SKILL_FIELDS = ["name", "description", "brief"] as const;
 
-/** Every mode a skill takes before an agent (the contract's `SkillMode`), in the order a page shows them. Frozen: the setting `agents.<definition>.skills` takes these. */
+/** Every mode a skill takes before an agent (the contract's `SkillMode`), in the order a page shows them. Frozen: an agent's `skills` takes these. */
 export const SKILL_MODES = Object.freeze(["off", "listed", "brief", "always", "when"] as const satisfies readonly SkillMode[]);
 
-/** How skills stand before an agent, by a skill's name, `*` for every skill not named: a definition's `skills:`, or the setting `agents.<definition>.skills`. */
+/** How skills stand before an agent, by a skill's name, `*` for every skill not named: its files' `skills`. */
 export type SkillChoices = Readonly<Record<string, SkillMode>>;
 
 /** A skill as the prompt's index shows it (§5.4): its folder's name and what it is for. */

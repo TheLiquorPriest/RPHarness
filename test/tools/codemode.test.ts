@@ -49,7 +49,7 @@ test("a script of an agent that holds code mode where it is switched on runs, an
   expect(opening).toContain("### `tide_read`");
   expect(opening).toContain("tide_read(args:");
   expect(opening).not.toContain("### `world_query`");
-  expect(lastResult(second?.messages ?? [])).toMatch(/^Script completed\nWall time [\d.]+ seconds\nOutput:\nthe tide turns at six$/);
+  expect(lastResult(second?.messages ?? [])).toMatch(/^The script finished after [\d.]+ seconds\.\nOutput:\nthe tide turns at six$/);
 }, 30_000);
 
 test("a script that throws is answered as a failure, in the shipped words", async () => {
@@ -58,9 +58,9 @@ test("a script that throws is answered as a failure, in the shipped words", asyn
   const ended = s.trace.of("tool_ended").find((record) => record.event.callId === "cm-1");
   expect(ended?.event.result.error).toBe(true);
   const answer = lastResult(s.model.requests[1]?.messages ?? []);
-  expect(answer).toStartWith("Script failed\n");
-  expect(answer).toContain("Script error:\nError: no boat");
-  expect(answer).toContain("No tool calls were made.");
+  expect(answer).toMatch(/^The script failed after [\d.]+ seconds\.\n/);
+  expect(answer).toContain("The script threw:\nError: no boat");
+  expect(answer).toContain("It had called no tool.");
 }, 30_000);
 
 for (const state of ["off", "waiting", undefined] as const) {

@@ -1,17 +1,32 @@
 ---
-description: "WORDS: stand-ins, Pi's English, to be replaced. codemode as the model is told it - what the tool does, and what its one argument is. It is held only where the owner has switched code mode on. A script calls the agent's own tools, and only what it prints enters the agent's context."
+description: codemode as the model is told it - what the tool runs, what a script reaches, and what comes back. An agent holds it only where its definition lists it and the owner has switched code mode on. A script calls the agent's own tools, and only what it prints enters the agent's context.
 doing: running a script
 arguments:
-  code: Raw JavaScript source.
+  code: The script itself, as plain JavaScript. No JSON around it and no code fence.
 ---
-Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.
-- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.
-- The script survives a restart: it resumes where it was, without running finished calls again.
-- Optional first line: `// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}`
+Runs a script of yours that calls your other tools. Only what the script prints comes back to you; what its calls answer stays inside it. It suits work of many calls whose answers you need in part or in sum.
 
-Globals:
-- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.
-- `store(key, value)` and `load(key)` keep JSON values across codemode calls.
-- `ALL_TOOLS`, `await searchTools(query, { limit? })`, `await describeTool(name)`: find tools the list in your instructions does not give.
+The input is the script itself: plain JavaScript, run as the body of an async function in QuickJS, so `await` and `return` work at the top level. A script reaches nothing but your tools. There is no Node, no file system, no network, no modules and no timers; a file is read or written with the tool you hold for it.
 
-Your instructions list the tools scripts can call, as far as space allows.
+Calling tools:
+- A call resolves to the tool's answer as text, or to data where the tool's declaration says so. A call that fails rejects with an Error that carries the tool's own words. A tool that gives data resolves on a failure too where the failure came with data, so check its fields.
+- Calls made without `await` run at the same time, and `await Promise.all([...])` waits for several. Calls still under way when the script ends are cancelled.
+- A restart of the application does not lose a script. It goes on from where it was, and the calls that had finished are not made again. A call the restart cut is made again where that is safe, and rejects where it is not.
+
+What comes back:
+- Where a script gives several pieces of text, each begins with a line `==> text N/M <==`. Console lines come last, together, between `<console_output>` tags.
+- A script that throws comes back as its error, with the calls it had made before it. Those calls are not undone.
+
+An optional first line sets the script's own bounds: `// @options: {"timeout_ms": 60000, "max_output_tokens": 10000}`. `timeout_ms` ends the script once that much time has passed, its calls and its waits included. `max_output_tokens` cuts its output to about that size, keeping the start and the end. Without the line the user's settings hold.
+
+Between scripts, `store(key, value)` keeps a JSON value for the later scripts of this conversation, `load(key)` reads it back, and `store(key, undefined)` removes it. It is for small things such as ids and sums.
+
+Finding tools: `ALL_TOOLS` lists every tool a script can call, `await searchTools(query, { limit })` finds tools by what they do, and `await describeTool(name)` gives one tool's declaration with what a call of it resolves to. Your instructions list the tools that give data, each with its declaration.
+{{#draws}}
+
+Drawing: `(await models.getAvailableOfType("image"))[0]` is the model the user named for pictures, and `await models.generateImages(model, { input: [{ type: "text", text: "what to draw" }] })` draws with it. The result's `output` holds the pictures as blocks. Show each with `image(block)`, or none of it comes back to you. A drawing is counted and paid for as one you ask for yourself.
+{{/draws}}
+{{#classifies}}
+
+Questions for a classifier: `(await models.getAvailableOfType("classifier"))[0]` is the classifier the user named, and `await models.classify(model, { state: { ... }, questions: { <id>: { type, instructions, criteria } } })` answers each question about `state`. A question's `type` is `"bool"` (its criteria are `{ true: "...", false: "..." }`), `"choice"` (its criteria map each label to its meaning) or `"score"` (its criteria list the levels as strings, lowest first).
+{{/classifies}}

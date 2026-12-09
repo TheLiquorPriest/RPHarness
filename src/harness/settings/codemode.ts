@@ -8,8 +8,6 @@
 // model reads of its answer, and keeps the whole where the agent can read it). Its heap is bounded by default, since the
 // script runs on a thread of the harness's own process and an unbounded one takes the process with it; none is a value
 // it takes. Its output and store keep Pi's bounds against a runaway, past which a print or a store fails in the script.
-//
-// WORDS: the names and words of these settings in `codemode-words.ts` are stand-ins, to be replaced byte for byte.
 
 import { worded } from "./entry";
 import { CODEMODE_WORDS } from "./codemode-words";

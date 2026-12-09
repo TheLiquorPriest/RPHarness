@@ -1,11 +1,11 @@
 ---
-description: "WORDS: stand-ins, Pi's English, to be replaced. What an agent that holds codemode is told, in its opening, of the tools its scripts can call: the agent's own, but for codemode itself. Each tool that gives data (listed) is given by its id in a script, its own name where that differs (renamed), and its declaration, which says what a call of it resolves to; as many as the setting codemode.listedTokens holds, in the order held (none: all). Those it does not hold are named in one line (unlisted, their ids joined by commas). A tool that gives text is not listed: the head says what a call of one resolves to and how any declaration is read whole, and a tool of them whose id in a script differs from its name is named (renamed: id, name). Take the part out and the agent is told nothing of its scripts' tools here."
+description: What an agent that holds codemode is told in its opening of the tools its scripts can call - its own, but for those that act on its own conversation. Each tool that gives data is listed with its name in a script and its declaration, which says what a call of it resolves to, as many as the setting codemode.listedTokens holds (none - all), and the rest are named in one line (unlisted). A tool that gives text is not listed, and one whose name in a script differs from its own is named (renamed). Take the part out and the agent is told nothing of its scripts' tools here.
 ---
-## Code mode
+## Your tools in a script
 
-Tools scripts can call (`await tools.<name>(args)`). A tool not listed here resolves to its text output; `await describeTool(name)` gives any tool's declaration.
+A script run with `codemode` calls your tools as `await tools.<name>(arguments)`. A tool listed below gives data, as its declaration says; a call of any other resolves to its answer as text. `await describeTool(name)` gives any tool's declaration whole.
 {{#renamed}}
-- `{{name}}` is `tools.{{id}}`.
+- `{{name}}` is `tools.{{id}}` in a script.
 {{/renamed}}
 {{#listed}}
 
@@ -16,5 +16,5 @@ Tools scripts can call (`await tools.<name>(args)`). A tool not listed here reso
 {{/listed}}
 {{#unlisted}}
 
-Some tools are not listed here: {{unlisted}}. Use `describeTool(name)` for each one's declaration.
+These give data too and are not listed here: {{unlisted}}. `await describeTool(name)` gives each one's declaration.
 {{/unlisted}}

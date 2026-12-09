@@ -102,7 +102,9 @@ export interface TestHarnessOptions extends CreateHarnessOptions {
 }
 
 export function createHarness(env: Environment, options: CreateHarnessOptions = {}): Harness {
-  return harnessOf(env, options);
+  // A host's options carry no stand-ins by their type; any that reach here all the same (from JavaScript, or by a cast) are not used: a host's calls go to its connections' own providers.
+  const { providers: _standIns, ...given } = options as TestHarnessOptions;
+  return harnessOf(env, given);
 }
 
 /** A harness as `createHarness` makes it, its model layer's providers stood in for by a test's: the testing entry's (`rp-harness/testing/rig`), never a host's. */

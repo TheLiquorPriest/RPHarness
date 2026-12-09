@@ -52,7 +52,7 @@ function tideTable(data: JsonValue | undefined): HostToolFixture {
   };
 }
 
-const MISFIT = "WORDS: a tool's data did not fit its schema and was dropped; what the model read of the call stands as it was.";
+const MISFIT = "A tool's data did not fit the schema the tool declares for it and was left out; the words of its answer went to the model as they were.";
 
 test("a host's tool that gives data, called by the model: the model reads its words alone, and the data goes to Pi beside them, which takes it, nothing said", async () => {
   const handed = dataHanded();

@@ -227,7 +227,7 @@ export class Seats {
   #misfit(tool: string, misfit: DataMisfit): void {
     if (this.#misfits.has(tool)) return;
     this.#misfits.add(tool);
-    this.#log.warn("WORDS: a tool's data did not fit its schema and was dropped; what the model read of the call stands as it was.", { tool, at: misfit.at, kind: misfit.kind });
+    this.#log.warn("A tool's data did not fit the schema the tool declares for it and was left out; the words of its answer went to the model as they were.", { tool, at: misfit.at, kind: misfit.kind });
   }
 
   /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */

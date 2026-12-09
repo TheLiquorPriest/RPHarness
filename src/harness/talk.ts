@@ -40,7 +40,7 @@ import { lines } from "./means";
 import { userMessage } from "./prompt";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 
 export interface TalksDeps {
   /** What a job's run is made with: a talk's is made the same way. */
@@ -574,7 +574,7 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
     } else if (entry.kind === QUEUED) {
       const data = entry.data;
       if (typeof data !== "object" || data === null || Array.isArray(data) || typeof data["id"] !== "string") continue;
-      const message = data["message"] as unknown as AgentMessage | undefined;
+      const message = data["message"] as unknown as Message | undefined;
       if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "user") continue;
       const as = data["as"];
       const taken = takenAt.has(data["id"]);

@@ -6,7 +6,7 @@
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
 import type { Watches } from "../harness/watches";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
@@ -985,9 +985,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
         // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
         const resumed = seated?.resumed === true;
-        let messages: AgentMessage[] = first.told !== undefined ? [first.told] : [];
+        let messages: Message[] = first.told !== undefined ? [first.told] : [];
         // The line it goes on under: what a job that goes on adds to its earlier work, taken out again where its start is refused.
-        const goesOnUnder: AgentMessage[] = [];
+        const goesOnUnder: Message[] = [];
         if (ask.goOn !== undefined && !resumed) {
           const going = ask.goOn.resume;
           const unfinished = (tool: string): string | undefined => texts.unfinished?.({ tool });

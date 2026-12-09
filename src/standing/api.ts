@@ -6,7 +6,7 @@
 // (`Standing`), the team that makes a stretch's agent and the harness that puts them together meet
 // here.
 
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
 import type { PictureFit, RoleMark } from "../harness/prompt";
@@ -228,7 +228,7 @@ export interface MadeStretch {
   /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
-  input?(text: string): Promise<AgentMessage>;
+  input?(text: string): Promise<Message>;
   /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
   room?: WorkOptions["room"];
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */

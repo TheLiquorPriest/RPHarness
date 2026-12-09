@@ -3,7 +3,7 @@
 // not on the agent's own model, which a stand-in connection's model may have taken the place of.
 // Everything here is invented.
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { AgentRef } from "../../src/contract";
 import { AgentRunner, RunTrace } from "../../src/loop";

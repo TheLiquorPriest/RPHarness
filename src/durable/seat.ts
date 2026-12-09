@@ -55,7 +55,6 @@ import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
 import { AssistantEntry, MemoryStorage, recordUsage, UserEntry, type Cursor, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
@@ -73,7 +72,7 @@ import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../lo
 import { bool, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
 import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
-import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./work";
+import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { copyInto, openSeatDatabase, SeatMigrationRefused } from "./sqlite";
@@ -365,7 +364,7 @@ interface Call {
  */
 const CALLS = new AsyncLocalStorage<Call>();
 
-function isMessage(message: AgentMessage): message is Message {
+function isMessage(message: Message): message is Message {
   if (!("role" in message)) return false;
   const role: unknown = message.role;
   return role === "user" || role === "assistant" || role === "toolResult" || role === "system";
@@ -430,7 +429,7 @@ export class Seat {
   /** Each message of a seat's work by its place among the entries, once its entry is found. */
   readonly #items = new WeakMap<object, { e: number; i: number }>();
   /** Each loop's messages written as its input, and its answers that ended whole, in order, not yet found among the entries. */
-  readonly #unfound = new WeakMap<SeatWork, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
+  readonly #unfound = new WeakMap<SeatWork, { inputs: Message[]; answers: Message[]; results: Map<string, Message> }>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
   /** The questions this process told its host, at their first pass here: a wake tells none again. */
@@ -755,10 +754,10 @@ export class Seat {
    * its run is, asked as each run of it begins, where a restart may leave it to be taken up (a turn's,
    * a piece's, a talk's, a job's first agent's); kept, so a host is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<WorkMaker> {
-    let view: AgentMessage[];
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<WorkMaker> {
+    let view: Message[];
     let record: Record;
-    let queued: AgentMessage[] = [];
+    let queued: Message[] = [];
     if (start.fresh) {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
@@ -796,7 +795,7 @@ export class Seat {
    * each message known by its place among the entries, without an answer that failed or was cut off
    * (the call it was is made again): what a run that goes back to a point cuts, and begins a fresh loop from.
    */
-  async work(conversation: ConversationId, context: Context): Promise<AgentMessage[]> {
+  async work(conversation: ConversationId, context: Context): Promise<Message[]> {
     return (await this.#rebuild(conversation, context)).view.filter((message) => message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted"));
   }
 
@@ -806,7 +805,7 @@ export class Seat {
    * record and copies none. An item whose entry is not among `entries` fails with its place, since
    * entries are never removed: the record that names it is read as it is, never shortened.
    */
-  byReference(entries: readonly EntryRecord[], items: readonly Item[]): AgentMessage[] {
+  byReference(entries: readonly EntryRecord[], items: readonly Item[]): Message[] {
     const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
     // An answer stopped before anything of it came, which a record written before the runner settled its work may name, is no part of the work.
     return items.flatMap((item) => {
@@ -821,7 +820,7 @@ export class Seat {
   }
 
   /** The work the conversation holds, the record it was read from, and what was given to it that went into no request. */
-  async #rebuild(conversation: ConversationId, context: Context): Promise<{ view: AgentMessage[]; record: Record; queued: AgentMessage[] }> {
+  async #rebuild(conversation: ConversationId, context: Context): Promise<{ view: Message[]; record: Record; queued: Message[] }> {
     const entries = await entriesOf(await this.#conversation(conversation, context), context);
     const view = rebuilt(entries);
     // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
@@ -850,7 +849,7 @@ export class Seat {
    * it leaves it to go into the work after the storage is opened again, as it was given. One that
    * cannot be stored is reported, and is still given.
    */
-  queue(loop: SeatWork, message: AgentMessage, as: Joins): void {
+  queue(loop: SeatWork, message: Message, as: Joins): void {
     const id = crypto.randomUUID();
     this.#given.set(message, id);
     const before = this.#queued.get(loop.conversation) ?? Promise.resolve();
@@ -878,7 +877,7 @@ export class Seat {
    * the next run of it takes it first (`unplaced`). Settles once it is stored; `context` bounds the
    * wait, and the message is stored under the seat's own whoever stops waiting.
    */
-  async give(conversation: ConversationId, message: AgentMessage, context: Context): Promise<void> {
+  async give(conversation: ConversationId, message: Message, context: Context): Promise<void> {
     const before = this.#queued.get(conversation) ?? Promise.resolve();
     const stored = before.then(async () => {
       const handle = await this.#conversation(conversation, this.own);
@@ -958,7 +957,7 @@ export class Seat {
    * that call: it sees the caller's entries up to that answer without a copy of them. With the
    * caller's work up to and with that answer, which it starts from. None outside a seat's tool call.
    */
-  async fork(callId: string): Promise<{ conversation: ConversationId; work: AgentMessage[] } | undefined> {
+  async fork(callId: string): Promise<{ conversation: ConversationId; work: Message[] } | undefined> {
     const call = this.#call();
     if (call === undefined) return undefined;
     const caller = call.loop;
@@ -1140,7 +1139,7 @@ export class Seat {
    * the runner that asked never waits on it past a stop (its stretch ends at the stop), and what the
    * run did is recorded once it has ended.
    */
-  async run(loop: SeatWork, messages: AgentMessage[] | undefined, given = false): Promise<void> {
+  async run(loop: SeatWork, messages: Message[] | undefined, given = false): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
     await this.#ready.get(loop);
@@ -1280,7 +1279,7 @@ export class Seat {
    * Writes a record of a loop's work where it is not the entries' own order (`view.ts`); with
    * `start`, the work a fresh agent begins from, always, so that it begins from its own.
    */
-  async record(loop: SeatWork, start?: readonly AgentMessage[]): Promise<void> {
+  async record(loop: SeatWork, start?: readonly Message[]): Promise<void> {
     // Under the seat's own context: the record of an agent's work is written whoever stopped waiting for it.
     const context = this.own;
     const record = this.#records.get(loop);
@@ -1331,7 +1330,7 @@ export class Seat {
   }
 
   /** Notes an answer of a loop's that ended whole: pi durable keeps it as an entry, which a record finds it by. */
-  answered(loop: SeatWork, message: AgentMessage): void {
+  answered(loop: SeatWork, message: Message): void {
     this.#unfound.get(loop)?.answers.push(message);
   }
 
@@ -1369,7 +1368,7 @@ export class Seat {
    * own extension (`#wrapsOf`), exactly those and in its definition's order; a fresh loop's work
    * begins with a record of what it starts from (`fresh`). Under the seat's own context: its run waits on it.
    */
-  async #prepare(loop: SeatWork, fresh: readonly AgentMessage[] | undefined): Promise<void> {
+  async #prepare(loop: SeatWork, fresh: readonly Message[] | undefined): Promise<void> {
     const context = this.own;
     let added = false;
     for (const tool of loop.tools) {
@@ -1740,8 +1739,10 @@ export class Seat {
               // A list of what is at work that the store refused is written again, round after round, until one is kept.
               if (this.#listUnkept) await this.#changed();
               try {
+                // A request a restart cut, made again now (`restarted`): its run is told so first, with what Pi kept of its answer.
+                const restart = await restartedBefore(api, hookContext);
                 // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
-                const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
+                const messages = await awaitWithContext(loop.beforeRequest(restart), hookContext);
                 await this.record(loop);
                 return { messages };
               } catch (error) {
@@ -1769,7 +1770,12 @@ export class Seat {
             // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Every other failed try is its runner's to decide (`SeatWork.failed`), with the tries before it in this row as Pi's record of the run keeps them; the wait it answers is Pi's durable sleep. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
             onFailedAttempt: async (failure, api, hookContext) => {
               const conversation = api.conversationId;
-              if (failure.interrupted === true || !this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
+              // A request a restart cut is no failure of its connection: it is made again at once, with no switch and outside the count of retries, and the attempt that makes it again knows it by Pi's record of its run (`RESTARTED`).
+              if (failure.interrupted === true) {
+                await api.memo(`${RESTARTED}${failure.attempt}`, true, hookContext);
+                return { retry: true, delayMs: 0 };
+              }
+              if (!this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
               const work = this.#loops.get(conversation);
               if (work === undefined) return { retry: false };
               // What the decision waits on (the run's point making room, 4.86's) ends with its invocation, so a close of the seat is not held up by it: the try is then made again at once by the run that takes it up.
@@ -1994,6 +2000,21 @@ async function rowOf(api: HookApi, context: Context): Promise<AssistantMessage[]
     if (page.next === undefined) return row;
     cursor = page.next;
   }
+}
+
+/** The memo of a generation task, by the attempt it names, that marks that attempt as a request a restart cut: Pi's record holds no entry of such a try where nothing of its answer had come. */
+const RESTARTED = "rph.restarted.";
+
+/**
+ * Whether the request about to be made makes again one a restart cut (the attempt before it is
+ * marked `RESTARTED`), and what Pi kept of that request's answer, where anything of it had come:
+ * none where it is not.
+ */
+async function restartedBefore(api: HookApi, context: Context): Promise<{ partial?: AssistantMessage } | undefined> {
+  const attempt = (await api.snapshot(LiveDoc, api.conversationId, context))?.generation?.attempt;
+  if (attempt === undefined || attempt < 2 || (await api.memo<boolean>(`${RESTARTED}${attempt - 1}`, context)) !== true) return undefined;
+  const last = (await rowOf(api, context)).at(-1);
+  return last !== undefined && last.stopReason === "aborted" && !wasCut(last) ? { partial: last } : {};
 }
 
 /** How many entries a read of a row of tries asks for at a time (`rowOf`). */

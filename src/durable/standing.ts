@@ -209,6 +209,11 @@ function stateOf(seat: Seat): SeatState {
 /** The copies of an ancestor's database under way, by the file they make: a second open of the same key waits for the first. */
 const COPYING = new Map<string, Promise<void>>();
 
+/** The key of a standing session's conversation on its seat. */
+function conversationKey(key: SessionKey): string {
+  return `standing:${key}`;
+}
+
 /** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
@@ -256,19 +261,17 @@ export class StandingRecords implements SessionRecords {
     return record;
   }
 
-  stopParked(user: string, chat: string, key: SessionKey): boolean {
+  async stopParked(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(user, chat, key);
-    const parked = this.#seats.records?.waitingOn(owner, this.#seats.live(owner), (entry) => entry.what === "stretch") ?? [];
-    if (parked.length === 0) return false;
-    void (async () => {
-      const held = await this.#seats.hold(owner, this.#settings());
-      try {
-        for (const one of parked) await held.seat.stop(one.conversation as ConversationId, held.seat.own);
-      } finally {
-        held.release();
-      }
-    })().catch((error: unknown) => this.#log.warn("A standing session's piece a restart left parked could not be stopped.", { user, chat, key, error: error instanceof Error ? error.message : String(error) }));
-    return true;
+    // A session with no database has nothing parked: none is made by looking.
+    if (!existsSync(await this.#port.file(owner))) return false;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conversation = await held.seat.find(conversationKey(key), held.seat.own);
+      return conversation !== undefined && (await held.seat.stop(conversation, held.seat.own));
+    } finally {
+      held.release();
+    }
   }
 
   /**
@@ -715,7 +718,7 @@ class StandingRecord implements SessionRecord {
   }
 
   #conversationKey(): string {
-    return `standing:${this.key}`;
+    return conversationKey(this.key);
   }
 
   #index(value: Readonly<JsonObject> | undefined): IndexDoc {

@@ -23,8 +23,6 @@ export class RunRecords {
   readonly #log: Log;
   /** Each root session's writes, one after another, the latest list written last. */
   readonly #chains = new Map<string, Promise<void>>();
-  /** Each root session's list as this process last wrote or read it, for a look that cannot wait (`waitingOn`). */
-  readonly #known = new Map<string, readonly RunEntry[]>();
 
   constructor(store: StorePort, log: Log) {
     this.#store = store;
@@ -35,7 +33,6 @@ export class RunRecords {
   keep(owner: SeatOwner, entries: readonly RunEntry[]): void {
     const key = runsKey(owner);
     const value = JSON.parse(JSON.stringify(entries)) as JsonValue;
-    this.#known.set(key, entries);
     const before = this.#chains.get(key) ?? Promise.resolve();
     const written = before
       .then(() => (entries.length === 0 ? this.#store.delete({ user: owner.user }, key) : this.#store.set({ user: owner.user }, key, value)))
@@ -61,21 +58,14 @@ export class RunRecords {
       const owner: SeatOwner = { user, ...(chatPart !== NO_CHAT ? { chat: idOfSegment(chatPart) } : {}), session: idOfSegment(sessionPart) };
       const kept = await this.#store.get({ user }, key);
       if (!Array.isArray(kept)) continue;
-      const entries = kept as unknown as RunEntry[];
-      this.#known.set(key, entries);
       const here = open(owner);
-      for (const entry of entries) {
+      for (const entry of kept as unknown as RunEntry[]) {
         const wait = waitOf(entry, here);
         if (wait === undefined) continue;
         out.push({ run: entry.run, scope: entry.scope, what: entry.what, agent: entry.agent, wait, since: entry.since });
       }
     }
     return out.sort((a, b) => a.since - b.since);
-  }
-
-  /** The runs of the root session's database that wait, as this process last wrote or read its list, that `test` takes: none known where it has done neither. */
-  waitingOn(owner: SeatOwner, open: boolean, test: (entry: RunEntry) => boolean): RunEntry[] {
-    return (this.#known.get(runsKey(owner)) ?? []).filter((entry) => waitOf(entry, open) !== undefined && test(entry));
   }
 }
 

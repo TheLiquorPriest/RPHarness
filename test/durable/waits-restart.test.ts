@@ -357,7 +357,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     await s.trace.seen(calling("gm", "say"));
     await s.trace.seen(of("watch", "call_started"));
     await s.trace.seen(of("keeper", "call_started"));
-    expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+    expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
     await s.trace.seen(of("gm", "agent_ended"));
     held.watch.open();
     held.keeper.open();

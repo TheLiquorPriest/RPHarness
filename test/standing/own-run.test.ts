@@ -119,7 +119,7 @@ test("the turn's stop reaches a piece that the user's words woke under it, and t
   await calling(s, "watch");
   await calling(s, "keeper");
 
-  expect(s.harness.live.stopSession(USER, CHAT, "keeper")).toBe(true);
+  expect(await s.harness.live.stopSession(USER, CHAT, "keeper")).toBe(true);
   expect(await ended(s, "keeper")).toEqual({ status: "stopped" });
   expect(await atWork(s, "watch")).toBe(true);
   expect(s.trace.of("agent_ended").some((record) => record.agent?.key === "watch")).toBe(false);

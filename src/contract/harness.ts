@@ -751,8 +751,13 @@ export interface LiveApi {
   pauseSession(user: string, chat: string, key: string): boolean;
   /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
   letGoSession(user: string, chat: string, key: string): boolean;
-  /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
-  stopSession(user: string, chat: string, key: string): boolean;
+  /**
+   * Stops the stretch of one session under way, and what it started; and its piece that a restart or a
+   * close left parked in its database, opening the database where no seat of this process has it open.
+   * Its inbox and its work so far stay. Answers once the stop has reached each: false where nothing of
+   * the session was at work or parked. Owner's presses only.
+   */
+  stopSession(user: string, chat: string, key: string): Promise<boolean>;
   /** Everything of the user's that waits now, of one chat where `chat` is given: what a host shows as waiting, and reads to learn whether anything of a chat is at work. A read: it changes nothing and takes nothing up. */
   waiting(user: string, chat?: string): Promise<WaitView[]>;
 }

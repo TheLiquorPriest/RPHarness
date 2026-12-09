@@ -3,8 +3,9 @@
 // a talk's and a standing session's piece's, each in the middle of a model call. The caller of a
 // turn or a talk is told the application stopped (`closed`); the harness made again over the same
 // folder finds each run parked, lists it as waiting to be taken up, offers a turn's to go on with as
-// parked, and takes each up whole, the cut call made again. A turn the owner stopped stays stopped.
-// Every name and text is invented.
+// parked, and takes each up whole, the cut call made again. The owner's stop of a session reaches its
+// piece parked so in a database no seat has open (`LiveApi.stopSession`, which answers once it has).
+// A turn the owner stopped stays stopped. Every name and text is invented.
 import { expect, test } from "bun:test";
 import type { RunScope } from "../../src/contract";
 import { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -87,6 +88,22 @@ test("a close leaves a standing session's piece parked in the middle of its mode
     expect(asked).toHaveLength(2);
     expect(all(asked[1]!)).toContain("Fixture words before the close: watch the shore.");
     expect(all(asked[1]!)).toContain("Fixture words after the close: report.");
+  } finally {
+    await s.close();
+  }
+});
+
+test("the owner's stop of a session whose piece a close left parked reaches it in its database, which no seat of the harness made again had open, and nothing of it waits after", async () => {
+  const held = gate();
+  const s = await stage({ durable: true, files: FILES, answers: [{ pieces: [{ hold: held }, { text: "Fixture: never sent." }] }] });
+  try {
+    expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture words before the close: watch the shore.")).toBe("woken");
+    while (s.model.requests.length === 0) await Bun.sleep(5);
+    await s.restart(true);
+    expect(await s.harness.live.stopSession(USER, CHAT, "watch")).toBe(true);
+    expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+    expect(await s.harness.live.stopSession(USER, CHAT, "watch")).toBe(false);
+    expect(await s.harness.live.stopSession(USER, CHAT, "nobody")).toBe(false);
   } finally {
     await s.close();
   }

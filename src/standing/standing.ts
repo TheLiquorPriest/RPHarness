@@ -1537,12 +1537,14 @@ export class Standing implements StandingApi {
     return this.#d.holds.letGoSession(user, chat, key);
   }
 
-  stop(user: string, chat: string, key: SessionKey): boolean {
+  async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const stretch = this.#chats.get(chatKey(user, chat))?.sessions.get(key)?.stretch;
-    // None at work in this process: a piece a restart left parked is found where its database's record lists it.
-    if (stretch === undefined) return this.#d.records?.stopParked(user, chat, key) ?? false;
-    this.#stopStretch(stretch);
-    return true;
+    if (stretch !== undefined) {
+      this.#stopStretch(stretch);
+      return true;
+    }
+    // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
+    return (await this.#d.records?.stopParked(user, chat, key)) ?? false;
   }
 
   async turnLeft(scope: Scope): Promise<void> {

@@ -212,8 +212,8 @@ export class LiveHub implements LiveApi {
     return freed;
   }
 
-  stopSession(user: string, chat: string, key: string): boolean {
-    return this.#live?.standing.stop(user, chat, key) ?? false;
+  async stopSession(user: string, chat: string, key: string): Promise<boolean> {
+    return (await this.#live?.standing.stop(user, chat, key)) ?? false;
   }
 
   async waiting(user: string, chat?: string): Promise<WaitView[]> {

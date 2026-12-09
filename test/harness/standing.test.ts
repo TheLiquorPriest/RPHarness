@@ -298,7 +298,7 @@ test("words a stretch took go back to its inbox where the session is stopped bef
   hold.on = true;
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
   await hold.asked.opened;
-  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
   hold.release.open();
   await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
   expect(s.model.requests).toHaveLength(1);
@@ -319,7 +319,7 @@ test("a stretch stopped after its input was laid keeps the words it took: they a
   const { s, ended } = await heldAtModel([{ pieces: [{ hold: held }, { text: "Fixture ruling: never reached." }] }, { pieces: [{ text: "Fixture ruling: the south gate is barred." }] }]);
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
   await s.trace.seen((record) => record.agent?.key === "gm" && record.event.kind === "call_started");
-  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
   await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "stopped" } });
 
@@ -453,7 +453,7 @@ test("a stop of the session frees a stretch whose model never answers and does n
   const atWork = (n: number) => s.trace.seen(() => s.trace.records.filter((record) => record.agent?.key === "gm" && record.event.kind === "call_started").length === n);
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the gate.")).toBe("woken");
   await atWork(1);
-  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
   await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", last: { status: "stopped" } });
 
@@ -546,7 +546,7 @@ test("a stretch the owner stopped that then fails before its input was laid is n
   armed = true;
   const turn = s.turn(request("t2", { lead: "chief", parent: "t1" }));
   await gm.asked.opened;
-  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
   gm.release.open();
   // The turn ends once every stretch its words began has ended, a try again among them.
   expect((await turn).outcome).toMatchObject({ status: "released", reply: "Fixture reply: the gate stays open." });

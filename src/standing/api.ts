@@ -151,8 +151,8 @@ export interface SessionRecords {
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
   /** Opens a key's record, its database made at the first; where the chat has none and an ancestor chat (`ancestors`, nearest first) has one, that one is copied first. */
   open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
-  /** Stops the key's piece that a restart left parked, where what this process knows of its database lists one (its database opened, or what waits read): whether it lists one. The stop goes on after the answer. */
-  stopParked(user: string, chat: string, key: SessionKey): boolean;
+  /** Stops the key's piece that a restart or a close left parked in its database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
+  stopParked(user: string, chat: string, key: SessionKey): Promise<boolean>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -371,7 +371,8 @@ export interface StandingApi {
   tell(user: string, chat: string, key: SessionKey, words: string, options?: OwnerWords): Promise<"at-work" | "inbox" | "woken" | false>;
   pause(user: string, chat: string, key: SessionKey): boolean;
   letGo(user: string, chat: string, key: SessionKey): boolean;
-  stop(user: string, chat: string, key: SessionKey): boolean;
+  /** Stops the session's stretch at work here, or its piece parked in its database (`LiveApi.stopSession`). */
+  stop(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Stops what the turn caused; its words stay, off every line without it. */
   turnLeft(scope: Scope): Promise<void>;
 }

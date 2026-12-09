@@ -47,6 +47,9 @@ import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
+import { CODEMODE, codemodeAllowed, codemodeState } from "../tools/codemode";
+import { codemodeNotOn } from "../files/folder";
+import { problemAt } from "../files/header";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
@@ -288,7 +291,9 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
     const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
-    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : []];
+    // Code mode is listed where the owner has switched it on for the user, as his runs are given it.
+    const listedScripts = (await codemodeAllowed(env.switches, scope.user)) ? scripts : undefined;
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts), "chat" in scope ? await env.tools.all(scope) : []];
     return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name))) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
@@ -604,7 +609,11 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       if (leaving.length === 0 && named.length === 0) return [...found, ...unread];
       // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
       const tools = (await registryOf(scope)).registry.all();
-      return [...found, ...unread, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
+      // Code mode named where the owner has not switched it on is a problem of its own: the tool is there, and waits for him.
+      const scriptsState = named.some((one) => one.what === "tool" && one.name === CODEMODE) ? await codemodeState(env.switches, scope.user) : "on";
+      const stands = scriptsState === "on" ? undefined : scriptsState;
+      const waits = stands === undefined ? [] : named.filter((one) => one.what === "tool" && one.name === CODEMODE);
+      return [...found, ...unread, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named.filter((one) => !waits.includes(one)), tools), ...(stands === undefined ? [] : waits.map((one) => problemAt({ path: one.path, level: one.level }, one.line, codemodeNotOn(one.mapping, one.name, stands))))];
     },
 
     async close() {

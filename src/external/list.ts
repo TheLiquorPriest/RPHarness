@@ -9,12 +9,13 @@ import type { ExternalEntry, SwitchableKind, SwitchesPort } from "../contract";
 import type { Guidance } from "../files/api";
 import type { McpServers } from "./mcp/servers";
 import { signsIn } from "./mcp/signin";
+import { CODEMODE, CODEMODE_SWITCH } from "../tools/codemode";
 
 export async function externalList(guidance: Guidance, switches: SwitchesPort | undefined, servers: McpServers): Promise<ExternalEntry[]> {
   const user = guidance.scope.user;
   // A file that writes neither a command nor an address has nothing to switch on.
   const stateOf = async (kind: SwitchableKind, name: string, runs: string) => (runs === "" || switches === undefined ? "off" : await switches.state(user, { kind, name, target: runs }));
-  const [rules, manifests, mcp, hooks] = await Promise.all([guidance.rules(switches), guidance.manifestFiles(), guidance.mcpServers(), guidance.hooks()]);
+  const [rules, manifests, mcp, hooks, named] = await Promise.all([guidance.rules(switches), guidance.manifestFiles(), guidance.mcpServers(), guidance.hooks(), guidance.toolsNamed()]);
   // The examples are never in force, so nothing of theirs runs.
   const commands = rules.flatMap((rule): ExternalEntry[] => (rule.command !== undefined && rule.why !== "example" ? [{ kind: "rule-command", name: rule.name, runs: rule.command.runs, path: rule.path, level: rule.level, state: rule.command.state }] : []));
   const tools = await Promise.all(
@@ -38,5 +39,9 @@ export async function externalList(guidance: Guidance, switches: SwitchesPort | 
   );
   // Every hook in force is asked as its file is read, so one just written is listed waiting at once.
   const hookEntries = await Promise.all(hooks.map(async (hook): Promise<ExternalEntry> => ({ kind: "hook", name: hook.name, runs: hook.command, path: hook.path, level: hook.level, state: await stateOf("hook", hook.name, hook.command) })));
-  return [...commands, ...tools, ...mcpServers.flat(), ...hookEntries];
+  // Code mode, once for each file that names it for an agent: it runs scripts, one switch for the user whichever agent asks.
+  const asking = [...new Map(named.filter((one) => one.what === "tool" && one.name === CODEMODE).map((one) => [one.path, one] as const)).values()];
+  const scripts = asking.length === 0 ? "off" : await stateOf("code-mode", CODEMODE_SWITCH.name, CODEMODE_SWITCH.target);
+  const codemode = asking.map((one): ExternalEntry => ({ kind: "code-mode", name: CODEMODE_SWITCH.name, runs: CODEMODE_SWITCH.target, path: one.path, level: one.level, state: scripts }));
+  return [...commands, ...tools, ...mcpServers.flat(), ...hookEntries, ...codemode];
 }

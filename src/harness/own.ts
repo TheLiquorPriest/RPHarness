@@ -183,7 +183,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
  * its family's guide): their names, families and descriptions as a turn would make them. Nothing a
  * page does runs one, so what a run would work through is not there.
  */
-export function listedTools(env: Environment, guidance: Guidance, texts: ReadonlyMap<string, ToolText>, settings: Settings, jobs: JobsWork): OwnTool[] {
+export function listedTools(env: Environment, guidance: Guidance, texts: ReadonlyMap<string, ToolText>, settings: Settings, jobs: JobsWork, scripts?: Scripts): OwnTool[] {
   const never = (): never => {
     throw new Error("A tool made for a page's list was run.");
   };
@@ -201,6 +201,7 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     ids: never,
     prompt: async () => undefined,
     pictures: { draw: never, images: new Images(env.log) },
+    ...(scripts !== undefined ? { scripts } : {}),
     reach: { of: never, run: never },
     runOf: never,
   });

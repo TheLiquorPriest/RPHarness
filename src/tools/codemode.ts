@@ -22,7 +22,7 @@ import type { AssistantImages, ClassifierApi, ClassifierContext, ClassifierModel
 import { CodemodeSourceError, type CodemodeHostWords, type CodemodeScriptWord, type CodemodeSourceWords, type CodemodeWords } from "@earendil-works/pi-codemode";
 import { CLASSIFY_TOOL, type CodemodeModels, createCodemodeTool, createModelTools, CODEMODE_TOOL_NAME, type CodemodeToolOptions, GENERATE_IMAGES_TOOL } from "@earendil-works/pi-durable/codemode";
 import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
-import type { AgentRef, JsonObject, JsonSchema, Switchable, SwitchesPort, ToolContent } from "../contract";
+import type { AgentRef, JsonObject, JsonSchema, Switchable, SwitchesPort, SwitchState, ToolContent } from "../contract";
 import { renderToolSignature, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
 import type { Fields, Guidance, LinesPart, TemplatePart } from "../files/api";
 import type { Scripts } from "../harness/scripts";
@@ -42,9 +42,14 @@ export const CODEMODE_ANSWERS = "codemode-answers";
 /** What the owner switches on, once for each user: code mode itself, its target what it runs as a page names it to him, which an update leaves as it is. */
 export const CODEMODE_SWITCH: Switchable = { kind: "code-mode", name: CODEMODE, target: "scripts" };
 
-/** Whether the owner has switched code mode on for `user`: without the host's switches, nothing that runs code is on. */
+/** Where code mode stands for `user`, as the host's switches say: without them, nothing that runs code is on. */
+export async function codemodeState(switches: SwitchesPort | undefined, user: string): Promise<SwitchState> {
+  return switches === undefined ? "off" : await switches.state(user, CODEMODE_SWITCH);
+}
+
+/** Whether the owner has switched code mode on for `user`. */
 export async function codemodeAllowed(switches: SwitchesPort | undefined, user: string): Promise<boolean> {
-  return switches !== undefined && (await switches.state(user, CODEMODE_SWITCH)) === "on";
+  return (await codemodeState(switches, user)) === "on";
 }
 
 /** The values a script runs under, as the user's `codemode.*` settings read (`Settings["codemode"]`). */

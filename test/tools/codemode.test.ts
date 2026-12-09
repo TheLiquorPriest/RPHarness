@@ -8,7 +8,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { SwitchesPort } from "../../src/contract";
 import { scriptedClassifier } from "../../src/testing/rig/classifier";
 import { CODEMODE_SWITCH } from "../../src/tools/codemode";
-import { CHARACTER, CHAT, request, said, type Stage, stage } from "../harness/support";
+import { CHARACTER, CHAT, request, said, type Stage, stage, USER } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -203,4 +203,26 @@ test("a script asks the classifier the user named for rules' questions through t
   const ended = s.trace.of("tool_ended").find((record) => record.event.tool === "pi.codemode.models.classify");
   expect(ended?.event.callId).toMatch(/^cm-1\/c\d+$/);
   expect(ended?.event.result.error).not.toBe(true);
+}, 30_000);
+
+test("an agent that names code mode where the owner has not switched it on has its file's problem said, code mode is listed waiting once for each file that names it, and once he switches it on the page lists it and no problem stands", async () => {
+  let state: "on" | "off" | "waiting" = "waiting";
+  const s = (open = await stage({
+    // A folder definition, whose `tools.yml` names its tools.
+    files: { ".agents/keeper/agent.yml": 'description: "Fixture keeper."\n', ".agents/keeper/config.yml": 'connection: "default"\n', ".agents/keeper/tools.yml": 'tools:\n  codemode: "held"\n  file_read: "held"\n', ".agents/keeper/system-prompt.md": "Fixture keeper.\n" },
+    switches: { state: async (user, thing) => (thing.kind === CODEMODE_SWITCH.kind ? state : switches("waiting").state(user, thing)) },
+    answers: [],
+  }));
+  const scope = { user: USER, chat: CHAT, session: "s1" };
+  const said = async () => (await s.harness.problems(scope)).filter((problem) => problem.message.includes("codemode"));
+  const waiting = await said();
+  expect(waiting).toHaveLength(1);
+  expect(waiting[0]?.path).toContain(".agents/keeper/tools.yml");
+  expect(waiting[0]?.message).toBe("`tools` names codemode, which runs scripts, and the owner has not switched it on yet. Until he switches it on, the agent is not given it.");
+  expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map(({ kind, name, runs, state: stands }) => [kind, name, runs, stands])).toEqual([["code-mode", "codemode", "scripts", "waiting"]]);
+  state = "off";
+  expect((await said())[0]?.message).toBe("`tools` names codemode, which runs scripts, and the owner has switched it off. Until he switches it on, the agent is not given it.");
+  state = "on";
+  expect(await said()).toEqual([]);
+  expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map((entry) => entry.state)).toEqual(["on"]);
 }, 30_000);

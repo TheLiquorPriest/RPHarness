@@ -66,8 +66,6 @@ export interface CreateHarnessOptions extends HarnessOptions {
   models?: ModelSource;
   /** How the model layer's HTTP goes out (a provider's calls, a server's list of its models): `globalThis.fetch` when absent. */
   fetch?: typeof globalThis.fetch;
-  /** pi-ai providers that stand in for the built-in ones of the same id (`ModelLayerDeps.providers`): a test's, for a provider whose client takes no fetch (Bedrock's). */
-  providers?: readonly Provider[];
   /** The name the app goes by where a provider's sign-in page shows one; the host's id when absent. */
   appName?: string;
   /** The ratios every count is made at (`model/ratio.ts`), in place of the process's own: a test hears each call through it. */
@@ -97,7 +95,22 @@ function sameSession(a: Scope, b: Scope): boolean {
   return a.user === b.user && a.chat === b.chat && a.session === b.session;
 }
 
+/** What the testing entry's `createTestHarness` takes beyond `CreateHarnessOptions`: nothing a host needs. */
+export interface TestHarnessOptions extends CreateHarnessOptions {
+  /** pi-ai providers that stand in for the built-in ones of the same id (`ModelLayerDeps.providers`): a test's own server for a provider whose client takes no fetch (Bedrock's, whose AWS SDK sends over its own HTTP/2 handler). */
+  providers?: readonly Provider[];
+}
+
 export function createHarness(env: Environment, options: CreateHarnessOptions = {}): Harness {
+  return harnessOf(env, options);
+}
+
+/** A harness as `createHarness` makes it, its model layer's providers stood in for by a test's: the testing entry's (`rp-harness/testing/rig`), never a host's. */
+export function createTestHarness(env: Environment, options: TestHarnessOptions = {}): Harness {
+  return harnessOf(env, options);
+}
+
+function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();

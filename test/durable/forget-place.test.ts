@@ -180,3 +180,33 @@ test("a forgotten session's window is read by no read of the contract, in the sa
   await s.restart(true);
   expect(await read()).not.toContain(mark("one", "window"));
 }, 60_000);
+
+test("E: a standing session woken by s1's turn, whose call's long answer is kept whole in s1's turn folder, forgotten: the plan and the forget name that kept answer, and the folder host removes it", async () => {
+  const long = Array.from({ length: 40 }, (_, i) => `${mark("gm", "delegated")} line ${i}.`).join("\n");
+  const s = (open = await stage({
+    durable: true,
+    files: {
+      ".agents/chief.md": def("chief", "say"),
+      ".agents/gm.md": "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [delegate]\n---\nFixture GM: rule on what you are asked.\n",
+      ".agents/scribe.md": def("scribe", ""),
+      "config.yml": "tools:\n  answerReceiptTokens: 20\n",
+    },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@gm", text: mark("one", "say"), wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "delegate", args: { agent: "scribe", brief: mark("gm", "brief") }, id: "gd-1" }] },
+      { pieces: [{ text: long }] },
+      { pieces: [{ text: mark("gm", "answer") }] },
+      { pieces: [{ text: `<reply>${mark("one", "reply-t1")}</reply>` }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief", scope: scope("s1", "t1"), prompt: [{ role: "user", content: mark("one", "prompt-t1") }] }))).outcome.status).toBe("released");
+  const plan = await s.harness.sessions.forget(scope("st-gm", "t1"), { plan: true });
+  expect(plan).toMatchObject({ files: expect.arrayContaining([expect.stringMatching(/cache\/answers\/gd-1\.md$/)]) });
+  const deed = await s.harness.sessions.forget(scope("st-gm", "t1"));
+  if (!("files" in deed)) throw new Error(`Not forgotten: ${JSON.stringify(deed)}`);
+  const answer = deed.files.find((one) => one.endsWith("cache/answers/gd-1.md"));
+  expect(answer).toBeDefined();
+  const level = join(s.dir, "files", "chats", "wren-hale", CHAT);
+  expect(existsSync(join(level, answer!))).toBe(false);
+  expect(Object.keys(holding(s.dir, [mark("one", "say"), mark("one", "reply-t1")])).length).toBeGreaterThan(0);
+}, 120_000);

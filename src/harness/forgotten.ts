@@ -10,6 +10,7 @@
 // own keeping when it is told the forget (`TurnEvents.forgotten`). The files of the tree are the
 // host's: the forget names each folder of them that holds what it took (`foldersOf`), and removes
 // none. Everything here is idempotent, so a forget a kill cut does it again whole at its finish.
+import { fileName } from "../agents/team";
 import type { Environment } from "../contract";
 import { forgetRoots } from "../durable/sessions";
 import { forgetFields } from "../files/preview";
@@ -112,4 +113,18 @@ export async function filesOf(env: Pick<Environment, "files" | "store">, user: s
     .filter((hit) => names.some((name) => name.test(hit.path.slice(hit.path.lastIndexOf("/") + 1))))
     .map((hit) => hit.path)
     .sort();
+}
+
+/**
+ * Each file of the tree that keeps an answer to one of `callIds`, outside the named folders: an
+ * agent's answer kept whole is written in the turn folder of the run its caller was a piece of,
+ * by the caller's call id (`cache/answers/<call>.md`), so a standing session's call answered in
+ * another session's run lies in that session's folder.
+ */
+export async function answersOfCalls(files: Environment["files"], user: string, chat: string, session: string, callIds: readonly string[], folders: readonly string[]): Promise<string[]> {
+  if (callIds.length === 0) return [];
+  const names = new Set(callIds.map((id) => `${fileName(id)}.md`));
+  const found = await files.find({ user, chat, session }, { by: "glob", pattern: "**/cache/answers/*", limit: Number.POSITIVE_INFINITY });
+  if (found.status !== "found") return [];
+  return found.hits.filter((hit) => hit.type === "file" && !folders.some((folder) => hit.path.startsWith(folder)) && names.has(hit.path.slice(hit.path.lastIndexOf("/") + 1))).map((hit) => hit.path).sort();
 }

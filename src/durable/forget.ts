@@ -53,6 +53,23 @@ import { JOBS } from "./jobs";
 import { KEYS, REPEATS, type Seat, TOOLS } from "./seat";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES, TURNS } from "./turns";
+import { entriesOf } from "./view";
+
+/** The ids of every call the conversations' answers made. */
+async function callIdsOf(seat: Seat, conversations: readonly ConversationId[]): Promise<string[]> {
+  const ids: string[] = [];
+  for (const id of conversations) {
+    const conversation = await seat.harness.conversation(id, seat.own);
+    if (conversation === undefined) continue;
+    for (const entry of await entriesOf(conversation, seat.own)) {
+      if (entry.kind !== "pi.assistant") continue;
+      const message = entry.model?.[0];
+      if (message?.role !== "assistant") continue;
+      for (const part of message.content) if (part.type === "toolCall") ids.push(part.id);
+    }
+  }
+  return ids;
+}
 
 /** The log's line for a forget whose rewrite and fold could not be made now. */
 export const FORGET_UNFOLDED = "A forgotten session is out of its chat's database, but the database could not be rewritten and its log folded now, so the log may still hold what was taken. It is tried again when the chat's database closes, at the next forget or press of the chat, and at its next open.";
@@ -325,6 +342,8 @@ export interface ForgetOptions extends ForgetHooks {
   folders: string[];
   /** The files of what it takes that lie in folders that stay, by the paths the host gave. */
   files: string[];
+  /** The files of the tree that keep answers to the calls these conversations made, outside the folders it names (an agent's answer kept whole in the turn's folder of the run it was a piece of, by its caller's call id). */
+  answersOf?: (callIds: readonly string[]) => Promise<string[]>;
   /** The chat's database's size in bytes with its log, as it stands. */
   bytes: () => number;
 }
@@ -377,9 +396,11 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   }
   const sessions = [...taken];
   const jobs = [...options.taken.jobs];
-  const counts = { session, ...footprint, sessions, jobs, folders: options.folders, files: options.files };
+  // The answers to the calls it takes, kept by their call ids where a stretch was a piece of another session's run: found while it still holds the calls.
+  const files = options.answersOf !== undefined ? [...new Set([...options.files, ...(await options.answersOf(await callIdsOf(seat, ids)))])].sort() : options.files;
+  const counts = { session, ...footprint, sessions, jobs, folders: options.folders, files };
   if (options.plan) return { ...counts, done: false, earlier: paths, ...extra };
-  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs, folders: options.folders, files: options.files };
+  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs, folders: options.folders, files };
   await seat.harness.commit(async (tx) => {
     for (const one of mine) await tx.retireDoc(KEYS, one.key);
     const doc = await tx.doc(FORGETTING, session, null);

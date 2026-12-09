@@ -582,8 +582,8 @@ function resultText(result: LoopToolResult): string {
   return result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
 
-/** A call id as a file's name. */
-function fileName(id: string): string {
+/** A call id as a file's name: an answer kept whole is `cache/answers/<this>.md` in the turn's folder of the run. */
+export function fileName(id: string): string {
   return id.replace(/[^A-Za-z0-9._-]/g, "_");
 }
 

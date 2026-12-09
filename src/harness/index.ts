@@ -30,7 +30,7 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { filesOf, foldersOf, heldOutside, takeOutside } from "./forgotten";
+import { answersOfCalls, filesOf, foldersOf, heldOutside, takeOutside } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -442,7 +442,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
               const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, taken);
               const folders = await foldersOf(env.files, scope.user, scope.chat, taken.sessions);
               const files = await filesOf(env, scope.user, scope.chat, taken.sessions, folders);
-              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, ...(uncarried !== undefined ? { uncarried } : {}) });
+              const answersOf = (callIds: readonly string[]) => answersOfCalls(env.files, scope.user, scope.chat, scope.session, callIds, folders);
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, answersOf, ...(uncarried !== undefined ? { uncarried } : {}) });
             },
             compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
           }

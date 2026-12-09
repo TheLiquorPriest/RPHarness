@@ -41,7 +41,8 @@ type StampDetails = NonNullable<AssistantMessageDiagnostic["details"]>;
 
 /**
  * Stamps a call's answer, or the piece of it its stream gives (the message pi-ai goes on writing
- * into, which Pi copies as it stores a piece), once: a message that carries a stamp keeps it. Answers
+ * into, which Pi copies as it stores a piece), once, `at` the time the call was made on the harness's
+ * clock, which the day counts it at: a message that carries a stamp keeps it. Answers
  * the stamp's details as kept on the message, so a fact learnt later in the call (its price) is set on
  * the same object.
  */
@@ -120,7 +121,9 @@ function callOf(stamped: CallStamp, answer: AssistantMessage): RunCall {
   // The harness marks an answer of a model no price is known for, and no bill, as unpriced as it ends; a piece a restart cut was never so marked, and its stamp says whether its model was priced.
   const priced = stamped.priced === true && answer.usage.cost.unpriced !== 1;
   const usage = unmade ? emptyUsage() : { ...usageOf(answer.usage, priced), calls: 1 };
-  return { key: { run, agent: agent.id, call }, agent, ...(operation !== undefined ? { operation } : {}), connection, model, at: answer.timestamp, usage, ...(answer.stopReason === "aborted" && !unmade ? { cutShort: true as const } : {}) };
+  // When it was made: the time its stamp was given, on the harness's clock (an answer's own time is its provider's).
+  const at = answer.diagnostics?.find((diagnostic) => diagnostic.type === STAMP)?.timestamp ?? answer.timestamp;
+  return { key: { run, agent: agent.id, call }, agent, ...(operation !== undefined ? { operation } : {}), connection, model, at, usage, ...(answer.stopReason === "aborted" && !unmade ? { cutShort: true as const } : {}) };
 }
 
 /**

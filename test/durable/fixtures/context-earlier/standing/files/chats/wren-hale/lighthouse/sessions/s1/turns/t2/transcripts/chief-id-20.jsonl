@@ -1,0 +1,4 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"s-2","name":"say","args":{"to":"@gm","text":"Fixture words 2: and the bell?","wait":true}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"s-2","tool":"say","args":{"to":"@gm","text":"Fixture words 2: and the bell?","wait":true}}
+{"at":0,"type":"result","callId":"s-2","tool":"say","result":{"content":[{"type":"text","text":"@gm answered:\n\nFixture ruling 2: the bell is rung."}]},"clean":true}
+{"at":0,"type":"message","call":2,"text":"<reply>Fixture reply 2.</reply>","toolCalls":[],"stop":"stop"}

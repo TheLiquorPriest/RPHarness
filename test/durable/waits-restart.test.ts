@@ -6,12 +6,13 @@
 // it woke, a `task` by both its pieces with the one that had ended not run again, a person's
 // question by the GM's words, the owner's approval asked again and the call run, a `listen` by what
 // it waited for; a session the owner paused stays held. Today a restart leaves a turn's or a piece's
-// run parked to be taken up, but answers each call it cut as cut off; each such case is marked as failing, with
-// that fault in its name. The person's question fails today for a second fault, task 4.47's (the
-// asker is told there is nobody above it to ask), and turns plain only with both. The approval is
-// asked of the approvals port as it stands; 4.84 changes that port's shape and this case with it. A
-// piece waiting for a place goes on with its words at the next words to it, which holds today. A
-// piece's helper cut by a restart is `pieces-restart.test.ts`'s marked case, not repeated here. And a
+// run parked to be taken up, but answers each call it cut as cut off; each such case is marked as
+// failing, with that fault in its name. The person's question fails today for a second fault, task
+// 4.47's (the asker is told there is nobody above it to ask), and turns plain only with both. The
+// approval is asked of the approvals port as it stands; 4.84 changes that port's shape and this case
+// with it. The owner's pause of a session is kept past a restart, and a piece waiting for a place goes
+// on with its words at the next words to it: both hold today. A piece's helper cut by a restart is
+// `pieces-restart.test.ts`'s marked case, not repeated here. And a
 // speaker stopped while it waits on a window is given each member's late answer as words, which today
 // reach nobody. Every name and text is invented.
 import { expect, test } from "bun:test";
@@ -308,12 +309,13 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a standing session the owner held is still held after a restart: words to it begin no request until he lets it go (fails today: the owner's hold is kept in memory, and the restart lets it go)", async () => {
+  test("a standing session the owner held is still held after a restart: words to it begin no request until he lets it go, and what waits shows its piece held by his pause", async () => {
     const { s, asked } = await after("paused", () => ({ pieces: [{ text: KEEPER_DONE }] }));
     try {
       await s.harness.live.tell(USER, CHAT, "@keeper", GO_ON);
       await s.trace.seen((record) => of("keeper", "paused")(record) || of("keeper", "agent_ended")(record));
       expect(asked.keeper).toHaveLength(0);
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([expect.objectContaining({ what: "stretch", agent: expect.objectContaining({ key: "keeper" }), wait: { on: "hold", reason: "paused" } })]);
       expect(s.harness.live.letGoSession(USER, CHAT, "keeper")).toBe(true);
       await s.trace.seen(of("keeper", "agent_ended"));
       expect(asked.keeper).toHaveLength(1);

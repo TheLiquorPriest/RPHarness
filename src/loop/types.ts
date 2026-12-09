@@ -32,6 +32,18 @@ export interface AgentLoop {
   steer(message: AgentMessage): void;
   followUp(message: AgentMessage): void;
   abort(): void;
+  /**
+   * The owner's hold on the run or its agent, asked by the gate before each of its requests (a seat's
+   * `beforeTurn`), set by the runner that drives it: what holds it and when that ends, `paused`
+   * already told and `resumed` told at the end; none where nothing holds it.
+   */
+  heldAt?: () => GateHold | undefined;
+}
+
+/** A hold the gate before a request found: why, and what settles once it is let go, or the work stopped. */
+export interface GateHold {
+  reason: "paused" | "all" | "asking";
+  until: Promise<void>;
 }
 
 /**
@@ -339,6 +351,8 @@ export interface RequestPoint {
 export interface RunHold {
   /** Whether the run is held now. */
   readonly held: boolean;
+  /** Why it is held now: the owner's pause, every job held, or a job's ask point; none where it is not held. */
+  readonly reason?: "paused" | "all" | "asking";
   /** Settles once the run is not held, at once where it is not; settles too when `signal` aborts. */
   until(signal: AbortSignal): Promise<void>;
   /** What the owner said to this agent since it last asked, in the order he said it, taken out: only the run's main agent is given any. */

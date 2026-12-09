@@ -992,6 +992,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         if (line !== undefined) firstPlace = new HeldPlace(line, AbortSignal.any([signal, halt.signal]), lined);
         if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
         else {
+          // A pause of its run, or of its session apart, that the owner made before a restart is in before its first request.
+          await core.hub.holds.ready(scope.user);
           seated?.begin();
           if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
           const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}) });

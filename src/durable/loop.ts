@@ -11,7 +11,7 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
+import { type AgentLoop, CUT_OFF, type GateHold, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 
@@ -32,6 +32,8 @@ export class DurableLoop implements AgentLoop {
   readonly conversation: ConversationId;
   /** Its conversation's provider session, by which the seat's model finds the loop a request is for. */
   provider: string | undefined;
+  /** The owner's hold on its run, as its runner answers it, asked by its seat's gate before each request. */
+  heldAt: (() => GateHold | undefined) | undefined;
   readonly #seat: Seat;
   readonly #o: AgentOptions;
   readonly #tools: AgentTool<any>[];

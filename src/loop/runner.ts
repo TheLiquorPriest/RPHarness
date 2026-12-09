@@ -44,7 +44,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -484,6 +484,27 @@ export class AgentRunner {
     };
     this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }));
     this.#pi.subscribe((event) => this.#onEvent(event));
+    this.#pi.heldAt = () => this.#heldAt();
+  }
+
+  /**
+   * The owner's hand on the run at its gate (a seat's, before each request): where the run, or this
+   * agent apart, is held, `paused` is told and its hold given to wait out, `resumed` told once it is
+   * let go; none where nothing holds it, or it is stopped. What he said to it is taken at the request.
+   */
+  #heldAt(): GateHold | undefined {
+    const stint = this.#stint;
+    const run = this.#o.trace.hold;
+    if (stint === undefined || run === undefined || stint.halt !== undefined) return undefined;
+    const hold = run.held ? run : run.agent?.(this.agent, this.#o.trace.scope);
+    if (hold === undefined || !hold.held) return undefined;
+    const call = this.#calls + 1;
+    const since = this.#clock.now();
+    this.#emit(stint, { kind: "paused", call });
+    const until = hold.until(stint.stopped.signal).then(() => {
+      if (stint.halt === undefined) this.#emit(stint, { kind: "resumed", call, ms: this.#clock.now() - since });
+    });
+    return { reason: hold.reason ?? "paused", until };
   }
 
   /** What is left under its own limits on calls, tool rounds and tokens (the fact `limits.left`): none where it has none. */

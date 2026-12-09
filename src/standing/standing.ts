@@ -1004,6 +1004,8 @@ export class Standing implements StandingApi {
       // It does not work where the run that binds it was stopped before its agent's first request: the job whose words woke it, or its turn, while that run is open; once its turn's run has ended, where that run ended on a stop and every word that woke it is a turn's own work. Those carry the turn's run's cause: its agents', and those of every piece its words woke, whose own words carry it on. The owner's words, and all they go on to wake, carry causes of their own: where they woke it, it works, whatever else it takes and however any turn ended; so does one a job's words woke.
       const ofTurn = wakerCause?.run.tags === true && [...wakings.values()].every((waking) => waking.cause?.run.tags === true);
       if (own !== undefined && this.#binding(chat, own, turn, ofTurn)?.stopped === true) this.#stopStretch(stretch);
+      // The owner's pause of the session that a restart came after is in before its agent's first request.
+      await this.#d.holds.ready(chat.user);
       const usage = emptyUsage();
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
       const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);

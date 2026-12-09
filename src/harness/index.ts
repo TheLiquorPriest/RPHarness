@@ -104,7 +104,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     settings: (scope) => readModelSettings(env.files, scope, env.log),
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
-  const hub = new LiveHub({ log: env.log });
+  // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
+  const hub = new LiveHub({ log: env.log, store: env.store });
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
@@ -333,7 +334,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       // The connections are read again first, so a hand edit made since holds from this turn's first
       // call. What the read has to say goes to the log, never to an agent: the layer writes each line
       // there once, through the `log` it was given. The turn is already registered, so it can be left.
-      const answered = layer.turnStarting(req.scope.user).then(() => turn.answer(signal));
+      const answered = Promise.all([layer.turnStarting(req.scope.user), hub.holds.ready(req.scope.user)]).then(() => turn.answer(signal));
       answering.add(answered);
       try {
         return await answered;

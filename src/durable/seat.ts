@@ -26,7 +26,7 @@ import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi
 import { obj } from "@earendil-works/pi-schema";
 import type { AgentRef, RunScope, WaitOn } from "../contract";
 import type { TeamLoops } from "../agents/team";
-import type { LoopMaker } from "../loop/types";
+import type { GateHold, LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
@@ -144,6 +144,9 @@ const SIDES = defineDocFamily<JsonObject, JsonObject>({
 /** Raised to a run's gate when a run of this process takes it up (`Seat.run`): until then it makes no request. */
 const TAKEN_UP = defineSignal({ name: "rph.taken-up", version: 1, schema: obj({}) });
 
+/** Raised to a run's gate when the owner lets go of what held it (his pause, every job held, a job's ask): it asks again. */
+const HOLD = defineSignal({ name: "rph.hold", version: 1, schema: obj({}) });
+
 /** Ends a round's run (the runner's `finishTurn` said "end": a question, a limit), as pi durable ends a run that a hook's task asks to. */
 const END = defineTask<null, { phase: "end" }, AfterToolsDecision>({
   name: "rph.end",
@@ -228,6 +231,8 @@ export class Seat {
   readonly #taken = new Map<ConversationId, number>();
   /** How many times a run of each conversation was taken up in this open: the gate it parks on next is named by the count, so a take-up that came before its park still wakes it, and none after. */
   readonly #epochs = new Map<ConversationId, number>();
+  /** How many times a run parked on the owner's hold in this open: each park's key is its own. */
+  #holds = 0;
   /** The runs of the seat at work or waiting, of the work that said what each is (`loop`'s `about`), by their conversations. */
   readonly #entries = new Map<ConversationId, RunEntry>();
   /** The conversations whose run parked at its gate in this open and was not taken up since; and who waits for a park. */
@@ -805,6 +810,24 @@ export class Seat {
     return `${this.#openId}:${conversation}:${this.#epochs.get(conversation) ?? 0}`;
   }
 
+  /** A run of the conversation held at its gate by the owner: listed so. */
+  #heldAt(conversation: ConversationId, reason: GateHold["reason"]): void {
+    const entry = this.#entries.get(conversation);
+    if (entry === undefined || (entry.wait?.on === "hold" && entry.wait.reason === reason)) return;
+    entry.wait = { on: "hold", reason };
+    entry.since = Date.now();
+    this.#changed();
+  }
+
+  /** A run of the conversation went past its gate: listed at work. */
+  #unheld(conversation: ConversationId): void {
+    const entry = this.#entries.get(conversation);
+    if (entry?.wait === undefined) return;
+    delete entry.wait;
+    entry.since = Date.now();
+    this.#changed();
+  }
+
   /** A run of the conversation parked at its gate: listed as waiting to be taken up, and whoever waits for its park is told. */
   #parkedAt(conversation: ConversationId): void {
     this.#parks.add(conversation);
@@ -938,9 +961,20 @@ export class Seat {
             beforeTurn: async (_turn, api) => {
               const conversation = api.conversationId;
               const key = this.#gateKey(conversation);
-              if (this.#taken.has(conversation)) return undefined;
-              this.#parkedAt(conversation);
-              return { sleep: { signals: [TAKEN_UP.key(key)] } };
+              if (!this.#taken.has(conversation)) {
+                this.#parkedAt(conversation);
+                return { sleep: { signals: [TAKEN_UP.key(key)] } };
+              }
+              // Held by the owner: the run parks until he lets it go, its runner telling it paused and resumed. Each park has a key of its own, so a letting go that came before the park still wakes it.
+              const held = this.#loops.get(conversation)?.heldAt?.();
+              if (held === undefined) {
+                this.#unheld(conversation);
+                return undefined;
+              }
+              const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
+              this.#heldAt(conversation, held.reason);
+              void held.until.then(() => this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own)).catch(() => undefined);
+              return { sleep: { signals: [HOLD.key(holdKey)] } };
             },
             beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);

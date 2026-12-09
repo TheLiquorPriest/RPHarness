@@ -76,6 +76,8 @@ export interface SeatSettings {
   ownPageBytes?: number;
   /** About how many bytes of an earlier database's records one commit of a carry writes; absent: 1 MiB. */
   carryCommitBytes?: number;
+  /** How much the process may grow by while a carry runs before the memory it no longer needs is given back; absent: 64 MiB. */
+  carryRoomBytes?: number;
   /** Whether a job's run a restart cut off is left for the job to take up; every other cut-off run is ended at the open. */
   resumeJobs: boolean;
   /** SQLite's `synchronous`. */
@@ -844,7 +846,7 @@ export class Seats {
           const causeOf = (error: unknown): string => opening.storageCause ?? causeWords(error);
           const all = await roots(owner.user, chat);
           try {
-            opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: all, named: (await this.named?.(owner.user, chat)) ?? new Map(), folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, progress, tried: this.#tried, causeOf });
+            opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: all, named: (await this.named?.(owner.user, chat)) ?? new Map(), folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, roomBytes: settings.carryRoomBytes ?? 67108864, progress, tried: this.#tried, causeOf });
           } catch (error) {
             // The carry itself broke: each earlier root not carried is told as uncarried, with the cause whole.
             const cause = causeOf(error);

@@ -124,6 +124,10 @@ export interface CarryOptions {
   persistWithinMs: number;
   /** About how many bytes of an earlier database's records one commit of its carry writes (`durable.carryCommitBytes`). */
   commitBytes: number;
+  /** How much the process may grow by during the carry before the memory it no longer needs is given back (`durable.carryRoomBytes`). */
+  roomBytes: number;
+  /** The carry's room, made at its start (`carryEarlier`) and shared by every root it carries. */
+  room?: Room;
   /** Told at each root carried, from the carry's start to its end. */
   progress?: (progress: CarryProgress) => void;
   /** Each session whose lines a build kept, by its id: the root the host's store names for it. A database in another's place that holds one of theirs is a duplicate. */
@@ -164,6 +168,7 @@ const IN_PART = "An earlier database was written again after it was carried into
 /** Carries every earlier root of the chat not carried yet into the chat's database on `seat`; answers those still not carried, and those carried in part. */
 export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<Uncarried[]> {
   const out: Uncarried[] = [];
+  options = { ...options, room: options.room ?? new Room(options.roomBytes) };
   // What a carry a kill cut off left of its copies is removed, never read: the chat's database is held alone, so no other carry of it is under way.
   for (const name of readdirSync(options.folder)) if (name.startsWith("rph.carry-")) rmSync(join(options.folder, name), { force: true, recursive: true });
   // The roots to look at: each whose earlier database stands, was not forgotten, and is not carried as it stands now; one that could not be carried, only where it changed or this process has not tried it.
@@ -498,33 +503,48 @@ function pieceBytes(piece: WorkPiece): number {
 }
 
 /**
- * What a carry reads and writes, a page and a commit at a time: how many entries the next page of a
- * read takes (about `bound` bytes, as many as the last page's held, each at least one and at most
- * 200), and, at every `bound` bytes read or written, the garbage they left collected. A carry does not
- * yield to the event loop between its reads, so the collector would not run before its end: without
- * this the process's memory grows with the root, not with the commit.
+ * What a carry reads, a page at a time: how many entries the next page of a read takes (about
+ * `bound` bytes, as many as the last page's held, each at least one and at most 200).
  */
 class Reading {
   readonly bound: number;
-  #since = 0;
+  readonly room: Room | undefined;
 
-  constructor(bound: number) {
+  constructor(bound: number, room: Room | undefined) {
     this.bound = bound;
+    this.room = room;
   }
 
   /** The next page's limit after `items`, read. */
   page(items: readonly EntryRecord[]): number {
     const bytes = items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
-    this.spent(bytes);
     return items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((this.bound * items.length) / Math.max(1, bytes))));
   }
+}
 
-  /** `bytes` read or written. */
-  spent(bytes: number): void {
-    this.#since += bytes;
-    if (this.#since < this.bound) return;
-    this.#since = 0;
+/**
+ * The memory a carry may take (`durable.carryRoomBytes`). What it reads and writes it leaves behind
+ * as garbage, which the collector is not prompted to take while the carry runs (nothing of it is
+ * kept): measured at each commit from the process's own size, once the process has grown by more
+ * than the room since the carry began or since the last time, it is given back. That stops all work
+ * for a moment, so it is done that seldom: a root of 100 MB two or three times, a small one never.
+ */
+export class Room {
+  readonly #bytes: number;
+  #from = process.memoryUsage.rss();
+  /** How many times memory was given back. */
+  collected = 0;
+
+  constructor(bytes: number) {
+    this.#bytes = bytes;
+  }
+
+  /** At a commit: gives the memory back where the process has grown past the room. */
+  check(): void {
+    if (process.memoryUsage.rss() - this.#from <= this.#bytes) return;
     Bun.gc(true);
+    this.collected += 1;
+    this.#from = process.memoryUsage.rss();
   }
 }
 
@@ -660,7 +680,6 @@ class Commits {
   async flush(last?: (tx: Tx, note: CarryNote) => Promise<void>): Promise<void> {
     if (this.#writes.length === 0 && last === undefined) return;
     const writes = this.#writes;
-    const bytes = this.#bytes;
     this.#writes = [];
     this.#bytes = 0;
     const committed = this.#note;
@@ -678,7 +697,7 @@ class Commits {
     committed.documents = note.documents;
     committed.appended = note.appended;
     this.made += 1;
-    this.#reading.spent(bytes);
+    this.#reading.room?.check();
   }
 }
 
@@ -732,7 +751,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   const own = seat.own;
   const conversations = keys.get("rph.key") ?? [];
   const free = async (key: string): Promise<boolean> => (await seat.find(key, own)) === undefined;
-  const reading = new Reading(options.commitBytes);
+  const reading = new Reading(options.commitBytes, options.room);
   const commits = new Commits(seat, root, reading, appended);
   // Carried under the root the database names itself, whatever its folder is called (a copy carried in its original's stead); one that names none, under its folder's.
   const as = rootNamedBy(keys) ?? root;
@@ -854,7 +873,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   await commits.flush(async (tx) => {
     put(await tx.doc(CARRIED, root, null), plain(record));
   });
-  const fields = { user: options.user, chat: options.chat, session: root, path: file.path, bytes: file.bytes, sessions: Object.keys(sessions), keys: standingKeys, commits: commits.made };
+  const fields = { user: options.user, chat: options.chat, session: root, path: file.path, bytes: file.bytes, sessions: Object.keys(sessions), keys: standingKeys, commits: commits.made, collected: options.room?.collected ?? 0 };
   if (inPart !== undefined) options.log.warn(IN_PART, fields);
   else options.log.info("An earlier build's database of a session was carried into its chat's database.", fields);
   return inPart;

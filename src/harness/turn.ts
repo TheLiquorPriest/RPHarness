@@ -26,7 +26,7 @@ import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, 
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
 import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
@@ -2287,6 +2287,12 @@ export class Turn {
     const sent: SentItem[] = [];
     if (kept === undefined && fresh !== undefined && guidance !== undefined) {
       const made = await this.#makeWriter(ref, fresh, guidance, parent, { brief: message, things, attached: attached.found, layout, handed });
+      if ("tooLarge" in made) {
+        const { size, room, ratio } = made.tooLarge;
+        env.log.info("A writer was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
+        const said = lines(await guidance.part(DELEGATION_PART));
+        return { ...answer(said?.line("too_large", { agent: fresh.name, size, room, attachments: attached.found.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }) ?? "", true), details: { tooLarge: { start: size, room } } };
+      }
       writer = made.writer;
       input = { messages: made.messages };
       given.push(...made.given);
@@ -2460,7 +2466,7 @@ export class Turn {
    * over the brief and the items attached to it, and its runner, whose channel each stretch sets.
    * Its session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11).
    */
-  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: AgentMessage; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: AgentMessage[]; given: string[]; sent: SentItem[] }> {
+  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: AgentMessage; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: AgentMessage[]; given: string[]; sent: SentItem[] } | { tooLarge: { size: number; room: number; ratio: number } }> {
     const { env } = this.#c;
     const req = this.#req;
     const name = definition.name;
@@ -2525,6 +2531,13 @@ export class Turn {
       // In the prompt's place of its last message, where that message was the prefilled start.
       if (promptAt.size < req.prompt.length) promptAt.set(prefill, req.prompt.length - 1);
       messages.push(prefill);
+    }
+    // Never cut, never silent (§10.5): its first request (the prompt, its block, what it is given, its brief and the prefilled start), as its runner will count it, against its model's window less the reserve for its reply; past it, it is not made and its caller is told the sizes, to decide.
+    const contextWindow = model.limits.contextWindow?.tokens;
+    if (contextWindow !== undefined && contextWindow > 0) {
+      const size = firstRequestTokens({ tools, terms }, messages, ratio);
+      const room = contextWindow - this.#settings.compaction.reserveTokens;
+      if (size > room) return { tooLarge: { size, room, ratio } };
     }
     const rules = this.#rulesRun();
     const stream = rules.stream(ref);

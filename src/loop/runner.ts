@@ -47,6 +47,23 @@ import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
+/** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
+export function openingBlock(instructions: string | undefined, tools: readonly LoopTool[]): SystemMessage | undefined {
+  return createInitialSystemMessage(instructions, tools.map(({ name, description, parameters }) => toToolDeclaration({ name, description, parameters })));
+}
+
+/**
+ * What an agent's first request comes to, by the count its runner weighs every request at
+ * (`requestTokens` of the request as it is sent): its opening block, its fixed context (a writer's
+ * prompt and its brief among it), what it starts with, and a prefilled start after them. What its
+ * start is checked against, before the agent is made.
+ */
+export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): number {
+  const opening = openingBlock(o.instructions, o.tools ?? []);
+  const request = [...(opening !== undefined ? [opening] : []), ...(o.context ?? []), ...start, ...(o.prefill !== undefined ? [o.prefill] : [])];
+  return requestTokens(request as Message[], charsPerToken, o.terms.pictureTokens);
+}
+
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
 const SPENT_LIMITS: readonly LimitName[] = ["calls", "tokensIn", "tokensOut", "tokens"];
 
@@ -464,7 +481,7 @@ export class AgentRunner {
       this.#tools.set(tool.name, this.#piTool(tool, true));
       if (tool.carrier === true) this.#carriers.add(tool.name);
     }
-    this.#opening = createInitialSystemMessage(options.instructions, [...this.#tools.values()].map(toToolDeclaration));
+    this.#opening = openingBlock(options.instructions, options.tools ?? []);
     this.#context = [...(options.context ?? [])];
     // Its opening block, its tools and the run's fixed context go with each request from pi's request
     // hook (`#prepare`), never through pi's state: pi's transcript holds only the agent's own work, and

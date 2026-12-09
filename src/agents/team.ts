@@ -41,10 +41,10 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
-import { charsFor, messageText, promptTokens, tokensOf } from "../model/tokens";
+import { charsFor, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { type GateOwn, leavesOf, ownOf, rescueOf } from "../harness/door";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
@@ -1215,11 +1215,13 @@ export class Team implements TeamWork {
     };
     // Compacted at any call that would not fit, as the lead is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition.
     const compaction = d.compaction?.();
-    // Never cut, never silent (§10.5): what it starts with (its block, its brief and all it is given, its tools) is counted against its model's window less the reserve for its reply; past it, nothing starts and the lead is told the sizes, to decide.
+    // Never cut, never silent (§10.5): its first request (its block, a writer's prompt and opening, its brief and all it is given, its tools, a prefilled start) is counted as its runner will count it against its model's window less the reserve for its reply; past it, nothing starts and the lead is told the sizes, to decide.
     const window = model.limits.contextWindow?.tokens;
     if (window !== undefined && window > 0) {
       const per = ratio();
-      const size = tokensOf(instructions, per) + tokensOf(inBrief ? messageText(briefLaid as Message) : joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), per) + tokensOf(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), per);
+      // A stretch's input is laid as its first message, where an agent of a brief has its brief in its fixed context.
+      const start = inBrief ? [] : [userMessage(joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), d.trace.clock.now())];
+      const size = firstRequestTokens(options, start, per);
       const room = window - (compaction?.reserveTokens ?? 0);
       if (size > room) {
         d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });

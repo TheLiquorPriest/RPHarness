@@ -141,7 +141,7 @@ export class RunRecords {
         const kept = Array.isArray(stops) ? stops.filter((one): one is number => typeof one === "number") : [];
         if (!kept.includes(conversation)) await this.#store.set({ user: owner.user }, stopsKey(owner), [...kept, conversation]);
       } catch (error) {
-        this.#log.warn("The owner's stop of a run RPH's close left could not be written to the host's store; the next start may take that run up.", { session: owner.session, conversation, error: error instanceof Error ? error.message : String(error) });
+        this.#log.warn("The owner's stop of a run left at a close could not be written to the host's store; the next start may take that run up.", { session: owner.session, conversation, error: error instanceof Error ? error.message : String(error) });
         return false;
       }
       const listed = await this.#store.get({ user: owner.user }, key).catch(() => undefined);
@@ -161,7 +161,7 @@ export class RunRecords {
   clearStops(owner: SeatOwner): Promise<void> {
     this.#stops.delete(runsKey(owner));
     return this.#chained(runsKey(owner), async () => {
-      await this.#store.delete({ user: owner.user }, stopsKey(owner)).catch((error: unknown) => this.#log.warn("The owner's stop of a run RPH's close left could not be written to the host's store; the next start may take that run up.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
+      await this.#store.delete({ user: owner.user }, stopsKey(owner)).catch((error: unknown) => this.#log.warn("The record of the owner's stop of a run could not be cleared from the host's store after the run was ended; it is cleared at a later open.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
     });
   }
 

@@ -288,7 +288,7 @@ export class Seats {
           else this.#log.info("A run a restart cut off was ended as its database was opened: it ran beneath a call, or apart from any call, and no such run is taken up again.", fields);
         },
         ...(stops.size > 0 ? { stopsAtOpen: stops } : {}),
-        stopped: (conversation, kind) => this.#log.info("A run the owner stopped while RPH was closing was ended as its database was opened.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        stopped: (conversation, kind) => this.#log.info("A run the owner stopped while the harness was closing was ended as its database was opened.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
         cutOff: (conversation, about, times) => this.#log.warn("A run was cut off by a restart as many times in a row as durable.restartLimit allows and was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.", { file, conversation, what: about.what, run: about.run, times }),
         ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve(true) } : {}),
         report: (report) => {

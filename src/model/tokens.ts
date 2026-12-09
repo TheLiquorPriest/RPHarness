@@ -81,8 +81,9 @@ export interface ProviderCount {
  * A request's prompt as estimated before it is sent. Where a provider counted an earlier request
  * this one goes on from (every message that request was sent still here, the very same, in its
  * place), it starts from that count and estimates only what was added since; else every message is
- * estimated. Pi's own count of a request (`estimateContext`) does the same over Pi's context, which a
- * request becomes in 4.88; until then the runner's request is its own, and so is its prefix.
+ * estimated. It is the harness's own until a request is Pi's context (4.88's commit 5); then 4.88's
+ * commit 9, its (e), puts pi-ai's `estimateContextTokens` of that context in its place, which starts
+ * from the newest answer's whole usage, its output included, and estimates what follows it.
  */
 export function requestTokens(messages: readonly Message[], charsPerToken: number, pictureTokens: number, counted?: ProviderCount): number {
   const goesOn = counted !== undefined && counted.messages.length > 0 && counted.messages.length <= messages.length && counted.messages.every((m, at) => messages[at] === m);

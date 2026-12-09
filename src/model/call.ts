@@ -421,6 +421,37 @@ interface PayloadChanges {
   addresses: boolean;
 }
 
+/**
+ * A thinking budget a body carries beside its reply's ceiling, by the body's shape alone, whatever
+ * kind of connection sends it: Anthropic's (`thinking.budget_tokens` beside `max_tokens`), or
+ * Bedrock's Converse (`additionalModelRequestFields.thinking.budget_tokens` beside
+ * `inferenceConfig.maxTokens`). Where both are there and the ceiling passes the call's `room` (pi-ai
+ * puts the budget on top of the ceiling it was given on such a body, where it fits the budget
+ * itself), they are fitted as for Anthropic's API: the ceiling the room, the budget held back to the
+ * room less what the answer keeps (`answerLeast`); where that is under the least a provider takes,
+ * the body goes without thinking, its whole room the answer's. What was done, or undefined where
+ * the body was left as it was. A kind added whose body carries a budget beside its ceiling in
+ * another shape is named here, so its calls are fitted too.
+ */
+function fitBudget(payload: unknown, room: number, answerLeast: number): "held" | "without" | undefined {
+  if (!isRecord(payload)) return undefined;
+  const thinkingOf = (holder: unknown): Record<string, unknown> | undefined => (isRecord(holder) && isRecord(holder.thinking) && holder.thinking.type === "enabled" && typeof holder.thinking.budget_tokens === "number" ? holder.thinking : undefined);
+  const converse = isRecord(payload.inferenceConfig) ? payload.inferenceConfig : undefined;
+  const fields = isRecord(payload.additionalModelRequestFields) ? payload.additionalModelRequestFields : undefined;
+  const beside: { ceiling: Record<string, unknown>; key: string; holder: Record<string, unknown> } | undefined =
+    thinkingOf(payload) !== undefined && typeof payload.max_tokens === "number" ? { ceiling: payload, key: "max_tokens", holder: payload } : converse !== undefined && fields !== undefined && thinkingOf(fields) !== undefined && typeof converse.maxTokens === "number" ? { ceiling: converse, key: "maxTokens", holder: fields } : undefined;
+  const thinking = beside === undefined ? undefined : thinkingOf(beside.holder);
+  if (beside === undefined || thinking === undefined || (beside.ceiling[beside.key] as number) <= room) return undefined;
+  beside.ceiling[beside.key] = room;
+  const held = Math.min(thinking.budget_tokens as number, room - answerLeast);
+  if (held >= LEAST_THINKING_BUDGET) {
+    thinking.budget_tokens = held;
+    return "held";
+  }
+  delete beside.holder.thinking;
+  return "without";
+}
+
 function changePayload(api: string, payload: unknown, changes: PayloadChanges): unknown {
   if (!isRecord(payload)) return undefined;
   const { sampling, serial, providerDefault, thinking, uncapped, signin, prefix, addresses } = changes;
@@ -751,7 +782,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The numbers of thinking tokens the user set, the connection's own over the general ones: given to pi-ai only where he set one.
     const set = budgetsOf(settings, connection);
     // An Anthropic model that thinks to a budget gets the budget on top of the room it was asked for; the budget is taken out of the room instead, so the call writes no more than it was allowed.
-    // Undefined where the room holds no budget a provider takes beside what the answer keeps (`calls.answerLeastTokens`): the thinking then gives way (`fitted`).
+    // Undefined where the room holds no budget a provider takes beside what the answer keeps (`calls.answerLeastTokens`): the thinking then gives way (`fitted`). Every other kind whose body carries a budget beside its ceiling is fitted on that body as it goes (`fitBudget`).
     const budgetAt = (thinksAt: ThinkingLevel | undefined): Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> | undefined => {
       const budgetLevel = clampReasoning(thinksAt);
       if (room !== undefined && thinksAt !== undefined && budgetLevel !== undefined && model.api === "anthropic-messages" && !compatSays(model, "forceAdaptiveThinking")) {
@@ -771,14 +802,16 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       return { ...(room === undefined ? {} : { maxTokens: room }), ...(Object.keys(set).length > 0 ? { thinkingBudgets: set } : {}) };
     };
     // A call at a level whose budget its room does not hold beside its answer's least goes without thinking, its whole room the answer's: never with pi-ai's own budget on top of the room. Said once for the connection's model in its log.
+    const withoutThinking = (): void => {
+      const said = JSON.stringify([connection.id, model.id, "thinking"]);
+      if (deps.dropped.has(said)) return;
+      deps.dropped.add(said);
+      deps.warn("A call went without thinking: its room leaves no thinking budget its provider takes once the answer's least is kept.", { connection: connection.name, model: model.id, ...(room !== undefined ? { room } : {}), answerLeastTokens: settings.answerLeastTokens, least: LEAST_THINKING_BUDGET });
+    };
     const fitted = (thinksAt: ThinkingLevel | undefined): { reasoning: ThinkingLevel | undefined; budget: Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> } => {
       const budget = budgetAt(thinksAt);
       if (budget !== undefined) return { reasoning: thinksAt, budget };
-      const said = JSON.stringify([connection.id, model.id, "thinking"]);
-      if (!deps.dropped.has(said)) {
-        deps.dropped.add(said);
-        deps.warn("A call went without thinking: its room holds no thinking budget its provider takes beside the least its answer keeps.", { connection: connection.name, model: model.id, ...(room !== undefined ? { room } : {}), answerLeastTokens: settings.answerLeastTokens, least: LEAST_THINKING_BUDGET });
-      }
+      withoutThinking();
       return { reasoning: undefined, budget: room === undefined ? {} : { maxTokens: room } };
     };
     const first = fitted(reasoning);
@@ -829,10 +862,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     watch = watching;
     const ended = signal === undefined ? quiet.signal : AbortSignal.any([signal, quiet.signal]);
     const theirs = ask.carried.onPayload;
-    /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, and its cache marks fitted. */
+    /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, its thinking budget fitted to the call's room by its shape, and its cache marks fitted. */
     const shaped = async (payload: unknown, sent: Model<Api>, how: PayloadChanges): Promise<unknown> => {
       const changed = changePayload(model.api, payload, how) ?? payload;
       const going = (await theirs?.(changed, sent)) ?? changed;
+      if (room !== undefined && fitBudget(going, room, settings.answerLeastTokens) === "without") withoutThinking();
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
       // An SDK may read the environment as it sends (the AWS SDK resolves its settings then): what would steer the request is taken out as it is let go.
       deps.unsteer();

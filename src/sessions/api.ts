@@ -4,7 +4,7 @@
 // compaction asked for, and each session as it stands now. Every change is told as it happens, to
 // the host's trace and the chat's live view (§13.1: RPH reports everything it does). Code never
 // closes a session for its size, and nothing here is a step of a turn.
-import type { CompactionView, EarlierStore, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
+import type { CompactionView, CompactView, EarlierStore, ForgetView, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
 import { joined } from "../agents/attachments";
 import type { HookAnswer } from "../external/hooks";
 import type { TemplatePart } from "../files/api";
@@ -89,6 +89,9 @@ export interface SessionsDeps {
   closing?(scope: Scope, facts: JsonObject): Promise<HookAnswer>;
   /** A copy of a root session's database, through the harness's seats (build 2). None: the host gives no place for databases, and no session has one. */
   copyStore?(owner: Parameters<SessionsApi["copyStore"]>[0], to: string): Promise<StoreCopy>;
+  /** Forgets a session in its chat's database, or plans it, through the harness's seats; compacts a chat's database. None: the host gives no place for databases. */
+  forget?(scope: Scope, plan: boolean): Promise<ForgetView>;
+  compactStore?(user: string, chat: string): Promise<CompactView>;
   /** The chat's earlier databases and what became of each, through the harness's seats. None: the host gives no place for databases. */
   earlier?(user: string, chat: string): Promise<EarlierStore[]>;
   /** The chat's standing sessions, from their records, and the stretches a turn holds. None: a chat has none. */
@@ -293,6 +296,8 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
     copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
     standing: async (user, chat) => (await d.standing?.views(user, chat)) ?? [],
     earlier: async (user, chat) => (await d.earlier?.(user, chat)) ?? [],
+    forget: async (scope, how) => (d.forget !== undefined ? d.forget(scope, how?.plan === true) : { session: scope.session, refused: "none" }),
+    compactStore: async (user, chat) => (d.compactStore !== undefined ? d.compactStore(user, chat) : { refused: "none" }),
     stretches: async (user, chat, turn) => (await d.standing?.stretches(user, chat, turn)) ?? [],
   };
 }

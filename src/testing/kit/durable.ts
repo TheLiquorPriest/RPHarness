@@ -6,7 +6,8 @@
 // close; two root sessions of the chat held at once share the chat's one seat; the chat's store and
 // a root session's of no chat, held by a seat, are each copied, for a backup, to a path the host
 // names, the copy holding what was given; and an earlier build's database of a root session of the
-// chat is carried into the chat's database at its open, read through a copy, and not again.
+// chat is carried into the chat's database at its open, read through a copy, and not again; and a
+// session forgotten in the chat's database is found there no more, the chat's other sessions whole.
 // Resumable: what going on with a turn reads from there (its lead's work, its ended batches) is found
 // again after a close. A host that gives no such place runs every agent in memory, and these cases
 // ask nothing of it.
@@ -191,6 +192,39 @@ export function durableCases(ctx: KitContext<"durable">): void {
     expect(first.at).toBeDefined();
     expect(await read()).toEqual(first);
     expect(Buffer.compare(Buffer.from(await Bun.file(earlierFile).bytes()), Buffer.from(before))).toBe(0);
+  });
+
+  test("where the host gives that place, a session forgotten in the chat's database is found there no more, and the chat's other session is as it was", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const settings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" as const };
+    const quiet = (): void => undefined;
+    const seats = new Seats(port, { debug: quiet, info: quiet, warn: quiet, error: quiet }, settings);
+    try {
+      const held = await seats.hold({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-forget-one" }, settings);
+      try {
+        for (const key of ["session:kit-forget-one", "session:kit-forget-two"]) {
+          const made = await held.seat.conversation(key, BACKGROUND_CONTEXT);
+          await (await held.seat.harness.conversation(made, BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: SESSION_LINES, data: { lines: `Kit: ${key}.\n` } } }, BACKGROUND_CONTEXT);
+        }
+      } finally {
+        held.release();
+      }
+      const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-forget-one" };
+      expect(await seats.forget(owner, { plan: false, jobs: new Map() })).toMatchObject({ session: "kit-forget-one", done: true });
+      const again = await seats.hold(owner, settings);
+      try {
+        expect(await again.seat.find("session:kit-forget-one", BACKGROUND_CONTEXT)).toBeUndefined();
+        const kept = await again.seat.find("session:kit-forget-two", BACKGROUND_CONTEXT);
+        expect(kept).toBeDefined();
+        const entries = await entriesOf((await again.seat.harness.conversation(kept!, BACKGROUND_CONTEXT))!, BACKGROUND_CONTEXT);
+        expect(entries.map((entry) => entry.data)).toEqual([{ lines: "Kit: session:kit-forget-two.\n" }]);
+      } finally {
+        again.release();
+      }
+    } finally {
+      await seats.close();
+    }
   });
 
   test("resumable: where the host gives that place, a lead's work kept in the chat's database is found whole after the seat is closed and opened again, thinking and all, with no answer that failed in it", async () => {

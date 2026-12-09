@@ -1,0 +1,100 @@
+// Forgetting a session in its chat's database (task 4.112, `SessionsApi.forget`), and the press that
+// compacts the chat's database (`SessionsApi.compactStore`). A plan says what a forget would take and
+// takes nothing; a forget takes the session's conversations and nothing of the chat's other sessions,
+// which go on; the room it held is given back at once; nothing is forgotten or compacted while
+// anything of the chat is at work, and the answer names the chat's sessions at work; a session an
+// earlier build kept in a database its chat's could not carry is said so. Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CHARACTER, CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
+
+const CHAT_DATABASE = join("files", "chats", CHARACTER, CHAT, "rph.sqlite");
+const at = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
+const reply = (text: string) => ({ pieces: [{ text: `<reply>${text}</reply>` }] });
+
+let open: Stage | undefined;
+let dir: string | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+  if (dir !== undefined) await rm(dir, { recursive: true, force: true });
+  dir = undefined;
+});
+
+/** The chat's database's free pages and keys, read from a copy of it once the harness has closed. */
+async function readBack(s: Stage): Promise<{ free: number; keys: string[] }> {
+  const copy = join(s.dir, "read-copy.sqlite");
+  await cp(join(s.dir, CHAT_DATABASE), copy);
+  const db = new Database(copy);
+  try {
+    const free = (db.query("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
+    const keys = (db.query("SELECT key_value FROM documents WHERE kind = 'rph.key' AND retired_at IS NULL ORDER BY key_value").all() as { key_value: string }[]).map((row) => row.key_value);
+    return { free, keys };
+  } finally {
+    db.close();
+    await rm(copy, { force: true });
+  }
+}
+
+test("a plan takes nothing; a forget takes the session's conversations and nothing of the chat's other session, which goes on, and gives back the room at once", async () => {
+  const s = (open = await stage({ durable: true, answers: [reply("Fixture: the tide is out."), reply("Fixture: the storm reaches the cove."), reply("Fixture: the storm passes.")] }));
+  expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "lead", scope: at("s2", "t2") }))).outcome.status).toBe("released");
+  const planned = await s.harness.sessions.forget(at("s1", "t1"), { plan: true });
+  expect(planned).toMatchObject({ session: "s1", done: false });
+  expect((planned as { conversations: number }).conversations).toBeGreaterThan(0);
+  expect((planned as { bytes: number }).bytes).toBeGreaterThan(0);
+  expect((await s.harness.sessions.get(at("s1", "t1")))?.turns).toBe(1);
+  expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ ...planned, done: true });
+  expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ session: "s1", refused: "none" });
+  expect((await s.turn(request("t3", { lead: "lead", scope: at("s2", "t3"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
+  expect((await s.harness.sessions.get(at("s2", "t3")))?.turns).toBe(2);
+  await s.harness.close();
+  const back = await readBack(s);
+  expect(back.keys.filter((key) => key === "s1" || key.endsWith(":s1"))).toEqual([]);
+  expect(back.keys).toContain("session:s2");
+  expect(back.free).toBe(0);
+});
+
+test("nothing is forgotten or compacted while anything of the chat is at work: the answer names the chat's sessions at work, and nothing is taken", async () => {
+  let during: unknown[] = [];
+  const s: Stage = (open = await stage({
+    durable: true,
+    modelAsked: async (asked) => {
+      if (asked === 2) during = [await s.harness.sessions.forget(at("s1", "t1")), await s.harness.sessions.compactStore(USER, CHAT)];
+    },
+    answers: [reply("Fixture: the tide is out."), reply("Fixture: the storm reaches the cove.")],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "lead", scope: at("s2", "t2") }))).outcome.status).toBe("released");
+  expect(during).toEqual([
+    { session: "s1", refused: "working", sessions: ["s2"] },
+    { refused: "working", sessions: ["s2"] },
+  ]);
+  expect((await s.harness.sessions.get(at("s1", "t1")))?.turns).toBe(1);
+});
+
+test("the press compacts the chat's database whole, refused where the chat has none", async () => {
+  const s = (open = await stage({ durable: true, answers: [reply("Fixture: the tide is out."), reply("Fixture: the storm reaches the cove.")] }));
+  expect(await s.harness.sessions.compactStore(USER, CHAT)).toEqual({ refused: "none" });
+  expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "lead", scope: at("s2", "t2") }))).outcome.status).toBe("released");
+  expect(await s.harness.sessions.forget(at("s1", "t1"))).toMatchObject({ done: true });
+  const compacted = await s.harness.sessions.compactStore(USER, CHAT);
+  if (!("bytes" in compacted)) throw new Error(`Not compacted: ${JSON.stringify(compacted)}`);
+  expect(compacted.bytes.before).toBeGreaterThan(0);
+  expect(compacted.bytes.after).toBeLessThanOrEqual(compacted.bytes.before);
+  expect((await s.harness.sessions.get(at("s2", "t2")))?.turns).toBe(1);
+});
+
+test("a forget of a session whose earlier database its chat's could not carry says so beside its answer", async () => {
+  dir = await mkdtemp(join(tmpdir(), "rph-forget-"));
+  await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
+  const standing = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "st-gm", "rph.sqlite");
+  await writeFile(standing, "Fixture: not a database.");
+  const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
+  expect(await s.harness.sessions.forget({ user: USER, chat: CHAT, session: "st-gm" }, { plan: true })).toEqual({ session: "st-gm", refused: "none", uncarried: { code: "seat_uncarried", path: standing, cause: expect.any(String) } });
+});

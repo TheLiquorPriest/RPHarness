@@ -21,7 +21,8 @@
 // of a root session is copied by its earlier place alone, never opened by a seat.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { DurablePort, EarlierStore, Log, SeatUnkept, StoreCopy } from "../contract";
+import type { CompactView, DurablePort, EarlierStore, ForgetView, Log, SeatUnkept, StoreCopy } from "../contract";
+import { compactChat, finishForgets, forgetSession } from "./forget";
 import { Seat, type SeatOptions } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase } from "./sqlite";
@@ -269,6 +270,40 @@ export class Seats {
     return { code: "seat_carry_pending", path };
   }
 
+  /**
+   * Forgets a session in its chat's database (`SessionsApi.forget`, `forget.ts`); `jobs`, each job of
+   * the chat's session by its id; `uncarried`, an earlier store of it not carried yet. The forget's own
+   * hold of the chat's seat counts for no session's `live`. None where the chat has no database (none
+   * is made), and none a host that reads alone can forget.
+   */
+  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; jobs: ReadonlyMap<string, string>; uncarried?: SeatUnkept }): Promise<ForgetView> {
+    const port = this.#port;
+    const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
+    if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", ...extra };
+    if (port.readOnly === true) return { session: owner.session, refused: "unsupported" };
+    const held = await this.#holding(port, owner, this.latest);
+    try {
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, jobs: how.jobs, working: this.working(owner.user, owner.chat), ...extra, log: this.#log });
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Compacts the chat's database whole (`SessionsApi.compactStore`), unless anything of the chat is at work; none where it has none, or the host reads alone. */
+  async compact(user: string, chat: string, jobs: ReadonlyMap<string, string>): Promise<CompactView> {
+    const port = this.#port;
+    const owner = { user, chat, session: "" };
+    const file = port !== undefined ? await placeOf(port, owner) : undefined;
+    if (port === undefined || file === undefined || !isFile(file) || port.readOnly === true) return { refused: "none" };
+    const held = await this.#holding(port, owner, this.latest);
+    try {
+      const real = realFile(file, false);
+      return await compactChat(held.seat, { user, chat, working: this.working(user, chat), jobs, bytes: () => statSync(real).size + (statSync(`${real}-wal`, { throwIfNoEntry: false })?.size ?? 0), log: this.#log });
+    } finally {
+      held.release();
+    }
+  }
+
   /** `held`, counted for its root session's `live` until it is let go. */
   #counted(owner: SeatOwner, held: HeldSeat): HeldSeat {
     const key = sessionKey(owner);
@@ -393,8 +428,11 @@ export class Seats {
         },
       }).then(async (seat) => {
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
-        if (roots === undefined || owner.chat === undefined) return seat;
         const chat = owner.chat;
+        if (chat === undefined || readOnly) return seat;
+        // A forget a kill cut is finished before anything runs.
+        await finishForgets(seat).catch((error: unknown) => this.#log.warn("A forget of a session a kill cut could not be finished; the next open of the chat's database tries again.", { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) }));
+        if (roots === undefined) return seat;
         try {
           opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: await roots(owner.user, chat), folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs });
         } catch (error) {

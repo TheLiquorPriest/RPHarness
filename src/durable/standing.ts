@@ -188,6 +188,11 @@ function plain<T>(value: T): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
 
+/** The root session's id a standing session's key is kept under (`st-character-c-12`). */
+export function standingSession(key: SessionKey): string {
+  return `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+}
+
 /** Each process's state of a seat holding standing sessions: its stretches at work here, and its settle at its open. */
 interface SeatState {
   live: Set<string>;
@@ -227,7 +232,7 @@ export class StandingRecords implements SessionRecords {
   }
 
   sessionOf(key: SessionKey): string {
-    return `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+    return standingSession(key);
   }
 
   async exists(scope: Scope, key: SessionKey): Promise<boolean> {

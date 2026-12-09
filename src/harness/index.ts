@@ -382,7 +382,18 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       listing,
       closed: sessionClosed,
-      ...(env.durable !== undefined ? { copyStore: (owner, to) => seats.copy(owner, to), earlier: (user, chat) => seats.earlier(user, chat, seats.latest) } : {}),
+      ...(env.durable !== undefined
+        ? {
+            copyStore: (owner, to) => seats.copy(owner, to),
+            earlier: (user, chat) => seats.earlier(user, chat, seats.latest),
+            forget: async (scope, plan) => {
+              if (scope.chat === undefined) return { session: scope.session, refused: "none" as const };
+              const uncarried = await book.unkept(scope);
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, jobs: await jobSessions(env.store, scope.user, scope.chat), ...(uncarried !== undefined ? { uncarried } : {}) });
+            },
+            compactStore: async (user, chat) => seats.compact(user, chat, await jobSessions(env.store, user, chat)),
+          }
+        : {}),
       standing,
       log: env.log,
       told,
@@ -562,4 +573,16 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await layer.close();
     },
   };
+}
+
+/** Each job of the chat's session, by the job's id: what a forget names a job's conversations by. */
+async function jobSessions(store: Environment["store"], user: string, chat: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  let cursor: string | undefined;
+  do {
+    const page = await store.jobs.list({ user }, { chat, ...(cursor !== undefined ? { cursor } : {}) });
+    for (const job of page.jobs) out.set(job.id, job.scope.session);
+    cursor = page.next;
+  } while (cursor !== undefined);
+  return out;
 }

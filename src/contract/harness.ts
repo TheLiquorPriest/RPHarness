@@ -437,9 +437,40 @@ export interface SessionsApi {
    * place for databases.
    */
   earlier(user: string, chat: string): Promise<EarlierStore[]>;
+  /**
+   * Takes the session out of its chat's database (task 4.112): its conversations and everything they
+   * own, and its records, through pi durable; what a branch made from it stands on stays. Its folder
+   * is the host's to remove after. Refused while anything of the chat is at work (`working`, with the
+   * chat's sessions at work); a prune tries again later. With `plan`, what it would take, and nothing
+   * taken. Where an earlier build's database of it stands uncarried, the answer says so (`uncarried`),
+   * whatever else it says. Owner's presses only, and his retention settings.
+   */
+  forget(scope: Scope, how?: { plan: true }): Promise<ForgetView>;
+  /**
+   * Compacts the chat's database whole (`VACUUM`), giving back every page what was forgotten left,
+   * and makes one made before give back its room as it goes. Every agent of the chat waits while it
+   * runs, so it is refused while any of them works (`working`). Owner's presses only.
+   */
+  compactStore(user: string, chat: string): Promise<CompactView>;
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
 }
+
+/**
+ * What `SessionsApi.forget` took, or with `plan` would take (`done: false`): how many conversations
+ * and entries, and the bytes they held in the chat's database. Or refused: the chat at work
+ * (`working`, its sessions at work), nothing of the session in the chat's database (`none`), or a
+ * store that cannot forget (`unsupported`). `uncarried`: an earlier build's database of the session
+ * stands uncarried, which a host's prune shows before it removes the session's folder.
+ */
+export type ForgetView =
+  | { session: string; conversations: number; entries: number; bytes: number; done: boolean; uncarried?: SeatUnkept }
+  | { session: string; refused: "working"; sessions: string[] }
+  | { session: string; refused: "none"; uncarried?: SeatUnkept }
+  | { session: string; refused: "unsupported" };
+
+/** What `SessionsApi.compactStore` did: the chat's database's size before and after; or refused, the chat at work, or no database. */
+export type CompactView = { bytes: { before: number; after: number } } | { refused: "working"; sessions: string[] } | { refused: "none" };
 
 /** An earlier build's database of one of the chat's root sessions (`SessionsApi.earlier`). */
 export interface EarlierStore {

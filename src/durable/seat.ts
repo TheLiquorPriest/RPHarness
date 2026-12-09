@@ -570,6 +570,26 @@ export class Seat {
       .catch(() => undefined);
   }
 
+  /** The keys of a family of the documents of its database's own (scope `session`) that stand, in the order made; none for a seat in memory. */
+  async keysOf(kind: string): Promise<string[]> {
+    if (this.#db === undefined) return [];
+    return (await this.#db.all<{ key_value: string }>("SELECT key_value FROM documents WHERE kind = ? AND scope_kind = 'session' AND retired_at IS NULL ORDER BY id", kind)).map((row) => row.key_value);
+  }
+
+  /**
+   * Gives back the room of what was taken out of its database, between two of its commits: the free
+   * pages at once (`incremental_vacuum`, which a database made with `auto_vacuum = NONE` takes as
+   * nothing), or with `whole`, the database rewritten (`VACUUM`), its vacuum mode set incremental first,
+   * and its log folded in. Nothing for a seat in memory.
+   */
+  async vacuum(whole: boolean): Promise<void> {
+    if (this.#db === undefined) return;
+    if (!whole) return this.#db.exec("PRAGMA incremental_vacuum");
+    await this.#db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    await this.#db.exec("VACUUM");
+    await this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
   /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). A seat in memory has none to copy. */
   copyInto(to: string): Promise<void> {
     if (this.#db === undefined) return Promise.reject(new Error(`A seat in memory has no database to copy to ${to}.`));

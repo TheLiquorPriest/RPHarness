@@ -1,8 +1,8 @@
 // Reading a session on the seat (build 2's design, §4) as its files and the host's store come and
 // go: a session file of an earlier build that only grew after it was carried has what it gained
 // taken in, once; one changed in any other way is logged and the database's lines stand; a session
-// whose folder a prune removed is not made again by a read or a search; and a session whose root
-// the host's store lost is found in its chat's database. Every text is invented.
+// a prune forgot and whose folder it removed is not made again by a read or a search; and a session
+// whose root the host's store lost is found in its chat's database. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -70,13 +70,14 @@ test("a session file changed after it was carried in any other way is logged, an
   expect((await readFile(file, "utf8")).length).toBe(0);
 });
 
-// Failing until the forget (task 4.112's sixth commit): a session's lines are in its chat's database now, so the removal of its folder alone no longer takes them; a prune forgets the session first.
-test.failing("a session whose folder a prune removed is not made again by a read or a search: get finds nothing, no database or folder is there after, and archive_search finds none of its words", async () => {
+test("a session a prune forgot and whose folder it removed is not made again by a read or a search: get finds nothing, no folder is there after, and archive_search finds none of its words", async () => {
   const s = (open = await stage({
     durable: true,
     answers: [reply("The causeway floods at dusk."), { pieces: [{ call: "archive_search", args: { query: "causeway" }, id: "find-1" }] }, reply("Nothing is remembered.")],
   }));
   await s.turn(request("t1", { lead: "lead" }));
+  // A prune forgets the session in its chat's database, then removes its folder.
+  expect(await s.harness.sessions.forget(request("t1").scope)).toMatchObject({ session: "s1", done: true });
   await s.harness.close();
   await rm(folderOf(s), { recursive: true, force: true });
 

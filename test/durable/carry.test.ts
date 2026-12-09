@@ -167,10 +167,15 @@ test("the chat's every earlier root session is carried into the chat's one datab
   await s.harness.close();
   const first = await documents(dir, "rph.carried");
   expect(first.map((doc) => doc.key)).toEqual(ROOTS);
+  // The chat's folder: its database and the telemetry beside it, one for the chat; none made beside an earlier database, and nothing of a carry's copies.
+  const listed = async (): Promise<string[]> => (await readdir(join(dir, "files", "chats", CHARACTER, CHAT))).filter((name) => name.startsWith("rph.")).sort();
+  expect(await listed()).toEqual(["rph.sqlite", "rph.sqlite.telemetry"]);
+  for (const root of ROOTS) expect((await readdir(join(dir, SESSIONS, root))).filter((name) => name.endsWith(".telemetry"))).toEqual([]);
   await s.restart(true);
   expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
   await s.harness.close();
   expect(await documents(dir, "rph.carried")).toEqual(first);
+  expect(await listed()).toEqual(["rph.sqlite", "rph.sqlite.telemetry"]);
 });
 
 test("an earlier database that cannot be read is said with its cause where the player looks, its chat plays on, and it is carried once it can be read", async () => {

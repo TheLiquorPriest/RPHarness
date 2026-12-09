@@ -21,7 +21,7 @@ import { CHARACTER, CHAT, USER } from "../harness/support";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "build-4-chat");
 const ROOTS = ["id-53", "s1", "s2", "st-gm", "talk-1"];
-const SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
+const SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000 } };
 const QUIET: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
 const OWNER = { user: USER, chat: CHAT, session: "s1" };
 
@@ -122,16 +122,18 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
     };
   }
 
-  /** The chat carried in this process, whole: what it holds, and that no copy of a carry is left. */
-  async function carried(dir: string): Promise<{ held: unknown; left: string[] }> {
+  /** The chat carried in this process, whole: what it holds, and the chat's folder once it is closed (no copy of a carry left). */
+  async function carried(dir: string): Promise<{ held: unknown; listed: string[] }> {
     const seats = seatsOf(dir);
     const held = await seats.hold(OWNER, SETTINGS);
+    let summed: unknown;
     try {
-      return { held: await summary(held, seats), left: (await readdir(chatOf(dir))).filter((name) => name.startsWith("rph.carry-")) };
+      summed = await summary(held, seats);
     } finally {
       held.release();
       await seats.close();
     }
+    return { held: summed, listed: (await readdir(chatOf(dir))).sort() };
   }
 
   /** This file run again over `dir`, killed where `at` says once it says it stands there. */
@@ -152,7 +154,8 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
 
   test("a process killed while a root's commit is under way, or between two roots, leaves each root carried whole or not at all; the next open in another process carries the rest, leaves no copy behind, and every earlier file is as it was", async () => {
     const whole = await carried(await laid());
-    expect(whole.left).toEqual([]);
+    // The chat's database, the telemetry beside it, its sessions' folder: nothing of a carry's copies, and no telemetry made for them.
+    expect(whole.listed).toEqual(["rph.sqlite", "rph.sqlite.telemetry", "sessions"]);
     // The second root's commit, its rows written in SQLite and not committed; and the moment after the second root's commit, before the third's copy.
     for (const at of ["commit:2", "between:2"]) {
       const dir = await laid();

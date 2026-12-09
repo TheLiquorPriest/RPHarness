@@ -6,9 +6,10 @@
 // earlier build kept in a database its chat's could not carry is said so. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFileSync, rmSync } from "node:fs";
+import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CHARACTER, CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
 
 const CHAT_DATABASE = join("files", "chats", CHARACTER, CHAT, "rph.sqlite");
@@ -82,13 +83,39 @@ test("the press compacts the chat's database whole, refused where the chat has n
   expect(await s.harness.sessions.compactStore(USER, CHAT)).toEqual({ refused: "none" });
   expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
   expect((await s.turn(request("t2", { lead: "lead", scope: at("s2", "t2") }))).outcome.status).toBe("released");
+  // The telemetry beside the chat's database holds no text: the forget and the press leave it, with every record it held.
+  const folder = dirname(await s.env.durable!.file({ user: USER, chat: CHAT }));
+  const telemetry = join(folder, "rph.sqlite.telemetry");
+  await s.harness.close();
+  const kept = rowsOf(telemetry);
+  expect(Object.values(kept).some((rows) => rows > 0)).toBe(true);
+  await s.restart(true);
   expect(await s.harness.sessions.forget(at("s1", "t1"))).toMatchObject({ done: true });
   const compacted = await s.harness.sessions.compactStore(USER, CHAT);
   if (!("bytes" in compacted)) throw new Error(`Not compacted: ${JSON.stringify(compacted)}`);
   expect(compacted.bytes.before).toBeGreaterThan(0);
   expect(compacted.bytes.after).toBeLessThanOrEqual(compacted.bytes.before);
   expect((await s.harness.sessions.get(at("s2", "t2")))?.turns).toBe(1);
+  await s.harness.close();
+  expect((await readdir(folder)).filter((name) => name.startsWith("rph.")).sort()).toEqual(["rph.sqlite", "rph.sqlite.telemetry"]);
+  // Every record it held stands: the harness's own open and close may add to it, never take from it.
+  const now = rowsOf(telemetry);
+  for (const [table, rows] of Object.entries(kept)) expect(now[table]).toBeGreaterThanOrEqual(rows);
 });
+
+/** The rows of each table of a database, read from a copy of it, so the file read is never touched. */
+function rowsOf(path: string): Record<string, number> {
+  const copy = `${path}.read-copy`;
+  copyFileSync(path, copy);
+  const db = new Database(copy);
+  try {
+    const tables = (db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map((row) => row.name);
+    return Object.fromEntries(tables.map((table) => [table, (db.query(`SELECT COUNT(*) AS n FROM "${table}"`).get() as { n: number }).n]));
+  } finally {
+    db.close();
+    rmSync(copy, { force: true });
+  }
+}
 
 test("a forget of a session whose earlier database its chat's could not carry says so beside its answer", async () => {
   dir = await mkdtemp(join(tmpdir(), "rph-forget-"));

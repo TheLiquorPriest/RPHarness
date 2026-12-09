@@ -35,7 +35,7 @@ import { rigAgent, said, terms, tool, TraceRecorder, user } from "../loop/suppor
 const context = BACKGROUND_CONTEXT;
 const USER = "u-1";
 const CHAT = "c-1";
-const SETTINGS: SeatSettings = { progressMs: 0, persistWithinMs: 0, resumeJobs: true, synchronous: "normal" };
+const SETTINGS: SeatSettings = { progressMs: 0, persistWithinMs: 0, resumeJobs: true, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000 } };
 const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
 
 let dir: string | undefined;
@@ -279,7 +279,8 @@ if (process.env.FORGET_KILL_CHILD !== undefined) {
       }
       await again.close();
       expect(heldOf(bytesOf(file), "s1")).toEqual([]);
-      expect((await readdir(join(dir!, "chats", CHAT))).sort()).toEqual(["rph.sqlite"]);
+      // The telemetry beside the chat's database holds no text: the forget leaves it.
+      expect((await readdir(join(dir!, "chats", CHAT))).sort()).toEqual(["rph.sqlite", "rph.sqlite.telemetry"]);
     }, 30_000);
   }
 }

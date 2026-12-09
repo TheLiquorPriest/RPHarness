@@ -747,10 +747,10 @@ export class Seats {
    */
   async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }): Promise<void> {
     const { user, chat } = owner;
-    // What a kill during a copy, or before its move into place, left of it (the copy, whole or not, and its journal) is never read: taken out, whether or not a copy is made now.
+    // What a kill during a copy, or before its move into place, left of it (the copy, whole or not, its journal, and the telemetry copied beside it) is never read: taken out, whether or not a copy is made now.
     const making = `${file}.copying`;
     const unmake = (): void => {
-      for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`${making}${suffix}`, { force: true });
+      for (const made of [making, telemetryFile(making)]) for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`${made}${suffix}`, { force: true });
     };
     unmake();
     if (this.ancestors === undefined || ((await this.roots?.(user, chat)) ?? []).length > 0) return;
@@ -769,6 +769,9 @@ export class Seats {
         if (copied?.copied !== true) unmake();
       }
       if (!copied.copied) continue;
+      // The telemetry the source kept goes beside it, as a copy of a store takes it: moved first, so a kill between the two moves leaves no database without it; one standing there is never replaced.
+      if (existsSync(telemetryFile(making)) && !existsSync(telemetryFile(file))) renameSync(telemetryFile(making), telemetryFile(file));
+      rmSync(telemetryFile(making), { force: true });
       renameSync(making, file);
       this.#log.info("A chat's database was copied from the chat it was branched from.", { user, chat, from });
       return;

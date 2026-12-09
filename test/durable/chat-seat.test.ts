@@ -161,7 +161,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
 
   test("a kill during a branch's copy, or before its move into place, leaves nothing of the copy: the next open finds the branch's database whole, copied again, or makes it afresh where there is nothing to copy", async () => {
     const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "rph-branch-"));
-    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", telemetry: { keepDays: 7, queuedSpans: 10_000 } };
     const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
     const fileOf = (chat: string): string => join(dir, chat, "rph.sqlite");
     const port: DurablePort = { file: async (owner) => ("chat" in owner ? fileOf(owner.chat) : join(dir, `_${owner.session}`, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };
@@ -169,7 +169,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
     seats.roots = async () => [];
     // c-2 and c-4 were branched from c-1; c-3's source is gone, so there is nothing to copy.
     seats.ancestors = async ({ chat }) => (chat === "c-2" || chat === "c-4" ? ["c-1"] : []);
-    const left = async (chat: string): Promise<string[]> => (await readdir(join(dir, chat))).filter((name) => name.includes(".copying"));
+    const listed = async (chat: string): Promise<string[]> => (await readdir(join(dir, chat))).sort();
     try {
       const source = await seats.hold({ user: USER, chat: "c-1", session: "s1" }, settings);
       await (await source.seat.harness.conversation(await source.seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "Fixture: before the branch.\n" } } }, BACKGROUND_CONTEXT);
@@ -186,8 +186,10 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
         } finally {
           branch.release();
         }
-        expect(await left(chat)).toEqual([]);
       }
+      await seats.close();
+      // Each branch's folder holds its database and the telemetry beside it (the source's, copied with it, or its own made at its open), and nothing of a copy.
+      for (const chat of ["c-2", "c-3", "c-4"]) expect(await listed(chat)).toEqual(["rph.sqlite", "rph.sqlite.telemetry"]);
     } finally {
       await seats.close();
       await rm(dir, { recursive: true, force: true });

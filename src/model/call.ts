@@ -204,8 +204,8 @@ export function throttleOf(settings: ModelSettings, connection: Connection): Thr
 }
 
 /**
- * How long a call's prompts are kept, as the user's settings say it: its agent's definition's own
- * (`agents.<definition>.cacheRetention`, which the agent's choice carries), else its connection's,
+ * How long a call's prompts are kept, as the user's settings say it: its agent's own, as its files
+ * set it for its run (`cacheRetention`, which the agent's choice carries), else its connection's,
  * by the connection's id or its name (`connections.<connection>.cacheRetention`), else every call's
  * (`calls.cacheRetention`).
  */

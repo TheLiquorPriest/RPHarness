@@ -13,6 +13,7 @@
 // their mounts, and nothing of a character's or a chat's; it writes nowhere.
 
 import type { AgentRef, RunScope, Scope, UserScope } from "./common";
+import type { JsonValue } from "./json";
 
 /** A level of the tree, farthest first: shipped < global < character < chat (§5.2). The nearer level wins a conflict. */
 export type LayerLevel = "shipped" | "global" | "character" | "chat";
@@ -20,16 +21,19 @@ export type LayerLevel = "shipped" | "global" | "character" | "chat";
 /**
  * The kinds of guidance that live in folders of their own at each level (§5.4). `workflows`: a
  * workflow per file (`<workflows>/<name>.md`), which an agent chooses from its index and follows,
- * or which the briefing is handed whole when a situation it names holds.
+ * or which the briefing is handed whole when a situation it names holds. `profiles`: a profile per
+ * folder (`<profiles>/<slug>/`, `4.01-definitions.md`, section 3.2), its name in its `profile.yml`
+ * and a `config.yml` of `connection`, `model` and `effort` in each of its folders, read at the user's
+ * own level alone; a host gives it there.
  */
-export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools" | "workflows";
+export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools" | "workflows" | "profiles";
 
 /**
  * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in its index
  * of skills, for an agent that can load one; `always` its whole text in the agent's opening; `off`
  * neither, and not to be loaded; `when` not listed, loaded by name, and put before the agent by a
  * rule that names it; `brief` a few lines of the skill (its `brief:`) in every call of the agent, its
- * whole text on load. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
+ * whole text on load. An agent's files' `skills` (a folder's `skills.yml`, a whole file's `skills:`) say which.
  */
 export type SkillMode = "off" | "listed" | "always" | "when" | "brief";
 
@@ -307,6 +311,20 @@ export interface Moved {
   added?: { readonly tools?: readonly string[]; readonly families?: readonly string[] };
 }
 
+/**
+ * A key of a level's config file that the host carried into an agent's files or a profile's folder
+ * (`4.01-definitions.md`, section 8.1): the level, the key as the file writes it, each part its own
+ * (`["agents", "gm", "limits", "calls"]`, `["standing", "character:mara", "profile"]`,
+ * `["profiles", "Quiet nights", "lane:story", "effort"]`), and the value carried. The harness reads
+ * no per-agent key of a config file: one set there that no record holds at its level with the value
+ * the file holds now is reported where the file's problems are.
+ */
+export interface CarriedKey {
+  level: LayerLevel;
+  key: readonly string[];
+  value: JsonValue;
+}
+
 export interface FilesPort {
   /**
    * The levels in load order, farthest first: shipped < global < character < chat (§5.2). The chat
@@ -321,6 +339,8 @@ export interface FilesPort {
   places(scope: RunScope, agent?: AgentRef): Promise<Places>;
   /** The names that moved for a scope, and what was added (`Moved`). Without it, no name moved and nothing was added. */
   moved?(scope: Scope | UserScope): Promise<Moved>;
+  /** The keys of the scope's config files the host has carried (`CarriedKey`). Without it, none was carried. */
+  carried?(scope: Scope | UserScope): Promise<CarriedKey[]>;
   /**
    * Reads a file, or the lines `range` names. With a scope that names only the user, a path at a
    * character's or a chat's level (the root among them) is refused as `outside`, `writable` empty.

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { access, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Environment, FileHit, FilesPort, Found, Layer, LayerLevel, PromptMessage, Refused, Scope } from "../../contract/index";
+import type { KitGives } from "./play";
 import type { KitSeed } from "./seed";
 
 /** A host made for the kit. */
@@ -57,6 +58,8 @@ export interface KitContext<A extends KitArea> {
   env: Pick<Environment, A>;
   /** Makes the ports again, over another place: for the cases that open a second instance. */
   make: KitPartFactory<A>;
+  /** What the host gives of the optional ports the kit asks of it (`KitGives`); a case that needs one it does not declare is not asked. */
+  gives: KitGives;
 }
 
 /** A user the kit's host does not serve, for the cases that put another user against it. */

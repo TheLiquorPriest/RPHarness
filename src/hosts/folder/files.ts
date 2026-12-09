@@ -12,7 +12,7 @@ import type { AgentRef, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindSto
 import { type Moves, movesOf } from "../../helpers";
 import type { Serial } from "./disk";
 import { codeOf, readJson, sha256, writeWhole } from "./disk";
-import { type JournalLine, movedDoc } from "./shape";
+import { carriedDoc, type JournalLine, movedDoc } from "./shape";
 import type { Site } from "./site";
 import type { Located, TopView, TreeLocation } from "./view";
 import { folderLayers, folderPlaces, kindOf, locate, MOUNTS, ownFolder, refusalFor, topView, viewPath, writableFor } from "./view";
@@ -219,6 +219,9 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
   let movedKept: MovedKept | undefined;
   /** The words of the last failure to read the table that the log said, so that each is said once. */
   let movedSaid: string | undefined;
+  const carriedFile = join(site.host, "carried.json");
+  /** The words of the last failure to read `host/carried.json` that the log said, so that each is said once. */
+  let carriedSaid: string | undefined;
   /** Where a scope's levels are on disk: its chat's, or, with no chat in view, the tree's folder alone. */
   async function locationOf(scope: RunScope | UserScope): Promise<TreeLocation> {
     if (namesChat(scope)) return site.location(scope);
@@ -381,6 +384,21 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
     async moved(scope) {
       site.serves(scope);
       return (await movedNow()).table;
+    },
+
+    /** The keys carried into the agents' files, as `host/carried.json` gives them, read at each ask: none where there is no such file, and none where it cannot be read as the record, which the log says once. */
+    async carried(scope) {
+      site.serves(scope);
+      try {
+        const value = await readJson(carriedFile);
+        carriedSaid = undefined;
+        return value === undefined ? [] : carriedDoc(carriedFile, value);
+      } catch (error) {
+        const words = error instanceof Error ? error.message : String(error);
+        if (words !== carriedSaid) log.warn(words, { file: carriedFile });
+        carriedSaid = words;
+        return [];
+      }
     },
 
     async read(scope, path, range): Promise<FileRead> {

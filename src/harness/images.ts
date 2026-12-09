@@ -65,7 +65,7 @@ export class Images {
         } catch (error) {
           looked.push(path !== undefined ? `${path}: ${String(error)}` : `${WASM}: ${String(error)}`);
           // The place the host gave holds no module: said once, before the installed package is tried.
-          if (at === 0 && given.length > 0) this.#log.warn("WORDS: the picture processor's module could not be loaded from the place given; the installed package's is tried.", { at: path ?? String(this.#at), error: String(error) });
+          if (at === 0 && given.length > 0) this.#log.warn("The picture processor's module could not be loaded from the place the host gave; the installed package's own is tried.", { at: path ?? String(this.#at), error: String(error) });
         }
       }
       this.#log.warn("The picture processor was not found: no picture is sized or made ready for a model.", { looked });

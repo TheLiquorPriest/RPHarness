@@ -209,7 +209,7 @@ test("an option that names a place holding no module, a missing file or a file t
   for (const make of [async (root: string) => join(root, "pi-images.wasm"), async (root: string) => (await writeFile(join(root, "pi-images.wasm"), "Fixture: no module."), join(root, "pi-images.wasm"))]) {
     const { place, logged } = await withModule(make);
     expect(logged.map((line) => [line.level, line.message, line.fields?.["at"]])).toEqual([
-      ["warn", "WORDS: the picture processor's module could not be loaded from the place given; the installed package's is tried.", place],
+      ["warn", "The picture processor's module could not be loaded from the place the host gave; the installed package's own is tried.", place],
       ["debug", "The picture processor was found.", INSTALLED],
     ]);
   }

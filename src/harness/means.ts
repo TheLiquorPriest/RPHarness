@@ -186,7 +186,7 @@ export function refusalFallback(named: string | null | undefined, connect: (run:
     try {
       const connection = await connect({ connection: named });
       const model = await models.agentModel({ ...connection.choice, model: null });
-      return { model: model.model, streamFn: model.streamFn, connection: connection.label, thinkingLevel: model.thinkingLevel, ...(model.asked !== undefined ? { effortSet: model.asked } : {}) };
+      return { model: model.model, streamFn: model.streamFn, ...(model.next !== undefined ? { next: model.next } : {}), connection: connection.label, thinkingLevel: model.thinkingLevel, ...(model.asked !== undefined ? { effortSet: model.asked } : {}) };
     } catch (error) {
       return { error: errorWords(error) };
     }

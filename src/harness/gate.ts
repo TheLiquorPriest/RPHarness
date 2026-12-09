@@ -20,19 +20,21 @@
 // one line and its outline (`door.ts`), the whole kept as a cut answer's is, unless the call asked
 // for the whole (`whole: true`); a reading tool's answer may go into a window of the caller's own in
 // place of its context (`into`), the context given a line that says where it is and how large.
-import type { AgentRef, ApprovalsPort, CallPermission, Clock, FilesPort, JsonObject, JsonValue, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
+import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, JsonObject, JsonValue, LanePermission, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
-import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
+import type { AnswerSize, Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
+import { contentTokens, scaledTokens, tokensOf } from "../model/tokens";
+import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
-import { keptReaches } from "../tools/files";
+import { keptReaches, pictureEnding } from "../tools/files";
 import type { SharedWindows, WindowAnswer, WindowLife } from "../windows/api";
 import { isWindowName } from "../windows/kept";
-import { heldTo, lineChars, outlineLines, pastDoor } from "./door";
+import { heldTo, lineChars, outlineLines } from "./door";
 import { FailingWrites } from "./failing";
 import { agentFileName } from "./requests";
 
@@ -78,6 +80,8 @@ export interface GateDeps {
    * outline and the most characters of one. None: every answer is laid whole.
    */
   door?: { tokens(tool: string): number | undefined; every: number | undefined; outlineLines: number | null; outlineLineChars: number | null };
+  /** The tokens a picture in an answer counts as (`tokens.pictureTokens`), as the request counts it: what the door counts. */
+  pictureTokens: number;
   /** The characters to a token the caller is counted at: its runner's, at the connection its calls go on now (`RunTrace.ratioOf`). */
   ratio(): number;
   /** Whether the caller holds a tool, or reaches it through `tool_use`: what the door's lines may name. */
@@ -149,20 +153,40 @@ export class TurnGate implements ToolGate {
         return { refuse: answer(d.words("not_switched_on", { tool: call.tool, name: thing.name, kind: thing.kind, ...(state === "waiting" ? { waiting: true } : {}) }), true), refused: { by: "switch", thing, state }, remind: [], ...(would !== undefined ? { permission: would } : {}) };
       }
     }
-    const lane = laneOf(tool);
     let permission: CallPermission | undefined;
-    if (lane !== undefined) {
-      // Without the host's approvals port every lane is Auto (Appendix D.1), and the record says so.
-      const approvals = d.approvals;
-      const setting = approvals === undefined ? "auto" : await approvals.permission(d.scope, lane);
-      permission = { lane, setting };
-      if (setting === "never") return { refuse: answer(d.words("never", { tool: call.tool, lane }), true), refused: { by: "never", lane }, remind: [], permission };
-      if (setting === "confirm" && approvals !== undefined) {
-        d.trace.event(d.agent, d.parent, { kind: "approval_asked", callId: call.callId, tool: call.tool, lane });
-        const said = await approvals.ask(d.scope, { agent: d.agent, callId: call.callId, tool: call.tool, lane, args: call.args, at: d.clock.now() }, signal);
-        d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
-        permission = { lane, setting, answer: said };
-        if (!said.go) return { refuse: answer(d.words("declined", { tool: call.tool, ...(said.reason !== undefined ? { reason: said.reason } : {}) }), true), refused: { by: "declined", lane, ...(said.reason !== undefined ? { reason: said.reason } : {}) }, remind: [], permission };
+    let permissions: CallPermission[] | undefined;
+    const lanes = tool?.tier === "write" ? tool.lanes : undefined;
+    if (lanes !== undefined) {
+      // A tool that gives its lanes: each lane's setting, and his word on each set to Confirm, for the tool to act on; nothing refuses the call.
+      const given = await this.#lanesOf(call, lanes, signal);
+      const waits: string[] = [];
+      permissions = [];
+      for (const one of given) {
+        const setting = d.approvals === undefined ? "auto" : await this.#settingOf(call, d.approvals, one.lane);
+        if (setting !== "confirm" || d.approvals === undefined) {
+          permissions.push({ lane: one.lane, setting });
+          continue;
+        }
+        const word = await this.#word(d.approvals, call, one.lane, one.args, `${QUESTION}:${one.lane}`);
+        if ("wait" in word) waits.push(word.wait);
+        else permissions.push({ lane: one.lane, setting, answer: word.answer });
+      }
+      if (waits.length > 0) return { wait: waits, remind: [] };
+    } else {
+      const lane = laneOf(tool);
+      if (lane !== undefined) {
+        // Without the host's approvals port every lane is Auto (Appendix D.1), and the record says so.
+        const approvals = d.approvals;
+        const setting = approvals === undefined ? "auto" : await this.#settingOf(call, approvals, lane);
+        permission = { lane, setting };
+        if (setting === "never") return { refuse: answer(d.words("never", { tool: call.tool, lane }), true), refused: { by: "never", lane }, remind: [], permission };
+        if (setting === "confirm" && approvals !== undefined) {
+          const word = await this.#word(approvals, call, lane, call.args, QUESTION);
+          if ("wait" in word) return { wait: [word.wait], remind: [], permission };
+          const said = word.answer;
+          permission = { lane, setting, answer: said };
+          if (!said.go) return { refuse: answer(d.words("declined", { tool: call.tool, ...(said.reason !== undefined ? { reason: said.reason } : {}) }), true), refused: { by: "declined", lane, ...(said.reason !== undefined ? { reason: said.reason } : {}) }, remind: [], permission };
+        }
       }
     }
     // His hooks before the call, one after another (R-200): a block is its answer, in the hook's words.
@@ -174,7 +198,78 @@ export class TurnGate implements ToolGate {
       if (hooked.added.length > 0) this.#added.set(call.callId, hooked.added);
     }
     const fired = await d.rules.toolCall(d.agent, { id: call.callId, tool: call.tool, args });
-    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(args !== call.args ? { args } : {}) };
+    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(permissions !== undefined ? { permissions } : {}), ...(args !== call.args ? { args } : {}) };
+  }
+
+  /**
+   * The user's setting of `lane` for a call, read when the call first comes to the gate and kept with
+   * it, as its lanes are: a lane switched while its question waits changes nothing for that question.
+   */
+  async #settingOf(call: GateCall, approvals: ApprovalsPort, lane: string): Promise<LanePermission> {
+    const key = `${SETTING}:${lane}`;
+    const kept = await call.pass?.kept<LanePermission>(key);
+    if (kept !== undefined) return kept;
+    const setting = await approvals.permission(this.#d.scope, lane);
+    await call.pass?.keep(key, setting);
+    return setting;
+  }
+
+  /**
+   * The lanes a call of a tool that gives them writes to (`HostTool.lanes`), asked once per call: an
+   * earlier pass's answer stands, so the question asked is the question answered even where what
+   * the host keeps changed meanwhile.
+   */
+  async #lanesOf(call: GateCall, lanes: NonNullable<HeldTool["lanes"]>, signal: AbortSignal): Promise<readonly CallLane[]> {
+    const kept = await call.pass?.kept<JsonValue>(LANES);
+    if (Array.isArray(kept)) return kept.flatMap((one) => (typeof one === "object" && one !== null && !Array.isArray(one) && typeof one["lane"] === "string" ? [{ lane: one["lane"], args: one["args"] ?? null }] : []));
+    const d = this.#d;
+    const given = await lanes(call.args, { scope: d.scope, agent: d.agent, run: d.trace.run, callId: call.callId, signal, onUpdate: () => undefined });
+    // A lane named twice is the tool's fault, as lanes that throw are: one question per lane, and one outcome.
+    const twice = given.find((one, at) => given.findIndex((other) => other.lane === one.lane) !== at);
+    if (twice !== undefined) throw new Error(`Tool ${call.tool} gave the lane ${twice.lane} twice for one call.`);
+    const copied: CallLane[] = given.map((one) => ({ lane: one.lane, args: one.args }));
+    await call.pass?.keep(LANES, copied.map((one) => ({ lane: one.lane, args: one.args })));
+    return copied;
+  }
+
+  /**
+   * The user's word on a call's lane set to Confirm, under `key`. Asked once (`approval_asked`): where
+   * the host answers itself, its answer stands and nothing is kept; else the question is kept in the
+   * call's task, and the call waits on its key. At each pass after, the word given on the key, where it
+   * came (`approval_answered`, and the host told it is settled); where none came yet, the host is told
+   * the question again, by the same id, and the call waits again.
+   */
+  async #word(approvals: ApprovalsPort, call: GateCall, lane: string, args: JsonValue, key: string): Promise<{ answer: ApprovalAnswer } | { wait: string }> {
+    const d = this.#d;
+    const pass = call.pass;
+    const kept = await pass?.kept<{ ask: ApprovalAsk & JsonObject }>(`${ASKED}:${key}`);
+    if (kept === undefined) {
+      const ask: ApprovalAsk = { id: pass?.question(key) ?? `${call.callId}.${key}`, agent: d.agent, callId: call.callId, tool: call.tool, lane, args, at: d.clock.now() };
+      // Kept before the host is told it, so whatever ends the call from then on finds the question and takes it down.
+      await pass?.keep(`${ASKED}:${key}`, { ask: ask as unknown as JsonObject, scope: d.scope as unknown as JsonObject });
+      pass?.tell(ask.id);
+      d.trace.event(d.agent, d.parent, { kind: "approval_asked", callId: call.callId, tool: call.tool, lane });
+      const said = await approvals.asked(d.scope, ask);
+      if (said !== undefined) {
+        d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
+        // The host answered it as it was asked: it keeps nothing to be told of.
+        await pass?.keep(`${SETTLED}:${key}`, true);
+        return { answer: said };
+      }
+      // Nothing keeps a question where the call's engine keeps no task for it: it cannot wait, and is answered as a step that could not be asked.
+      if (pass === undefined) throw new Error(`The question of call ${call.callId} on ${lane} has nowhere to wait for the user's word.`);
+      return { wait: key };
+    }
+    const said = await pass?.answer(key);
+    if (said === undefined) {
+      // Told again only where this process has not told it: after a restart, by the same id; a wake tells nothing.
+      if (pass?.tell(kept.ask.id) === true) await approvals.asked(d.scope, kept.ask);
+      return { wait: key };
+    }
+    d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
+    await pass?.keep(`${SETTLED}:${key}`, true);
+    await approvals.settled(d.scope, kept.ask.id, { answered: said });
+    return { answer: said };
   }
 
   async permissionOf(call: GateCall): Promise<CallPermission | undefined> {
@@ -269,7 +364,7 @@ export class TurnGate implements ToolGate {
     const fields = { tool: call.tool, window: into.name };
     const not = (cause: JsonObject): { not: string | undefined } => ({ not: d.words("into_not", { ...fields, ...cause }) });
     const written = (more: JsonObject): { line: string } | { not: string | undefined } => {
-      const line = d.words("into_written", { ...fields, tokens: Math.ceil(text.length / this.#ratio()), part, ...more });
+      const line = d.words("into_written", { ...fields, tokens: tokensOf(text, this.#ratio()), part, ...more });
       return line === undefined ? { not: undefined } : { line };
     };
     const refused = (answer: Exclude<WindowAnswer, { ok: unknown }>): { not: string | undefined } => {
@@ -308,13 +403,15 @@ export class TurnGate implements ToolGate {
 
   /**
    * The line that stands for an answer past the door (`.prompts/tool-notices.md`'s `door`), its
-   * outline under it: the tool and what was asked, the whole's size (at `ratio` characters to a token),
+   * outline under it: the tool and what was asked, the whole's size (at `ratio` characters to a token,
+   * corrected by `scale` where a provider's refusal said how far past the harness's count it counted),
    * where the whole is kept, and the ways on the caller can take, each naming only a tool the caller
    * holds or reaches and an argument its own schema of that tool has. `whole`: the text the whole is
    * (its size and its outline), and the file it stands in or is to be kept at. `rescued`: the rescue's
-   * line, which never asks for the call again. Undefined where the words have none.
+   * line, which never asks for the call again. `picturesAt`: the files its pictures are kept in, where
+   * they are let go with it. Undefined where the words have none.
    */
-  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean): Promise<{ text: string; path: string } | undefined> {
+  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean, scale = 1, size?: AnswerSize, picturesAt: readonly string[] = []): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const { text, path } = whole;
     const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
@@ -324,7 +421,10 @@ export class TurnGate implements ToolGate {
     const ways = fileRead ? { file_read: true, ...(d.reader && (await d.takes("file_read", "question")) ? { read_question: true } : {}), ...((await d.takes("file_read", "into")) ? { read_into: true } : {}), ...(readWhole ? { read_whole: true } : {}) } : {};
     const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...((await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
     const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
-    const line = d.words("door", { tool: call.tool, tokens: Math.ceil(text.length / ratio), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
+    // Its size as the door weighed it: with pictures, the whole count and how many there are; else its text's, as it always read.
+    const pictured = size !== undefined && size.pictures.length > 0 ? { tokens: scaledTokens(size.tokens, scale), pictures: size.pictures.length } : { tokens: scaledTokens(tokensOf(text, ratio), scale) };
+    const kept = picturesAt.length > 0 ? { pictures_kept: true, pictures_at: picturesAt.map((at) => ({ path: at })) } : {};
+    const line = d.words("door", { tool: call.tool, ...pictured, chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path, ...kept });
     if (line === undefined || line === "") return undefined;
     return { text: [line, ...outlineLines(d.words, text, terms)].join("\n"), path };
   }
@@ -335,27 +435,34 @@ export class TurnGate implements ToolGate {
    * answer). It names the file its whole stands in, as this gate laid it or as the agent's session
    * keeps that answer (`recorded`), and gives the size and the outline of what that file holds. Only
    * an answer that names no such file is kept, under its call's name and `.rescued`: such an answer was
-   * laid whole, and `text` is its whole. Where nothing is known of it, its file cannot be read, or it
-   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `scale`: how far the provider's own count of the
-   * refused request is past the harness's, which its size is counted with. Undefined for an answer
-   * within that door.
+   * laid whole, and `text` is its whole. Its pictures are let go with it only where each is kept in a
+   * file of its own beside that file (`#keepPictures`), which the line names. Where nothing is known of
+   * it, its file cannot be read, it was cut and its whole kept nowhere (`notKept`), or a picture of it
+   * could not be kept, there is no line that would be true of it. `size`: the answer as the request
+   * counted it, its pictures among it, which is what the door weighs, on every path. `scale`: how far
+   * the provider's own count of the refused request is past the harness's, which its size is
+   * corrected by. Undefined for an answer within that door.
    */
-  async door(call: GateCall, text: string, scale = 1): Promise<{ text: string; path: string } | undefined> {
+  async door(call: GateCall, text: string, size: AnswerSize, scale = 1): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const at = d.door?.tokens(call.tool) ?? d.door?.every ?? 0;
-    const ratio = this.#ratio() / Math.max(1, scale);
+    const ratio = this.#ratio();
     const laid = this.#laid.get(call.callId) ?? (await d.recorded?.(call.callId));
-    // Nothing known of it, or a cut whose whole is kept nowhere: no line would be true of it.
-    if (laid === undefined || laid.notKept === true) return undefined;
+    // Nothing known of it, or a cut whose whole is kept nowhere: no line would be true of it; nor where the request holds it within the door.
+    if (laid === undefined || laid.notKept === true || scaledTokens(size.tokens, scale) <= at) return undefined;
     const stands = laid.file;
     if (stands !== undefined) {
       const read = await d.files.read(d.scope, stands).catch(() => undefined);
-      if (read?.status !== "read" || !pastDoor(read.text.length, at, ratio)) return undefined;
-      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true);
+      if (read?.status !== "read") return undefined;
+      const picturesAt = await this.#keepPictures(call, read.path, size.pictures);
+      if (picturesAt === undefined) return undefined;
+      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true, scale, size, picturesAt);
     }
-    if (!pastDoor(text.length, at, ratio)) return undefined;
     const file = `${call.callId}${RESCUED}`;
-    const line = await this.#doorLine(call, { text, path: this.#keptAt(file) }, at, ratio, true);
+    const path = this.#keptAt(file);
+    const picturesAt = await this.#keepPictures(call, path, size.pictures);
+    if (picturesAt === undefined) return undefined;
+    const line = await this.#doorLine(call, { text, path }, at, ratio, true, scale, size, picturesAt);
     if (line === undefined) return undefined;
     return (await this.#keep(call, text, file)) === undefined ? undefined : line;
   }
@@ -383,7 +490,7 @@ export class TurnGate implements ToolGate {
     const door = d.door?.every;
     // Counted at the ratio the agent's fixed context is laid at, where it has one: laid again, an unchanged thing is the same bytes.
     const ratio = laidAt ?? this.#ratio();
-    if (door === undefined || !pastDoor(text.length, door, ratio)) return undefined;
+    if (door === undefined || tokensOf(text, ratio) <= door) return undefined;
     const places = await d.files.places(d.scope, d.agent);
     const shared = `${d.places.turn ?? d.places.session}${KEPT_GIVEN}`;
     const file = `${agentFileName(d.agent)}.${name}`;
@@ -392,14 +499,14 @@ export class TurnGate implements ToolGate {
     const folder = ownFolder ? `${places.own}${KEPT_GIVEN}` : shared;
     const path = keptName(folder, file);
     const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
-    const line = d.words("door_attached", { name, tokens: Math.ceil(text.length / ratio), door, ...(atHand && d.reaches("window") ? { window: true } : {}), ...(d.reaches("file_read") && keptReaches(places, path) ? { file_read: true } : {}), path });
+    const line = d.words("door_attached", { name, tokens: tokensOf(text, ratio), door, ...(atHand && d.reaches("window") ? { window: true } : {}), ...(d.reaches("file_read") && keptReaches(places, path) ? { file_read: true } : {}), path });
     if (line === undefined || line === "") return undefined;
     const laid = [line, ...outlineLines(d.words, text, terms)].join("\n");
     if (laid.length >= text.length) return undefined;
     return (await this.#keepAt(folder, file, text, { tool: "attached", callId: name }, ownFolder ? d.agent : "harness")) === undefined ? undefined : laid;
   }
 
-  /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool: where it was saved, or undefined, logged, when it could not be. */
+  /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool, each of its pictures beside it in a file of its own (`#keepPictures`): where it was saved, or undefined, logged, when it could not be. */
   async #saveRead(call: GateCall, result: LoopToolResult): Promise<string | undefined> {
     const d = this.#d;
     const name = `${agentFileName(d.agent)}.${call.callId}.${call.tool}`.replace(/[^A-Za-z0-9._-]/g, "_");
@@ -411,6 +518,7 @@ export class TurnGate implements ToolGate {
       const written = await d.files.write(d.scope, at, { op: "write", text }, "harness");
       if (written.status === "written") {
         this.#failing.landed(folder, "Reads' results are saved in queries/ again; those that failed before are not there.", { agent: d.agent.id, folder });
+        await this.#keepPictures(call, written.path, result.content.flatMap((part) => (part.type === "image" ? [part] : [])));
         return written.path;
       }
       this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
@@ -418,6 +526,39 @@ export class TurnGate implements ToolGate {
       this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, error: errorText(error) });
     }
     return undefined;
+  }
+
+  /**
+   * Keeps each of an answer's pictures in a file of its own beside the file its whole is kept at
+   * (`whole`), named after it with `.picture-<n>` and the picture's kind (`picturePath`), as the
+   * harness writes, so that `file_read` with its path brings it back. Each is written every time,
+   * over whatever stands at its name, so that a line never names a file that holds something else.
+   * The files, in the pictures' order; undefined, logged, where one could not be kept (its kind is
+   * none a model takes, or the write failed).
+   */
+  async #keepPictures(call: GateCall, whole: string, pictures: readonly { data: string; mimeType: string }[]): Promise<string[] | undefined> {
+    const d = this.#d;
+    const paths: string[] = [];
+    const failed = "An answer's picture could not be kept beside its whole; the answer is not let go.";
+    for (const [n, picture] of pictures.entries()) {
+      const at = picturePath(whole, n, picture.mimeType);
+      if (at === undefined) {
+        d.log.warn(failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: whole, mimeType: picture.mimeType });
+        return undefined;
+      }
+      try {
+        const written = await d.files.write(d.scope, at, { op: "bytes", data: Buffer.from(picture.data, "base64") }, "harness");
+        if (written.status !== "written") {
+          this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
+          return undefined;
+        }
+        paths.push(written.path);
+      } catch (error) {
+        this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, error: errorText(error) });
+        return undefined;
+      }
+    }
+    return paths;
   }
 
   /**
@@ -452,10 +593,12 @@ export class TurnGate implements ToolGate {
     const lines = (shown: readonly string[]): ToolContent[] => shown.map((text) => ({ type: "text", text }));
     const at = door === undefined ? undefined : d.door?.tokens(call.tool);
     const answered = [...texts, ...reports].join("\n");
-    if (door !== undefined && at !== undefined && pastDoor(answered.length, at, this.#ratio())) {
+    // The answer as the request counts it, its pictures among it: what the door weighs. A picture is no text to lay as a line, and stays.
+    const counted = contentTokens([...result.content, ...lines(reports)], this.#ratio(), d.pictureTokens);
+    if (door !== undefined && at !== undefined && counted > at) {
       // Its whole stands where its own tool or the saved read keeps it; else it is kept now, once its line is found smaller than it.
       const stands = result.kept ?? door.saved;
-      const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false);
+      const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false, 1, { tokens: counted, pictures: result.content.flatMap((part) => (part.type === "image" ? [part] : [])) });
       // A line with its outline that is not smaller than the answer is not laid: the answer goes as it would with no door. Nor is one past the owner's ceiling or the call's room (`most`): the answer is cut there, its whole kept, as with no door.
       if (line !== undefined && line.text.length < answered.length && line.text.length <= most && (stands !== undefined || (await this.#keep(call, answered)) !== undefined)) {
         // A picture is no text to count: it stays, before the line.
@@ -549,6 +692,12 @@ function ownAnswer(result: LoopToolResult): LoopToolResult {
 /** The path a whole is kept at in `folder`, as `file` made a file's name. */
 function keptName(folder: string, file: string): string {
   return `${folder}${file.replace(/[^A-Za-z0-9._-]/g, "_")}.md`;
+}
+
+/** The file the `n`th (from 0) picture of a whole kept at `whole` is kept in beside it: its name, `.picture-<n>` from 1, and the ending of the picture's kind; undefined for a kind no picture's file has. */
+function picturePath(whole: string, n: number, mimeType: string): string | undefined {
+  const ending = pictureEnding(mimeType);
+  return ending === undefined ? undefined : `${whole.replace(/\.md$/, "")}.picture-${n + 1}.${ending}`;
 }
 
 /** The lane a tool's permission is asked under: the external tier's own setting whatever lane it names; a write, its lane's. */

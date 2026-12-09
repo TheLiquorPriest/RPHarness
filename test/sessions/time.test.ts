@@ -20,6 +20,8 @@ async function outOfTime(s: Stage): Promise<void> {
   await s.harness.sessions!.compact(S1);
   const answering = s.turn(turn("t4", { parent: "t3" }));
   await s.trace.seen((record) => record.scope.turn === "t4" && record.event.kind === "call_started");
+  // The call reaches the model through pi-ai's models a few turns after it starts: the time runs out once the model has it.
+  await s.model.received(4);
   s.clock.advance(1_500);
   const { outcome } = await answering;
   expect(outcome).toMatchObject({ status: "limit", limit: { limit: "time", per: "turn", max: 1_000 } });

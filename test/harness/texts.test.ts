@@ -218,7 +218,8 @@ function unaccounted(bodies: readonly Record<string, unknown>[], known: string[]
 /** The player's settings: no writes in the story lane, and asked first in the cast lane, where the answer is no. */
 const APPROVALS: ApprovalsPort = {
   permission: async (_scope, lane) => (lane === "story" ? "never" : lane === "cast" ? "confirm" : "auto"),
-  ask: async () => ({ go: false, reason: "Not tonight." }),
+  asked: async () => ({ go: false, reason: "Not tonight." }),
+  settled: async () => undefined,
 };
 
 test("every text sent to a provider in five whole turns, as the provider receives it, is a file, the request, a tool's data, or the model's own words", async () => {

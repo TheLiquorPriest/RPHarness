@@ -16,16 +16,18 @@
 // pi-ai): its engine makes them, and the decision and the wait it asks for are the user's settings,
 // as for every call; the wait is on the layer's clock.
 
-import type { Embedded, JsonValue } from "../contract";
+import type { Embedded, JsonValue, Usage } from "../contract";
+import { own } from "./json";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
-import { type CallDeps, throttleOf } from "./call";
+import { type CallDeps, sleepOn, throttleOf } from "./call";
 import { unmadeIn } from "./unmade";
 import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
 import { type EmbeddingWire, type ProviderKind, kindOf, kinds } from "./kinds";
+import { charsFor, charsTokens } from "./tokens";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, redact, settingWords } from "./words";
 
 type Wire = EmbeddingWire;
@@ -86,26 +88,19 @@ function vectorsOf(wire: Wire, body: unknown, count: number): number[][] | strin
 }
 
 /** The tokens an OpenAI-shaped answer says it read, where it says. */
+/** A body read as JSON; none where it is not. */
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 function tokensOf(body: unknown): number | undefined {
   if (!isRecord(body) || !isRecord(body.usage)) return undefined;
   const n = body.usage.total_tokens ?? body.usage.prompt_tokens;
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
-}
-
-/** Waits `ms` on the layer's clock: true once they have passed, false the moment `signal` aborts. */
-function pause(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">, ms: number, signal: AbortSignal | undefined): Promise<boolean> {
-  if (signal?.aborted === true) return Promise.resolve(false);
-  const { promise, resolve } = Promise.withResolvers<boolean>();
-  const abort = (): void => {
-    deps.clearTimeout(timer);
-    resolve(false);
-  };
-  const timer = deps.setTimeout(() => {
-    signal?.removeEventListener("abort", abort);
-    resolve(true);
-  }, ms);
-  signal?.addEventListener("abort", abort, { once: true });
-  return promise;
 }
 
 /** A request that failed in a way a try may help: what was known of it, for the decision pi-ai's engine of tries asks (`retryProviderRequest`). */
@@ -150,7 +145,8 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   const model = set.model;
   if (texts.length === 0) return { status: "embedded", connection: connection.name, model, vectors: [] };
   // A text longer than one text may be is sent from its start, cut where a character ends; each such text is said once, by its place among those asked for, its opening, its length and what was sent of it.
-  const most = set.inputTokens === undefined ? undefined : Math.max(1, Math.floor(set.inputTokens * settings.charsPerToken));
+  const ratio = deps.ratioOf(connection.name) ?? settings.charsPerToken;
+  const most = set.inputTokens === undefined ? undefined : Math.max(1, charsFor(set.inputTokens, ratio));
   const sent =
     most === undefined
       ? texts
@@ -159,7 +155,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
           const high = text.charCodeAt(most - 1);
           const end = most > 1 && high >= 0xd800 && high <= 0xdbff ? most - 1 : most;
           const opening = text.slice(0, 60).replace(/\s+/g, " ").trim();
-          deps.log(`A text was cut where it is sent for its vectors on "${connection.name}" (${model}): text ${at + 1} of ${texts.length}, beginning "${opening}", is ${text.length} characters, about ${Math.ceil(text.length / settings.charsPerToken)} tokens, more than the ${set.inputTokens} one text may be; its first ${end} characters were embedded, and the text itself is kept whole. ${settingWords(MODELS.embeddingInputTokens)} says how much of one text is sent.`);
+          deps.log(`A text was cut where it is sent for its vectors on "${connection.name}" (${model}): text ${at + 1} of ${texts.length}, beginning "${opening}", is ${text.length} characters, about ${charsTokens(text.length, ratio)} tokens, more than the ${set.inputTokens} one text may be; its first ${end} characters were embedded, and the text itself is kept whole. ${settingWords(MODELS.embeddingInputTokens)} says how much of one text is sent.`);
           return text.slice(0, end);
         });
   if (signal?.aborted === true) return failed(STOPPED);
@@ -179,14 +175,33 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   const headers = { "content-type": "application/json", accept: "application/json", ...signs, ...given };
   const bodyOf = (batch: readonly string[]): string => JSON.stringify(google !== undefined ? { requests: batch.map((text) => ({ model: google, content: { parts: [{ text }] } })) } : { model, input: batch });
 
-  /** One go at a request, held to the provider wait. */
+  /**
+   * One go at a request, held to the provider wait. Each that went out is a call, kept in the user's
+   * day as an agent's try is, answered or not: with its provider's count of its tokens where its answer
+   * gave one; else, for vectors that came, the estimate its throttle was held for, and for one that
+   * failed, nothing.
+   */
   const once = async (batch: readonly string[]): Promise<Sent> => {
+    let went = false;
+    let counted: number | undefined;
+    let answered = false;
+    try {
+      const sent = await tried(batch, () => (went = true), (tokens) => (counted = tokens));
+      answered = "vectors" in sent;
+      return sent;
+    } finally {
+      if (went) deps.embedded?.(spentOn(counted ?? (answered ? Math.ceil(batch.reduce((n, text) => n + text.length, 0) / settings.charsPerToken) : 0)));
+    }
+  };
+
+  const tried = async (batch: readonly string[], going: () => void, count: (tokens: number) => void): Promise<Sent> => {
     const wait = new AbortController();
     const timer = deps.setTimeout(() => wait.abort(new Error(`The provider didn't answer within ${durationWords(settings.providerWait)}. ${settingWords(MODELS.providerWait)} says how long to wait for it.`)), settings.providerWait);
     const ended = signal === undefined ? wait.signal : AbortSignal.any([signal, wait.signal]);
     try {
       let response: Response;
       try {
+        going();
         response = await deps.fetch(url, { method: "POST", headers, body: bodyOf(batch), redirect: "error", signal: ended });
       } catch (error) {
         const said = error instanceof Error ? `${error.name} ${error.message} ${"code" in error ? String(error.code) : ""}` : String(error);
@@ -196,6 +211,9 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
         return { failed: errorWords(error), again: { unreached: true } };
       }
       const text = await response.text();
+      // What its answer said it spent, a failure's too where its body says.
+      const said = tokensOf(parsed(text));
+      if (said !== undefined) count(said);
       if (!response.ok) {
         const failed = failureWords(`${response.status}: ${text}`);
         // Refused for the length of what was sent: a 413 always; a 400 or 422 whose words say so; a 500 only where its words speak of tokens, context or input length (a bare "too long" is what a timeout says). No other status counts: a 429 is a rate, and a 502, 503 or 504 is a gateway. It is not made again as it is, but made smaller (`take`).
@@ -226,12 +244,18 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
 
   const terms = retryTermsOf(settings);
   const forever = new AbortController().signal;
+  // What a request spent, kept in the user's day: its provider's count of its tokens, else the estimate its throttle was held for; its cost at the price the user entered for the model, per million tokens, else none, so it is counted unpriced.
+  const price = own(connection.limits, model)?.cost;
+  const spentOn = (tokens: number): Usage => {
+    const input = price === undefined ? undefined : (tokens * price.input) / 1_000_000;
+    return { calls: 1, input: tokens, cacheRead: 0, cacheWrite: 0, output: 0, ...(input !== undefined ? { cost: { input, output: 0, cacheRead: 0, cacheWrite: 0, total: input } } : {}) };
+  };
   const sizeOf = (batch: readonly Piece[]): Record<string, JsonValue> => ({ texts: batch.length, characters: batch.reduce((n, p) => n + p.text.length, 0) });
 
   /** One request for `batch`, in its connection's throttle, made again as a failed one is: its vectors, the words that end the call, or the words of a refusal for length. */
   const ask = async (batch: readonly Piece[]): Promise<{ vectors: number[][] } | { ended: Embedded } | { long: string }> => {
-    // A place among its calls at once and room in its minute, the texts' tokens estimated as every call's are.
-    const estimate = Math.ceil(batch.reduce((n, p) => n + p.text.length, 0) / settings.charsPerToken);
+    // A place among its calls at once and room in its minute, the texts' tokens by the one count at the connection's ratio.
+    const estimate = charsTokens(batch.reduce((n, p) => n + p.text.length, 0), ratio);
     const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), estimate, signal ?? forever, () => () => {});
     if (taken === undefined) return { ended: await failed(STOPPED) };
     if ("tooBig" in taken) return { ended: await failed(`These texts come to about ${taken.tooBig.value} tokens, more than the ${taken.tooBig.max} a minute the connection "${connection.name}" takes, so they were not sent. ${settingWords(MODELS.tokensPerMinute)} says how many it takes, ${settingWords(MODELS.embeddingBatch)} how many texts go at once.`) };
@@ -255,9 +279,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
               const failure = failureOf(error.sent.failed, error.sent.again, terms);
               return retried(terms, failure, tried, retriesOf(terms, failure, connection.retries)) ? retryWait(terms, tried, failure.asked) : undefined;
             },
-            sleep: async (ms, stop) => {
-              if (!(await pause(deps, ms, stop))) throw new Error(STOPPED);
-            },
+            sleep: sleepOn(deps),
           },
         );
       } catch (error) {

@@ -110,6 +110,13 @@ export interface Usage {
   imageOutput?: number;
   /** What the calls cost, in US dollars; absent where no call of them was priced. */
   cost?: UsageCost;
+  /**
+   * Of `calls`, those whose provider reported no usage at all for an answer that came whole, with the
+   * harness's own estimate of what they sent (`input`) and wrote (`output`), made as every request's
+   * tokens are estimated. Kept apart: nothing of it is in the counts above or in `cost`, which stay
+   * what the providers said, as Pi's ledger keeps them. Absent where every call was reported.
+   */
+  estimated?: { calls: number; input: number; output: number };
 }
 
 /**
@@ -126,9 +133,11 @@ export interface UsageCost {
   cacheRead: number;
   cacheWrite: number;
   total: number;
-  /** Every call summed here was billed by its provider (pi-ai's `totalFromProvider`); absent, `total` is reckoned from prices. */
+  /** Every call summed here was billed by its provider (pi-ai's `totalFromProvider`): `billed` is all of them. Absent, `total` is reckoned from prices for some or all. */
   totalFromProvider?: true;
-  /** Of `Usage.calls`, those no price was known for: their tokens are counted, nothing of them is in this cost. */
+  /** Of `Usage.calls`, those their provider billed: their cost here is the provider's bill. */
+  billed?: number;
+  /** Of the calls summed here, those no price was known for: their tokens are counted, nothing of them is in this cost. A warm read is among them where it was unpriced, though it is no call a limit on calls holds. */
   unpriced?: number;
 }
 

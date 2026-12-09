@@ -6,7 +6,7 @@
 // `.prompts/tool-search.md`.
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
-import { fit } from "../../loop/fit";
+import { check } from "../../loop/check";
 import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
 import { plainRank, type Rank } from "./rank";
 import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
@@ -147,6 +147,8 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
     name: TOOL_SEARCH,
     family: FAMILY,
     tier: "read",
+    // It searches the tools within the agent's reach: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ words: { type: "string" }, limit: { type: "integer", minimum: 1 }, guide: { type: "string" } }, [], own),
     async run(args, ctx) {
@@ -215,6 +217,19 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_USE);
   return {
     name: TOOL_USE,
+    // Run again after a crash, it finds the call of its found tool that it made, by its key, rather than making another (which follows its own tool's rule for running again): a question that call waits on outlives a restart.
+    replay: "safe",
+    // What a call of it names is what its found tool's call names: so it is ordered with the calls of its answer as that tool's own would be.
+    touches: async (args, agent, callId) => {
+      const given = fieldsOf(args);
+      const found = (await deps.reach.of(agent)).tools.find((one) => one.name === (text(given, "name") ?? "").trim());
+      return (await found?.touches?.(given["args"] ?? {}, agent, callId)) ?? [];
+    },
+    // The tool a call of it carries, found again as its run finds it: a found call taken up after a restart is asked about as itself before this call runs again.
+    found: async (args, agent, scope) => {
+      const at = await new Reach(await handedReach(deps, agent), deps.switches, scope.user).named((text(fieldsOf(args), "name") ?? "").trim());
+      return at.at === "fixed" || at.at === "found" ? at.tool : undefined;
+    },
     family: FAMILY,
     carrier: true,
     tier: "read",
@@ -228,7 +243,7 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
       if (at.at === "unreached") return answer(words("no_tool", { tool: name }), true);
       if (at.at === "waiting") return { ...answer(words("not_switched_on", { tool: name, name: at.thing.name }), true), refused: { by: "switch", thing: at.thing, state: "waiting" } };
       const sent = given["args"] ?? {};
-      const checked = fit(at.tool, sent, ctx.callId);
+      const checked = check(at.tool.parameters, sent);
       if ("misfits" in checked) return answer(deps.notices("invalid", invalidFields({ tool: name, arguments: JSON.stringify(sent), parameters: JSON.stringify(at.tool.parameters), misfits: checked.misfits }, deps.schemaShown)), true);
       return deps.reach.run(at.tool, checked.args, ctx);
     },

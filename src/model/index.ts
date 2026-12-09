@@ -29,16 +29,19 @@
 
 import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/pi-ai";
 import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
+import { outsideRuns } from "../loop/telemetry";
+import { guardedLive } from "../loop/telemetry-guard";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
-import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
 import type { Connection } from "./book";
 import { Book, providerIdOf, withoutValues } from "./book";
-import type { CallDeps } from "./call";
+import type { CallDeps, CallShape } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
 import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
@@ -52,7 +55,7 @@ import { passRequest } from "./pass";
 import { Refusals } from "./refusals";
 import { Throttles } from "./throttle";
 import { createSignIn } from "./signin";
-import type { ModelSource, UserChoice } from "./source";
+import type { ModelSource, NextModel, UserChoice } from "./source";
 import type { Ratios } from "./ratio";
 import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
@@ -99,6 +102,10 @@ export interface ModelLayerDeps {
   switches?: SwitchesPort;
   /** The ratio each of a user's connections' own reports show (`ratio.ts`), which `count` counts at; none: every count is at `tokens.charsPerToken`. */
   ratios?: Ratios;
+  /** Told of what each request for a user's vectors spent, for his day's record (`UsageApi.day(user, "embeddings")`). */
+  embedded?(user: string, usage: Usage): void;
+  /** The host's own telemetry, which a call made for no run (a request passed through, a connection's test) is observed on; none: such a call is observed nowhere. */
+  telemetry?: TelemetryContext;
 }
 
 export interface ModelLayer extends ModelSource {
@@ -251,6 +258,10 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
   registerLazyOAuthFlows();
 
+  // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`).
+  // The harness hands it a context already of its own (wrapped once); one given raw, as by a test of the layer alone, waits on its sink.
+  const telemetry = deps.telemetry !== undefined ? guardedLive(deps.telemetry, deps.warn, () => undefined) : undefined;
+
   /** Each user's desk, by the user, made the first time the layer acts for him. */
   const desks = new Map<string, Desk>();
 
@@ -262,6 +273,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const switchedOn = async (thing: Switchable): Promise<boolean> => deps.switches !== undefined && (await deps.switches.state(user, thing)) === "on";
     /** Each connection's provider as set, by the connection's id, with the connection it was set for (provider.ts). */
     const set = new Map<string, string>();
+    /** The models agents were made on that each connection's provider lists beside its own, by the connection's id: a provider made again lists them still. */
+    const named = new Map<string, Set<string>>();
     // His connections' providers follow his connections: set when one is new, replaced when it changed, deleted when it went.
     const changed = (connections: readonly Connection[]): void => {
       const now = new Set<string>();
@@ -274,11 +287,14 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         const as = JSON.stringify(bare);
         if (set.get(c.id) === as) continue;
         set.set(c.id, as);
-        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal)));
+        let names = named.get(c.id);
+        if (names === undefined) named.set(c.id, (names = new Set()));
+        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal), names));
       }
       for (const id of set.keys()) {
         if (now.has(id)) continue;
         set.delete(id);
+        named.delete(id);
         pi.deleteProvider(providerIdOf(id));
       }
     };
@@ -292,7 +308,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       unsteer();
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), ratioOf: (connection) => deps.ratios?.of(user, connection), ...(deps.embedded !== undefined ? { embedded: (usage: Usage) => deps.embedded?.(user, usage) } : {}), ...(telemetry !== undefined ? { telemetry } : {}) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };
@@ -399,7 +415,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         const shape = await shapeOf(calls, { connectionId: id, model: null, effort: "off" });
         const context = normalizeContext({ messages: [{ role: "user", content: terms.texts.testPrompt, timestamp: deps.now() }] });
         // A test says how the connection stands now: it is never made again, and keeps nothing in the provider's cache.
-        const result = await onConnection(calls, shape, context, { maxTokens: terms.settings.testRoom, sampling: {}, serialTools: false, cacheRetention: "none", retries: 0, carried: {} }, terms, ended).result();
+        // Observed where the host keeps telemetry, in a span of the harness's own.
+        const result = await outsideRuns(calls.telemetry, "test", (span) => onConnection(calls, shape, context, { maxTokens: terms.settings.testRoom, sampling: {}, serialTools: false, cacheRetention: "none", retries: 0, carried: {} }, terms, ended, span).result());
         if (result.stopReason !== "error" && result.stopReason !== "aborted") return { ok: true, ms: deps.now() - t0, model: result.responseModel ?? result.model };
         return { ok: false, ms: deps.now() - t0, error: timed.signal.aborted ? errorWords(timed.signal.reason) : (result.errorMessage ?? "") };
       } catch (error) {
@@ -444,10 +461,10 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       return (await shapeOf(deskOf(user).calls, { connectionId, model: model ?? null })).limits;
     },
     async count(scope, connectionId, prompt) {
-      // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, at the ratio that connection's own reports show, else the chat's `tokens.charsPerToken`. No provider has counted a host's prompt, so there is no count to start from.
+      // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, by pi-ai's estimate at the ratio that connection's own reports show, else the chat's `tokens.charsPerToken`, each picture at `tokens.pictureTokens`. No provider has counted a host's prompt, so there is no count to start from.
       const { model, connection } = await shapeOf(deskOf(scope.user).calls, { connectionId, model: null });
-      const { charsPerToken } = await deps.settings(scope);
-      return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken);
+      const { charsPerToken, pictureTokens } = await deps.settings(scope);
+      return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken, pictureTokens);
     },
     embed: (user, texts, signal) => embed(deskOf(user).calls, texts, signal),
     // A host's own picture has no chat in view: its settings are the levels every chat shares, and each try that failed is said in the log, with its facts.
@@ -475,10 +492,15 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const desk = deskOf(choice.user);
       // An agent whose connection is gone is made on the default's, as its calls go (`agentShapeOf`).
       const shape = await agentShapeOf(desk.calls, choice);
-      const model: Model<Api> = { ...shape.model };
-      const cacheLong = getPromptCacheTtlMs(model, { cacheRetention: "long" });
-      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands.
-      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: streamFunction(desk.calls, { ...choice }), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
+      const cacheLong = getPromptCacheTtlMs(shape.model, { cacheRetention: "long" });
+      /** The model as the user's pi-ai models list it, under its connection's provider (provider.ts), which is made to list it where it did not: what a seat's conversation is configured to and pi durable finds it by; and its level. */
+      const listed = (made: CallShape): NextModel => {
+        const id = providerIdOf(made.connection.id);
+        (desk.calls.pi.getProvider(id) as ConnectionProvider | undefined)?.lists(made.model.id);
+        return { model: { ...made.model, provider: id }, thinkingLevel: made.reasoning ?? "off", ...(made.asked !== undefined ? { asked: made.asked } : {}) };
+      };
+      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands; `next` reads the same shape ahead of the call.
+      return { ...listed(shape), streamFn: streamFunction(desk.calls, { ...choice }), next: async () => listed(await agentShapeOf(desk.calls, choice)), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
     },
     async sentEffort(choice) {
       const shape = await shapeOf(deskOf(choice.user).calls, choice).catch(() => undefined);

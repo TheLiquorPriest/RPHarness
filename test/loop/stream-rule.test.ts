@@ -195,8 +195,9 @@ describe("a reply a rule cut once some of it was shown", () => {
     expect(missing.fired).toBe(0);
     const [cut] = recorder.of("call_ended").map((record) => record.event);
     expect(cut?.stop).toBe("cut");
-    expect(cut?.usage.input).toBeGreaterThan(0);
-    expect(cut?.usage.output).toBeGreaterThan(0);
+    // Booked with what its stream last said (this model says nothing before its end), as a call cut short.
+    expect(cut?.cutShort).toBe(true);
+    expect(cut?.usage.input).toBe(0);
   });
 
   test("as a message's streamed text, gone on with from its last sentence, is joined with nothing twice", async () => {

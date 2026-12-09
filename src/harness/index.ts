@@ -8,6 +8,7 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
+import { guardedLive } from "../loop/telemetry-guard";
 import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, UserScope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
@@ -17,7 +18,7 @@ import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
 import { Ratios } from "../model/ratio";
-import { tokensOf } from "../model/tokens";
+import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -26,16 +27,17 @@ import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
+import { approvalsApi } from "../durable/approvals";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
-import { connectionOf, definitionRun, runMeans, template } from "./means";
+import { connectionOf, definitionRun, runMeans, type RunsOnDeps, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings, type Settings } from "./settings";
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
@@ -86,6 +88,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();
+  // The host's telemetry, wrapped once in the harness's own context (`telemetry-guard.ts`) for the seats and the model layer alike: one sink, its failures said once each. A span it has not opened within `telemetry.sinkWaitSeconds` is let go (the seats, made below before any work, hold the setting as last read).
+  const telemetry = env.telemetry !== undefined ? guardedLive(env.telemetry, (text, fields) => env.log.warn(text, fields), () => seats.latest.telemetry?.sinkWaitMs) : undefined;
   const layer = createModelLayer({
     ratios,
     store: env.models,
@@ -97,6 +101,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     fetch: options.fetch ?? globalThis.fetch,
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
+    // What a search by meaning spent, in the user's day (the book is made below, before any call).
+    embedded: (user, spent) => usage.embedded(user, spent),
+    ...(telemetry !== undefined ? { telemetry } : {}),
     appName: options.appName ?? env.id,
     texts: (scope) => modelTexts(env.files, scope),
     settings: (scope) => readModelSettings(env.files, scope, env.log),
@@ -107,7 +114,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, telemetry);
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -255,7 +262,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
     const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
-    return { block, tools, settings, registry };
+    return { block, tools, settings, registry, ratio: await ratioFor(scope, agent, guidance, settings) };
+  };
+  // The characters to a token an agent of the definition is counted at, as its runs count it: its connection's own reports' ratio, else `tokens.charsPerToken`.
+  const ratioFor = async (scope: Scope, agent: string, guidance: RunsOnDeps["guidance"], settings: RunsOnDeps["settings"] & Pick<Settings, "tokens">): Promise<number> => {
+    const connection = await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, {}).catch(() => undefined);
+    return (connection !== undefined ? ratios.of(scope.user, connection.label) : undefined) ?? settings.tokens.charsPerToken;
   };
   // A lead's opening as its session holds it, where the session in the scope is open: what its runs send until Apply now or a new session.
   const openedOf = async (scope: Scope, agent: string): Promise<Opening | undefined> => core.sessions.of(scope).openings.get(agent) ?? (await book.with(scope, (file) => keptOpening(file.log, agent)));
@@ -285,6 +297,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
+    approvals: approvalsApi(seats, env.durable),
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
@@ -374,9 +387,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,
       pageSize: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).sessions.page,
       carriedPart: async (scope) => template(await loadGuidance(env.files, scope).part("carried")),
-      carriedResults: async (scope) => {
-        const settings = await readSettings(loadGuidance(env.files, scope), env, scope);
-        return { charsPerToken: settings.tokens.charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
+      carriedResults: async (scope, lead) => {
+        const guidance = loadGuidance(env.files, scope);
+        const settings = await readSettings(guidance, env, scope);
+        const charsPerToken = lead !== undefined ? await ratioFor(scope, lead, guidance, settings) : settings.tokens.charsPerToken;
+        return { charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
       },
       listing,
       closed: sessionClosed,
@@ -476,7 +491,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const opening = await openedOf(scope, agent);
         const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : await worded(registry.hold((await guidance.definition(agent))?.tools ?? []).tools, guidance.as(agent));
         const tools = held.map(declarationOf);
-        return { tools, tokens: tokensOf(JSON.stringify(tools), settings.tokens.charsPerToken), most: settings.fixedTokens };
+        return { tools, tokens: tokensOf(JSON.stringify(tools), await ratioFor(scope, agent, guidance, settings)), most: settings.fixedTokens };
       },
       tools: async (scope) => {
         const { registry } = await registryOf(scope);
@@ -493,13 +508,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       // it, and outside one has no text yet), the block whole as `openingTokens` counts it; each declared tool and the list whole as
       // `toolTokens` counts it. A part the briefing is handed for a situation is listed with its situations and counted in neither.
       handed: async (scope, agent) => {
-        const [{ block, tools, settings, registry }, opened] = await Promise.all([blockFor(scope, agent), openedOf(scope, agent)]);
-        const per = settings.tokens.charsPerToken;
+        const [{ block, tools, settings, registry, ratio: per }, opened] = await Promise.all([blockFor(scope, agent), openedOf(scope, agent)]);
         const sized = (text: string) => ({ chars: text.length, tokens: tokensOf(text, per) });
         const parts = block.parts.flatMap((part): HandedPart[] => {
           if (part.left !== undefined || part.kind === "description") return [];
           const chars = part.text?.length ?? (part.kind === "given" ? (opened?.items?.find((item) => item.name === part.part)?.chars ?? 0) : 0);
-          return [{ kind: part.kind, part: part.part, path: part.path, level: part.level, where: part.where, ...(part.situations !== undefined ? { situations: [...part.situations] } : {}), chars, tokens: Math.ceil(chars / per) }];
+          return [{ kind: part.kind, part: part.part, path: part.path, level: part.level, where: part.where, ...(part.situations !== undefined ? { situations: [...part.situations] } : {}), chars, tokens: charsTokens(chars, per) }];
         });
         const declarations = tools.map(declarationOf);
         const list = tools.map((tool, i) => ({ name: tool.name, family: tool.family, ...sized(JSON.stringify(declarations[i])) }));
@@ -526,6 +540,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     rebuildRequest(scope, file) {
       return rebuildRequest(env.files, scope, file);
+    },
+
+    telemetry(scope) {
+      return seats.telemetry({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session });
     },
 
     async problems(scope) {

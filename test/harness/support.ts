@@ -11,7 +11,8 @@ import { onTestFinished } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
+import { deflateSync } from "node:zlib";
+import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -19,7 +20,7 @@ import { createHarness } from "../../src/index";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
 import type { Ratios } from "../../src/model/ratio";
-import { type Answer, FakeClock, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
+import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
 export { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -115,6 +116,10 @@ export interface HostToolFixture {
   run: ToolHandler;
   /** Its answer is something it read (`HostTool.reading`). */
   reading?: true;
+  /** It may run beside the other calls of its answer (`HostTool.parallel`). */
+  parallel?: true;
+  /** The lanes a call of it writes to (`HostTool.lanes`). */
+  lanes?: HostTool["lanes"];
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -253,7 +258,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const handlers: Record<string, ToolHandler> = {};
   const manifest = Object.entries(options.tools ?? {}).map(([name, tool]) => {
     handlers[name] = tool.run;
-    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.reading === true ? { reading: true } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
+    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.reading === true ? { reading: true } : {}), ...(tool.parallel === true ? { parallel: true } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
   });
   await writeFile(join(dir, "host", "tools.json"), JSON.stringify({ tools: manifest }));
 
@@ -289,11 +294,14 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const trace = new WatchedTrace();
   // The folder host's manifest says nothing of switches: the stage gives each tool what it calls out to, as a host whose tools call out would.
   const calls = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.switchable !== undefined ? [[name, tool.switchable] as const] : [])));
+  // Nor of a tool's lanes, which are code: the stage gives each tool that gives them its own.
+  const lanes = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.lanes !== undefined ? [[name, tool.lanes] as const] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
-        return switchable === undefined ? tool : { ...tool, switchable };
+        const given = lanes.get(tool.name);
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}) };
       }),
   };
   const env: Environment = {
@@ -309,6 +317,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
   const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
+  const listed = rigModels([model]);
   let next = 0;
   let asked = 0;
   const scripted = {
@@ -319,8 +328,15 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       return model.agentModel(choice.effort === undefined || choice.effort === "auto" || choice.effort === "inherit" ? "off" : choice.effort);
     },
     ended: (_user: string, session: string) => options.ended?.(session),
+    models: () => listed,
   };
-  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  // The folder host hands the answers written beside its questions to the harness made over it.
+  const made = (over: Environment) => {
+    const fresh = harnessOf(over);
+    host.answering(fresh);
+    return fresh;
+  };
   let harness = made(env);
   // A second host over the same folder, for its place of each root session's database alone.
   let other: FolderHost | undefined;
@@ -405,4 +421,41 @@ export async function briefingAround(config?: string): Promise<string> {
   } finally {
     await s.close();
   }
+}
+
+function crc32(bytes: Uint8Array): number {
+  let c = ~0;
+  for (const byte of bytes) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+  }
+  return ~c >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 0);
+  return Buffer.concat([head, data, crc]);
+}
+
+/** An invented picture: a PNG of colour bands, `width` by `height`. */
+export function png(width: number, height: number): Uint8Array {
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 3 + 1);
+    for (let x = 0; x < width; x++) {
+      raw[row + 1 + x * 3] = (x * 7) & 255;
+      raw[row + 2 + x * 3] = (y * 5) & 255;
+      raw[row + 3 + x * 3] = 128;
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return new Uint8Array(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", new Uint8Array())]));
 }

@@ -44,6 +44,8 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
     name: "lore_read",
     family: "lore",
     tier: "read",
+    // It reads the lore: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } }, ...PULL_PROPERTIES, ...QUESTION_PROPERTY }, ["ids"], own),
@@ -92,6 +94,8 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
     name: "lore_search",
     family: "lore",
     tier: "read",
+    // It searches the lore: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, sources: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 } }, ["query"], own),

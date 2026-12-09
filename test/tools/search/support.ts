@@ -236,6 +236,7 @@ export async function play(b: Bench, options: { answers: Answer[]; fixed: string
   gate = new TurnGate({
     scope: SCOPE,
     agent: AUTHOR,
+    pictureTokens: DEFAULT_SETTINGS.tokens.pictureTokens,
     trace,
     clock,
     files: b.host.files,

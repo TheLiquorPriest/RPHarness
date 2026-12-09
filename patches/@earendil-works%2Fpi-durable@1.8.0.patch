@@ -50,7 +50,7 @@ index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c
              catch (error) {
                  const cause = toError(error);
 diff --git a/package.json b/package.json
-index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b168fcb303 100644
+index de3d8bc23f5ee29215b5126ac39fef0001951ada..1fed8e25da97a3d9ff191e3e4e0a3681d4bf4d76 100644
 --- a/package.json
 +++ b/package.json
 @@ -36,6 +36,12 @@
@@ -66,10 +66,32 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b1
  		"./tools": {
  			"source": "./src/tools/index.ts",
  			"types": "./dist/tools/index.d.ts",
+@@ -78,6 +84,12 @@
+ 			"import": "./dist/images/pi-images/node.js",
+ 			"default": "./dist/images/pi-images/node.js"
+ 		},
++		"./images/pi-images/node-worker": {
++			"source": "./src/images/pi-images/node-worker.ts",
++			"types": "./dist/images/pi-images/node-worker.d.ts",
++			"import": "./dist/images/pi-images/node-worker.js",
++			"default": "./dist/images/pi-images/node-worker.js"
++		},
+ 		"./images/pi-images/cloudflare": {
+ 			"source": "./src/images/pi-images/cloudflare.ts",
+ 			"types": "./dist/images/pi-images/cloudflare.d.ts",
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3ca2d8326 100644
+index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c35efa2e6a 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
+@@ -11,7 +11,7 @@ import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvagea
+ import { PartialChanges } from "./partial-changes.js";
+ import { planSystemEntries, renderSections, replaySections } from "./prompt.js";
+ import { ensureProviderSessionId } from "./provider.js";
+-import { endedByCrashes } from "./scheduler.js";
++import { closeSignal, endedByCrashes } from "./scheduler.js";
+ import { appendToolResult, harnessError, ToolTask } from "./tool.js";
+ import { recordUsage } from "./usage.js";
+ import { optionalExtension } from "./util.js";
 @@ -22,11 +22,12 @@ const DEFAULT_POLL_AFTER_MS = 5000;
   */
  export const GenerationTask = defineTask({
@@ -98,7 +120,113 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
              const { conversationId } = runtime;
              const agent = await runtime.agent(context);
              const settings = runtime.settings;
-@@ -385,15 +392,23 @@ async function failModelError(runtime, text, context) {
+@@ -48,10 +55,12 @@ export const GenerationTask = defineTask({
+             const resolved = model === undefined ? undefined : runtime.models.getModel(model.provider, model.modelId);
+             if (model === undefined || resolved === undefined)
+                 return failNoModel(runtime, model, context);
+-            const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
++            const { attempt, compacted, overflow, threshold: blocked, asked } = task.state.checkpoint;
+             if (compacted !== undefined && overflow !== undefined) {
+                 const [outcome] = await runtime.outcomes([compacted], context);
+-                if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
++                // One the failed attempt's hook asked for that placed nothing lets the attempt go: the hook made room otherwise.
++                const placed = outcome?.status === "completed" && (asked === true || outcome.result.entryId !== undefined);
++                if (!placed) {
+                     return failModelError(runtime, overflow, context);
+                 }
+             }
+@@ -87,7 +96,7 @@ export const GenerationTask = defineTask({
+             }), context);
+             const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
+             const threshold = compacted === undefined
+-                ? thresholdCompaction(view, entries, resolved.contextWindow, compactionPolicy(settings, model, agent.compaction))
++                ? thresholdCompaction(view, entries, resolved, compactionPolicy(settings, model, agent.compaction))
+                 : undefined;
+             if (threshold === "blocking") {
+                 // Compact first and prepare again; the transcript is unchanged until the compaction appends.
+@@ -132,7 +141,7 @@ export const GenerationTask = defineTask({
+             await runtime.commit(async (tx) => {
+                 const live = await tx.doc(LiveDoc, conversationId);
+                 await convertPartial(tx, live, conversationId);
+-                live.generation = { attempt };
++                live.generation = { attempt, model: ref };
+                 return undefined;
+             }, context, PROGRESS_COMMIT);
+             const model = runtime.models.getModel(ref.provider, ref.modelId);
+@@ -154,12 +163,19 @@ export const GenerationTask = defineTask({
+                 onPayload: (payload) => providerPayload(runtime, model, payload, context),
+             };
+             const message = await streamResponse(runtime, model, messages, options, attempt, context);
++            // Held until it is recorded: an abort mark that lands first records what the stream last gave.
++            const closed = closeSignal(runtime);
++            const held = stoppedAnswers.get(closed) ?? new Map();
++            stoppedAnswers.set(closed, held);
++            held.set(runtime.taskId, message);
+             const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, messages: view.messages };
++            // Every path of `classify` records the answer in its last commit, so it returns only once that has landed.
+             await classify(runtime, request, message, context);
++            held.delete(runtime.taskId);
+         },
+         /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
+         retry: async (task, runtime, context) => {
+-            const { attempt, compacted, until, poll } = task.state.checkpoint;
++            const { attempt, compacted, until, poll, compact } = task.state.checkpoint;
+             if (cutOffTooOften(task, runtime))
+                 return endCutOff(runtime, task, context);
+             if (until > runtime.now())
+@@ -167,6 +183,13 @@ export const GenerationTask = defineTask({
+             await runtime.commit(async (tx) => {
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
+                 const kept = compacted === undefined ? {} : { compacted };
++                // A compaction the failed attempt's hook asked for after its delay: started now, and the next attempt prepared once it settles.
++                if (compact !== undefined) {
++                    delete live.generation;
++                    const child = await createCompaction(tx, runtime.conversationId, { reason: "overflow" }, runtime.taskId);
++                    const checkpoint = { phase: "prepare", attempt: attempt + 1, compacted: child, overflow: compact, asked: true };
++                    return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++                }
+                 // A poll the host died during polls its response again, as the next attempt.
+                 if (poll !== undefined) {
+                     const pollAt = runtime.now();
+@@ -313,9 +336,12 @@ export const GenerationTask = defineTask({
+         const unstarted = checkpoint.phase === "tools"
+             ? await readCalls(runtime, checkpoint.assistant, checkpoint.pending, context)
+             : [];
++        const held = stoppedAnswers.get(closeSignal(runtime));
++        const stopped = held?.get(runtime.taskId);
++        held?.delete(runtime.taskId);
+         await runtime.commit(async (tx) => {
+             const live = await tx.doc(LiveDoc, conversationId);
+-            await convertPartial(tx, live, conversationId);
++            await convertPartial(tx, live, conversationId, stopped);
+             for (const call of unstarted) {
+                 // A call its request did not offer could not have run either way.
+                 const unoffered = live.tools?.find((slot) => slot.callId === call.id)?.unoffered === true;
+@@ -346,16 +372,17 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
+ /**
+  * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
+  * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
+- * cut. The caller starts a background one only while no compaction is listed.
++ * cut. The caller starts a background one only while no compaction is listed. Tokens are estimated as the model's
++ * `estimate` says.
+  */
+-function thresholdCompaction(view, planned, contextWindow, policy) {
+-    if (!policy.enabled || contextWindow <= 0)
++function thresholdCompaction(view, planned, model, policy) {
++    if (!policy.enabled || model.contextWindow <= 0)
+         return undefined;
+-    const tokens = estimateContext(view, planned.flatMap((entry) => entry.model ?? []));
+-    const blocking = contextWindow - policy.reserveTokens;
++    const tokens = estimateContext(view, planned.flatMap((entry) => entry.model ?? []), model.estimate);
++    const blocking = model.contextWindow - policy.reserveTokens;
+     const background = blocking - policy.backgroundTokens;
+     const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
+-    if (over === undefined || selectCut(view, policy.keepRecentTokens) === undefined)
++    if (over === undefined || selectCut(view, policy.keepRecentTokens, model.estimate) === undefined)
+         return undefined;
+     return over;
+ }
+@@ -385,15 +412,25 @@ async function failModelError(runtime, text, context) {
  }
  /**
   * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
@@ -119,6 +247,8 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
 +        attempt,
 +        interrupted: true,
 +        overflow: false,
++        // A request the host died during is made again as it was: an interrupted attempt is never compacted.
++        compactable: false,
 +        ...(partial === undefined ? {} : { message: { ...copyJson(partial), stopReason: "aborted" } }),
 +    }, context);
 +    const retry = decided !== undefined ? decided.retry : policy.enabled && attempt <= policy.maxRetries;
@@ -126,7 +256,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
      const text = polled === undefined
          ? `The host stopped while the model was answering, on attempt ${attempt}`
          : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
-@@ -406,6 +421,10 @@ async function interrupted(runtime, checkpoint, context) {
+@@ -406,6 +443,10 @@ async function interrupted(runtime, checkpoint, context) {
          const live = await tx.doc(LiveDoc, runtime.conversationId);
          await convertPartial(tx, live, runtime.conversationId);
          if (failure === undefined) {
@@ -137,7 +267,29 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
              live.generation = { attempt, retry: { at: until, error: text } };
              const poll = polled === undefined
                  ? {}
-@@ -541,6 +560,25 @@ async function providerPayload(runtime, model, payload, context) {
+@@ -522,14 +563,16 @@ async function endFailedRun(tx, runtime, live, failure, end) {
+ }
+ /**
+  * Append a committed partial left by an interrupted, aborted, faulted, or orphaned attempt as an aborted assistant
+- * entry; the caller replaces or removes `generation`.
++ * entry, under the model its attempt was requested on; the caller replaces or removes `generation`. `last`: the
++ * attempt's last message as its stream gave it, where this process holds it (an abort of the run), which stands over
++ * the committed partial.
+  */
+-export async function convertPartial(tx, live, conversationId) {
+-    const partial = live.generation?.message;
++export async function convertPartial(tx, live, conversationId, last) {
++    const partial = last ?? live.generation?.message;
+     if (partial === undefined)
+         return;
+-    const message = copyJson(partial);
+-    await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
++    const message = copyJson(partial, { omitUndefinedProperties: true });
++    await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" }, live.generation?.model);
+ }
+ /** The `beforeProviderRequest` replacement chain over one provider request body. */
+ async function providerPayload(runtime, model, payload, context) {
+@@ -541,6 +584,25 @@ async function providerPayload(runtime, model, payload, context) {
      });
      return current;
  }
@@ -163,8 +315,64 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
  /**
   * Stream one request and return the terminal message. Partials commit as trailing writes at most every
   * `progress.partialIntervalMs` (default 100 ms) with one commit in flight, deferred (`PROGRESS_COMMIT`); `finally` stops
-@@ -668,19 +706,26 @@ async function classify(runtime, request, message, context) {
-         }
+@@ -610,6 +672,13 @@ async function streamResponse(runtime, model, messages, options, attempt, contex
+         await inFlight;
+     }
+ }
++/**
++ * The last message of each request as its stream gave it, by the Harness (its close signal) and the generation task,
++ * held from the stream's end until the commit that records it lands: where an abort mark lands first (a stop, while the
++ * answer streams or as it is classified), that Harness's abort invocation records it in place of the piece stored
++ * before (`convertPartial`). A process that stopped holds none: the next open records the stored piece as before.
++ */
++const stoppedAnswers = new WeakMap();
+ /** Classify a terminal provider message in one commit that also clears the partial. */
+ async function classify(runtime, request, message, context) {
+     // An abort mark or close: the abort invocation or the reopened run handles the committed state.
+@@ -644,49 +713,63 @@ async function classify(runtime, request, message, context) {
+         return startToolRound(runtime, request, message, calls, context);
+     }
+     if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
+-        return answer(runtime, message, context);
++        return answer(runtime, message, ref, context);
+     }
+     // The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
+     const settings = runtime.settings;
+     const overflow = message.stopReason === "error" && isContextOverflow(message);
+-    const compaction = overflow && compacted === undefined
+-        ? compactionPolicy(settings, ref, (await runtime.agent(context)).compaction)
+-        : undefined;
+-    if (compaction?.enabled === true) {
+-        const view = await runtime.context(conversationId, context, { at: cutoff });
+-        if (selectCut(view, compaction.keepRecentTokens) !== undefined) {
+-            const text = message.errorMessage ?? "Context overflow";
+-            await runtime.commit(async (tx) => {
+-                const live = await tx.doc(LiveDoc, conversationId);
+-                await appendAssistant(tx, conversationId, message);
+-                delete live.generation;
+-                const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
+-                const checkpoint = { phase: "prepare", attempt, compacted: child, overflow: text };
+-                return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
+-            }, context);
+-            return;
+-        }
++    // Whether a compaction would take this attempt now: the hook is asked with it, before an overflow compacts.
++    const compaction = compactionPolicy(settings, ref, (await runtime.agent(context)).compaction);
++    const compactable = compaction.enabled &&
++        selectCut(await runtime.context(conversationId, context, { at: cutoff }), compaction.keepRecentTokens, runtime.models.getModel(ref.provider, ref.modelId)?.estimate) !== undefined;
++    const decided = await failedAttempt(runtime, { attempt, message, overflow, compactable }, context);
++    // Without a decision, an overflow compacts once, as before.
++    if (decided === undefined && overflow && compacted === undefined && compactable) {
++        const text = message.errorMessage ?? "Context overflow";
++        await runtime.commit(async (tx) => {
++            const live = await tx.doc(LiveDoc, conversationId);
++            await appendAssistant(tx, conversationId, message, ref);
++            delete live.generation;
++            const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
++            const checkpoint = { phase: "prepare", attempt, compacted: child, overflow: text };
++            return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++        }, context);
++        return;
      }
      const policy = settings.retry;
 -    // An overflow is never retried: only a compaction can make the next request fit.
@@ -174,7 +382,6 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
 -        policy.enabled &&
 -        attempt <= policy.maxRetries;
 -    const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
-+    const decided = await failedAttempt(runtime, { attempt, message, overflow }, context);
 +    // An overflow is never retried by the policy: only a compaction can make the next request fit.
 +    const retry = decided !== undefined
 +        ? decided.retry
@@ -188,16 +395,58 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
          // Read before the first table write; only a failure uses it.
          const failure = retry ? undefined : await prepareFailure(tx, runtime);
          const live = await tx.doc(LiveDoc, conversationId);
-         await appendAssistant(tx, conversationId, message);
+-        await appendAssistant(tx, conversationId, message);
++        await appendAssistant(tx, conversationId, message, ref);
          if (failure === undefined) {
 +            // The next attempt goes on under the hook's input, which its context ends in.
 +            if (decided?.retry === true && decided.input !== undefined) {
 +                await tx.appendEntry(UserEntry, conversationId, { model: [{ role: "user", content: decided.input, timestamp: runtime.now() }] });
 +            }
++            // A compaction the hook asked for with no delay: started in this commit, and the next attempt prepared once it settles.
++            if (decided?.retry === true && decided.compact === true && until <= runtime.now()) {
++                delete live.generation;
++                const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
++                const checkpoint = { phase: "prepare", attempt: attempt + 1, compacted: child, overflow: message.errorMessage ?? "Context overflow", asked: true };
++                return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++            }
              live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
              const checkpoint = {
                  phase: "retry",
-@@ -907,15 +952,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
+                 attempt,
+                 ...(compacted === undefined ? {} : { compacted }),
+                 until,
++                ...(decided?.retry === true && decided.compact === true ? { compact: message.errorMessage ?? "Context overflow" } : {}),
+             };
+             return { status: "sleeping", checkpoint, until };
+         }
+@@ -705,7 +788,7 @@ async function classify(runtime, request, message, context) {
+  * `afterRun` hooks selected the run waits for the tasks they ask for, in `finish` and `drain`, before the final
+  * boundary; without, selected user items start the next run now.
+  */
+-async function answer(runtime, message, context) {
++async function answer(runtime, message, model, context) {
+     let decided = false;
+     let continuation;
+     const prepared = [];
+@@ -726,7 +809,7 @@ async function answer(runtime, message, context) {
+         // The answer waits for its deciders: appended, no boundary, the inputs still open.
+         await runtime.commit(async (tx) => {
+             const live = await tx.doc(LiveDoc, conversationId);
+-            const entry = await appendAssistant(tx, conversationId, message);
++            const entry = await appendAssistant(tx, conversationId, message, model);
+             const tasks = await createHookTasks(tx, runtime, prepared);
+             delete live.generation;
+             if (live.run?.taskId === runtime.taskId)
+@@ -741,7 +824,7 @@ async function answer(runtime, message, context) {
+         // Queue modes are read on the Session line, when the boundary is decided.
+         const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
+         const live = await tx.doc(LiveDoc, conversationId);
+-        const entry = await appendAssistant(tx, conversationId, message);
++        const entry = await appendAssistant(tx, conversationId, message, model);
+         return concludeAnswer(tx, runtime, live, boundary, entry.id, continuation, afterRun);
+     }, context);
+ }
+@@ -907,15 +990,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
  }
  /**
   * Whether an answer's `onYield` continuation is taken (spec §8.3), decided from the inbox before the final boundary
@@ -274,8 +523,34 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
  /**
   * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
   * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
+@@ -932,7 +1073,7 @@ async function startToolRound(runtime, request, message, calls, context) {
+         calls.some((call) => offered.has(call.name) && tools.find((tool) => tool.name === call.name)?.executionMode === "sequential");
+     await runtime.commit(async (tx) => {
+         const live = await tx.doc(LiveDoc, conversationId);
+-        const entry = await appendAssistant(tx, conversationId, message);
++        const entry = await appendAssistant(tx, conversationId, message, request.model);
+         const slots = [];
+         const tools = [];
+         const pending = [];
+@@ -1067,11 +1208,13 @@ async function endToolRound(runtime, assistant, tools, taskTerminates, context)
+     }, context);
+ }
+ /**
+- * Append a provider result and add its usage to `pi.usage` in the same commit.
++ * Append a provider result and add its usage to `pi.usage` in the same commit, under `model`, the model the attempt was
++ * requested on, whatever names the answer gives; under the answer's own where none is known (a partial a version before
++ * this one stored).
+  * REMINDER: every built-in writer of assistant entries goes through here, so the usage ledger stays complete.
+  */
+-async function appendAssistant(tx, conversationId, message) {
+-    await recordUsage(tx, conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++async function appendAssistant(tx, conversationId, message, model) {
++    await recordUsage(tx, conversationId, "models", model === undefined ? `${message.provider}/${message.model}` : `${model.provider}/${model.modelId}`, message.usage);
+     return tx.appendEntry(AssistantEntry, conversationId, { model: [message] });
+ }
+ /**
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7cbe01693 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51138290fd 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
 @@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
@@ -283,7 +558,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
  import type { ExecutionEnv, ShellOutputSkip, ShellOutputWindow } from "../env/index.ts";
  import type { SignalKey, SignalResult, SignalState, SignalToken } from "../signals.ts";
 -import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
-+import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ConversationRemoval, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, Footprint, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
++import type { CommitOptions, ConversationId, ConversationOwnership, ConversationRecord, ConversationRemoval, Cursor, DocumentObserver, DocumentReader, Entry, EntryDraft, EntryId, EntryQuery, EntryRecord, Footprint, JoinPolicy, JsonObject, Observation, Observer, Page, Report, Session, SessionDocumentAddress, SetTimer, SubmissionId, SubmissionNotify, SubmissionRecord, Task, TaskId, TaskOptions, TaskRecord, TaskState, Tx, TypedEntry, WakeReason } from "../types.ts";
  import type { TaskGraph, TaskGraphWatch } from "./task-graph.ts";
  import type { UsageState } from "./usage.ts";
  import type { ConversationView, ConversationWindow } from "./view.ts";
@@ -302,7 +577,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
  } | {
      readonly type: "write";
      readonly entry: EntryDraft;
-@@ -942,6 +950,18 @@ export interface Harness extends Session {
+@@ -942,6 +950,20 @@ export interface Harness extends Session {
      inspect(context: Context): Promise<HarnessInspection>;
      /** Reacquire a submission, for example after reopen. */
      submission(id: SubmissionId, context: Context): Promise<Submission | undefined>;
@@ -313,15 +588,17 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
 +     * fork reads as before and a fork made later at one of its entries is given its documents as of that entry.
 +     * Refused (`busy`, nothing removed) while any of them has a task that is not terminal or a submission queued or
 +     * placed, or a task that a task which stays waits on, or woke from waiting on and has not moved on from. With `plan`, answers what it would remove and removes nothing. Rejects with `ReadOnlySession` on a
-+     * read-only Harness.
++     * read-only Harness. With `documents`, documents of the Session's own scope go in the same step, each at its address
++     * with every incarnation, live or retired, and every revision; the Session's caches of them are dropped.
 +     */
 +    forget(ids: readonly ConversationId[], options: {
 +        readonly plan?: boolean;
++        readonly documents?: readonly SessionDocumentAddress[];
 +    } | undefined, context: Context): Promise<ForgetResult>;
      /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
      abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
      /**
-@@ -1002,8 +1022,68 @@ export interface HookApi extends DocumentReader {
+@@ -1002,8 +1024,82 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -356,8 +633,14 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
 +    readonly message?: AssistantMessage;
 +    /** The host stopped while the request or poll was in flight (spec §8.3). */
 +    readonly interrupted?: true;
-+    /** `isContextOverflow(message)`, where compaction did not take it: disabled, already tried, or nothing to cut. */
++    /** `isContextOverflow(message)`. Asked before an overflow compacts, so `true` here may still be compacted (`compactable`). */
 +    readonly overflow: boolean;
++    /**
++     * A compaction would take this attempt now: compaction is enabled for its model and range selection finds a cut.
++     * Without a decision, an overflow that is `compactable` compacts once, as before; a decision may ask for one
++     * (`compact`) whether or not one ran before in this attempt chain.
++     */
++    readonly compactable: boolean;
 +};
 +/**
 + * What `onFailedAttempt` decides. `retry: true` sleeps `delayMs` on the Harness clock, as a backoff does, and makes the
@@ -368,6 +651,14 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
 +    readonly retry: true;
 +    readonly delayMs: number;
 +    readonly input?: UserInput;
++    /**
++     * Compact before the next attempt, as an overflow does (a blocking compaction, reason `overflow`), after `delayMs`
++     * and with `input` placed first; the next attempt is prepared once it settles. A compaction asked so that completes
++     * without placing a summary (nothing to cut, or declined) lets the attempt go ahead, since the hook made room
++     * otherwise; one that fails fails the run. Taken for an attempt that failed with an answer: an attempt the host
++     * stopped during (`interrupted`) is made again without one.
++     */
++    readonly compact?: true;
 +} | {
 +    readonly retry: false;
 +};
@@ -390,34 +681,51 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
      /** Before every request attempt, including recovery; the result is used for that request only. */
      beforeRequest(request: {
          readonly messages: readonly Message[];
-@@ -1023,6 +1103,11 @@ export interface GenerationHooks {
+@@ -1023,6 +1119,12 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
 +    /**
-+     * A failed attempt, before `settings.retry` is asked; the first result wins. Without one, `settings.retry` and
-+     * `isRetryableAssistantError()` decide as before. An overflow that compaction takes never reaches it.
++     * A failed attempt, an overflow included, before compaction and `settings.retry` are asked; the first result wins.
++     * Without one, an overflow that is `compactable` compacts once and `settings.retry` and `isRetryableAssistantError()`
++     * decide as before.
 +     */
 +    onFailedAttempt(failure: FailedAttempt, api: HookApi, context: Context): HookResult<RetryDecision>;
      /**
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
+@@ -1140,6 +1242,13 @@ export interface CompactionHooks {
+     } | {
+         readonly kind: "summary";
+         readonly summary: string;
++        /**
++         * The messages the summary entry contributes to model context in place of `summary` in the default framing as
++         * one user message: an application's own wording, or messages it keeps verbatim across compactions.
++         */
++        readonly model?: readonly Message[];
++        /** Application data kept on the summary entry beside `reason`, which it cannot replace. */
++        readonly data?: JsonObject;
+     }>;
+ }
+ export {};
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 01315042a755c9225fd17cf5d31442e51c8afe81..fc696966099d934d64dd9907af7df87fbc4f24a2 100644
+index 01315042a755c9225fd17cf5d31442e51c8afe81..cc74beab5acf06f84cf8ea03ffc5b79daedf96a4 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
-@@ -18,6 +18,9 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
+@@ -18,7 +18,10 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
  export { NestedCallDoc, type NestedCallState, ToolTask, type ToolTaskCheckpoint, type ToolTaskInput, type ToolTaskResult, } from "./harness/tool.ts";
  export { ConversationTranscript, type ConversationTranscriptOptions, type EntryLoader, type TranscriptItem, type TranscriptView, } from "./harness/transcript.ts";
  export type { AfterFailedRun, AfterToolsDecision, Agent, AgentChange, AgentState, AnyTask, CompactionHooks, CompactionPolicy, CompactionReason, CompactionResult, CompactionSettings, ContextView, Conversation, ConversationAbortOptions, ConversationCreateOptions, ConversationHandle, ConversationInit, ConversationRetryPolicy, ConversationStreamOptions, ConversationWatch, EnvTarget, Extension, GenerationHooks, HarnessInspection, HarnessOptions, HarnessSettings, HookApi, HookRegistration, HookResult, HooksOf, HookTask, InputEntry, InputSubmissionDraft, ModelRef, NestedToolCall, NestedToolExecutionResult, ProgressPolicy, PromptInput, PromptSection, QueueMode, Registry, RegistryReader, RegistrySnapshot, RunSummary, Settings, SettledSubmissionRecord, SettledTask, Submission, SubmissionDraft, TaskInspection, ToolControl, ToolDiagnostic, ToolExecutionApi, ToolExecutionMode, ToolExecutionResult, ToolHookCall, ToolHooks, ToolNamespace, ToolPark, ToolRegistration, UserInput, Wake, Wrap, YieldDecision, } from "./harness/types.ts";
+-export { UsageDoc, type UsageState } from "./harness/usage.ts";
 +export type { FailedAttempt, RetryDecision } from "./harness/types.ts";
 +export type { ForgetResult } from "./harness/types.ts";
-+export type { ConversationRemoval, Footprint } from "./types.ts";
- export { UsageDoc, type UsageState } from "./harness/usage.ts";
++export type { ConversationRemoval, Footprint, SessionDocumentAddress } from "./types.ts";
++export { addUsage, recordUsage, UsageDoc, type UsageState } from "./harness/usage.ts";
  export type { ConversationView, ConversationWindow } from "./harness/view.ts";
  export { createSession } from "./session/session.ts";
+ export { defineSignal, type SignalDefinition, type SignalKey, type SignalResult, type SignalState, type SignalToken, SubmissionSettled, } from "./signals.ts";
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
-index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d82dff6367 100644
+index 0d2d784019ed1d09e622dfe1b74571129ffe5111..f13d2ba10e11dfd9e132668db3ac23950af48290 100644
 --- a/dist/harness/harness.js
 +++ b/dist/harness/harness.js
 @@ -9,6 +9,7 @@ import { ROOT_CONVERSATION_ID } from "../types.js";
@@ -437,7 +745,7 @@ index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d8
              settleOutcome: settleSchedulerOutcome,
              withdrawInputs: withdrawAbortedInputs,
              conversation: async (id, binding, callContext) => {
-@@ -206,6 +207,78 @@ class HarnessImpl extends SessionImpl {
+@@ -206,6 +207,79 @@ class HarnessImpl extends SessionImpl {
              return { scheduling, tasks, submissions };
          });
      }
@@ -503,24 +811,43 @@ index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d8
 +            if (busy.length > 0)
 +                return { value: { status: "busy", conversations: busy } };
 +            const removals = [...going].sort((a, b) => a - b).map((id) => (keep.has(id) ? { id, keepThrough: keep.get(id) } : { id }));
-+            const footprint = await storage.footprint(removals, context);
++            const documents = options?.documents ?? [];
++            const footprint = await storage.footprint(removals, context, documents);
 +            const value = {
 +                status: options?.plan === true ? "planned" : "forgotten",
 +                conversations: removals.map((removal) => removal.id),
 +                kept: removals.filter((removal) => removal.keepThrough !== undefined),
 +                footprint,
 +            };
-+            return options?.plan === true ? { value } : { removals, value };
++            return options?.plan === true ? { value } : { removals, documents, value };
 +        }, context);
 +    }
      submission(id, context) {
          return this.#submissions.get(id, context);
      }
 diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
-index e3b8d2388633e355a1021c031a238fee940d9aa0..81e0b4b066913539e2d94fd4a34814f3753f225b 100644
+index e3b8d2388633e355a1021c031a238fee940d9aa0..426dce9f8c2f5b4b6466d0dc17239395560baea1 100644
 --- a/dist/harness/live.d.ts
 +++ b/dist/harness/live.d.ts
-@@ -158,6 +158,8 @@ export type LiveState = {
+@@ -4,7 +4,7 @@ import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+ import type { Transaction } from "../session/transaction.ts";
+ import type { CommitOptions, EntryId, JsonObject, SubmissionId, SubmissionSettlement, TaskId, TaskRecord, Tx } from "../types.ts";
+ import type { SchedulerOutcome } from "./scheduler.ts";
+-import type { CompactionReason, CompactionResult, ToolDiagnostic } from "./types.ts";
++import type { CompactionReason, CompactionResult, ModelRef, ToolDiagnostic } from "./types.ts";
+ /** What a running tool call publishes, shared by model-issued and nested calls. */
+ type SlotProgress = {
+     callId: string;
+@@ -147,6 +147,8 @@ export type LiveState = {
+     /** Presentation of the current generation attempt. */
+     generation?: {
+         attempt: number;
++        /** The model the attempt is requested on, under which its spend is kept; absent in a record of an earlier version. */
++        model?: ModelRef;
+         /** Committed throttled partial of the in-flight response. */
+         message?: JsonRepresentation<AssistantMessage>;
+         /** Durable backoff before the next attempt. */
+@@ -158,6 +160,8 @@ export type LiveState = {
          deferred?: {
              pollAt: number;
          };
@@ -649,14 +976,14 @@ index 908492f520c857c8198355820ad9de96fc6ff713..8771e5c1a3d0c56a06fd10241a3aa72a
          const { users, first } = await applyBoundary(tx, boundary, "final", now);
          if (users.length > 0)
 diff --git a/dist/session/cached-storage.d.ts b/dist/session/cached-storage.d.ts
-index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..e56a9146ebc52774a4df80ebdf435d133b49a378 100644
+index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..221267ac355f948a855f26f45c7b6a4846e8b7b3 100644
 --- a/dist/session/cached-storage.d.ts
 +++ b/dist/session/cached-storage.d.ts
 @@ -1,6 +1,6 @@
  import type { Context } from "@earendil-works/chord/context";
  import type { JsonValue } from "@earendil-works/chord/json";
 -import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
-+import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, ConversationRemoval, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Footprint, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
++import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, ConversationRemoval, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Footprint, Id, Page, Seq, SessionDocumentAddress, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
  type AnyTaskRecord = TaskRecord<JsonValue, JsonValue, JsonValue>;
  type StoredEntry = {
      readonly entry: EntryRecord;
@@ -674,13 +1001,13 @@ index 54f906bc5e39f0e208a879d7ceb3417354fb3f4c..e56a9146ebc52774a4df80ebdf435d13
 +     * on the Session line once every admitted commit is published, so no read is in flight (reads run on the line too)
 +     * and none can bring one back.
 +     */
-+    forget(removals: readonly ConversationRemoval[], context: Context): Promise<void>;
-+    footprint(removals: readonly ConversationRemoval[], context: Context): Promise<Footprint>;
++    forget(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    footprint(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
      close(context: Context): Promise<void>;
      /** Records kept per table, for tests that bound memory. */
      get sizes(): {
 diff --git a/dist/session/cached-storage.js b/dist/session/cached-storage.js
-index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b162841c765 100644
+index 90d1335626a9581716a78b47f71e48221952de92..27cd30d918d4c4a2df0ad8dfad69623682c446d9 100644
 --- a/dist/session/cached-storage.js
 +++ b/dist/session/cached-storage.js
 @@ -118,6 +118,33 @@ export class CachedStorage {
@@ -699,8 +1026,8 @@ index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b16
 +     * on the Session line once every admitted commit is published, so no read is in flight (reads run on the line too)
 +     * and none can bring one back.
 +     */
-+    async forget(removals, context) {
-+        await this.#storage.forget(removals, context);
++    async forget(removals, context, documents) {
++        await this.#storage.forget(removals, context, documents);
 +        const ids = new Set(removals.map((removal) => removal.id));
 +        for (const removal of removals)
 +            if (removal.keepThrough === undefined)
@@ -711,8 +1038,8 @@ index 90d1335626a9581716a78b47f71e48221952de92..095263c168ad16bcc5b0f3617ee91b16
 +                awaited.record = undefined;
 +        this.#submissions.deleteWhere((record) => ids.has(record.conversationId));
 +    }
-+    footprint(removals, context) {
-+        return this.#storage.footprint(removals, context);
++    footprint(removals, context, documents) {
++        return this.#storage.footprint(removals, context, documents);
 +    }
      close(context) {
          return this.#storage.close(context);
@@ -762,7 +1089,7 @@ index 152cdc22efa493ab2a449c4ef3400350a780b3e0..8002c36c58ca1e563cc89d7425cfccb6
      get size() {
          return this.#latest.size;
 diff --git a/dist/session/session.d.ts b/dist/session/session.d.ts
-index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cdf2f32e31 100644
+index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..c9694d5bb5f4a1f6adf04a41af45b54277aa5073 100644
 --- a/dist/session/session.d.ts
 +++ b/dist/session/session.d.ts
 @@ -1,7 +1,7 @@
@@ -770,11 +1097,11 @@ index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cd
  import type { JsonValue } from "@earendil-works/chord/json";
  import { type WatchEnd } from "@earendil-works/chord/watch";
 -import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
-+import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, ConversationRemoval, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
++import type { CommitChange, CommitObservation, CommitObserver, CommitOptions, ConversationDocFamilyToken, ConversationDocToken, ConversationId, ConversationRecord, ConversationRemoval, DocumentCommitChange, DocumentRecord, DocumentWatch, EntryId, JsonObject, Observation, Observer, ReportInfo, RewindableConversationDocFamilyToken, RewindableConversationDocToken, Seq, Session, SessionDocFamilyToken, SessionDocumentAddress, SessionDocToken, SessionEnd, SetTimer, Storage, StorageWrite, TaskDocFamilyToken, TaskDocToken, TaskId, Tx } from "../types.ts";
  import { type HeadMarker } from "./conversation-tails.ts";
  import { Transaction, type TransactionScope } from "./transaction.ts";
  /**
-@@ -138,6 +138,18 @@ export declare class SessionImpl implements Session {
+@@ -138,6 +138,20 @@ export declare class SessionImpl implements Session {
       * theirs.
       */
      readOnLine<T>(job: (storage: Storage) => Promise<T>): Promise<T>;
@@ -784,20 +1111,22 @@ index c7843cd0c2e0a722f4aa3324d1c8cf58863a3f21..425d2ed47cfdcca54444902cb75263cd
 +     * commit can change before the removal; it answers the removals to make, if any, and the job's value. Then the
 +     * Session's caches of what went are dropped, and nothing else: the removed conversations' newest entries and head
 +     * markers, the loaded documents of those removed whole, and the loaded documents of the tasks removed. Rejects with `ReadOnlySession` for a read-only Session; a Storage without
-+     * `forget` removes nothing (`plan` is told so by `forgets`).
++     * `forget` removes nothing (`plan` is told so by `forgets`). The Session's own documents `plan` answers go in the
++     * same step, and their loaded incarnations leave the cache.
 +     */
 +    forgetOnLine<T>(plan: (storage: Storage, forgets: boolean) => Promise<{
 +        readonly removals?: readonly ConversationRemoval[];
++        readonly documents?: readonly SessionDocumentAddress[];
 +        readonly value: T;
 +    }>, context: Context): Promise<T>;
      /**
       * Internal: a conversation document's current incarnation and value, for a job already running on the line (see
       * `readOnLine()`). Absent documents are `undefined`.
 diff --git a/dist/session/session.js b/dist/session/session.js
-index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320e402345d 100644
+index 9167948312733935634f5fa1a34c6e74b778103e..8a7735609eed250ee6cfb0882eb103d1860cbf16 100644
 --- a/dist/session/session.js
 +++ b/dist/session/session.js
-@@ -398,6 +398,46 @@ export class SessionImpl {
+@@ -398,6 +398,51 @@ export class SessionImpl {
              return { value: await job(this.#gated) };
          });
      }
@@ -807,7 +1136,8 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
 +     * commit can change before the removal; it answers the removals to make, if any, and the job's value. Then the
 +     * Session's caches of what went are dropped, and nothing else: the removed conversations' newest entries and head
 +     * markers, the loaded documents of those removed whole, and the loaded documents of the tasks removed. Rejects with `ReadOnlySession` for a read-only Session; a Storage without
-+     * `forget` removes nothing (`plan` is told so by `forgets`).
++     * `forget` removes nothing (`plan` is told so by `forgets`). The Session's own documents `plan` answers go in the
++     * same step, and their loaded incarnations leave the cache.
 +     */
 +    forgetOnLine(plan, context) {
 +        try {
@@ -824,18 +1154,22 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
 +            if (this.#failure === undefined)
 +                await this.#storeHolds(() => [...this.#holds.values()], context);
 +            const planned = await plan(this.#storage, this.#storage.forgets);
-+            if (planned.removals !== undefined && planned.removals.length > 0) {
-+                await this.#storage.forget(planned.removals, context);
-+                this.#tails?.forgot(planned.removals.map((removal) => removal.id));
++            const removals = planned.removals ?? [];
++            const documents = planned.documents ?? [];
++            if (removals.length > 0 || documents.length > 0) {
++                await this.#storage.forget(removals, context, documents);
++                this.#tails?.forgot(removals.map((removal) => removal.id));
 +                // Only what went leaves the cache, and all of it: the documents of the conversations removed whole, and
 +                // those of the tasks removed, which the task's record, read again now, no longer names. Every other
 +                // conversation's documents stay loaded as they are, with their watches and what a run of theirs holds.
 +                // None of what went can be written back: the holds were stored above, and only a commit makes a hold.
-+                const whole = new Set(planned.removals.filter((removal) => removal.keepThrough === undefined).map((removal) => removal.id));
-+                for (const [addressId, document] of [...this.#documents]) {
++                // The Session's own documents removed leave it at their addresses, whichever incarnation is loaded.
++                const whole = new Set(removals.filter((removal) => removal.keepThrough === undefined).map((removal) => removal.id));
++                const own = new Set(documents.map((address) => addressId({ kind: address.kind, scope: { kind: "session" }, ...(address.key === undefined ? {} : { key: address.key }) })));
++                for (const [id, document] of [...this.#documents]) {
 +                    const scope = document.record.scope;
-+                    if (scope.kind === "conversation" ? whole.has(scope.conversationId) : scope.kind === "task" && (await this.#storage.task(scope.taskId, context)) === undefined)
-+                        this.#dropDocument(addressId);
++                    if (scope.kind === "session" ? own.has(id) : scope.kind === "conversation" ? whole.has(scope.conversationId) : (await this.#storage.task(scope.taskId, context)) === undefined)
++                        this.#dropDocument(id);
 +                }
 +            }
 +            return { value: planned.value };
@@ -844,7 +1178,7 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
      /**
       * Internal: a conversation document's current incarnation and value, for a job already running on the line (see
       * `readOnLine()`). Absent documents are `undefined`.
-@@ -1671,6 +1711,17 @@ class GuardedStorage {
+@@ -1671,6 +1716,17 @@ class GuardedStorage {
              return this.#storage.scanDocuments(query, limit, cursor, context);
          });
      }
@@ -853,28 +1187,28 @@ index 9167948312733935634f5fa1a34c6e74b778103e..bc0436c161c7fba1d0618a161d7a4320
 +        return this.#storage instanceof CachedStorage ? this.#storage.forgets : typeof this.#storage.forget === "function";
 +    }
 +    /** `Storage.forget()` under the guard: a refusal (`StorageRequestError`) fails that call only, and removed nothing. */
-+    forget(removals, context) {
-+        return this.#call(context, () => this.#storage.forget(removals, context));
++    forget(removals, context, documents) {
++        return this.#call(context, () => this.#storage.forget(removals, context, documents));
 +    }
-+    footprint(removals, context) {
-+        return this.#call(context, () => this.#storage.footprint(removals, context));
++    footprint(removals, context, documents) {
++        return this.#call(context, () => this.#storage.footprint(removals, context, documents));
 +    }
      /**
       * Close the backend once every call underway has settled, so none outlives it or fails after `closed` settles. New
       * calls are refused from here on: a paged read must not start its next page while the backend closes.
 diff --git a/dist/storage/memory.d.ts b/dist/storage/memory.d.ts
-index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71fd3a70ca1 100644
+index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..c4fc8b0bb0ef8b553c7df20fc364a6f575836e46 100644
 --- a/dist/storage/memory.d.ts
 +++ b/dist/storage/memory.d.ts
 @@ -1,6 +1,6 @@
  import type { Context } from "@earendil-works/chord/context";
  import type { JsonValue } from "@earendil-works/chord/json";
 -import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
-+import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
++import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, SessionDocumentAddress, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../types.ts";
  type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
  /** A fully validated, detached state mutation whose application performs no fallible preparation. */
  export interface PreparedMemoryCommit {
-@@ -53,6 +53,20 @@ export declare class MemoryStorage implements Storage {
+@@ -53,6 +53,24 @@ export declare class MemoryStorage implements Storage {
      findDocument(address: DocumentAddress, at: DocumentPoint, _context: Context): Promise<DocumentRecord | undefined>;
      document(id: DocumentId, at: DocumentPoint, _context: Context): Promise<StoredDocument | undefined>;
      scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, _context: Context): Promise<Page<DocumentRecord, Cursor>>;
@@ -884,9 +1218,13 @@ index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71f
 +     * keeps its record, its entries through it and its documents whole. Record IDs stay in `recordTypes` and `nextId` is
 +     * not lowered, so none is minted again.
 +     */
-+    forget(removals: readonly ConversationRemoval[], _context: Context): Promise<void>;
-+    /** What `forget(removals)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
-+    footprint(removals: readonly ConversationRemoval[], _context: Context): Promise<Footprint>;
++    forget(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    /** What `forget(removals, documents)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
++    footprint(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
++    /** Every incarnation, live or retired, of each of the Session's own documents `documents` names. */
++    private sessionDocuments;
++    /** Takes a document out of every index of the state. */
++    private removeDocument;
 +    /**
 +     * The tasks and submissions of conversation `id`, its tasks' documents, and its own documents unless it is kept
 +     * through an entry (`keepThrough`): then it keeps them whole.
@@ -896,7 +1234,7 @@ index 73d0c1d849fe031ffb3fe0794a514320ca44a62b..8fb1b5496dcdb2f0e408f4920538b71f
      private materializeDocument;
      private visibleEntries;
 diff --git a/dist/storage/memory.js b/dist/storage/memory.js
-index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9abce851cf 100644
+index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..5760c0234bc40949d340f83be0c71c9a969151b0 100644
 --- a/dist/storage/memory.js
 +++ b/dist/storage/memory.js
 @@ -93,6 +93,14 @@ const insertMapId = (index, key, id) => {
@@ -914,7 +1252,7 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
  const scopeKey = (scope) => {
      switch (scope.kind) {
          case "session":
-@@ -539,6 +547,110 @@ export class MemoryStorage {
+@@ -539,6 +547,132 @@ export class MemoryStorage {
          }
          return page(values, limit);
      }
@@ -924,7 +1262,7 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
 +     * keeps its record, its entries through it and its documents whole. Record IDs stay in `recordTypes` and `nextId` is
 +     * not lowered, so none is minted again.
 +     */
-+    async forget(removals, _context) {
++    async forget(removals, _context, documents = []) {
 +        this.assertOpen();
 +        for (const { id } of removals) {
 +            if (this.ownedBy(id).tasks.some((task) => task.state.status !== "terminal") ||
@@ -932,25 +1270,9 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
 +                throw new StorageRequestError(`Conversation ${id} has work under way and cannot be forgotten`);
 +        }
 +        for (const { id, keepThrough } of removals) {
-+            const { tasks, submissions, documents } = this.ownedBy(id, keepThrough);
-+            for (const [documentId, stored] of documents) {
-+                this.state.documents.delete(documentId);
-+                const key = recordAddressKey(stored.record);
-+                const address = this.state.documentAddresses.get(key);
-+                if (address !== undefined) {
-+                    removeSorted(address.ids, documentId);
-+                    if (address.currentId === documentId)
-+                        delete address.currentId;
-+                    if (address.ids.length === 0)
-+                        this.state.documentAddresses.delete(key);
-+                }
-+                const scopeIds = this.state.documentIdsByScope.get(scopeKey(stored.record.scope));
-+                if (scopeIds !== undefined) {
-+                    removeSorted(scopeIds, documentId);
-+                    if (scopeIds.length === 0)
-+                        this.state.documentIdsByScope.delete(scopeKey(stored.record.scope));
-+                }
-+            }
++            const { tasks, submissions, documents: owned } = this.ownedBy(id, keepThrough);
++            for (const [documentId, stored] of owned)
++                this.removeDocument(documentId, stored);
 +            for (const submission of submissions) {
 +                this.state.submissions.delete(submission.id);
 +                removeSorted(this.state.submissionIds, submission.id);
@@ -986,28 +1308,66 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
 +                    this.state.headEntryIds.set(id, headIds.filter((entryId) => entryId <= keepThrough));
 +            }
 +        }
++        for (const [documentId, stored] of this.sessionDocuments(documents))
++            this.removeDocument(documentId, stored);
 +    }
-+    /** What `forget(removals)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
-+    async footprint(removals, _context) {
++    /** What `forget(removals, documents)` would remove, counted, and measured as its records' JSON (`Storage.footprint()`). */
++    async footprint(removals, _context, documents = []) {
 +        this.assertOpen();
 +        const total = { conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 0, bytes: 0 };
 +        const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
 +        for (const { id, keepThrough } of removals) {
-+            const { tasks, submissions, documents } = this.ownedBy(id, keepThrough);
++            const { tasks, submissions, documents: owned } = this.ownedBy(id, keepThrough);
 +            const entries = (this.state.entryIds.get(id) ?? []).filter((entryId) => keepThrough === undefined || entryId > keepThrough);
 +            const conversation = keepThrough === undefined ? this.state.conversations.get(id) : undefined;
 +            total.conversations += conversation === undefined ? 0 : 1;
 +            total.entries += entries.length;
 +            total.tasks += tasks.length;
 +            total.submissions += submissions.length;
-+            total.documents += documents.length;
++            total.documents += owned.length;
 +            total.bytes += (conversation === undefined ? 0 : bytes(conversation)) +
 +                entries.reduce((sum, entryId) => sum + bytes(this.state.entries.get(entryId)), 0) +
 +                tasks.reduce((sum, task) => sum + bytes(task), 0) +
 +                submissions.reduce((sum, submission) => sum + bytes(submission), 0) +
-+                documents.reduce((sum, [, stored]) => sum + bytes(stored.record) + bytes(stored.revisions), 0);
++                owned.reduce((sum, [, stored]) => sum + bytes(stored.record) + bytes(stored.revisions), 0);
++        }
++        for (const [, stored] of this.sessionDocuments(documents)) {
++            total.documents += 1;
++            total.bytes += bytes(stored.record) + bytes(stored.revisions);
 +        }
 +        return total;
++    }
++    /** Every incarnation, live or retired, of each of the Session's own documents `documents` names. */
++    sessionDocuments(documents) {
++        const out = [];
++        for (const { kind, key } of documents) {
++            const address = this.state.documentAddresses.get(addressKey({ kind, scope: { kind: "session" }, ...(key === undefined ? {} : { key }) }));
++            for (const documentId of address?.ids ?? []) {
++                const stored = this.state.documents.get(documentId);
++                if (stored !== undefined)
++                    out.push([documentId, stored]);
++            }
++        }
++        return out;
++    }
++    /** Takes a document out of every index of the state. */
++    removeDocument(documentId, stored) {
++        this.state.documents.delete(documentId);
++        const key = recordAddressKey(stored.record);
++        const address = this.state.documentAddresses.get(key);
++        if (address !== undefined) {
++            removeSorted(address.ids, documentId);
++            if (address.currentId === documentId)
++                delete address.currentId;
++            if (address.ids.length === 0)
++                this.state.documentAddresses.delete(key);
++        }
++        const scopeIds = this.state.documentIdsByScope.get(scopeKey(stored.record.scope));
++        if (scopeIds !== undefined) {
++            removeSorted(scopeIds, documentId);
++            if (scopeIds.length === 0)
++                this.state.documentIdsByScope.delete(scopeKey(stored.record.scope));
++        }
 +    }
 +    /**
 +     * The tasks and submissions of conversation `id`, its tasks' documents, and its own documents unless it is kept
@@ -1026,7 +1386,7 @@ index 8d3d3f0970481d6f60749a8dbc4ea013ce143853..246015f62f1ae1a52af4294abe5cbf9a
          this.closed = true;
      }
 diff --git a/dist/storage/sqlite/storage.d.ts b/dist/storage/sqlite/storage.d.ts
-index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2e368bb5d 100644
+index e08d2f72e8998c7fdf94061d1477582279c0ee47..7cfbb712b99a46708b8c7762a687a6dcfb12d83c 100644
 --- a/dist/storage/sqlite/storage.d.ts
 +++ b/dist/storage/sqlite/storage.d.ts
 @@ -1,7 +1,7 @@
@@ -1034,7 +1394,7 @@ index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2
  import type { JsonValue } from "@earendil-works/chord/json";
  import { type SqliteDatabase } from "@earendil-works/chord/sqlite";
 -import type { CommitResult, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
-+import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
++import type { CommitResult, ConversationId, ConversationRemoval, Footprint, ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentId, DocumentPoint, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, Id, Page, Seq, SessionDocumentAddress, Storage, StorageWrite, StoredDocument, SubmissionId, SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord } from "../../types.ts";
  type StoredTask = TaskRecord<JsonValue, JsonValue, JsonValue>;
  export type SqliteStorageOptions = {
      /**
@@ -1048,17 +1408,29 @@ index e08d2f72e8998c7fdf94061d1477582279c0ee47..16f37202d44deaaf1e2146c5179c28e2
 +     * record, its entries through it and its documents whole. Record IDs stay in `record_ids` and `next_id` is not
 +     * lowered, so none is minted again.
 +     */
-+    forget(removals: readonly ConversationRemoval[], _context: Context): Promise<void>;
-+    /** What `forget(removals)` would remove, counted and measured as stored (`Storage.footprint()`). */
-+    footprint(removals: readonly ConversationRemoval[], _context: Context): Promise<Footprint>;
++    forget(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    /** What `forget(removals, documents)` would remove, counted and measured as stored (`Storage.footprint()`). */
++    footprint(removals: readonly ConversationRemoval[], _context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
      close(_context: Context): Promise<void>;
      private closeDatabase;
      /**
 diff --git a/dist/storage/sqlite/storage.js b/dist/storage/sqlite/storage.js
-index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a7cc73573 100644
+index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..4c8a665134f9cf165bdc62ab3f87a9292832eb34 100644
 --- a/dist/storage/sqlite/storage.js
 +++ b/dist/storage/sqlite/storage.js
-@@ -433,6 +433,68 @@ export class SqliteStorage {
+@@ -53,6 +53,11 @@ function watchCalls(executor, calls) {
+     };
+ }
+ /** Portable SQLite implementation of the Pico storage contract. */
++/** The rows of every incarnation of one of the Session's own documents (`Storage.forget()`), live or retired. */
++const sessionAddress = (address) => {
++    const parts = addressParts({ kind: address.kind, scope: { kind: "session" }, ...(address.key === undefined ? {} : { key: address.key }) });
++    return { where: "kind = ? AND scope_kind = ? AND owner_id = ? AND family = ? AND key_value = ?", params: [parts.kind, parts.scopeKind, parts.ownerId, parts.family, parts.keyValue] };
++};
+ export class SqliteStorage {
+     db;
+     schema;
+@@ -433,6 +438,81 @@ export class SqliteStorage {
          const rows = await this.db.all(`SELECT record FROM ${this.schema.tables.documents} WHERE ${clauses.join(" AND ")} ORDER BY id ${BOUND_LIMIT}`, ...params);
          return page(rows.map((row) => parseJson(row.record)), limit);
      }
@@ -1068,7 +1440,7 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
 +     * record, its entries through it and its documents whole. Record IDs stay in `record_ids` and `next_id` is not
 +     * lowered, so none is minted again.
 +     */
-+    async forget(removals, _context) {
++    async forget(removals, _context, documents = []) {
 +        this.assertOpen();
 +        const t = this.schema.tables;
 +        await this.db.transaction(async (transaction) => {
@@ -1095,10 +1467,16 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
 +                else
 +                    await transaction.run(`DELETE FROM ${t.entries} WHERE conversation_id = ? AND id > ?`, id, keepThrough);
 +            }
++            // The Session's own documents named, every incarnation at each address, live or retired, with its revisions.
++            for (const address of documents) {
++                const { where, params } = sessionAddress(address);
++                await transaction.run(`DELETE FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${where})`, ...params);
++                await transaction.run(`DELETE FROM ${t.documents} WHERE ${where}`, ...params);
++            }
 +        });
 +    }
 +    /** What `forget(removals)` would remove, counted and measured as stored (`Storage.footprint()`). */
-+    async footprint(removals, _context) {
++    async footprint(removals, _context, documents = []) {
 +        this.assertOpen();
 +        const t = this.schema.tables;
 +        const total = { conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 0, bytes: 0 };
@@ -1112,15 +1490,22 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
 +                : await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.entries} WHERE conversation_id = ? AND id > ?`, id, keepThrough);
 +            const tasks = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.tasks} WHERE conversation_id = ?`, id);
 +            const submissions = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.submissions} WHERE conversation_id = ?`, id);
-+            const documents = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${owned}`, ...params);
++            const ownedDocuments = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${owned}`, ...params);
 +            const revisions = await this.db.get(`SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${owned})`, ...params);
 +            const conversation = keepThrough === undefined ? await this.db.get(`SELECT LENGTH(CAST(record AS BLOB)) AS bytes FROM ${t.conversations} WHERE id = ?`, id) : undefined;
 +            total.conversations += conversation === undefined ? 0 : 1;
 +            total.entries += Number(entries?.n ?? 0);
 +            total.tasks += Number(tasks?.n ?? 0);
 +            total.submissions += Number(submissions?.n ?? 0);
-+            total.documents += Number(documents?.n ?? 0);
-+            total.bytes += Number(entries?.bytes ?? 0) + Number(tasks?.bytes ?? 0) + Number(submissions?.bytes ?? 0) + Number(documents?.bytes ?? 0) + Number(revisions?.bytes ?? 0) + Number(conversation?.bytes ?? 0);
++            total.documents += Number(ownedDocuments?.n ?? 0);
++            total.bytes += Number(entries?.bytes ?? 0) + Number(tasks?.bytes ?? 0) + Number(submissions?.bytes ?? 0) + Number(ownedDocuments?.bytes ?? 0) + Number(revisions?.bytes ?? 0) + Number(conversation?.bytes ?? 0);
++        }
++        for (const address of documents) {
++            const { where, params } = sessionAddress(address);
++            const incarnations = await this.db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(CAST(record AS BLOB))), 0) AS bytes FROM ${t.documents} WHERE ${where}`, ...params);
++            const revisions = await this.db.get(`SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM ${t.documentRevisions} WHERE document_id IN (SELECT id FROM ${t.documents} WHERE ${where})`, ...params);
++            total.documents += Number(incarnations?.n ?? 0);
++            total.bytes += Number(incarnations?.bytes ?? 0) + Number(revisions?.bytes ?? 0);
 +        }
 +        return total;
 +    }
@@ -1128,7 +1513,7 @@ index 047a2a4e88a1c9f9bc8b8b34fef411e8d36595a4..9ad92cc82bf47b14e1e11ff442e4ff0a
          if (this.closing === undefined) {
              this.closed = true;
 diff --git a/dist/testing/storage-conformance.js b/dist/testing/storage-conformance.js
-index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2714a7ade 100644
+index 038452e9db274142b2b3374a97d647937ef9abb4..e648e089813b5a4e0f1cc436522ac2355842840f 100644
 --- a/dist/testing/storage-conformance.js
 +++ b/dist/testing/storage-conformance.js
 @@ -73,6 +73,33 @@ function checkReceipts(storage, assertions) {
@@ -1165,7 +1550,7 @@ index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2
  function createCase(options, name, test) {
      return { name, run: () => options.withStorage((storage) => test(checkReceipts(storage, options.assertions))) };
  }
-@@ -1468,6 +1495,111 @@ export function createStorageConformance(options) {
+@@ -1468,6 +1495,169 @@ export function createStorageConformance(options) {
              expect(await storage.conversation(laterId, context)).toBeUndefined();
              expect((await storage.document(sourceId, "current", context))?.value).toEqual({ count: 2 });
          }),
@@ -1274,14 +1659,72 @@ index 038452e9db274142b2b3374a97d647937ef9abb4..57cdab63c5daf04a4d7094cbfb5979a2
 +            expect(await seen(storage, fork.id)).toEqual([parent.first, fork.first, fork.second]);
 +            expect(await storage.task(fork.taskId, context)).toBeDefined();
 +        }),
++        createCase(options, "forgets the session's own documents it is given, every incarnation at each address, live or retired, and nothing of another's", async (storage) => {
++            if (storage.forget === undefined || storage.footprint === undefined)
++                return;
++            const own = (id, kind, key) => ({ id, kind, scope: { kind: "session" }, ...(key === undefined ? {} : { key }) });
++            const base = (value) => ({ kind: "base", version: 1, value });
++            const retired = await storage.mintId();
++            const live = await storage.mintId();
++            const single = await storage.mintId();
++            const other = await storage.mintId();
++            await commitWrites(storage, [{ type: "document.create", record: own(retired, "test.own", "gone"), content: base({ text: "first" }) }], context);
++            await commitWrites(storage, [{ type: "document.change", id: retired, content: { kind: "delta", version: 1, ops: [["s", ["text"], "changed"]] } }], context);
++            await commitWrites(storage, [
++                { type: "document.retire", id: retired },
++                { type: "document.create", record: own(live, "test.own", "gone"), content: base({ text: "second" }) },
++            ], context);
++            await commitWrites(storage, [
++                { type: "document.create", record: own(single, "test.single"), content: base({ text: "alone" }) },
++                { type: "document.create", record: own(other, "test.own", "stays"), content: base({ text: "kept" }) },
++            ], context);
++            const named = [{ kind: "test.own", key: "gone" }, { kind: "test.single" }, { kind: "test.own", key: "never" }];
++            const footprint = await storage.footprint([], context, named);
++            expect(footprint).toMatchObject({ conversations: 0, entries: 0, tasks: 0, submissions: 0, documents: 3 });
++            expect(footprint.bytes).toBeGreaterThan(0);
++            expect((await storage.document(live, "current", context))?.value).toEqual({ text: "second" });
++            await storage.forget([], context, named);
++            for (const id of [retired, live, single])
++                expect(await storage.document(id, "current", context)).toBeUndefined();
++            expect(await storage.findDocument({ kind: "test.own", scope: { kind: "session" }, key: "gone" }, "current", context)).toBeUndefined();
++            expect(await storage.findDocument({ kind: "test.single", scope: { kind: "session" } }, "current", context)).toBeUndefined();
++            expect((await storage.scanDocuments({ scope: { kind: "session" }, at: "current" }, 10, undefined, context)).items.map((record) => record.id)).toEqual([other]);
++            expect((await storage.document(other, "current", context))?.value).toEqual({ text: "kept" });
++            expect(await storage.footprint([], context, named)).toMatchObject({ documents: 0, bytes: 0 });
++            // No id is minted again; the address takes a new document.
++            await expect(commitWrites(storage, [{ type: "document.create", record: own(live, "test.own", "again"), content: base({}) }], context)).rejects.toThrow("already belongs");
++            const again = await storage.mintId();
++            expect(again).toBeGreaterThan(other);
++            await commitWrites(storage, [{ type: "document.create", record: own(again, "test.own", "gone"), content: base({ text: "anew" }) }], context);
++            expect((await storage.findDocument({ kind: "test.own", scope: { kind: "session" }, key: "gone" }, "current", context))?.id).toBe(again);
++        }),
++        createCase(options, "forgets conversations and the session's own documents in one step: a refusal removes neither", async (storage) => {
++            if (storage.forget === undefined)
++                return;
++            const idle = await populated(storage);
++            const busy = await populated(storage);
++            const liveTask = await storage.mintId();
++            const note = await storage.mintId();
++            await commitWrites(storage, [
++                { type: "task", value: pendingTask(liveTask, busy.id) },
++                { type: "document.create", record: { id: note, kind: "test.note", scope: { kind: "session" }, key: "n" }, content: { kind: "base", version: 1, value: { n: 1 } } },
++            ], context);
++            await expect(storage.forget([{ id: idle.id }, { id: busy.id }], context, [{ kind: "test.note", key: "n" }])).rejects.toThrow("cannot be forgotten");
++            expect((await storage.document(note, "current", context))?.value).toEqual({ n: 1 });
++            expect(await seen(storage, idle.id)).toEqual([idle.first, idle.second]);
++            await storage.forget([{ id: idle.id }], context, [{ kind: "test.note", key: "n" }]);
++            expect(await storage.document(note, "current", context)).toBeUndefined();
++            expect(await storage.conversation(idle.id, context)).toBeUndefined();
++            expect(await seen(storage, busy.id)).toEqual([busy.first, busy.second]);
++        }),
          createCase(options, "rejects every operation after close", async (storage) => {
              await createRoot(storage);
              await storage.close(context);
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb66317e3f9 100644
+index d8435c749e3286e520395cb29405f36d8d92ef36..e0bf428411db5bc93f28695320cf382394e657e2 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
-@@ -1240,8 +1240,36 @@ export interface Storage {
+@@ -1240,8 +1240,43 @@ export interface Storage {
      document(id: DocumentId, at: DocumentPoint, context: Context): Promise<StoredDocument | undefined>;
      /** Scan incarnations alive in one exact scope at the selected point. */
      scanDocuments(query: DocumentQuery, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<DocumentRecord, Cursor>>;
@@ -1293,11 +1736,13 @@ index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb6
 +     * made of it, or of a fork of it, at one of its entries copies them as of that entry. Record IDs stay reserved: none of them is minted
 +     * again. Refused with a `StorageRequestError`, removing nothing, where a task of one of them is not terminal or a
 +     * submission of one of them is queued or placed. The Session calls it on its line, after every admitted commit is
-+     * stored, and decides what goes (`Harness.forget()`). A storage without it cannot remove anything.
++     * stored, and decides what goes (`Harness.forget()`). A storage without it cannot remove anything. In the same step,
++     * `documents`: documents of the storage's own scope (`session`), each at its address with every incarnation, live or
++     * retired, and every revision, so no read finds one again at any point.
 +     */
-+    forget?(removals: readonly ConversationRemoval[], context: Context): Promise<void>;
-+    /** Optional, with `forget`: what `forget(removals)` would remove, in records and in stored bytes; removes nothing. */
-+    footprint?(removals: readonly ConversationRemoval[], context: Context): Promise<Footprint>;
++    forget?(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<void>;
++    /** Optional, with `forget`: what `forget(removals, documents)` would remove, in records and in stored bytes; removes nothing. */
++    footprint?(removals: readonly ConversationRemoval[], context: Context, documents?: readonly SessionDocumentAddress[]): Promise<Footprint>;
      /** Release backend resources; all later operations must reject. */
      close(context: Context): Promise<void>;
  }
@@ -1306,6 +1751,11 @@ index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb6
 +    readonly id: ConversationId;
 +    /** The newest of its entries a conversation that stays still sees through its ancestry; absent, none is kept. */
 +    readonly keepThrough?: EntryId;
++};
++/** A document of the storage's own scope (`session`) that `Storage.forget()` removes: its kind, and its key in a family (absent: the singleton). */
++export type SessionDocumentAddress = {
++    readonly kind: string;
++    readonly key?: string;
 +};
 +/** Records a removal takes, and the bytes they hold as stored (`Storage.footprint()`). */
 +export type Footprint = {
@@ -1319,3 +1769,528 @@ index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb6
  export {};
  //# sourceMappingURL=types.d.ts.map
 \ No newline at end of file
+diff --git a/dist/entries.d.ts b/dist/entries.d.ts
+index 63eaa89918fd3f9e40cb2c3d6bea193c00bee89a..ecdacbed175b9d21a2c9a43d203b6aedb59aeb61 100644
+--- a/dist/entries.d.ts
++++ b/dist/entries.d.ts
+@@ -22,10 +22,12 @@ export declare const ToolResultEntry: Entry<{
+  */
+ export declare const ResetEntry: Entry<never>;
+ /**
+- * Compaction summary: `model` is `[UserMessage]` with the wrapped summary, `head` the first kept entry. Written by
++ * Compaction summary: `model` is `[UserMessage]` with the wrapped summary, or the messages a `beforeCompact` hook gave
++ * in its place; `head` the first kept entry; `data` the reason and any data that hook gave beside it. Written by
+  * compaction tasks, directly or through a write submission.
+  */
+ export declare const CompactionEntry: Entry<{
+     reason: CompactionReason;
++    [key: string]: JsonValue;
+ }>;
+ //# sourceMappingURL=entries.d.ts.map
+\ No newline at end of file
+diff --git a/dist/harness/compaction.d.ts b/dist/harness/compaction.d.ts
+index 02d9e3d97d9cdb1199f42605306c1a8066051184..eff6d7a83255687f4700ab016f3db2aea2d1f4aa 100644
+--- a/dist/harness/compaction.d.ts
++++ b/dist/harness/compaction.d.ts
+@@ -1,4 +1,5 @@
+ import type { Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
++import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
+ import type { ConversationId, EntryId, TaskId, Tx } from "../types.ts";
+ import type { CompactionHooks, CompactionPolicy, CompactionReason, CompactionResult, CompactionSettings, ContextView, ConversationStreamOptions, ModelRef, Settings } from "./types.ts";
+ export type CompactionInput = {
+@@ -47,17 +48,19 @@ export declare function compactionPolicy(settings: Settings, model: ModelRef, co
+  * Index in `view.entries` of the first entry a summary keeps, or `undefined` when there is nothing to compact
+  * (spec §8.7). Walks back from the tail until `keepRecentTokens` are kept, then cuts at the first candidate at or after
+  * that entry: an entry whose contribution starts with a user or assistant message, never a tool result, and never a
+- * user entry that a result of the preceding assistant's calls still follows.
++ * user entry that a result of the preceding assistant's calls still follows. Tokens are estimated as `estimate` says
++ * (the model's `Model.estimate`); without it, at pi-ai's defaults.
+  */
+-export declare function selectCut(view: ContextView, keepRecentTokens: number): number | undefined;
++export declare function selectCut(view: ContextView, keepRecentTokens: number, estimate?: EstimateOptions): number | undefined;
+ /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
+ export declare function summarizedMessages(view: ContextView, cut: number): Message[];
+ /**
+  * Size of a request over `view` followed by `extra` (spec §8.3): the usage of the newest assistant appended after the
+  * head marker, whose request included the marker, plus estimates of the messages after it; without one, estimates of
+- * every message.
++ * every message. Messages are estimated as `estimate` says (the model's `Model.estimate`); without it, at pi-ai's
++ * defaults.
+  */
+-export declare function estimateContext(view: ContextView, extra: readonly Message[]): number;
++export declare function estimateContext(view: ContextView, extra: readonly Message[], estimate?: EstimateOptions): number;
+ /**
+  * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
+  * Thinking is omitted too: providers return summaries of the real reasoning, and replayed thinking is often not part of
+diff --git a/dist/harness/compaction.js b/dist/harness/compaction.js
+index c403297c5dc7f4e7738f3928225ffb7baf0a7e79..85f9820cde729b48eaea75570e370ee4cba6c94d 100644
+--- a/dist/harness/compaction.js
++++ b/dist/harness/compaction.js
+@@ -1,3 +1,4 @@
++import { copyJson } from "@earendil-works/chord/json";
+ import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+ import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
+ import { CompactionEntry } from "../entries.js";
+@@ -68,7 +69,7 @@ export const CompactionTask = defineTask({
+                 return failNoModel(runtime, ref, context);
+             const policy = compactionPolicy(settings, ref, agent.compaction);
+             const view = await runtime.context(conversationId, context);
+-            const cut = selectCut(view, policy.keepRecentTokens);
++            const cut = selectCut(view, policy.keepRecentTokens, model.estimate);
+             if (cut === undefined)
+                 return complete(runtime, context);
+             const firstKept = view.entries[cut].id;
+@@ -88,7 +89,7 @@ export const CompactionTask = defineTask({
+             if (decision?.kind === "decline")
+                 return complete(runtime, context);
+             if (decision?.kind === "summary")
+-                return place(runtime, firstKept, decision.summary, context);
++                return place(runtime, firstKept, decision, context);
+             const request = {
+                 attempt: 1,
+                 model: ref,
+@@ -141,7 +142,7 @@ export const CompactionTask = defineTask({
+                 attempt <= policy.maxRetries;
+             const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+             await runtime.commit(async (tx, current) => {
+-                await recordUsage(tx, runtime.conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++                await recordUsage(tx, runtime.conversationId, "models", `${model.provider}/${model.id}`, message.usage);
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
+                 if (summary !== undefined)
+                     return placeSummary(tx, runtime, current, live, firstKept, summary);
+@@ -224,9 +225,10 @@ export function compactionPolicy(settings, model, conversation) {
+  * Index in `view.entries` of the first entry a summary keeps, or `undefined` when there is nothing to compact
+  * (spec §8.7). Walks back from the tail until `keepRecentTokens` are kept, then cuts at the first candidate at or after
+  * that entry: an entry whose contribution starts with a user or assistant message, never a tool result, and never a
+- * user entry that a result of the preceding assistant's calls still follows.
++ * user entry that a result of the preceding assistant's calls still follows. Tokens are estimated as `estimate` says
++ * (the model's `Model.estimate`); without it, at pi-ai's defaults.
+  */
+-export function selectCut(view, keepRecentTokens) {
++export function selectCut(view, keepRecentTokens, estimate) {
+     const { contributions } = view;
+     const start = view.head === undefined ? 0 : 1;
+     const candidates = [];
+@@ -238,7 +240,7 @@ export function selectCut(view, keepRecentTokens) {
+     let cut;
+     for (let index = contributions.length - 1; index >= start; index--) {
+         for (const message of contributions[index])
+-            kept += estimateMessageTokens(message);
++            kept += estimateMessageTokens(message, estimate);
+         if (kept < keepRecentTokens)
+             continue;
+         cut = candidates.find((candidate) => candidate >= index) ?? candidates.at(-1);
+@@ -285,9 +287,10 @@ export function summarizedMessages(view, cut) {
+ /**
+  * Size of a request over `view` followed by `extra` (spec §8.3): the usage of the newest assistant appended after the
+  * head marker, whose request included the marker, plus estimates of the messages after it; without one, estimates of
+- * every message.
++ * every message. Messages are estimated as `estimate` says (the model's `Model.estimate`); without it, at pi-ai's
++ * defaults.
+  */
+-export function estimateContext(view, extra) {
++export function estimateContext(view, extra, estimate) {
+     let measured;
+     const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
+     for (let index = view.entries.length - 1; index >= 0 && measured === undefined; index--) {
+@@ -298,9 +301,9 @@ export function estimateContext(view, extra) {
+     const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
+     let tokens = measured === undefined ? 0 : calculateContextTokens(measured.usage);
+     for (const message of view.messages.slice(from))
+-        tokens += estimateMessageTokens(message);
++        tokens += estimateMessageTokens(message, estimate);
+     for (const message of extra)
+-        tokens += estimateMessageTokens(message);
++        tokens += estimateMessageTokens(message, estimate);
+     return tokens;
+ }
+ /** The summary of a clean `stop` with text and no tool call; anything else is not a summary. */
+@@ -376,9 +379,9 @@ function truncate(text, maxChars) {
+         return text;
+     return `${text.slice(0, maxChars)}\n\n[... ${text.length - maxChars} more characters truncated]`;
+ }
+-/** Place a summary supplied by a hook in its own commit. */
+-async function place(runtime, firstKept, summary, context) {
+-    await runtime.commit(async (tx, current) => placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, summary), context);
++/** Place a summary supplied by a hook in its own commit: its text, and the messages and data the hook gave with it. */
++async function place(runtime, firstKept, decision, context) {
++    await runtime.commit(async (tx, current) => placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, decision.summary, decision), context);
+ }
+ /**
+  * Place the summary entry and complete (spec §8.7). A blocking compaction, owned by its generation, appends it: the
+@@ -386,15 +389,18 @@ async function place(runtime, firstKept, summary, context) {
+  * idle, otherwise at the next boundary, or settled `stale`.
+  * REMINDER: nothing else may append to a busy conversation, so every non-blocking summary goes through admission.
+  */
+-async function placeSummary(tx, runtime, current, live, firstKept, summary) {
++async function placeSummary(tx, runtime, current, live, firstKept, summary, given) {
+     removeCompactionStatus(live, runtime.taskId);
+     delete live.compactionFailure;
+-    const text = `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}`;
++    // A hook's own messages stand in place of the framed summary; without them, the summary in the default framing.
++    const model = given?.model !== undefined
++        ? copyJson(given.model)
++        : [{ role: "user", content: [{ type: "text", text: `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}` }], timestamp: runtime.now() }];
+     const entry = {
+         kind: CompactionEntry.kind,
+         head: firstKept,
+-        model: [{ role: "user", content: [{ type: "text", text }], timestamp: runtime.now() }],
+-        data: { reason: current.input.reason },
++        model,
++        data: { ...(given?.data === undefined ? {} : copyJson(given.data)), reason: current.input.reason },
+     };
+     const result = current.owner === undefined
+         ? {
+diff --git a/dist/harness/generation.d.ts b/dist/harness/generation.d.ts
+index ed1f22bfb64bbecaafed01395467919530ca54af..53e16120d71fdbf665f14a576d8f4312fdebd5a4 100644
+--- a/dist/harness/generation.d.ts
++++ b/dist/harness/generation.d.ts
+@@ -14,6 +14,11 @@ export type GenerationCheckpoint = {
+     overflow?: string;
+     /** Set when the blocking threshold started `compacted`; its outcome is checked once when `prepare` resumes. */
+     threshold?: true;
++    /**
++     * Set when an `onFailedAttempt` decision asked for `compacted` (`compact`): one that completes without placing a
++     * summary lets the attempt go ahead, since the hook made room otherwise.
++     */
++    asked?: true;
+ } | {
+     phase: "request";
+     attempt: number;
+@@ -29,6 +34,11 @@ export type GenerationCheckpoint = {
+     attempt: number;
+     compacted?: TaskId<CompactionResult>;
+     until: number;
++    /**
++     * Set when an `onFailedAttempt` decision asked for a compaction after its delay: the error text of the failed
++     * attempt, which the blocking compaction started on waking carries as `overflow`. Absent otherwise.
++     */
++    compact?: string;
+     /**
+      * The deferred response a poll was fetching when the host died: the next attempt polls it again instead of
+      * sending another request, so the provider's job is neither lost nor paid twice. Absent otherwise.
+diff --git a/dist/harness/usage.d.ts b/dist/harness/usage.d.ts
+index 1f87469bfc2cb54dd54d11e984ac3e1cb5af06d6..038a16a32f6dda819bcf1bd23fa8549353edcbf4 100644
+--- a/dist/harness/usage.d.ts
++++ b/dist/harness/usage.d.ts
+@@ -4,7 +4,7 @@ import type { Usage } from "@earendil-works/pi-ai";
+ import type { ConversationId, Tx } from "../types.ts";
+ /** Ledger of one conversation's own spend: its entries, and compaction summarization attempts, which have none. */
+ export type UsageState = {
+-    /** Assistant entries and summarization attempts, keyed `provider/modelId`. */
++    /** Assistant entries and summarization attempts, keyed by the requested model's `provider/modelId`. */
+     models: Record<string, JsonRepresentation<Usage>>;
+     /** Tool results, keyed by tool name; their usage has no model identity. */
+     tools: Record<string, JsonRepresentation<Usage>>;
+@@ -12,7 +12,10 @@ export type UsageState = {
+ export declare const UsageDoc: import("../types.ts").ConversationDocToken<UsageState>;
+ /** Add `usage` to one bucket of the conversation's `pi.usage`, in the commit that records the response. */
+ export declare function recordUsage(tx: Tx, conversationId: ConversationId, bucket: keyof UsageState, key: string, usage: Usage): Promise<void>;
+-/** Add every counter of `usage` to `total`; optional counters are added once either side reports them. */
++/**
++ * Add every counter of `usage` to `total`; optional counters are added once either side reports them, `cost.unpriced`
++ * among them; `cost.totalFromProvider` stays only while every usage added has it.
++ */
+ export declare function addUsage(total: Draft<Usage> | Usage, usage: Usage): void;
+ /** Add every bucket of `state` into `sum`. */
+ export declare function addUsageState(sum: UsageState, state: Readonly<UsageState>): void;
+diff --git a/dist/harness/usage.js b/dist/harness/usage.js
+index 08c93f25c59eebaa983fd37f1a6714dd81c881d8..1285c278dd07cac9156ef6940d2f6633d11a84f5 100644
+--- a/dist/harness/usage.js
++++ b/dist/harness/usage.js
+@@ -38,6 +38,11 @@ export function addUsage(total, usage) {
+     total.cost.cacheRead += usage.cost.cacheRead;
+     total.cost.cacheWrite += usage.cost.cacheWrite;
+     total.cost.total += usage.cost.total;
++    if (usage.cost.unpriced !== undefined)
++        total.cost.unpriced = (total.cost.unpriced ?? 0) + usage.cost.unpriced;
++    // A provider's own total holds for a sum only while every answer in it has one.
++    if (usage.cost.totalFromProvider !== true)
++        delete total.cost.totalFromProvider;
+ }
+ /** Add every bucket of `state` into `sum`. */
+ export function addUsageState(sum, state) {
+diff --git a/dist/index.js b/dist/index.js
+index 44f61dbb91df94b18dfffd7180be7be6aa185971..e1c3e5da1176c5056d351c31e252f4067defb235 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -14,7 +14,7 @@ export { registryReader } from "./harness/registry-reader.js";
+ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.js";
+ export { NestedCallDoc, ToolTask, } from "./harness/tool.js";
+ export { ConversationTranscript, } from "./harness/transcript.js";
+-export { UsageDoc } from "./harness/usage.js";
++export { addUsage, recordUsage, UsageDoc } from "./harness/usage.js";
+ export { createSession } from "./session/session.js";
+ export { defineSignal, SubmissionSettled, } from "./signals.js";
+ export { MemoryStorage } from "./storage/memory.js";
+diff --git a/dist/images/pi-images/installed.d.ts b/dist/images/pi-images/installed.d.ts
+index 3e2b49739df7e48736a542cf06d84676319068d5..ecb586314140475478dc25facfa66ed548c1986b 100644
+--- a/dist/images/pi-images/installed.d.ts
++++ b/dist/images/pi-images/installed.d.ts
+@@ -1,8 +1,8 @@
+ import type { ImageProcessor } from "../../tools/image-processor.ts";
+ import { type InstanceLifetime } from "./processor.ts";
+ /**
+- * A processor on the installed package's wasm, keeping its instance for `lifetime` (`onDropped` as `createPiImages`
+- * takes it), loaded on its first image.
++ * A processor on the installed package's wasm, or the one at `module` (a path, or a file URL), keeping its instance
++ * for `lifetime` (`onDropped` as `createPiImages` takes it), loaded on its first image.
+  */
+-export declare function installedPiImages(lifetime: InstanceLifetime, onDropped?: () => void): ImageProcessor;
++export declare function installedPiImages(lifetime: InstanceLifetime, onDropped?: () => void, module?: string | URL): ImageProcessor;
+ //# sourceMappingURL=installed.d.ts.map
+\ No newline at end of file
+diff --git a/dist/images/pi-images/installed.js b/dist/images/pi-images/installed.js
+index c4ac2a9adbf202cef7ab96d36ffad86ca3238ab5..5241768960fdc36ecfd388a12b85cc4fbfb4d6ac 100644
+--- a/dist/images/pi-images/installed.js
++++ b/dist/images/pi-images/installed.js
+@@ -6,15 +6,15 @@ import { createRequire } from "node:module";
+ import { compileImages } from "@earendil-works/pi-images";
+ import { PiImages } from "./processor.js";
+ /**
+- * A processor on the installed package's wasm, keeping its instance for `lifetime` (`onDropped` as `createPiImages`
+- * takes it), loaded on its first image.
++ * A processor on the installed package's wasm, or the one at `module` (a path, or a file URL), keeping its instance
++ * for `lifetime` (`onDropped` as `createPiImages` takes it), loaded on its first image.
+  */
+-export function installedPiImages(lifetime, onDropped) {
++export function installedPiImages(lifetime, onDropped, module) {
+     let images;
+     return {
+         prepare(bytes, mimeType, limits) {
+             if (images === undefined) {
+-                const path = createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm");
++                const path = module ?? createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm");
+                 images = new PiImages(readFile(path).then((wasm) => compileImages(wasm)), lifetime, onDropped);
+             }
+             return images.prepare(bytes, mimeType, limits);
+diff --git a/dist/images/pi-images/node-worker.js b/dist/images/pi-images/node-worker.js
+index 64454d1496088697dbe0ea535df4dad748b841f6..2e0916e146060421b8bba03dfd0c483dbb9161e6 100644
+--- a/dist/images/pi-images/node-worker.js
++++ b/dist/images/pi-images/node-worker.js
+@@ -1,7 +1,10 @@
+ // The worker thread of `createNodePiImages()`: pi-images prepares images here, off the caller's event loop. The
+ // instance stays as long as the thread: the host's idle exit is the one clock, so no timer of the thread's own drops
+ // it between images the host still sends.
++// The module it compiles is the one its host names (`workerData.module`, a file URL), else the installed package's.
++import { workerData } from "node:worker_threads";
+ import { serveImages } from "../thread.js";
+ import { installedPiImages } from "./installed.js";
+-serveImages(installedPiImages({ kind: "thread" }));
++const module = typeof workerData?.module === "string" ? new URL(workerData.module) : undefined;
++serveImages(installedPiImages({ kind: "thread" }, undefined, module));
+ //# sourceMappingURL=node-worker.js.map
+\ No newline at end of file
+diff --git a/dist/images/pi-images/node.d.ts b/dist/images/pi-images/node.d.ts
+index 74898c2ee016bb2116ed0df6942c95e37207ae2d..e4af87af119358152951f775edf351a4aaa378f2 100644
+--- a/dist/images/pi-images/node.d.ts
++++ b/dist/images/pi-images/node.d.ts
+@@ -9,10 +9,21 @@ import type { ImageProcessor } from "../../tools/image-processor.ts";
+ export type NodePiImagesOptions = {
+     readonly worker?: true;
+     readonly idleMs?: number;
++    /** Where `pi-images.wasm` lies, read as a path (or a file URL): the module the worker, and a fallback, compile. Default: the installed package's. */
++    readonly module?: string | URL;
++    /**
++     * The worker's own file, where it is not beside this one: a single-file build bundles the
++     * `@earendil-works/pi-durable/images/pi-images/node-worker` entry into a file of its own and names it here.
++     */
++    readonly workerFile?: string | URL;
++    /** Told once, with why, when no worker can start and images are prepared on the calling thread from then on. */
++    readonly onFallback?: (cause: unknown) => void;
+ } | {
+     readonly worker: false;
+     readonly idleMs?: number;
+     readonly onDropped?: () => void;
++    /** Where `pi-images.wasm` lies, as above. */
++    readonly module?: string | URL;
+ };
+ /**
+  * `createPiImages()` for Node and Bun, by default in a worker thread that keeps the process alive only while it
+diff --git a/dist/images/pi-images/node.js b/dist/images/pi-images/node.js
+index d1a8d644ae19f175947baca66dfcf6d78f6e06fa..80a92ae3c64563780f605539fc7f3ac24fe7693e 100644
+--- a/dist/images/pi-images/node.js
++++ b/dist/images/pi-images/node.js
+@@ -1,3 +1,4 @@
++import { pathToFileURL } from "node:url";
+ import { threadedImages } from "../thread.js";
+ import { installedPiImages } from "./installed.js";
+ import { DEFAULT_IDLE_MS } from "./processor.js";
+@@ -9,10 +10,17 @@ import { DEFAULT_IDLE_MS } from "./processor.js";
+  */
+ export async function createNodePiImages(options = {}) {
+     if (options.worker === false) {
+-        return installedPiImages({ kind: "idle", ms: options.idleMs ?? DEFAULT_IDLE_MS }, options.onDropped);
++        return installedPiImages({ kind: "idle", ms: options.idleMs ?? DEFAULT_IDLE_MS }, options.onDropped, options.module);
+     }
+-    // Run from source under a TypeScript runtime, as in tests; built, the worker sits next to this file as JS.
+-    const file = new URL(import.meta.url.endsWith(".ts") ? "./node-worker.ts" : "./node-worker.js", import.meta.url);
+-    return threadedImages(file, options.idleMs ?? 30_000, async () => installedPiImages({ kind: "idle", ms: DEFAULT_IDLE_MS }));
++    // Run from source under a TypeScript runtime, as in tests; built, the worker sits next to this file as JS. A path
++    // given is a path: a `#` or a `?` in it is part of it.
++    const file = options.workerFile === undefined
++        ? new URL(import.meta.url.endsWith(".ts") ? "./node-worker.ts" : "./node-worker.js", import.meta.url)
++        : options.workerFile instanceof URL ? options.workerFile : pathToFileURL(options.workerFile);
++    const module = options.module === undefined ? undefined : options.module instanceof URL ? options.module.href : pathToFileURL(options.module).href;
++    return threadedImages(file, options.idleMs ?? 30_000, async () => installedPiImages({ kind: "idle", ms: DEFAULT_IDLE_MS }, undefined, options.module), {
++        ...(module !== undefined ? { workerData: { module } } : {}),
++        ...(options.onFallback !== undefined ? { onFallback: options.onFallback } : {}),
++    });
+ }
+ //# sourceMappingURL=node.js.map
+\ No newline at end of file
+diff --git a/dist/images/thread.d.ts b/dist/images/thread.d.ts
+index 148b8e20593eb1734def8a54a51f5f694aa8aa03..b151f5a9b948ce6c291dea00dd0a946c3d271746 100644
+--- a/dist/images/thread.d.ts
++++ b/dist/images/thread.d.ts
+@@ -1,4 +1,13 @@
+ import type { ImageLimits, ImageProcessor, PreparedImage } from "../tools/image-processor.ts";
++/**
++ * What a host of `threadedImages` gives it beside the worker's file: `workerData`, handed to the worker as it starts
++ * (where a worker file reads what it compiles); `onFallback`, told once, with why, when no thread can start and the
++ * images are prepared on the calling thread from then on.
++ */
++export type ThreadedImagesOptions = {
++    readonly workerData?: unknown;
++    readonly onFallback?: (cause: unknown) => void;
++};
+ /** One request: the image to prepare, and its ID for the reply. */
+ export type PrepareRequest = {
+     readonly id: number;
+@@ -19,9 +28,11 @@ export type PrepareReply = {
+ /**
+  * A processor that prepares images in a worker thread running `file` (which calls `serveImages`), started on the first
+  * image and kept alive only while it prepares one; it exits `idleMs` after its last image, and the next starts a new
+- * one. Where no thread can start, it prepares them with `inProcess()` on the calling thread from then on.
++ * one. An image whose `signal` aborts ends its thread: the image rejects with the signal's reason, any other image the
++ * thread held rejects, and the next starts a new one, so nothing waits behind work that does not end. Where no thread
++ * can start, it prepares them with `inProcess()` on the calling thread from then on (`options.onFallback`).
+  */
+-export declare function threadedImages(file: URL, idleMs: number, inProcess: () => Promise<ImageProcessor>): ImageProcessor;
++export declare function threadedImages(file: URL, idleMs: number, inProcess: () => Promise<ImageProcessor>, options?: ThreadedImagesOptions): ImageProcessor;
+ /** Answers the requests of the thread's parent with `images`: the body of a worker file `threadedImages` starts. */
+ export declare function serveImages(images: ImageProcessor): void;
+ //# sourceMappingURL=thread.d.ts.map
+\ No newline at end of file
+diff --git a/dist/images/thread.js b/dist/images/thread.js
+index b1d2fa541ed8824424dfa13c9113471d72cf3035..258836e70a81ab153533f01547c143941a85e84d 100644
+--- a/dist/images/thread.js
++++ b/dist/images/thread.js
+@@ -7,28 +7,31 @@ import { parentPort, Worker } from "node:worker_threads";
+  * image and kept alive only while it prepares one; it exits `idleMs` after its last image, and the next starts a new
+  * one. Where no thread can start, it prepares them with `inProcess()` on the calling thread from then on.
+  */
+-export function threadedImages(file, idleMs, inProcess) {
++export function threadedImages(file, idleMs, inProcess, options = {}) {
+     let thread;
+     let fallback;
+     return {
+-        async prepare(bytes, mimeType, limits) {
++        async prepare(bytes, mimeType, limits, prepareOptions) {
+             if (fallback !== undefined)
+-                return (await fallback).prepare(bytes, mimeType, limits);
++                return (await fallback).prepare(bytes, mimeType, limits, prepareOptions);
+             try {
+-                thread ??= new ImageThread(file, idleMs, (exited) => {
++                thread ??= new ImageThread(file, idleMs, options.workerData, (exited) => {
+                     // An exiting thread forgets itself only: a new one may have started while it terminated.
+                     if (thread === exited)
+                         thread = undefined;
+                 });
+-                return await thread.prepare(bytes, mimeType, limits);
++                return await thread.prepare(bytes, mimeType, limits, prepareOptions?.signal);
+             }
+             catch (error) {
+                 if (!(error instanceof WorkerUnavailable))
+                     throw error;
+                 // No worker on this platform or build: prepare here from now on, with one processor however many images
+-                // were waiting for the worker.
+-                fallback ??= inProcess();
+-                return (await fallback).prepare(bytes, mimeType, limits);
++                // were waiting for the worker; the host is told once.
++                if (fallback === undefined) {
++                    fallback = inProcess();
++                    options.onFallback?.(error.cause ?? error);
++                }
++                return (await fallback).prepare(bytes, mimeType, limits, prepareOptions);
+             }
+         },
+     };
+@@ -59,11 +62,13 @@ class ImageThread {
+     #idle;
+     /** Whether the worker answered once: a failure before that means it is unavailable. */
+     #started = false;
+-    constructor(file, idleMs, onExit) {
++    /** Whether an image's signal ended it: its exit then says nothing of whether a worker can start. */
++    #ended = false;
++    constructor(file, idleMs, workerData, onExit) {
+         this.#idleMs = idleMs;
+         this.#onExit = onExit;
+         try {
+-            this.#worker = new Worker(file);
++            this.#worker = new Worker(file, workerData === undefined ? undefined : { workerData });
+         }
+         catch (error) {
+             throw new WorkerUnavailable("The image worker cannot start", { cause: error });
+@@ -81,7 +86,7 @@ class ImageThread {
+             this.#settled();
+         });
+         const fail = (error) => {
+-            const failure = this.#started
++            const failure = this.#started || this.#ended
+                 ? error
+                 : new WorkerUnavailable("The image worker cannot start", { cause: error });
+             for (const request of this.#pending.values())
+@@ -95,7 +100,8 @@ class ImageThread {
+         // that still exits.
+         this.#settled();
+     }
+-    prepare(bytes, mimeType, limits) {
++    prepare(bytes, mimeType, limits, signal) {
++        signal?.throwIfAborted();
+         const id = this.#nextId++;
+         // A copy into a buffer of its own, transferred: the caller keeps its bytes. `slice()` would not do: a Node
+         // Buffer's slice is a view of the caller's (often pooled) memory, which the transfer would detach.
+@@ -104,6 +110,22 @@ class ImageThread {
+         this.#worker.postMessage({ id, bytes: copy, mimeType, limits }, [copy.buffer]);
+         const request = Promise.withResolvers();
+         this.#pending.set(id, request);
++        // Work past its signal ends the thread: this image rejects with the signal's reason, any other the thread held
++        // rejects as the thread exits, and the next image starts a new thread.
++        if (signal !== undefined) {
++            const end = () => {
++                if (!this.#pending.has(id))
++                    return;
++                this.#pending.delete(id);
++                request.reject(signal.reason);
++                this.#ended = true;
++                // Forgotten at once, so that the next image starts a new thread rather than reach this one as it exits.
++                this.#exit();
++                void this.#worker.terminate();
++            };
++            signal.addEventListener("abort", end, { once: true });
++            void request.promise.then(() => signal.removeEventListener("abort", end), () => signal.removeEventListener("abort", end));
++        }
+         if (this.#idle !== undefined)
+             clearTimeout(this.#idle);
+         this.#idle = undefined;
+diff --git a/dist/tools/image-processor.d.ts b/dist/tools/image-processor.d.ts
+index dabe6d953bd09a2920ac3dde819759c3250e9f1f..cca2d911dc7f8ddd15a723c7b0af394fdfe7b4c1 100644
+--- a/dist/tools/image-processor.d.ts
++++ b/dist/tools/image-processor.d.ts
+@@ -39,7 +39,14 @@ export type ImageProcessor = {
+      * The image, prepared to fit `limits`, or `undefined` when it cannot be decoded or made to fit. A promise, so a
+      * processor can do the work off the event loop.
+      */
+-    prepare(bytes: Uint8Array, mimeType: string, limits: ImageLimits): Promise<PreparedImage | undefined>;
++    prepare(bytes: Uint8Array, mimeType: string, limits: ImageLimits, options?: PrepareOptions): Promise<PreparedImage | undefined>;
++};
++/**
++ * How one image is prepared. `signal`: aborted, the image's work is ended and its promise rejects with the signal's
++ * reason; a processor that works on the calling thread cannot end work under way, and is told before it starts.
++ */
++export type PrepareOptions = {
++    readonly signal?: AbortSignal;
+ };
+ /** What preparing changed, for the model: the format, and the size with the factor that maps coordinates back. */
+ export declare function preparedNotes(image: PreparedImage): string[];

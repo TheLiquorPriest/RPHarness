@@ -6,6 +6,7 @@
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
+import { promptTokens } from "../../src/model/tokens";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "./support";
 
 let open: Stage | undefined;
@@ -76,4 +77,40 @@ test("a fork is of its caller's own definition: one that names another is answer
   expect(textOf(answer)).toBe("0 of 1 pieces were started; each came back as follows.\n\ngm was not started: a fork is of your own definition, lead.");
   expect(answer.error).toBe(true);
   expect(s.trace.of("agent_started").filter((record) => record.event.operation === "task")).toEqual([]);
+});
+
+test("a fork is started against its first request, its caller's work up to the call among it: one token past its room it is not started and its caller is told the sizes, at its room it is", async () => {
+  const LEAD = definition("lead", { model: "lead-model", tools: ["task", "file_read"] }, "Fixture lead: you run the turn.");
+  const LEDGE = "The far ledge is twenty feet off, wet basalt, and the tide is coming in under it.\n".repeat(160);
+  const run = async (reserve?: number) => {
+    const s = (open = await stage({
+      files: { ".agents/lead.md": LEAD, [`chats/${CHARACTER}/${CHAT}/persistent-workspace/ledge.md`]: LEDGE },
+      ...(reserve !== undefined ? { compaction: () => ({ reserveTokens: reserve, overflowTries: 1, keepRecentTokens: 20_000, saveCalls: 0 }) } : {}),
+      models: {
+        "lead-model": [
+          { pieces: [{ call: "file_read", args: { path: "persistent-workspace/ledge.md", whole: true }, id: "r-1" }] },
+          { pieces: [{ text: "One more look." }, { call: "task", args: { pieces: [{ brief: "Look at the ledge again, as if for the first time.", fork: true, name: "again" }] }, id: "t-1" }] },
+          { pieces: [{ text: "It is too far." }] },
+          { pieces: [{ text: "Settled." }] },
+          { pieces: [{ text: "Settled." }] },
+        ],
+      },
+    }));
+    await (await s.play("She eyes the far ledge.")).done;
+    const requests = s.models["lead-model"]!.requests;
+    const told = requests.at(-1)!.messages.filter((message) => message.role === "toolResult").map((message) => textOf(message));
+    const forks = s.trace.of("agent_started").filter((record) => record.event.kind === "agent_started" && record.event.operation === "task").length;
+    await s.close();
+    open = undefined;
+    return { requests, told, forks };
+  };
+  // The fork's first request, as its runner counted it: the third the model was sent.
+  const first = await run();
+  expect(first.forks).toBe(1);
+  const size = promptTokens(first.requests[2]!.messages as Message[], 3.2, 1372);
+  const past = await run(64_000 - size + 1);
+  expect(past.forks).toBe(0);
+  expect(past.told.join("\n")).toContain(`${size} tokens`);
+  const at = await run(64_000 - size);
+  expect(at.forks).toBe(1);
 });

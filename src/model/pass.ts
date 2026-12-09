@@ -46,6 +46,8 @@ import { type Sampling, samplingTaken, speaksResponses } from "./kinds";
 import type { ModelEffort } from "./source";
 import { compatSays } from "./transcript";
 import { errorWords, untakenWords } from "./words";
+import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import { outsideRuns } from "../loop/telemetry";
 
 /** Something of a request that can't be carried: the request is refused with these words. */
 class NotCarried extends Error {}
@@ -524,7 +526,12 @@ function carried(body: JsonObject, shape: CallShape, settings: ModelSettings): {
  * exactly one `finish` or one `error`. Nothing of the request is sent when it is refused. Its terms
  * are read at the levels every chat shares: a request passed through has no chat in view.
  */
-export async function passRequest(deps: CallDeps, request: PassRequest, sink: PassSink, signal: AbortSignal): Promise<void> {
+export function passRequest(deps: CallDeps, request: PassRequest, sink: PassSink, signal: AbortSignal): Promise<void> {
+  // Observed where the host keeps telemetry, in a span of the harness's own.
+  return outsideRuns(deps.telemetry, "pass", (span) => passed(deps, request, sink, signal, span));
+}
+
+async function passed(deps: CallDeps, request: PassRequest, sink: PassSink, signal: AbortSignal, telemetry: TelemetrySpan | undefined): Promise<void> {
   const fail = (code: PassError["code"], detail: string): void => sink.error({ code, detail });
   const body = request.body;
   const terms = await termsOf(deps, { user: deps.user });
@@ -538,8 +545,8 @@ export async function passRequest(deps: CallDeps, request: PassRequest, sink: Pa
   try {
     refuseUntaken(body.messages, shape);
     const call = shape.model.api === "openai-completions" ? whole(body, shape, terms.settings) : carried(body, shape, terms.settings);
-    // A request passed through goes as it came: a system message in its middle goes in place unmarked.
-    out = onConnection(deps, shape, call.context, call.ask, { ...terms, texts: { ...terms.texts, markNote: undefined } }, signal);
+    // A request passed through goes as it came: a system message in its middle goes in place unmarked. Each try that failed is said in the log, with its facts.
+    out = onConnection(deps, shape, call.context, { ...call.ask, tried: (failed) => deps.log("A try at a request passed through failed.", { ...failed }) }, { ...terms, texts: { ...terms.texts, markNote: undefined } }, signal, telemetry);
   } catch (error) {
     if (error instanceof NotCarried) return fail("not-carried", notPassedWords(error.message));
     throw error;

@@ -30,8 +30,8 @@ export interface AgentRunDeps {
   places: Places;
   /** The guidance of the run: where each of RPH's own tools' descriptions comes from. */
   guidance: Pick<Guidance, "tool">;
-  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`, `results.doorOutlineLineChars`), and the reader (`tools.reader`). */
-  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines" | "doorOutlineLineChars" | "reader">;
+  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`, `results.doorOutlineLineChars`), the tokens a picture counts as (`tokens.pictureTokens`), and the reader (`tools.reader`). */
+  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines" | "doorOutlineLineChars" | "reader" | "tokens">;
   rules(): RuleRun;
   words: Words;
   /** Every tool an agent of the run may reach, so a tool found by `tool_use` is gated by its own tier and lane. */
@@ -135,6 +135,7 @@ export class AgentRuns {
         outlineLineChars: settings.doorOutlineLineChars ?? null,
       },
       ratio: () => own.ratio(),
+      pictureTokens: settings.tokens.pictureTokens,
       reaches: (tool: string) => own.reaches(tool),
       takes: (tool: string, argument: string) => own.takes(tool, argument),
       // A question has a reader to answer it where one is set and this agent is not that reader.
@@ -153,11 +154,12 @@ export class AgentRuns {
         return gate.after(call, result, signal, added, room);
       },
       bound: (call, answer, added, room) => gate.bound(call, answer, added, room),
-      door: (call, text, scale) => gate.door(call, text, scale),
+      door: (call, text, size, scale) => gate.door(call, text, size, scale),
       rescued: (items) => gate.rescued(items),
       attached: (name, text, atHand, ratio) => gate.attached(name, text, atHand, ratio),
       permissionOf: (call) => gate.permissionOf(call),
       writes: () => this.#writes,
+      writing: (tool) => tools.get(tool)?.tier === "write",
     };
   }
 

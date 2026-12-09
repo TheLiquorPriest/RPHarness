@@ -4,7 +4,7 @@
 // (testing/rig), in the same shape, so a runner takes either.
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
 import type { FailureFacts } from "./failure";
 
@@ -42,8 +42,15 @@ export interface UserChoice extends AgentChoice {
   scope?: RunScope;
 }
 
+/** The model an agent's next call goes on, and its level (`AgentModel.next`). */
+export interface NextModel {
+  model: Model<Api>;
+  thinkingLevel: ThinkingLevel;
+  asked?: ModelThinkingLevel;
+}
+
 export interface AgentModel {
-  /** `initialState.model` of the agent's loop. */
+  /** `initialState.model` of the agent's loop: the model as the user's pi-ai models list it (`models`), under its connection's provider (`connection:<id>`), which a seat's conversation is configured to. */
   model: Model<Api>;
   /** `initialState.thinkingLevel`. */
   thinkingLevel: ThinkingLevel;
@@ -51,6 +58,12 @@ export interface AgentModel {
   asked?: ModelThinkingLevel;
   /** The agent's `streamFn`. */
   streamFn: StreamFn;
+  /**
+   * The model its next call goes on, as its connection stands now (`model` as the user's models list
+   * it, and the level, as `thinkingLevel` and `asked` are): another where its connection was removed
+   * (the default's stands in) or its model changed since it was made. Absent: always `model`.
+   */
+  next?(): Promise<NextModel>;
   limits: ModelLimits;
   /** How long its provider keeps a prompt it is asked to keep for the long lifetime, in milliseconds, where the layer knows it: what a chat is judged to be in play by (series 1.2's plan, its section 5.1). */
   cacheLong?: number;
@@ -105,8 +118,8 @@ export interface LayerOptions {
   /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
   retries?: number;
   cache?: CacheShape;
-  /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`): what the throttle's estimate of the call is made at. Absent: `tokens.charsPerToken`. */
-  ratio?: number;
+  /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`), read as the call is shaped, after the layer said which connection carries it (`connection_stand_in`): what the call's throttle estimate and reply room are made at. Absent: its connection's own reports', else `tokens.charsPerToken`. */
+  ratio?(): number;
 }
 
 export interface ModelSource {
@@ -114,4 +127,6 @@ export interface ModelSource {
   agentModel(choice: UserChoice): Promise<AgentModel>;
   /** One of the user's agent sessions ended: what is kept for its prompt cache is let go, his alone (the model layer's `ended`). Absent: nothing is kept. */
   ended?(user: string, sessionId: string): void;
+  /** The user's pi-ai models, in which every model `agentModel` gives is listed: what his seats' conversations find their models in. The harness's own, never handed to a host. Absent: a seat finds each as its agent's loop holds it. */
+  models?(user: string): Models;
 }

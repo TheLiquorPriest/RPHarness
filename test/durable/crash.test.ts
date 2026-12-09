@@ -2,14 +2,18 @@
 // finding 1): the run the crash cut off is one nothing takes up (a turn's, a talk's, a job's while
 // jobs do not go on after a restart). When its database is opened again it is ended at once, before
 // anything else runs, and logged; so the scene's next turn is answered, the thread's next message
-// is, the job's database closes, and the harness closes. The process killed is this file run again,
-// killed with SIGKILL while its tool runs. Every text is invented.
+// is, the job's database closes, and the harness closes. A run the build before the seat ran on the
+// real model left at work is ended so in its own words, its turn or its thread goes on from its record
+// on the real model, a turn that build halted goes on so too, and nothing that build wrote is
+// rewritten but pi durable's control of the run. The process killed is this file run again, killed
+// with SIGKILL while its tool runs (or, for the halted turn, ended once RPH is closed). Every text is invented.
 import { expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunScope } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
+import { asEarlierBuild, modelsNamed, rewritten, rowsOf } from "./earlier";
 import { CHAT, type HostToolFixture, request, type Stage, stageAt, USER, WatchedSink } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
@@ -27,20 +31,32 @@ const HANGS: HostToolFixture = {
 };
 const CALLS = { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] };
 
-type Shape = "turn" | "talk" | "job";
+type Shape = "turn" | "talk" | "job" | "halted";
+
+/** No wait between tries and no try again of a refusal, so one refusal halts the turn. */
+const ONCE = "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n";
+const REFUSED = { pieces: [{ thinking: "Fixture thought." }], end: { error: "This request was blocked as it seems to violate the provider's Terms of Service. Fixture words.", stop: "refusal" } };
+/** The words the open logs a run an earlier build left at work with. */
+const EARLIER_ENDED = "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.";
 
 if (process.env.CRASH_CHILD !== undefined) {
-  // The process that is killed: it starts the shape's run, which calls the tool that never finishes.
+  // The process that is killed: it starts the shape's run, which calls the tool that never finishes; `halted`: a turn refused once, which halts, and the process closes RPH and ends. `CRASH_EARLIER`: as the build before the seat ran on the real model.
   const shape = process.env.CRASH_SHAPE as Shape;
-  const s = await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [CALLS] });
-  if (shape === "turn") void s.turn(request("t1", { lead: "keeper" }));
+  if (process.env.CRASH_EARLIER !== undefined) asEarlierBuild();
+  const s = await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [shape === "halted" ? REFUSED : CALLS], ...(shape === "halted" ? { config: ONCE } : {}) });
+  if (shape === "halted") {
+    const { outcome } = await s.turn(request("t1", { lead: "keeper" }));
+    if (outcome.status !== "failed") throw new Error(`The halted turn ended ${outcome.status}.`);
+    await s.harness.close();
+    process.stdout.write("asked\n");
+  } else if (shape === "turn") void s.turn(request("t1", { lead: "keeper" }));
   else if (shape === "talk") void s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
   else void s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture: check the lamp." });
 } else {
   /** Runs the shape in a process of its own until its tool runs, then kills it, and gives the folder it left. */
-  async function crashed(shape: Shape): Promise<string> {
+  async function crashed(shape: Shape, earlier = false): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), "rph-crash-"));
-    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, CRASH_CHILD: dir, CRASH_SHAPE: shape }, stdout: "pipe", stderr: "inherit" });
+    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, CRASH_CHILD: dir, CRASH_SHAPE: shape, ...(earlier ? { CRASH_EARLIER: "1" } : {}) }, stdout: "pipe", stderr: "inherit" });
     const reader = child.stdout.getReader();
     let heard = "";
     while (!heard.includes("asked")) {
@@ -119,6 +135,76 @@ if (process.env.CRASH_CHILD !== undefined) {
       expect(job?.state).toBe("interrupted");
     } finally {
       expect(await settles(s.close())).toBe(true);
+    }
+  });
+
+  /** The one database of a root session the crash left under `dir`, by the session's name. */
+  function databaseOf(dir: string, session: string): string {
+    const [file] = [...new Bun.Glob(`files/**/sessions/${session}/rph.sqlite`).scanSync({ cwd: dir, absolute: true })];
+    if (file === undefined) throw new Error(`No database of ${session} under ${dir}.`);
+    return file;
+  }
+
+  test("a turn an earlier build left at work is ended when the scene's database is opened again, in its own words; the turn goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
+    const dir = await crashed("turn", true);
+    const file = databaseOf(dir, "s1");
+    const before = rowsOf(file);
+    expect(await modelsNamed(file)).toEqual(["rph/seat"]);
+    const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
+    expect(await s.harness.resumable(request("t1").scope)).toMatchObject({ cause: "restart" });
+    const turn = s.turn(request("t1", { lead: "keeper", resume: {} }));
+    expect(await settles(turn)).toBe(true);
+    expect((await turn).outcome).toMatchObject({ status: "released", resumed: { after: "restart" } });
+    expect(s.logged.filter((line) => line.message === EARLIER_ENDED)).toHaveLength(1);
+    expect(s.logged.filter((line) => line.message === ENDED)).toEqual([]);
+    expect(await settles(s.harness.close())).toBe(true);
+    try {
+      expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
+      // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission), and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a turn an earlier build halted goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
+    const dir = await crashed("halted", true);
+    const file = databaseOf(dir, "s1");
+    const before = rowsOf(file);
+    expect(await modelsNamed(file)).toEqual(["rph/seat"]);
+    const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }], config: ONCE });
+    expect(await s.harness.resumable(request("t1").scope)).toMatchObject({ cause: "failed" });
+    const { outcome } = await s.turn(request("t1", { lead: "keeper", resume: {} }));
+    expect(outcome).toMatchObject({ status: "released", resumed: { after: "failed" } });
+    expect(s.logged.filter((line) => line.message === EARLIER_ENDED || line.message === ENDED)).toEqual([]);
+    expect(await settles(s.harness.close())).toBe(true);
+    try {
+      expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
+      // What the earlier build wrote stands; what moved is the run state, whose failure the run gone on with cleared, and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: [], submissions: [] });
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a talk's run an earlier build left at work is ended when the thread's database is opened again, in its own words; the thread's next message is answered on the real model, and nothing the earlier build wrote is rewritten", async () => {
+    const dir = await crashed("talk", true);
+    const file = databaseOf(dir, "talk-1");
+    const before = rowsOf(file);
+    expect(await modelsNamed(file)).toEqual(["rph/seat"]);
+    const s = await after(dir, { answers: [{ pieces: [{ text: "Lit since dusk." }] }] });
+    const sink = new WatchedSink();
+    expect(await settles(s.harness.talk!(THREAD, "keeper", "Fixture: and now?", sink))).toBe(true);
+    expect(sink.text).toBe("Lit since dusk.");
+    expect(s.logged.filter((line) => line.message === EARLIER_ENDED)).toHaveLength(1);
+    expect(s.logged.filter((line) => line.message === ENDED)).toEqual([]);
+    expect(await settles(s.harness.close())).toBe(true);
+    try {
+      expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
+      // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission), and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+    } finally {
+      await s.close();
     }
   });
 }

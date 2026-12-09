@@ -8,10 +8,11 @@
 // A stream function's contract holds here: nothing throws. A call that can't be made, a failed one
 // and a stopped one each end the stream with an error event, in words: a failure in the provider's
 // own words with its status first, a stop with the reason "aborted", and never a secret the layer
-// holds. A call that failed before any piece of its answer came is made again here, as many times
-// as its connection says (`calls.retries` where it says nothing), after a wait that starts at
-// `calls.retryWaitSeconds` and doubles each time, unless its caller says it makes it again itself:
-// an agent's run (the runner) does, counting each try as a call against its limits and going on
+// holds. A call that failed before any piece of its answer came is made again by pi-ai's engine for a
+// whole call (`retryAssistantCall`, its decision and its wait the user's, the wait on the layer's
+// clock), as many times as its connection says (`calls.retries` where it says nothing), after a wait
+// that starts at `calls.retryWaitSeconds` and grows each time, unless its caller says it makes it
+// again itself: an agent's run (the runner) does, counting each try as a call against its limits and going on
 // from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
 // once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
 // reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
@@ -64,9 +65,12 @@ import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
+import { judged } from "../loop/telemetry-guard";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
+import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
+import type { CallFailureKind, JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -81,9 +85,9 @@ import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
-import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
+import { askedWait, type CallFailure, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { emptyStopFailure } from "./empty-stop";
-import { promptTokens } from "./tokens";
+import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
@@ -91,7 +95,6 @@ import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPl
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
 import type { Warmer } from "./warm";
 import { type Unmade, UnmadeCall } from "./unmade";
-
 
 export interface CallDeps {
   /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts). */
@@ -126,12 +129,39 @@ export interface CallDeps {
   throttles: Throttles;
   /** The user's warm reads (warm.ts), set as each request of an agent goes out; absent: none is made. */
   warmer?: Warmer;
+  /** The characters to a token a connection of the user's own calls show (`model/ratio.ts`), by its name; undefined where it has reported none, and a count is then made at `tokens.charsPerToken`. */
+  ratioOf(connection: string): number | undefined;
+  /** Told of what each request for vectors spent (embed.ts), for the user's day; absent: told nowhere. */
+  embedded?(usage: Usage): void;
+  /** The host's own telemetry (`Environment.telemetry`), which a call made for no run is observed on; absent: none is. */
+  telemetry?: TelemetryContext;
 }
 
 /** What a call is made under, read at its scope's levels as it is made: the layer's settings and its texts. */
 export interface CallTerms {
   settings: ModelSettings;
   texts: ModelTexts;
+}
+
+/**
+ * The sleep before a try, for pi-ai's engines of tries (`RetryCallbacks.sleep`, `ProviderRetry.sleep`):
+ * `ms` on the layer's clock, rejecting with the signal's reason the moment it aborts.
+ */
+export function sleepOn(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">): (ms: number, signal: AbortSignal | undefined) => Promise<void> {
+  return (ms, signal) => {
+    if (signal?.aborted === true) return Promise.reject(signal.reason);
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const abort = (): void => {
+      deps.clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = deps.setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+    return promise;
+  };
 }
 
 /** A call's terms at a scope's levels, as they stand now. */
@@ -162,6 +192,23 @@ export interface CallShape {
   standIn?: { named: string; used: string };
 }
 
+/** A try of a call that failed, as it is told (`CallAsk.tried`): the facts of the line said for it, never a word of the provider's. */
+export interface FailedTry {
+  connection: string;
+  model: string;
+  failure: CallFailureKind;
+  status?: number;
+  /** The tries made, this one among them. */
+  tries: number;
+  /** The times the call is made again in all, for a failure of this kind. */
+  retries: number;
+  retried: boolean;
+  /** The wait before the next try, in milliseconds, where it is made again. */
+  wait?: number;
+  /** The wait its provider asked for, in milliseconds. */
+  asked?: number;
+}
+
 /** What a call asks of its model beyond its messages. */
 export interface CallAsk {
   /** The room its answer is asked to keep within, its reasoning included; absent: the model's longest reply. */
@@ -189,6 +236,8 @@ export interface CallAsk {
   carried: Pick<SimpleStreamOptions, "identity" | "transport" | "maxRetryDelayMs" | "timeoutMs" | "metadata" | "onResponse" | "onProviderStreamEvent" | "onPayload">;
   /** Where the agent's run is told of a wait for the connection's throttle, or of the limit it cannot be made within; absent: nobody is told. */
   heard?(event: LayerEvent): void;
+  /** Where each try that failed is told as it fails, with its facts, the stop of the call left out; absent: nobody is told. */
+  tried?(failed: FailedTry): void;
   /** The characters to a token the agent's run counts its connection at, which the throttle's estimate is made at; absent: `tokens.charsPerToken`. */
   ratio?: number;
 }
@@ -373,6 +422,80 @@ interface PayloadChanges {
   prefix: boolean;
   /** The transcript holds a picture given by its web address (`PICTURE_ADDRESS`): each is sent by that address. */
   addresses: boolean;
+}
+
+/**
+ * A thinking budget a body carries beside its reply's ceiling, fitted to the call's `room` by the
+ * body's shape alone, whatever kind of connection sends it: the budget held back to the room less
+ * what the answer keeps (`answerLeast`), and given way where that leaves less than the least room
+ * for thinking (`least`, `calls.thinkingLeastTokens`). What was done, or undefined where the body was
+ * left as it was. The shapes of pi-ai's bodies that carry thinking beside a ceiling, each and how it
+ * is fitted:
+ * - Anthropic's Messages (`thinking.budget_tokens` beside `max_tokens`; adaptive thinking,
+ *   `thinking.type` "adaptive" with `output_config.effort`, has no budget): pi-ai puts the budget on
+ *   top of the ceiling it is given, so the ceiling is the room and the budget held back; under the
+ *   least the body goes without thinking.
+ * - Bedrock's Converse (`additionalModelRequestFields.thinking.budget_tokens` beside
+ *   `inferenceConfig.maxTokens`, as for a Claude model that thinks to a budget; or adaptive, or
+ *   `reasoning_effort` and `reasoning.effort` for other models): as Anthropic's, its interleaved
+ *   thinking's beta flag taken out with its thinking.
+ * - Google's and Vertex's (`config.thinkingConfig.thinkingBudget` within `config.maxOutputTokens`,
+ *   -1 for as much as the model likes; or `thinkingLevel`): the budget held back to the ceiling less
+ *   the answer's least, a budget left to the model made that; under the least, pi-ai's own form of
+ *   no thinking (`thinkingBudget` 0).
+ * - Chat completions (a budget field, `thinking_token_budget`, `thinking_budget` or
+ *   `thinking_budget_tokens`, or one in `chat_template_kwargs`, beside `max_tokens` or
+ *   `max_completion_tokens`; and the effort forms: `reasoning_effort`, `reasoning`, `enable_thinking`,
+ *   `thinking`): pi-ai holds the budget to the ceiling less `minAnswerTokens`, which the call gives it
+ *   as the answer's least.
+ * - OpenAI's Responses, Azure's and Codex's (`reasoning.effort` beside `max_output_tokens`), Mistral's
+ *   (`promptMode` "reasoning" or `reasoningEffort` beside `maxTokens`) and Radius's (`options`'s
+ *   `reasoningEffort` beside `maxTokens`): an effort with no budget, nothing to hold back.
+ * Where the room leaves less than the least room for thinking beside the answer's least, the call
+ * goes without thinking before its body is made (`fitted` in `makeCall`), on every shape, and pi-ai
+ * makes each body's own form of no thinking, so nothing else in it asks for thinking. A shape added
+ * that carries a budget beside its ceiling is named here, so its calls are fitted too.
+ */
+function fitBudget(payload: unknown, room: number, answerLeast: number, least: number): "held" | "without" | undefined {
+  if (!isRecord(payload)) return undefined;
+  const thinkingOf = (holder: unknown): Record<string, unknown> | undefined => (isRecord(holder) && isRecord(holder.thinking) && holder.thinking.type === "enabled" && typeof holder.thinking.budget_tokens === "number" ? holder.thinking : undefined);
+  const converse = isRecord(payload.inferenceConfig) ? payload.inferenceConfig : undefined;
+  const fields = isRecord(payload.additionalModelRequestFields) ? payload.additionalModelRequestFields : undefined;
+  const beside: { ceiling: Record<string, unknown>; key: string; holder: Record<string, unknown> } | undefined =
+    thinkingOf(payload) !== undefined && typeof payload.max_tokens === "number" ? { ceiling: payload, key: "max_tokens", holder: payload } : converse !== undefined && fields !== undefined && thinkingOf(fields) !== undefined && typeof converse.maxTokens === "number" ? { ceiling: converse, key: "maxTokens", holder: fields } : undefined;
+  const thinking = beside === undefined ? undefined : thinkingOf(beside.holder);
+  if (beside !== undefined && thinking !== undefined) {
+    if ((beside.ceiling[beside.key] as number) <= room) return undefined;
+    beside.ceiling[beside.key] = room;
+    const held = Math.min(thinking.budget_tokens as number, room - answerLeast);
+    if (held >= least) {
+      thinking.budget_tokens = held;
+      return "held";
+    }
+    delete beside.holder.thinking;
+    // Interleaved thinking's beta asks for thinking too: it goes with it.
+    if (Array.isArray(beside.holder.anthropic_beta)) {
+      const kept = beside.holder.anthropic_beta.filter((flag) => typeof flag !== "string" || !flag.startsWith("interleaved-thinking"));
+      if (kept.length > 0) beside.holder.anthropic_beta = kept;
+      else delete beside.holder.anthropic_beta;
+    }
+    return "without";
+  }
+  // Google's: the budget lies within the ceiling; one left to the model (-1) is held as one too.
+  const config = isRecord(payload.config) ? payload.config : undefined;
+  const google = config !== undefined && isRecord(config.thinkingConfig) && typeof config.thinkingConfig.thinkingBudget === "number" && config.thinkingConfig.thinkingBudget !== 0 ? config.thinkingConfig : undefined;
+  if (config !== undefined && google !== undefined) {
+    const holds = Math.min(typeof config.maxOutputTokens === "number" ? config.maxOutputTokens : room, room) - answerLeast;
+    const budget = google.thinkingBudget as number;
+    if (budget > 0 && budget <= holds) return undefined;
+    if (holds < least) {
+      config.thinkingConfig = { thinkingBudget: 0 };
+      return "without";
+    }
+    google.thinkingBudget = holds;
+    return "held";
+  }
+  return undefined;
 }
 
 function changePayload(api: string, payload: unknown, changes: PayloadChanges): unknown {
@@ -686,6 +809,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
     if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
     const { apiKey, headers } = signed;
+    // Every count of the call is made at the ratio its run counts it at, else its connection's own reports', else `tokens.charsPerToken`.
+    const ratio = ask.ratio ?? deps.ratioOf(connection.name) ?? settings.charsPerToken;
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
     const most = limits.maxTokens?.tokens;
     const room = ask.maxTokens !== undefined ? Math.min(ask.maxTokens, most ?? Number.POSITIVE_INFINITY) : most;
@@ -703,24 +828,44 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The numbers of thinking tokens the user set, the connection's own over the general ones: given to pi-ai only where he set one.
     const set = budgetsOf(settings, connection);
     // An Anthropic model that thinks to a budget gets the budget on top of the room it was asked for; the budget is taken out of the room instead, so the call writes no more than it was allowed.
-    const budgetAt = (thinksAt: ThinkingLevel | undefined): Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> => {
+    // Undefined where the room holds less than the least room for thinking (`calls.thinkingLeastTokens`) beside what the answer keeps (`calls.answerLeastTokens`): the thinking then gives way (`fitted`). Every other kind whose body carries a budget beside its ceiling is fitted on that body as it goes (`fitBudget`).
+    const leastThinking = settings.thinkingLeastTokens;
+    const budgetAt = (thinksAt: ThinkingLevel | undefined): Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> | undefined => {
       const budgetLevel = clampReasoning(thinksAt);
       if (room !== undefined && thinksAt !== undefined && budgetLevel !== undefined && model.api === "anthropic-messages" && !compatSays(model, "forceAdaptiveThinking")) {
         const own = set[budgetLevel];
-        // A number the user set is sent as he set it where the room holds it beside what a reply keeps, under the least a provider takes or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
+        // A number the user set is sent as he set it where the room holds it beside what the answer keeps, under the least or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
+        const answer = settings.answerLeastTokens;
         if (own !== undefined) {
-          const holds = room - MIN_ANSWER_TOKENS;
+          const holds = room - answer;
           if (own <= holds) return { maxTokens: room - own, thinkingBudgets: { [budgetLevel]: own } };
-          if (holds >= MIN_ANSWER_TOKENS) return { maxTokens: room - holds, thinkingBudgets: { [budgetLevel]: holds } };
+          if (holds >= leastThinking) return { maxTokens: room - holds, thinkingBudgets: { [budgetLevel]: holds } };
         }
-        const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? MIN_ANSWER_TOKENS, room - MIN_ANSWER_TOKENS);
-        if (thinking >= MIN_ANSWER_TOKENS) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
-        return { maxTokens: room };
+        const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? leastThinking, room - answer);
+        if (thinking >= leastThinking) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
+        return undefined;
       }
       // Elsewhere pi-ai is given the numbers the user set (Google's API takes them), and keeps its own for the rest.
       return { ...(room === undefined ? {} : { maxTokens: room }), ...(Object.keys(set).length > 0 ? { thinkingBudgets: set } : {}) };
     };
-    const budget = budgetAt(reasoning);
+    // A call whose room holds less than the least room for thinking beside its answer's least goes without thinking, its whole room the answer's: never with pi-ai's own budget on top of the room. Said once for the connection's model in its log, with that least.
+    const withoutThinking = (): void => {
+      const said = JSON.stringify([connection.id, model.id, "thinking"]);
+      if (deps.dropped.has(said)) return;
+      deps.dropped.add(said);
+      deps.warn("A call went without thinking: its room leaves no thinking budget its provider takes once the answer's least is kept.", { connection: connection.name, model: model.id, ...(room !== undefined ? { room } : {}), answerLeastTokens: settings.answerLeastTokens, thinkingLeastTokens: leastThinking });
+    };
+    // On every kind, a budget or an effort shares the reply's ceiling with the answer: where the room leaves less than the least room for thinking beside the answer's least, the thinking gives way.
+    const leaves = (thinksAt: ThinkingLevel | undefined): boolean => thinksAt === undefined || room === undefined || room - settings.answerLeastTokens >= leastThinking;
+    const fitted = (thinksAt: ThinkingLevel | undefined): { reasoning: ThinkingLevel | undefined; budget: Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> } => {
+      const budget = budgetAt(thinksAt);
+      if (budget !== undefined && leaves(thinksAt)) return { reasoning: thinksAt, budget };
+      withoutThinking();
+      return { reasoning: undefined, budget: room === undefined ? {} : { maxTokens: room } };
+    };
+    const first = fitted(reasoning);
+    reasoning = first.reasoning;
+    const budget = first.budget;
 
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
@@ -740,7 +885,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     let messages = sent(toolsAsText);
     // A transcript that ends on the model's own message: DeepSeek is asked to continue it, on its prefix path.
     const prefix = kind.id === "deepseek" && context.messages.at(-1)?.role === "assistant";
-    const sentTo = prefix ? onPrefixPath(model) : model;
+    // The model as pi-ai is given it carries the count the harness makes (the connection's characters to a token as the call goes, a picture at `tokens.pictureTokens`), so pi-ai fits the reply's room to the request as the harness counts it.
+    const counted: Model<Api> = { ...model, estimate: estimateAt(ratio, settings.pictureTokens) };
+    const sentTo = prefix ? onPrefixPath(counted) : counted;
     // Under the provider's own default its model may think, so what thinking refuses is left out then too.
     const changes: PayloadChanges = {
       sampling: openAI ? {} : rest,
@@ -764,10 +911,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     watch = watching;
     const ended = signal === undefined ? quiet.signal : AbortSignal.any([signal, quiet.signal]);
     const theirs = ask.carried.onPayload;
-    /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, and its cache marks fitted. */
+    /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, its thinking budget fitted to the call's room by its shape, and its cache marks fitted. */
     const shaped = async (payload: unknown, sent: Model<Api>, how: PayloadChanges): Promise<unknown> => {
       const changed = changePayload(model.api, payload, how) ?? payload;
       const going = (await theirs?.(changed, sent)) ?? changed;
+      if (room !== undefined && fitBudget(going, room, settings.answerLeastTokens, leastThinking) === "without") withoutThinking();
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
       // An SDK may read the environment as it sends (the AWS SDK resolves its settings then): what would steer the request is taken out as it is let go.
       deps.unsteer();
@@ -788,6 +936,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
       ...budget,
+      // The user's margins of a reply's room and the answer's room beside its thinking, in place of pi-ai's own numbers.
+      contextMargin: { tokens: settings.roomMarginTokens, share: settings.roomMarginShare, leastReply: settings.roomMarginLeastReply },
+      minAnswerTokens: settings.answerLeastTokens,
       ...(reasoning !== undefined ? { reasoning } : {}),
       ...(typeof temperature === "number" ? { temperature } : {}),
       ...(openAI && Object.keys(rest).length > 0 ? { samplingParams: rest } : {}),
@@ -830,7 +981,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         working: warm.working,
         heard,
         read: async (reading) => {
-          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
+          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
           if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
           let used: number | undefined;
           try {
@@ -848,11 +999,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The call goes at a lower level than it asked, where its provider refused that one: its budget with it, and the agent's run is told.
     const lowered = (to: ModelThinkingLevel): void => {
       level = to;
-      reasoning = to === "off" ? undefined : to;
+      const at = fitted(to === "off" ? undefined : to);
+      reasoning = at.reasoning;
       changes.thinking = reasoning !== undefined || leftToProvider;
       delete options.reasoning;
       delete options.thinkingBudgets;
-      Object.assign(options, budgetAt(reasoning), reasoning !== undefined ? { reasoning } : {});
+      Object.assign(options, at.budget, reasoning !== undefined ? { reasoning } : {});
       if (asked !== undefined) ask.heard?.({ kind: "effort_lowered", connection: connection.name, model: model.id, asked, sent: to });
     };
     if (asked !== undefined && level !== undefined && level !== asked) lowered(level);
@@ -863,7 +1015,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait });
       return () => ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait, ms: deps.now() - since });
     };
-    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + (budget.maxTokens ?? 0), ended, waited);
+    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + (budget.maxTokens ?? 0), ended, waited);
     if (throttled === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
     if ("tooBig" in throttled) {
       const { max, value } = throttled.tooBig;
@@ -955,16 +1107,15 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       return undefined;
     };
 
-    const again = retryTermsOf(settings);
-    sending = true;
-    for (let tried = 0; ; tried += 1) {
+    /** One go at the call, its resends at once with tools as text or at a lower effort inside it, which are no tries: `out` ended, or the failure of a go that received nothing. */
+    const go = async (): Promise<AssistantMessage | undefined> => {
       delete wire.status;
       delete wire.unreached;
       delete wire.asked;
       delete wire.redirected;
       delete wire.category;
       const failed = await attempt();
-      if (failed === undefined) return;
+      if (failed === undefined) return undefined;
       // The try ended: the wait for its answer to begin ends with it, so nothing waits on a request no longer out; the next try starts its own.
       watching.stop();
       // A provider that refuses native tools is sent the same call at once with them as text, and its model is offered them so until the set time has passed.
@@ -973,32 +1124,68 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         toolsAsText = true;
         messages = sent(true);
         delete options.toolChoice;
-        tried -= 1;
-        continue;
+        return go();
       }
       // A provider that refuses the thinking level asked is sent the same call at once at the next level down its model has, `off` at the last; the refused level is passed over until the set time has passed.
       if (level !== undefined && level !== "off" && !ended.aborted && refusesEffort(failed.errorMessage)) {
         deps.refusals.note(refusedAt(level), deps.now());
         lowered(levelBelow(model, level));
-        tried -= 1;
-        continue;
+        return go();
       }
       // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
       judge(failed);
-      // Its status is the one its response gave (`Wire.status`), else the one its words lead with.
+      return failed;
+    };
+
+    const again = retryTermsOf(settings);
+    /** The failure the latest try ended in, where it did; pi-ai's engine is told only that it failed. */
+    let last: AssistantMessage | undefined;
+    /** The tries made, and whether the latest one that failed was told. */
+    let tries = 0;
+    let told = false;
+    const tell = (broke: CallFailure, retries: number, wait: number | undefined): void => {
+      told = true;
+      ask.tried?.({ connection: connection.name, model: model.id, failure: broke.kind, ...(broke.status !== undefined ? { status: broke.status } : {}), tries, retries, retried: wait !== undefined, ...(wait !== undefined ? { wait } : {}), ...(broke.asked !== undefined ? { asked: broke.asked } : {}) });
+    };
+    // Its status is the one its response gave (`Wire.status`), else the one its words lead with; a refusal is made again as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
+    const brokeOf = (failed: AssistantMessage): { broke: CallFailure; retries: number } => {
       const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed), again);
-      // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
-      if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {
-        const ending = await failure(failed);
-        report(ending);
-        return endWith(out, ending);
-      }
-      const { promise: waited, resolve: wake } = Promise.withResolvers<void>();
-      const timer = deps.setTimeout(wake, retryWait(again, tried, broke.asked));
-      const woke = await Promise.race([waited, stopped]);
-      deps.clearTimeout(timer);
-      if (woke === STOPPED) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
+      return { broke, retries: ask.retries ?? retriesOf(again, broke, connection.retries) };
+    };
+    sending = true;
+    // pi-ai's engine of tries for a whole call, its decision the user's.
+    const settled = await retryAssistantCall<{ stopReason: "stop" | "error" | "aborted" }>(
+      async () => {
+        tries += 1;
+        told = false;
+        last = await go();
+        return { stopReason: last === undefined ? "stop" : "error" };
+      },
+      { enabled: true, maxRetries: ask.retries ?? Math.max(again.refusals, connection.retries ?? again.retries), baseDelayMs: again.wait },
+      ended,
+      {
+        decide: (_failed, attempt) => {
+          if (last === undefined || ended.aborted) return undefined;
+          const tried = attempt - 1;
+          const { broke, retries } = brokeOf(last);
+          const wait = retried(again, broke, tried, retries) ? retryWait(again, tried, broke.asked) : undefined;
+          tell(broke, retries, wait);
+          return wait;
+        },
+        sleep: sleepOn(deps),
+      },
+    );
+    if (settled.stopReason === "stop") return;
+    // A stop during the wait before a try.
+    if (settled.stopReason === "aborted" || last === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
+    // The last try, where pi-ai's engine had no try left to ask about it.
+    if (!told && !ended.aborted) {
+      const { broke, retries } = brokeOf(last);
+      tell(broke, retries, undefined);
     }
+    const ending = await failure(last);
+    report(ending);
+    return endWith(out, ending);
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.
@@ -1096,7 +1283,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
-    ...(options.ratio !== undefined ? { ratio: options.ratio } : {}),
+    ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
   };
 }
@@ -1118,7 +1305,7 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
         const shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
-        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal), out);
+        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
       } catch (error) {
         endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
       }
@@ -1127,10 +1314,23 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
   };
 }
 
-/** A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts). */
-export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined): AssistantMessageEventStream {
-  const call: ConnectionCall = { shape, ask, terms };
-  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), [CONNECTION_CALL]: call };
+/**
+ * A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts);
+ * observed by pi-ai under `telemetry` (`pi.ai.request`, the connection as its provider), where the call is made in a span.
+ */
+export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined, telemetry?: SimpleStreamOptions["telemetry"]): AssistantMessageEventStream {
+  // The kind of the failure its last try ended in, as the layer judged it: what pi-ai's span of the call carries for its failure, never its words.
+  let failed: CallFailureKind | undefined;
+  const judgedAsk: CallAsk = {
+    ...ask,
+    tried: (told) => {
+      failed = told.failure;
+      ask.tried?.(told);
+    },
+  };
+  const call: ConnectionCall = { shape, ask: judgedAsk, terms };
+  const observed = judged(telemetry, () => failed ?? "other");
+  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), ...(observed !== undefined ? { telemetry: observed } : {}), [CONNECTION_CALL]: call };
   const answer = deps.pi.streamSimple({ ...shape.model, provider: providerIdOf(shape.connection.id) }, context, options);
   const out = createAssistantMessageEventStream();
   void (async () => {

@@ -30,6 +30,12 @@ export const DURABLE = worded(
     persistWithin: { key: "durable.persistWithinMs", takes: { type: "whole", least: 0 }, default: 1000, perConnection: false, levels: PROCESS, at: "durable.persistWithinMs" },
     // A small page keeps a new database small: an empty one is about 34 KB at 1 KB a page, 120 KB at SQLite's 4 KB, and every job has one. SQLite takes powers of two from 512 to 65536.
     pageBytes: { key: "durable.pageBytes", takes: { type: "whole", least: 512, most: 65536 }, default: 1024, perConnection: false, levels: PROCESS, at: "durable.pageBytes" },
+    // Pi's telemetry kept beside each database where the host keeps none (chord's recorder): a week, chord's own, is about 15 MB at a hundred turns a day.
+    telemetryDays: { key: "telemetry.keepDays", takes: { type: "whole", least: 0 }, advise: { above: 30 }, default: 7, perConnection: false, levels: PROCESS, at: "durable.telemetry.keepDays" },
+    // chord's own bound on what waits to be stored: an ordinary turn makes about 34 records, stored once a second.
+    telemetryQueue: { key: "telemetry.queuedSpans", takes: { type: "whole", least: 1 }, advise: { below: 100 }, default: 10_000, perConnection: false, levels: PROCESS, at: "durable.telemetry.queuedSpans" },
+    // A host's context opens a span at once; ten seconds is long past any that is only slow.
+    telemetryWait: { key: "telemetry.sinkWaitSeconds", takes: { type: "whole", least: 1 }, default: 10, perConnection: false, levels: PROCESS, at: "durable.telemetry.sinkWaitMs", ms: true },
   },
   DURABLE_WORDS,
 );

@@ -9,6 +9,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { RunScope } from "../../src/contract";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import type { KeptWindow } from "../../src/loop/window";
 import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
 import type { Answer, Reply } from "../../src/testing/rig";
@@ -37,7 +39,7 @@ async function chief(answers: Answer[], more: Record<string, string> = {}, tools
  */
 function refusedAt(spared: number): (req: RecordedRequest) => Reply {
   return (req) => {
-    const tokens = promptTokens(req.messages, 3.2);
+    const tokens = promptTokens(req.messages, 3.2, DEFAULT_SETTINGS.tokens.pictureTokens);
     return TOO_LONG(Math.ceil((ROOM * tokens) / (tokens - spared)));
   };
 }
@@ -62,7 +64,7 @@ test("the rescue's order: of two answers of different sizes where one suffices, 
 test("a refusal in other providers' words is counted by the numbers they give: xAI's count, Ollama's how far past; two answers go where one would not do", async () => {
   // The request fits once 9,000 go: more than the ledger's line spares alone, counted at the provider's count.
   const xai = (req: RecordedRequest): Reply => {
-    const tokens = promptTokens(req.messages, 3.2);
+    const tokens = promptTokens(req.messages, 3.2, DEFAULT_SETTINGS.tokens.pictureTokens);
     return { pieces: [], end: { error: `This model's maximum prompt length is 64000 but the request contains ${Math.ceil((ROOM * tokens) / (tokens - 9_000))} tokens` } };
   };
   const counted = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), xai, REPLY]);
@@ -182,7 +184,7 @@ test("refused again: a refusal that names no count turns one answer at a time, o
   expect(s.trace.of("compacted")).toEqual([]);
 });
 
-test("a durable thread holds an answer laid whole under a large window, its window keeping nothing of it; its window then smaller than that answer, the next message goes through with the answer as its line, which names the file the read was kept in, with no refusal played and nothing kept anew", async () => {
+test("a durable thread holds an answer laid whole under a large window, its window keeping nothing of it but the size it was counted at; its window then smaller than that answer, the next message goes through with the answer as its line, which names the file the read was kept in, with no refusal played and nothing kept anew", async () => {
   const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read, window]\n---\nFixture keeper: you answer the user about the harbor.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-small" };
   const s = (open = await stage({
@@ -193,11 +195,11 @@ test("a durable thread holds an answer laid whole under a large window, its wind
   const first = new WatchedSink();
   await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", first);
   expect(answered(s.model.requests[1]!.messages, "r-1")).toBe(LEDGER);
-  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it.
+  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it, only the size it was counted at.
   const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/*.json").scan({ cwd: s.dir, absolute: true }));
-  const texts = await Promise.all(kept.map((path) => Bun.file(path).text()));
-  expect(texts.some((text) => text.includes(`"call:r-2"`))).toBe(true);
-  for (const text of texts) expect(text).not.toContain(`"call:r-1"`);
+  const windows = (await Promise.all(kept.map((path) => Bun.file(path).json()))) as KeptWindow[];
+  expect(windows.some((window) => window.things.some((thing) => thing.name === "call:r-2"))).toBe(true);
+  for (const window of windows) expect(window.things.map((thing) => thing.name)).not.toContain("call:r-1");
 
   // Its room is now some 6,000 tokens: less than the ledger alone.
   await Bun.write(`${s.dir}/files/config.yml`, "compaction:\n  reserveTokens: 58000\n");
@@ -468,4 +470,72 @@ test("on a seat, an answer that stopped at its length with its words, from a pro
   const again = await s.restart(true);
   await again.talk!(THREAD, "keeper", "Fixture: and now?", new WatchedSink());
   expect(all(s.model.requests[2]!)).toContain(WORDS);
+});
+
+// Two pictures of one pixel each, of different colours: a picture's file is read back as a picture only where its bytes are one.
+const HARBOUR = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", mimeType: "image/png" };
+const TIDE = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", mimeType: "image/png" };
+const CAPTION = "Fixture chart caption: the tide at the bar. ".repeat(12).slice(0, 480);
+/** A refusal as too long by a count `scale` times the harness's of the request. */
+const refusedBy = (scale: number) => (req: RecordedRequest): Reply => TOO_LONG(Math.ceil(promptTokens(req.messages, 3.2, 1372) * scale));
+/** The files a door's line says an answer's pictures are kept in, in order. */
+const picturesIn = (line: string): string[] => (/Each is kept in a file of its own: ([^\]]+?)\. /.exec(line)?.[1] ?? "").split(" ").filter((path) => path !== "");
+
+for (const [shape, content, door] of [
+  ["text and pictures", [{ type: "text" as const, text: CAPTION }, HARBOUR, TIDE], 3000],
+  ["pictures alone", [HARBOUR, TIDE], 2800],
+] as const) {
+  test(`a saved read's answer of ${shape} within the door, refused as too long by a count that puts it past the door, is turned into its line, which names the size the rescue weighed, its pictures and the file each is kept in; file_read with one brings that picture back`, async () => {
+    const s = (open = await stage({
+      config: `results:\n  doorTokens: ${door}\n`,
+      tools: { chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [...content] }) } },
+      files: { ".agents/chief.md": lead(["chart", "file_read"]) },
+      answers: [call("chart", {}, "c-1"), refusedBy(1.05), (req: RecordedRequest) => call("file_read", { path: picturesIn(answered(req.messages, "c-1"))[1] ?? "" }, "r-1"), REPLY],
+    }));
+    expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+    // Laid whole first: its text and its two pictures, under the door by this count.
+    expect(promptTokens([s.model.requests[1]!.messages.find((message) => message.role === "toolResult")!], 3.2, 1372)).toBeLessThan(door);
+    // Sent again as its line, which names its size as the refusal counted it, its pictures, and where each is kept.
+    const again = answered(s.model.requests[2]!.messages, "c-1");
+    const text = content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    expect(again).toMatch(new RegExp(`^\\[chart answered \\d+ tokens \\(${text.length} characters, pictures: 2\\)`));
+    expect(Number(/answered (\d+) tokens/.exec(again)?.[1])).toBeGreaterThan(door);
+    const kept = picturesIn(again);
+    const whole = keptAt(again);
+    expect(kept).toEqual([`${whole.replace(/\.md$/, "")}.picture-1.png`, `${whole.replace(/\.md$/, "")}.picture-2.png`]);
+    expect(again).toContain("file_read with a picture's path brings that picture back.");
+    // Each file holds its picture's bytes, and the whole its text.
+    const scope = request("t1").scope;
+    for (const [n, picture] of [HARBOUR, TIDE].entries()) {
+      const bytes = await s.host.files.readBytes(scope, kept[n]!);
+      expect(bytes.status === "bytes" ? Buffer.from(bytes.data).toString("base64") : bytes.status).toBe(picture.data);
+    }
+    const read = await s.host.files.read(scope, whole);
+    expect(read.status === "read" ? read.text : read.status).toBe(text);
+    // file_read with the second picture's path brings that picture back.
+    const back = s.model.requests[3]!.messages.find((message) => message.role === "toolResult" && message.toolCallId === "r-1");
+    expect(back?.role === "toolResult" ? back.content : undefined).toEqual([TIDE]);
+  });
+}
+
+test("an answer whose pictures cannot be kept in files of their own is not let go by the rescue, which lets the next answer go in its place", async () => {
+  const BITMAP = { type: "image" as const, data: "Yml0bWFw", mimeType: "image/bmp" };
+  // Some 2,860 tokens of text: under the door, past it by the refusal's count, and smaller than the chart.
+  const NOTES = "Fixture tide notes: the bar is dry at the ebb. ".repeat(196);
+  const s = (open = await stage({
+    config: "results:\n  doorTokens: 3000\n",
+    tools: {
+      chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [{ type: "text", text: CAPTION }, BITMAP, BITMAP] }) },
+      notes: { tier: "read", description: "Fixture: gives the tide notes.", run: async () => ({ content: [{ type: "text", text: NOTES }] }) },
+    },
+    files: { ".agents/chief.md": lead(["chart", "notes"]) },
+    answers: [call("chart", {}, "c-1"), call("notes", {}, "n-1"), refusedBy(1.05), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const sent = s.model.requests[3]!.messages;
+  // The chart stays whole, its pictures with it; the notes are turned into their line.
+  const chart = sent.find((message) => message.role === "toolResult" && message.toolCallId === "c-1");
+  expect(chart?.role === "toolResult" ? chart.content : undefined).toEqual([{ type: "text", text: CAPTION }, BITMAP, BITMAP]);
+  expect(answered(sent, "n-1")).toStartWith("[notes answered ");
+  expect(s.logged.some((line) => line.message === "An answer's picture could not be kept beside its whole; the answer is not let go.")).toBe(true);
 });

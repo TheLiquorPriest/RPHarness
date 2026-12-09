@@ -1,9 +1,11 @@
 // What an agent is told of sizes when it starts others (series 1.2's plan, its sections 6.3 and 7.3):
 // a preview measures the names of the caller's own window as a start hands them over, so the two
-// agree; and a piece's line says what it sent once, the tokens its provider's cache answered among
-// them, not twice. Every text is invented.
+// agree; a piece's line says what it sent once, the tokens its provider's cache answered among
+// them, not twice; and an agent is started against its first request as its runner counts it, a
+// writer's prompt and prefilled start among it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
+import { promptTokens } from "../../src/model/tokens";
 import { type HostToolFixture, PROMPT, request, said, type Stage, stage, textOf, WatchedSink } from "../harness/support";
 
 let open: Stage | undefined;
@@ -71,4 +73,54 @@ test("a piece's line says what it sent once: what its provider's cache answered 
 
   expect(outcome.status).toBe("released");
   expect(answerTo(s.model.requests.at(-1)!, "t-1")).toContain("made 1 model calls, sent 1050 tokens and wrote 7.");
+});
+
+/** The window of the stage's model, which a start is checked against less `compaction.reserveTokens`. */
+const WINDOW = 64_000;
+
+/** What the lead was answered for the call `id`, whole: where its own room cut what it read of the answer, as the turn keeps it. */
+async function toldWhole(s: Stage, id: string): Promise<string> {
+  const [kept] = await Array.fromAsync(new Bun.Glob(`**/cache/results/${id}.md`).scan({ cwd: s.dir, absolute: true }));
+  return kept !== undefined ? await Bun.file(kept).text() : answerTo(s.model.requests.at(-1)!, id);
+}
+
+test("a helper is started against its first request as its runner counts it: one token past its room and it is not started, at its room it is", async () => {
+  const BRIEF = `Fixture: read the tide table. ${"The bar shifts with each spring tide. ".repeat(40)}`;
+  const HELPER = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: [tide_table]\n---\nFixture scout: you read what you are given.\n";
+  const play = async (reserve: number) => {
+    const s = (open = await stage({
+      files: { ".agents/chief.md": CHIEF, ".agents/scout.md": HELPER },
+      tools: TOOLS,
+      config: `compaction:\n  reserveTokens: ${reserve}\n`,
+      answers: [call("delegate", "d-1", { agent: "scout", brief: BRIEF }), { pieces: [{ text: "Read." }] }, reply, reply],
+    }));
+    await s.turn(request("t1", { lead: "chief" }));
+    const helper = s.model.requests.find((sent) => sent.messages.some((message) => message.role === "user" && textOf(message).includes("The bar shifts")) && sent.tools.every((tool) => tool.name !== "delegate"));
+    const told = await toldWhole(s, "d-1");
+    await s.close();
+    open = undefined;
+    return { helper, told };
+  };
+  const first = (await play(0)).helper;
+  expect(first).toBeDefined();
+  const size = promptTokens(first!.messages as Message[], 3.2, 1372);
+  const past = await play(WINDOW - size + 1);
+  expect(past.helper).toBeUndefined();
+  expect(past.told).toContain(String(size));
+  const at = await play(WINDOW - size);
+  expect(at.helper).toBeDefined();
+});
+
+test("a writer is started against its first request, its prompt and its prefilled start among it: past its room it is not started, and the lead is told its size", async () => {
+  const LONG = "Fixture chat line: the keeper climbs the stair and trims the lamp. ".repeat(2000);
+  const s = (open = await stage({
+    drafted: true,
+    config: "compaction:\n  reserveTokens: 40000\n",
+    answers: [{ pieces: [{ text: "<intent>Hand the prose over.</intent>" }, { call: "write_reply", args: { brief: "Keep to her words." } as never, id: "w-1" }] }, { pieces: [{ text: " has not come." }] }, { pieces: [{ text: "<reply>Done.</reply>" }] }, { pieces: [{ text: "<reply>Done.</reply>" }] }],
+  }));
+  const prompt = [{ role: "user" as const, content: LONG }, ...PROMPT, { role: "assistant" as const, content: "The boat" }];
+  await s.turn(request("t1", { prefill: "The boat", prompt }));
+  // No request went out on the writer's prefilled start: it was not started.
+  expect(s.model.requests.some((sent) => sent.messages.at(-1)?.role === "assistant")).toBe(false);
+  expect(await toldWhole(s, "w-1")).toContain(String(WINDOW - 40_000));
 });

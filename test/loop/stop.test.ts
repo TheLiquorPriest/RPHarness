@@ -40,7 +40,10 @@ describe("stop", () => {
 
     expect(outcome.status).toBe("stopped");
     expect(sink.text).toBe("The first line arrives. Then another");
-    expect(recorder.records.slice(records).map((record) => record.event.kind)).toEqual(["agent_ended"]);
+    // The stopped call's own record, with what it had written and spent, then the work's end; nothing of what the provider sent after.
+    const after = recorder.records.slice(records);
+    expect(after.map((record) => record.event.kind)).toEqual(["call_ended", "agent_ended"]);
+    expect(after[0]?.event).toMatchObject({ kind: "call_ended", stop: "aborted", text: "<reply>The first line arrives. Then another" });
     expect(recorder.deltas).toHaveLength(deltas);
     expect(runner.idle).toBe(true);
     // The cut-short message left the transcript; the agent can be continued from where it stands.
@@ -50,7 +53,7 @@ describe("stop", () => {
     expect(consistent(scripted.requests[1]!.messages)).toBe(true);
   });
 
-  test("in the middle of a tool: the stop does not wait on it, its late answer and updates go nowhere, and the step stays with every call answered (a known fault, turned back by 4.84: the call that had finished is answered as unfinished too)", async () => {
+  test("in the middle of a tool: the stop does not wait on it, its late answer and updates go nowhere, and the step stays with every call answered, the call that had finished with its own answer", async () => {
     const slowDone = gate();
     let slowSignal: AbortSignal | undefined;
     let lateUpdate: (() => void) | undefined;
@@ -81,10 +84,10 @@ describe("stop", () => {
     expect(scripted.requests).toHaveLength(1);
     expect(runner.idle).toBe(true);
     expect(consistent(runner.transcript as Message[])).toBe(true);
-    // A known fault of the seat, which 4.84 turns back (each call Pi's own task with its own result): a stopped batch is answered whole as unfinished, the call that had finished too, though what it did is done. Never with a late answer.
+    // The call that finished keeps its answer, for what it did is done; the one the stop cut off is answered as unfinished, never with its late answer.
     expect(runner.transcript.slice(-3).map((message) => [message.role, textOf(message)])).toEqual([
       ["assistant", "Checking two things."],
-      ["toolResult", "Fixture: quick did not finish."],
+      ["toolResult", "quick answer"],
       ["toolResult", "Fixture: slow did not finish."],
     ]);
     // Continued, its next request is one a provider accepts.

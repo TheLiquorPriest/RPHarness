@@ -26,10 +26,10 @@ import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, 
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
-import { promptTokens, tokensOf } from "../model/tokens";
+import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import { ratioOn, type Ratios } from "../model/ratio";
 import { leavesOf, ownOf, pullSizes, rescueOf } from "./door";
@@ -195,6 +195,8 @@ interface TurnWriter {
   layout: TemplatePart | undefined;
   /** Each item it was handed by name, with the text it was handed. */
   handed: Map<string, string>;
+  /** Its model's window, where known: what each part's start is weighed against, less the reserve for its reply. */
+  contextWindow?: number;
   /** Whether its definition names the brief among what it is given, for its start records. */
   briefGiven: boolean;
   /** The stretch under way, or the last, went live. */
@@ -817,7 +819,7 @@ export class Turn {
     this.#shared = sharedWindows;
     this.#draft = sharedWindows.reply();
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: this.#c.external.shell, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
-    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
+    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), pictureTokens: () => this.#settings.tokens.pictureTokens, track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
     this.#windows = windows;
     this.#hooks = hooks;
     this.#runs = new AgentRuns({
@@ -1132,7 +1134,7 @@ export class Turn {
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
-    const sent: SentItem[] = (opening.items ?? []).map(({ name, chars }) => ({ name, tokens: Math.ceil(chars / ratio), from: "opening" }));
+    const sent: SentItem[] = (opening.items ?? []).map(({ name, chars }) => ({ name, tokens: charsTokens(chars, ratio), from: "opening" }));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
     // A request that carries no prompt (a run that writes nothing into the chat) is given no frame introducing one.
@@ -1145,7 +1147,7 @@ export class Turn {
       messages.push(...prompt.messages.map((message) => placed(message, "prompt")));
       const refs = opening.given.filter((ref) => ref.startsWith("prompt:*"));
       handed.push(...refs);
-      const tokens = promptTokens(prompt.messages, ratio);
+      const tokens = promptTokens(prompt.messages, ratio, settings.tokens.pictureTokens);
       sent.push(...refs.map((name) => ({ name, tokens, from: "definition" as const })));
     }
     // What the session carries, from where this run's work starts: fixed for the turn, after the prompt, so it never moves the cached front (§10.2).
@@ -1343,6 +1345,7 @@ export class Turn {
       trace: this.#trace,
       model: model.model,
       streamFn: model.streamFn,
+      ...(model.next !== undefined ? { next: model.next } : {}),
       connection: leadOn.label,
       session: scope.session,
       thinkingLevel: model.thinkingLevel,
@@ -1380,7 +1383,7 @@ export class Turn {
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
     const point = leadWindow.point(compactor.point(model.limits.contextWindow?.tokens));
     if (earlierTurns?.left() === true) {
-      const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio);
+      const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio, settings.tokens.pictureTokens);
       const window = model.limits.contextWindow?.tokens;
       const spans = await point.check({ agent: this.#lead, call: 1, messages, context: { from: 0, to: messages.length }, window, reserve: settings.compaction.reserveTokens, tokens, signal: new AbortController().signal });
       for (const span of spans ?? []) messages.splice(span.from, span.to - span.from, ...span.messages);
@@ -2284,13 +2287,26 @@ export class Turn {
     let input: WorkInput;
     const given: string[] = [];
     const sent: SentItem[] = [];
+    // A start past its room, a writer's first or a part of one that goes on from all it wrote: nothing starts, and the caller is told the sizes, as a helper's is.
+    const refused = async (name: string, size: number, room: number, ratio: number): Promise<LoopToolResult> => {
+      env.log.info("A writer was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
+      const said = lines(guidance === undefined ? undefined : await guidance.part(DELEGATION_PART));
+      return { ...answer(said?.line("too_large", { agent: name, size, room, attachments: attached.found.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }) ?? "", true), details: { tooLarge: { start: size, room } } };
+    };
     if (kept === undefined && fresh !== undefined && guidance !== undefined) {
       const made = await this.#makeWriter(ref, fresh, guidance, parent, { brief: message, things, attached: attached.found, layout, handed });
+      if ("tooLarge" in made) return await refused(fresh.name, made.tooLarge.size, made.tooLarge.room, made.tooLarge.ratio);
       writer = made.writer;
       input = { messages: made.messages };
       given.push(...made.given);
       sent.push(...made.sent);
     } else if (kept !== undefined) {
+      // Its next part's first request holds all it wrote and was told so far: weighed as its first was.
+      if (kept.contextWindow !== undefined && kept.contextWindow > 0) {
+        const size = kept.runner.startTokens(kept.runner.asking ? [userMessage(text, env.clock.now())] : [message]);
+        const room = kept.contextWindow - this.#settings.compaction.reserveTokens;
+        if (size > room) return await refused(kept.ref.definition, size, room, this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken);
+      }
       writer = kept;
       this.#team?.parented(ref.id, parent);
       // The answer to its own question goes as that answer; anything else is a message of its own, whose items its window holds.
@@ -2459,7 +2475,7 @@ export class Turn {
    * over the brief and the items attached to it, and its runner, whose channel each stretch sets.
    * Its session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11).
    */
-  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: AgentMessage; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: AgentMessage[]; given: string[]; sent: SentItem[] }> {
+  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: AgentMessage; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: AgentMessage[]; given: string[]; sent: SentItem[] } | { tooLarge: { size: number; room: number; ratio: number } }> {
     const { env } = this.#c;
     const req = this.#req;
     const name = definition.name;
@@ -2502,7 +2518,7 @@ export class Turn {
       if (req.prompt.length > 0) {
         const refs = definition.given.filter((item) => item.startsWith("prompt:*"));
         given.push(...refs);
-        const tokens = promptTokens(converted.messages, ratio) + (prefilled ? tokensOf(req.prefill ?? "", ratio) : 0);
+        const tokens = promptTokens(converted.messages, ratio, terms.pictureTokens) + (prefilled ? tokensOf(req.prefill ?? "", ratio) : 0);
         sent.push(...refs.map((ref_) => ({ name: ref_, tokens, from: "definition" as const })));
       }
     }
@@ -2525,6 +2541,13 @@ export class Turn {
       if (promptAt.size < req.prompt.length) promptAt.set(prefill, req.prompt.length - 1);
       messages.push(prefill);
     }
+    // Never cut, never silent (§10.5): its first request (the prompt, its block, what it is given, its brief and the prefilled start), as its runner will count it, against its model's window less the reserve for its reply; past it, it is not made and its caller is told the sizes, to decide.
+    const contextWindow = model.limits.contextWindow?.tokens;
+    if (contextWindow !== undefined && contextWindow > 0) {
+      const size = firstRequestTokens({ tools, terms }, messages, ratio);
+      const room = contextWindow - this.#settings.compaction.reserveTokens;
+      if (size > room) return { tooLarge: { size, room, ratio } };
+    }
     const rules = this.#rulesRun();
     const stream = rules.stream(ref);
     // Each stretch says where its text goes: a part of the draft, which shows nothing, or the reply live.
@@ -2539,6 +2562,7 @@ export class Turn {
       trace: this.#trace,
       model: model.model,
       streamFn: model.streamFn,
+      ...(model.next !== undefined ? { next: model.next } : {}),
       connection: connection.label,
       session,
       thinkingLevel: model.thinkingLevel,
@@ -2568,7 +2592,7 @@ export class Turn {
       ...(window !== undefined ? { point: window.point() } : {}),
       loop,
     });
-    const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false };
+    const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };
   }
 
@@ -2802,8 +2826,8 @@ export class Turn {
         this.#firings.push({ firing: event.firing, call: this.#calls.get(agent) ?? 0 });
         return;
       case "call_ended": {
-        // A call cut by a rule, or broken off, did nothing a rule's firing waits to hear of: no tool runs from it.
-        if (event.stop === "cut" || event.stop === "error") return;
+        // A call cut by a rule, broken off, or stopped did nothing a rule's firing waits to hear of: no tool runs from it.
+        if (event.stop === "cut" || event.stop === "error" || event.stop === "aborted") return;
         if (agent === this.#lead.id && event.error === undefined) {
           // In the tag form, its marked parts (the intent record, a reply) taken out: never the record into the chat.
           const tags = this.#opening?.form === "tags" ? this.#opening.tags : undefined;

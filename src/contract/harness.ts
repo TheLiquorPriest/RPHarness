@@ -3,7 +3,7 @@
 // definitions, models). `createHarness` builds one over an environment.
 
 import type { AgentRef, Effort, RunScope, Scope, Usage, UserScope } from "./common";
-import type { Environment } from "./environment";
+import type { Environment, TelemetryStore } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
@@ -14,6 +14,21 @@ import type { ListedFact } from "./facts";
 import type { JsonObject, JsonSchema, JsonValue } from "./json";
 import type { PromptMapApi } from "./prompt";
 import type { ExternalApi, SwitchState } from "./switches";
+import type { ApprovalAnswer } from "./approvals";
+
+// ---------------------------------------------------------------- approvals
+
+/** What an answer did: reached the question that waited (its call goes on), or found it `settled` (answered already, or taken down) or `unknown` (no such question). */
+export type ApprovalDelivery = { answered: true } | { answered: false; why: "settled" | "unknown" };
+
+/** The user's word on a question a call waits on (`ApprovalsPort.asked`), from whichever client he gave it in. */
+export interface ApprovalsApi {
+  /**
+   * His word on the question of `id`, as `ApprovalAsk.id` gave it. The host authenticates the sender: the harness
+   * checks only that the question is his. A question kept across a restart is answered the same way.
+   */
+  answer(user: string, id: string, answer: ApprovalAnswer): Promise<ApprovalDelivery>;
+}
 
 // ---------------------------------------------------------------- jobs
 
@@ -737,13 +752,17 @@ export interface LiveApi {
  * What one run spent, in all and by agent; and `operations`, the same counts split by what the
  * agents' calls were for (`agent_started.operation`), each in the order its first agent's work ended.
  * An agent whose start named none counts in no operation. Absent for a run kept before RPH split
- * them.
+ * them. `connections`: its calls' spend by the connection that carried each (its name: the one
+ * `call_started.connection` names, or the stand-in `connection_stand_in` names where one carried it)
+ * and the model that served it, a warm read's and a picture's among them, in the order each first
+ * ended; absent for a run kept before RPH split it so.
  */
 export interface RunUsage {
   run: string;
   total: Usage;
   agents: { agent: AgentRef; usage: Usage }[];
   operations?: { operation: AgentOperation; usage: Usage }[];
+  connections?: { connection: string; model: string; usage: Usage }[];
 }
 
 /** How full an agent's context is (the window gauge): tokens it holds, its model's window, and the room kept for its answer. */
@@ -759,9 +778,13 @@ export interface UsageApi {
   /**
    * What the user's agents spent over the last 24 hours, turns and jobs alike: what the daily cap of
    * every agent counts (§10.11). Asked for `"jobs"`, his jobs' agents' alone: what the jobs' daily
-   * cap (`jobs.tokensPerDay`) counts.
+   * cap (`jobs.tokensPerDay`) counts. Asked for `"embeddings"`, his requests for vectors (a search by
+   * meaning's), which no cap counts: each request that went out a call, a try that failed and one
+   * refused for its length among them, with its provider's count of its tokens where its answer gave
+   * one (else, for vectors that came, the estimate it was sent under, and for a failure nothing), and
+   * its cost at the price he entered for the embedding model (else none: unpriced).
    */
-  day(user: string, of?: "jobs"): Promise<Usage>;
+  day(user: string, of?: "jobs" | "embeddings"): Promise<Usage>;
   /** An agent's gauge, by its handle, while its run lasts. */
   window(scope: Scope, agent: string): Promise<WindowGauge | undefined>;
 }
@@ -1271,15 +1294,16 @@ export interface TalkView {
  * One entry of a thread, read from the work its database keeps: the user's message (one given while
  * the agent worked marked `steer` or `followUp`, as it joined; one no run took, `unanswered`: it was
  * stopped before its run took it, or the run failed or was cut off first, and the thread's next run
- * takes it first, with it in view), the agent's answer with its thinking (`error` where the answer
- * ended in a failure or was stopped), or one of its tool calls with its arguments and its answer
- * (`error` where the call failed or was cut off; `answer` is empty while it runs). `agent` is the
- * thread's agent, by its definition (`AgentRef.id` is it too). `id` is the entry's own, and a page
- * of entries starts before one (`TalksApi.read`). Every message the user sent is an entry, whatever
- * its run did.
+ * takes it first, with it in view; one not sent to the agent, `tooLarge`: the request it began came to
+ * `size` tokens, past its model's room of `room`, and no run takes it), the agent's answer with its
+ * thinking (`error` where the answer ended in a failure or was stopped), or one of its tool calls with
+ * its arguments and its answer (`error` where the call failed or was cut off; `answer` is empty while
+ * it runs). `agent` is the thread's agent, by its definition (`AgentRef.id` is it too). `id` is the
+ * entry's own, and a page of entries starts before one (`TalksApi.read`). Every message the user sent
+ * is an entry, whatever its run did.
  */
 export type TalkEntry = { id: string; at: number } & (
-  | { kind: "user"; text: string; steer?: true; followUp?: true; unanswered?: true }
+  | { kind: "user"; text: string; steer?: true; followUp?: true; unanswered?: true; tooLarge?: { size: number; room: number } }
   | { kind: "agent"; agent: AgentRef; text: string; thinking?: string; error?: true }
   | { kind: "tool"; agent: AgentRef; call: string; tool: string; arguments: JsonValue; answer: string; error?: true }
 );
@@ -1357,6 +1381,8 @@ export interface Harness {
   sessions: SessionsApi;
   /** The chat's shared windows, read whole: always there. */
   windows: WindowsApi;
+  /** The user's word on the questions RPH's calls wait on: always there. */
+  approvals: ApprovalsApi;
   rules: RulesApi;
   live: LiveApi;
   usage: UsageApi;
@@ -1380,6 +1406,14 @@ export interface Harness {
    * global levels' alone. A read: it changes nothing.
    */
   problems(scope: Scope | UserScope): Promise<FileProblem[]>;
+  /**
+   * The telemetry the harness keeps of the scope's session (`scope.session`), as Pi's reader of it: its
+   * runs, agents, Pi's phases and every model call, with their times, tokens and cost and no text, kept
+   * `telemetry.keepDays`. What a seat still holds to be stored is stored before each read. None where
+   * the host gave its own (`Environment.telemetry`), and where nothing of the session is kept (at
+   * `telemetry.keepDays` 0 none is). A read: it changes nothing.
+   */
+  telemetry(scope: RunScope): Promise<TelemetryStore | undefined>;
   /**
    * Stops every run and job and waits for what RPH keeps to be written. A turn under way is stopped
    * (its outcome `stopped`, as at the host's signal). A talk's run going on is stopped where it stands,

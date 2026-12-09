@@ -76,9 +76,10 @@ describe("what a call asked of the cache", () => {
   test("each call's end says the lifetime asked and the marks placed; the first is never cold", async () => {
     const { ended, sinceLast } = await twoCalls("short", 1_000, 900);
     const marks: CacheMark[] = [{ at: "system", index: 0, lifetime: "short" }];
+    // The second read 900 of the 1,000 the first wrote: a miss in part, on a model no price is known for, so of no cost told.
     expect(ended.of("call_ended").map((record) => record.event.cache)).toEqual([
       { asked: "short", marks },
-      { asked: "short", marks },
+      { asked: "short", marks, expected: 1_000, missed: 100 },
     ]);
     expect(ended.of("call_started")[0]?.event.sinceLast).toBeUndefined();
     expect(sinceLast).toBe(1_000);

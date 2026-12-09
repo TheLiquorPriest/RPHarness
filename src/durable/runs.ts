@@ -20,6 +20,12 @@ function runsKey(owner: SeatOwner): string {
   return `${RUNS}/${chatSegment(owner.chat)}/${keySegment(owner.session)}`;
 }
 
+/** The stops a store's record holds: each names its conversation and its run. */
+function stopsIn(value: JsonValue | undefined): { conversation: number; run: string }[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((one) => (typeof one === "object" && one !== null && !Array.isArray(one) && typeof one["conversation"] === "number" && typeof one["run"] === "string" ? [{ conversation: one["conversation"], run: one["run"] }] : []));
+}
+
 function stopsKey(owner: SeatOwner): string {
   return `${STOPS}/${chatSegment(owner.chat)}/${keySegment(owner.session)}`;
 }
@@ -40,8 +46,8 @@ export class RunRecords {
   #heldBy: HeldBy | undefined;
   /** The harness has closed: an owner's stop that comes after it keeps nothing here. */
   #closed = false;
-  /** The conversations stopped at the next open, by their lists' keys: left out of every list written after, so none says the run waits. */
-  readonly #stops = new Map<string, Set<number>>();
+  /** The runs stopped at the next open, by their ids, by their lists' keys: left out of every list written after, so none says the run waits. */
+  readonly #stops = new Map<string, Set<string>>();
 
   constructor(store: StorePort, log: Log, port?: DurablePort) {
     this.#store = store;
@@ -86,7 +92,7 @@ export class RunRecords {
   /** Writes a list, none at work or waiting removing it: whether the store kept it. A refusal is logged once, until a list is kept again. */
   async #write(owner: SeatOwner, key: string, all: readonly RunEntry[]): Promise<boolean> {
     const stopped = this.#stops.get(key);
-    const entries = stopped === undefined ? all : all.filter((entry) => !stopped.has(entry.conversation));
+    const entries = stopped === undefined ? all : all.filter((entry) => !stopped.has(entry.run));
     try {
       const value = JSON.parse(JSON.stringify(await this.#overlaid(owner.user, entries))) as JsonValue;
       if (entries.length === 0) await this.#store.delete({ user: owner.user }, key);
@@ -125,21 +131,20 @@ export class RunRecords {
   }
 
   /**
-   * The owner stopped the run of `conversation` while RPH's close was leaving it, its database shut or
-   * shutting: kept so that the database's next open ends it before anything can take it up, and listed
-   * as waiting no more. Settles once kept; one the store refuses is logged.
+   * The owner stopped `run`, on `conversation`, while RPH's close was leaving it, its database shut or
+   * shutting: kept so that the database's next open ends that run, and no other, before anything can
+   * take it up, and listed as waiting no more. Settles once kept; one the store refuses is logged.
    */
-  stopAtOpen(owner: SeatOwner, conversation: number): Promise<boolean> {
+  stopAtOpen(owner: SeatOwner, conversation: number, run: string): Promise<boolean> {
     if (this.#closed) return Promise.resolve(false);
     const key = runsKey(owner);
-    const stopped = this.#stops.get(key) ?? new Set<number>();
-    stopped.add(conversation);
+    const stopped = this.#stops.get(key) ?? new Set<string>();
+    stopped.add(run);
     this.#stops.set(key, stopped);
     return this.#chained(key, async () => {
       try {
-        const stops = await this.#store.get({ user: owner.user }, stopsKey(owner));
-        const kept = Array.isArray(stops) ? stops.filter((one): one is number => typeof one === "number") : [];
-        if (!kept.includes(conversation)) await this.#store.set({ user: owner.user }, stopsKey(owner), [...kept, conversation]);
+        const kept = stopsIn(await this.#store.get({ user: owner.user }, stopsKey(owner)));
+        if (!kept.some((one) => one.run === run)) await this.#store.set({ user: owner.user }, stopsKey(owner), [...kept, { conversation, run }]);
       } catch (error) {
         this.#log.warn("The owner's stop of a run left at a close could not be written to the host's store; the next start may take that run up.", { session: owner.session, conversation, error: error instanceof Error ? error.message : String(error) });
         return false;
@@ -150,11 +155,12 @@ export class RunRecords {
     });
   }
 
-  /** The runs the owner stopped while a close left them, of the root session's database: what its open ends first. */
-  async stopsOf(owner: SeatOwner): Promise<ReadonlySet<number>> {
+  /** The runs the owner stopped while a close left them, of the root session's database, by their conversations: what its open ends first, each only while its conversation's run is that run. */
+  async stopsOf(owner: SeatOwner): Promise<ReadonlyMap<number, ReadonlySet<string>>> {
     await this.#chains.get(runsKey(owner));
-    const stops = await this.#store.get({ user: owner.user }, stopsKey(owner));
-    return new Set(Array.isArray(stops) ? stops.filter((one): one is number => typeof one === "number") : []);
+    const stops = new Map<number, Set<string>>();
+    for (const { conversation, run } of stopsIn(await this.#store.get({ user: owner.user }, stopsKey(owner)))) stops.set(conversation, (stops.get(conversation) ?? new Set<string>()).add(run));
+    return stops;
   }
 
   /** The stops of the root session's database were ended at its open: let go. */

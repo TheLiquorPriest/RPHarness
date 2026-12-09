@@ -110,8 +110,8 @@ interface SeatRunOptions {
    * one is kept: the run still goes out, since a store that fails does not stop play.
    */
   runs?(entries: RunEntry[]): Promise<boolean>;
-  /** The runs the owner stopped while RPH's close left them, by their conversations (`RunRecords.stopAtOpen`): the open ends each first, before anything can take it up. */
-  stopsAtOpen?: ReadonlySet<number>;
+  /** The runs the owner stopped while RPH's close left them, by their ids, by their conversations (`RunRecords.stopAtOpen`): the open ends each first, before anything can take it up, and only while its conversation's run is that run. */
+  stopsAtOpen?: ReadonlyMap<number, ReadonlySet<string>>;
   /** Told of each run the open ended because the owner stopped it while RPH's close left it. */
   stopped?(conversation: ConversationId, owner: string | undefined): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
@@ -494,8 +494,10 @@ export class Seat {
       const conversation = generation.record.conversationId;
       const owner = owners.get(conversation);
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
-      // One the owner stopped while RPH's close left it is ended first: his stop stands.
-      if (stopsAtOpen?.has(conversation) === true) {
+      // One the owner stopped while RPH's close left it is ended first: his stop stands. A stop names its run: one kept for a run the conversation holds no more ends nothing.
+      const stops = stopsAtOpen?.get(conversation);
+      const run = stops === undefined ? undefined : ((await this.harness.snapshot(ABOUT, String(conversation), context)) as unknown as RunAbout | undefined)?.run;
+      if (run !== undefined && stops?.has(run) === true) {
         this.#stoppedAtOpen.add(conversation);
         await this.harness.abortTask(generation.record.id, context);
         aborted.push(generation.record.id);

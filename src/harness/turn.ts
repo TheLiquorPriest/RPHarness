@@ -750,7 +750,7 @@ export class Turn {
     const conversation = this.#conversation;
     const records = this.#c.seats.records;
     if (conversation === undefined || records === undefined) return Promise.resolve();
-    this.#stopKept ??= records.stopAtOpen({ user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session }, conversation);
+    this.#stopKept ??= records.stopAtOpen({ user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session }, conversation, this.run);
     return this.#stopKept;
   }
 

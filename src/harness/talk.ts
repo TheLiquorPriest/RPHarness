@@ -69,6 +69,8 @@ interface Thread {
   left?: boolean;
   /** Its agent's conversation on the thread's seat, once known: what a stop of a run a close left keeps to be ended. */
   conversation?: number;
+  /** The newest run of it begun here, kept after it ends: the run a close left, which a stop then names. */
+  begun?: string;
 }
 
 /** What the store keeps of a thread. */
@@ -316,6 +318,7 @@ export class Talks {
     }
     const lead = prepared.agent;
     thread.run = id;
+    thread.begun = id;
     thread.tell = (text, as) => prepared.tell?.(text, as) ?? false;
     // A message that comes before its agent is at work waits for it to start, then goes into its work.
     prepared.trace.watch((record) => {
@@ -432,7 +435,7 @@ export class Talks {
       const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
       const thread = this.#threads.get(threadKey(scope)) ?? this.#leftThreads.get(threadKey(scope));
       // One RPH's close is leaving, or left, parked: the stop is kept for the next open, which ends the run before anything can take it up. One whose agent never got to its conversation had no run to keep; one the close is done with is stopped in its database, below.
-      const kept = thread?.left === true && thread.conversation !== undefined && (await this.#d.seats.records?.stopAtOpen(owner, thread.conversation)) === true;
+      const kept = thread?.left === true && thread.conversation !== undefined && thread.begun !== undefined && (await this.#d.seats.records?.stopAtOpen(owner, thread.conversation, thread.begun)) === true;
       if (thread !== undefined && (thread.left !== true || kept)) {
         thread.stop.abort(new Error("Stopped."));
         await thread.done;

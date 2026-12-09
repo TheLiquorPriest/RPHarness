@@ -262,7 +262,7 @@ export class Seats {
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     }
     // The runs the owner stopped while a close left them, which the open ends first.
-    let stops: ReadonlySet<number> = new Set();
+    let stops: ReadonlyMap<number, ReadonlySet<string>> = new Map();
     if (OPEN.get(file) === undefined && !readOnly && this.records !== undefined) {
       stops = await this.records.stopsOf(owner);
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);

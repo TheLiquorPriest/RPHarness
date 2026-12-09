@@ -306,6 +306,8 @@ export interface ForgetOptions extends ForgetHooks {
   user: string;
   chat: string;
   session: string;
+  /** Told once the forget's note is kept: from then on the forget is finished at the next open, whatever fails after. */
+  noted?: () => void;
   plan: boolean;
   owners: Owners;
   /** What it takes (`takenBy`). */
@@ -378,6 +380,7 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
     const doc = await tx.doc(FORGETTING, session, null);
     for (const [key, value] of Object.entries(note)) doc[key] = JSON.parse(JSON.stringify(value)) as JsonObject;
   }, seat.own);
+  options.noted?.();
   const before = options.bytes();
   const finished = await finish(seat, session, note, options);
   const rewrite = finished !== "unfolded" && finished.ms !== undefined ? { ms: Math.round(finished.ms), before, after: options.bytes() } : undefined;

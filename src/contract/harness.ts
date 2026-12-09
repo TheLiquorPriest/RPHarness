@@ -493,9 +493,9 @@ export interface SessionsApi {
  * of the session anywhere (`none`), a store that cannot forget (`unsupported`), another process
  * holding the chat's database past the wait for it (`held`, the seat's own code: `seat_held`, with
  * the database's path), or the removal that could not begin or commit (`unwritten`, with the
- * failure's own words, from beneath; nothing taken now, and the chat's database in use; where the
- * forget's note was written before the failure, the forget is finished when the chat's database
- * next opens). `earlier`: the paths of the earlier builds' databases that still hold records of
+ * failure's own words, from beneath; the chat's database in use). `kept`: the forget's note was
+ * kept before the failure, so the forget stands and is finished when the chat's database next
+ * opens; without it, nothing was taken and nothing will be. `earlier`: the paths of the earlier builds' databases that still hold records of
  * the session, which the forget does not touch (none once they are gone). `uncarried`: an earlier
  * build's database of the session stands uncarried, which a host's prune shows before it removes
  * the session's folder.
@@ -506,7 +506,7 @@ export type ForgetView =
   | { session: string; refused: "none"; earlier: string[]; uncarried?: SeatUnkept }
   | { session: string; refused: "unsupported" }
   | { session: string; refused: "held"; code: "seat_held"; path: string }
-  | { session: string; refused: "unwritten"; cause: string };
+  | { session: string; refused: "unwritten"; cause: string; kept?: true };
 
 /** What a forget took, or with `plan` would take (`done: false`). */
 export interface ForgetTaken {

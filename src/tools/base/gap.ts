@@ -17,6 +17,7 @@ export function gapCheck(deps: BaseToolsDeps): OwnTool {
     name: "gap_check",
     family: "continuity",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ topic: { type: "string" }, terms: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 } }, ["topic"], own),
     async run(args, ctx) {

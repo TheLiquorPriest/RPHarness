@@ -51,7 +51,7 @@ beforeAll(async () => {
 afterAll(() => b.close());
 
 describe("lore_read", () => {
-  const read = async (args: JsonObject, sizes?: PullSizes): Promise<string> => textOf(await b.call("lore_read", args, sizes === undefined ? {} : { extra: { sizes } }));
+  const read = async (args: JsonObject, sizes?: PullSizes): Promise<string> => textOf(await b.call("lore_read", args, sizes === undefined ? {} : { extra: { sizes: () => sizes } }));
   const head = "[e-201] The Keeper's Log (Kit Coast Book). Keys: log";
 
   test("asked for nothing it gives the entry in full, and asked for the whole it gives the same", async () => {
@@ -149,7 +149,7 @@ describe("chat_read", () => {
 });
 
 describe("file_read and file_find", () => {
-  const tools = (sizes: PullSizes = SIZES) => ({ read: fileRead({ files: b.host.files, words, texts: new Map(), sizes }), find: fileFind({ files: b.host.files, words, texts: new Map(), sizes }) });
+  const tools = (sizes: PullSizes = SIZES) => ({ read: fileRead({ files: b.host.files, words, texts: new Map(), sizes: () => sizes }), find: fileFind({ files: b.host.files, words, texts: new Map(), sizes: () => sizes }) });
   const bytes = LONG_TEXT.length + 1;
 
   test("lines asked for with no way of reading named come back as they are in the file, with nothing under them", async () => {

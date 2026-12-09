@@ -6,7 +6,7 @@ import type { AgentRef, Environment, JsonValue, LoreEntry, Scope, ToolCtx, WebSe
 import type { Guidance, SkillChoices } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
-import type { PullSizes } from "../pull";
+import type { SizesOf } from "../pull";
 import type { KeptSession } from "./sessions";
 import type { WorkflowDeps } from "./workflow";
 
@@ -42,8 +42,8 @@ export interface BaseToolsDeps {
    * agent names is held to it before the host is asked, and what comes back past it is not kept.
    */
   perCall: number;
-  /** How much a part of a text holds when a read names no end, and the ratio a size is told at (the user's `tools.partTokens` and `tokens.charsPerToken`). */
-  sizes: PullSizes;
+  /** How much a part of a text holds when a read names no end (the user's `tools.partTokens`), and the ratio a size is told at: the calling agent's, its connection's ratio. */
+  sizes: SizesOf;
   /** Each lore entry an agent read in full, kept in the session's cache (§11, R-111); the turn keeps only what an agent that plays no character read. */
   keepLore?(ctx: ToolCtx, entry: LoreEntry): void;
   /** The chat's earlier sessions whose lines a database keeps (build 2), for `archive_search`; none: every session is its file. */

@@ -368,6 +368,8 @@ export interface ManifestTool {
   parameters: JsonObject;
   /** The command line a command tool runs, JSON in and out, once the host's switches have it on: such a tool is of the external tier. */
   command?: string;
+  /** `reading: true`: its answer is something it read, which may be asked for again and does nothing twice (`HostTool.reading`), as an owner's manifest says it. */
+  reading?: true;
 }
 
 /** The manifest's tools. An entry that is not a tool rejects the whole manifest, with words that say which. */
@@ -397,6 +399,7 @@ export function manifest(where: string, value: unknown): ManifestTool[] {
       ...(description !== undefined ? { description } : {}),
       ...(descriptionFile !== undefined ? { descriptionFile } : {}),
       ...(command !== undefined ? { command } : {}),
+      ...(t.reading === true ? { reading: true as const } : {}),
     };
   });
 }

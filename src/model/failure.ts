@@ -36,6 +36,8 @@ export interface FailureFacts {
   stop?: string;
   /** The category the provider gave a refusal, where its answer named one. */
   category?: string;
+  /** Pi's verdict on the answer the call ended with (`isContextOverflow`, given the model's window): a request too long for its model. */
+  overflow?: boolean;
 }
 
 /** What broke a call: its kind, the HTTP status where there was one, the wait its provider asked for where it asked one, in milliseconds, and the category a provider gave its refusal. */
@@ -48,13 +50,95 @@ export interface CallFailure {
 
 /** A status at the head of the layer's words ("529: Overloaded"). */
 const STATUS = /^(\d{3}):/;
-const TOO_LONG = /prompt is too long|context[_ ]length|maximum context|context window|input is too long|too many input tokens/i;
 const CREDIT = /insufficient[_ ](?:balance|quota|funds|credits?)|out of credits?|credit balance|exceeded your current quota|billing|payment required/i;
 const KEY = /invalid[_ ](?:api[_ ])?key|incorrect api key|unauthori[sz]ed|authentication|sign-in couldn't be renewed|permission denied|forbidden/i;
 const OVERLOADED = /overloaded|rate[_ ]limit|too many requests|slow down|at capacity|server is busy|try again later/i;
 const CONNECTION = /closed or reset|connection was refused|was refused|could not be resolved|\bE(?:CONNRESET|CONNABORTED|CONNREFUSED|PIPE|NOTFOUND|AI_AGAIN)\b|socket|stream ended|ended before|premature|fetch failed|network|terminated/i;
 const TIMEOUT = /timed out|timeout|went silent|gave no answer/i;
 const SERVER = /internal server error|server error|bad gateway|service unavailable|\bapi_error\b/i;
+
+/** What marks the groups of three of a number in a provider's words: a comma, a point, an apostrophe, an underscore, or white space of any kind, alone or in a run. */
+const MARK = String.raw`(?:[,.'\u2019_]|\s+)`;
+/**
+ * A number in a provider's words (`n`): its digits whole, or written in groups of three, each group
+ * after the first marked (`numberOf` holds the marks to one kind). Digits that run on, or that go on
+ * after a mark in groups that are not of three ("131.07", "200 00"), are no such number, and nothing
+ * is read of them. One that begins with three digits or fewer unbroken could be a later group of a
+ * longer one: where digits stand before it, parted from it only by marks or white space ("1, 200"),
+ * it is not read for certain, and nothing is read. One that begins with four or more is no group of
+ * another, and is read whatever stands before it ("[1, 129024]").
+ */
+const N = String.raw`(?:(?<!\d|\d[,.'\u2019_\s]+)(?=\d{1,3}(?!\d))|(?<!\d)(?=\d{4}))(?<n>\d{1,3}(?:${MARK}\d{3})+|\d+)(?!\d|[,.'\u2019_\s]+\d)`;
+/**
+ * The tokens a refusal says the request came to, by the provider's words as pi-ai's own list of
+ * them gives them (`utils/overflow.js`): Anthropic's, OpenAI's and OpenRouter's (the messages alone,
+ * wherever the sentence names them, where it parts them from the answer's room), Google's, xAI's, Mistral's, the OpenAI-compatible
+ * servers', Poolside's, Together AI's, GitHub Copilot's, Kimi's and DS4's.
+ */
+const COUNTS = [
+  String.raw`${N}\s*tokens?\s*>\s*\d`,
+  String.raw`resulted in ${N} tokens`,
+  String.raw`${N} in the messages`,
+  String.raw`${N} of text input`,
+  String.raw`requested (?:about )?${N} tokens`,
+  String.raw`input token count \(${N}\)`,
+  String.raw`(?:prompt|request) contains ${N} tokens`,
+  String.raw`input length \(?${N}\)? exceeds`,
+  String.raw`input \(${N} tokens\) is longer`,
+  String.raw`prompt token count of ${N}`,
+  String.raw`\(requested: ${N}\)`,
+  String.raw`prompt has ${N} tokens?`,
+].map((source) => new RegExp(source, "i"));
+/** The most tokens a refusal says the model takes, by the same providers' words, and DashScope's most input. */
+const MAXIMA = [
+  String.raw`tokens?\s*>\s*${N}`,
+  String.raw`maximum context length (?:is |of |\()${N}`,
+  String.raw`maximum number of tokens allowed \(${N}\)`,
+  String.raw`maximum prompt length is ${N}`,
+  String.raw`maximum allowed input length of ${N}`,
+  String.raw`context length \(${N} tokens\)`,
+  String.raw`exceeds the limit of ${N}`,
+  String.raw`exceeded model token limit: ${N}`,
+  String.raw`configured context size is ${N}`,
+  String.raw`too large for model with ${N} maximum context length`,
+  String.raw`range of input length should be \[\d+, *${N}\]`,
+].map((source) => new RegExp(source, "i"));
+/** How far past its most a refusal says the request went, where that is what it gives: Ollama's. */
+const PAST = new RegExp(String.raw`exceeded (?:max )?context length by ${N} tokens?`, "i");
+
+/** The first number one of `patterns` finds in `words`. */
+function numberIn(words: string, patterns: readonly RegExp[]): number | undefined {
+  for (const pattern of patterns) {
+    const found = pattern.exec(words)?.groups?.["n"];
+    if (found === undefined) continue;
+    // Groups parted by marks that differ are no number read for certain: none is.
+    const tokens = numberOf(found);
+    return tokens !== undefined && tokens > 0 ? tokens : undefined;
+  }
+  return undefined;
+}
+
+/** A number as written (`N`), where every mark between its groups is of one kind: one and the same mark, or white space throughout. */
+function numberOf(written: string): number | undefined {
+  const marks = written.match(/\D+/g) ?? [];
+  const space = marks.every((mark) => /^\s+$/.test(mark));
+  if (!space && marks.some((mark) => mark !== marks[0])) return undefined;
+  const tokens = Number(written.replace(/\D/g, ""));
+  return Number.isFinite(tokens) ? tokens : undefined;
+}
+
+/**
+ * What a provider's refusal of a request as too long says of it, where its words say it: the tokens
+ * the request came to (`count`), the most its model takes (`maximum`), and how far past that the
+ * request went (`past`, where that is all it gives). Each is absent where the words give none.
+ */
+export function refusedTokens(words: string): { count?: number; maximum?: number; past?: number } {
+  const count = numberIn(words, COUNTS);
+  const maximum = numberIn(words, MAXIMA);
+  const past = numberIn(words, [PAST]);
+  return { ...(count !== undefined ? { count } : {}), ...(maximum !== undefined ? { maximum } : {}), ...(past !== undefined ? { past } : {}) };
+}
+
 /**
  * A provider's stop reasons for a request it refused under its own policy, as pi-ai keeps them
  * (`rawStopReason`): Anthropic's refusal and its stop for content its filters flagged, OpenAI's
@@ -97,12 +181,15 @@ function byStatus(status: number, words: string): CallFailureKind {
   if (status === 429) return CREDIT.test(words) ? "credit" : "overloaded";
   if (status === 503 || status === 529) return "overloaded";
   if (status >= 500) return "server";
-  return TOO_LONG.test(words) ? "too-long" : "invalid";
+  return "invalid";
 }
 
 /**
  * What broke a call, by what the layer knew of it and else by its words. A refusal is known by the
- * provider's stop reason first; by its words only where its server answered no status, or 400.
+ * provider's stop reason first; by its words only where its server answered no status, or 400. A
+ * request too long for its model is known by Pi's verdict on its answer (`FailureFacts.overflow`),
+ * whatever its status: the one judge of it, which the run goes by when it makes room and sends it
+ * again.
  */
 export function failureOf(words: string, facts: FailureFacts = {}): CallFailure {
   const said = Number(STATUS.exec(words.trim())?.[1]);
@@ -111,14 +198,14 @@ export function failureOf(words: string, facts: FailureFacts = {}): CallFailure 
   const refused = (facts.stop !== undefined && Object.hasOwn(REFUSING_STOPS, facts.stop)) || ((status === undefined || status === 400) && REFUSED.test(words));
   const kind: CallFailureKind = refused
     ? "refused"
-    : status !== undefined
-      ? byStatus(status, words)
-      : facts.unmade === true
-        ? "unmade"
-        : facts.silent === true
-          ? "timeout"
-          : TOO_LONG.test(words)
-            ? "too-long"
+    : facts.overflow === true
+      ? "too-long"
+      : status !== undefined
+        ? byStatus(status, words)
+        : facts.unmade === true
+          ? "unmade"
+          : facts.silent === true
+            ? "timeout"
             : CREDIT.test(words)
               ? "credit"
               : KEY.test(words)
@@ -182,6 +269,11 @@ export function retriesOf(terms: RetryTerms, failure: CallFailure, own?: number)
 export function retried(terms: RetryTerms, failure: CallFailure, tried: number, retries = retriesOf(terms, failure)): boolean {
   if (tried >= retries) return false;
   return failure.kind === "refused" || ((RETRIED_KINDS as readonly CallFailureKind[]).includes(failure.kind) && terms.kinds.includes(failure.kind));
+}
+
+/** The wait its provider asked for, as a try waits it (`calls.retryWaitAsAsked`, never past `calls.maxRetryWaitSeconds`); undefined where it asked none or the settings keep to none. */
+export function askedWaitOf(terms: RetryTerms, asked: number | undefined): number | undefined {
+  return terms.asked && asked !== undefined ? Math.min(terms.most, asked) : undefined;
 }
 
 /** The wait before a try, in milliseconds: `tried` tries made again before it, the wait grown that many times, the provider's asked wait where it is kept to, never past the longest. */

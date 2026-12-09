@@ -34,7 +34,7 @@ function rig(shared: SharedWindows, answers: readonly Answer[], between: (() => 
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, { user: "u1", chat: "c1", session: "s1", turn: "t1" }, "run-1", clock);
   const keptAll: KeptWindow[] = [];
-  const window = new Window({ agent: SCOUT, trace, ratio: terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep: (state) => keptAll.push(state), shared }, [], [], kept);
+  const window = new Window({ agent: SCOUT, trace, ratio: () => terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep: (state) => keptAll.push(state), shared }, [], [], kept);
   const tools: LoopTool[] = [
     { name: "open", description: "Fixture open.", parameters: { type: "object", properties: {} }, run: async (args) => said(JSON.stringify(await window.open(String((args as JsonObject)["name"]))).slice(0, 20)) },
     { name: "wait", description: "Fixture wait.", parameters: { type: "object", properties: {} }, run: async () => (await between.shift()?.(), said("Waited.")) },

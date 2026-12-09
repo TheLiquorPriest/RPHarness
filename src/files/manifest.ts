@@ -70,5 +70,6 @@ export function parseManifest(file: FileText, name: string): { manifest?: ToolMa
   }
   const written = command !== undefined ? { kind: "command-tool" as const, runs: command } : address !== undefined ? { kind: "http-tool" as const, runs: address } : undefined;
   if (problems.length > 0 || runs === undefined) return { problems, ...(written !== undefined ? { written } : {}) };
-  return { manifest: { name, family, parameters: takes as JsonObject, runs, ...(typeof timeout === "number" ? { timeout } : {}), path: file.path, level: file.level }, problems, ...(written !== undefined ? { written } : {}) };
+  // `reading: true`: its answer is something it read, which can be asked again and does nothing twice (`HostTool.reading`); the harness gives it `whole` and `into`.
+  return { manifest: { name, family, parameters: takes as JsonObject, runs, ...(typeof timeout === "number" ? { timeout } : {}), ...(raw.reading === true ? { reading: true as const } : {}), path: file.path, level: file.level }, problems, ...(written !== undefined ? { written } : {}) };
 }

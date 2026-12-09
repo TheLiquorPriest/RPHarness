@@ -273,9 +273,14 @@ export type TraceEvent =
   /**
    * A model call's answer, whole: its text, its thinking where the provider gave it, its tool calls,
    * why it stopped, its tokens, its time; or its failure. `cache`: what it asked of its provider's
-   * cache and what came of it, where the model layer said what it asked.
+   * cache and what came of it, where the model layer said what it asked. `pastWindow`: its provider
+   * read the request past the model's window and answered (pi-ai's `isContextOverflow`, given the
+   * window): the answer stands, and nothing is sent again. `cutToFit`: its provider cut the request
+   * to fit the model's window and stopped at its length with nothing written (the same judge): no
+   * part of the work, never given back as an answer; the request is sent again smaller while its
+   * tries last.
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; pastWindow?: true; cutToFit?: true }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.
@@ -421,10 +426,12 @@ export type TraceEvent =
    * (`note`), brought them back whole (`restore`), or went on in a fresh window with what it kept
    * (`handoff`); or what its window did of itself: an item handed again because its text changed put
    * its newer copy in the place of the one before, which left the window (`replaced`, the copy that
-   * left). Each thing by its id in the window's ledger, with its size; what the change spares on each
-   * later call, and what it costs once, in tokens.
+   * left), or a request that would not fit its model, or was refused as too long, had its largest
+   * answers turned into their lines, the largest first (`rescued`). Each thing by its id in the
+   * window's ledger, with its size; what the change spares on each later call, and what it costs
+   * once, in tokens.
    */
-  | { kind: "window"; action: "let_go" | "note" | "restore" | "handoff" | "replaced"; items: WindowItem[]; sparedTokens: number; costTokens: number }
+  | { kind: "window"; action: "let_go" | "note" | "restore" | "handoff" | "replaced" | "rescued"; items: WindowItem[]; sparedTokens: number; costTokens: number }
   /**
    * A session opened, closed, forked from another (`from`, the session it was forked from), or opened
    * again: by the owner's undo of his own close (`by`), or because the turn that closed it left the

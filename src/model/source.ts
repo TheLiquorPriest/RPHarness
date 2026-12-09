@@ -4,7 +4,7 @@
 // (testing/rig), in the same shape, so a runner takes either.
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent } from "../contract";
 import type { FailureFacts } from "./failure";
 
@@ -102,6 +102,8 @@ export interface LayerOptions {
   /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
   retries?: number;
   cache?: CacheShape;
+  /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`): what the throttle's estimate of the call is made at. Absent: `tokens.charsPerToken`. */
+  ratio?: number;
 }
 
 export interface ModelSource {

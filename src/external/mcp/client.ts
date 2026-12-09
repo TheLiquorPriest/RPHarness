@@ -23,6 +23,8 @@ export interface McpTool {
   name: string;
   description?: string;
   inputSchema: JsonObject;
+  /** The server marks it as reading only (`annotations.readOnlyHint`): it changes nothing, so a second call does nothing twice. */
+  readOnly?: true;
 }
 
 /** A tool call's result as the server gives it. */
@@ -299,7 +301,7 @@ export class McpClient {
           do {
             const page = await client.#request("tools/list", cursor !== undefined ? { cursor } : {}, signal);
             const listed = isObject(page) && Array.isArray(page.tools) ? page.tools : [];
-            for (const tool of listed) if (isObject(tool) && typeof tool.name === "string") tools.push({ name: tool.name, ...(typeof tool.description === "string" ? { description: tool.description } : {}), inputSchema: isObject(tool.inputSchema) ? (tool.inputSchema as JsonObject) : { type: "object", properties: {} } });
+            for (const tool of listed) if (isObject(tool) && typeof tool.name === "string") tools.push({ name: tool.name, ...(typeof tool.description === "string" ? { description: tool.description } : {}), inputSchema: isObject(tool.inputSchema) ? (tool.inputSchema as JsonObject) : { type: "object", properties: {} }, ...(isObject(tool.annotations) && tool.annotations.readOnlyHint === true ? { readOnly: true as const } : {}) });
             cursor = isObject(page) && typeof page.nextCursor === "string" && page.nextCursor !== "" ? page.nextCursor : undefined;
           } while (cursor !== undefined);
           client.tools = tools;

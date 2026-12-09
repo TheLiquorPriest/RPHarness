@@ -28,6 +28,12 @@ export interface SessionHeader {
   agent?: string;
   /** For a standing session (`kind: "standing"`): its key (`character:c-12`). */
   key?: string;
+  /**
+   * The characters to a token what its agent was handed at its start was laid at, where that laying
+   * held a size (an item at hand, one past the door): laid again as the session goes on, an unchanged
+   * thing is the same bytes, and its provider's cache holds. Absent where it held none.
+   */
+  laidAt?: number;
 }
 
 interface EntryBase {
@@ -99,6 +105,8 @@ export interface MessageEntry extends EntryBase {
   text: string;
   stop: string;
   error?: string;
+  /** Its provider cut the request to fit and wrote nothing (`call_ended.cutToFit`): a call made, no part of the work, never given back. */
+  cutToFit?: true;
 }
 
 /** A tool call of the lead, as it ran: by `tool_use` when `via` says so. */
@@ -122,6 +130,19 @@ export interface ResultEntry extends EntryBase {
   error?: true;
   /** The path, as agents see the files, of the file that holds the whole answer. */
   file?: string;
+  /** The answer was cut to fit and its whole kept nowhere (`ToolResult.notKept`): the text is all there is. */
+  notKept?: true;
+}
+
+/** What a session keeps of a call's answer for a rescue in a later run (`GateDeps.recorded`): the file that holds it whole, where one does, or that it was cut and its whole kept nowhere. */
+export interface RecordedAnswer {
+  file?: string;
+  notKept?: true;
+}
+
+/** What a result entry says of its answer's whole (`RecordedAnswer`). */
+export function recordedOf(entry: ResultEntry): RecordedAnswer {
+  return { ...(entry.file !== undefined ? { file: entry.file } : {}), ...(entry.notKept === true ? { notKept: true as const } : {}) };
 }
 
 /**
@@ -446,6 +467,8 @@ export class SessionLog {
   /** For a standing session: the stretch each entry of a stretch's work belongs to, and each stretch's last entry. */
   readonly #stretchOf = new Map<string, string>();
   readonly #stretchTips = new Map<string, string>();
+  /** What came back to each call, by its id, the newest where an id was answered twice. */
+  readonly #results = new Map<string, ResultEntry>();
 
   constructor(entries: readonly SessionEntry[] = []) {
     for (const entry of entries) this.add(entry);
@@ -457,6 +480,7 @@ export class SessionLog {
     this.entries.push(entry);
     this.#byId.set(entry.id, entry);
     this.#work(entry);
+    if (entry.type === "result") this.#results.set(entry.callId, entry);
     const stretch = entry.type === "stretch" ? entry.stretch : entry.parent === null ? undefined : this.#stretchOf.get(entry.parent);
     if (stretch !== undefined) {
       this.#stretchOf.set(entry.id, stretch);
@@ -529,6 +553,11 @@ export class SessionLog {
         return;
       }
     }
+  }
+
+  /** What came back to a call, by its id, as the file keeps it: its text as the model first read it, and the file that holds it whole where one does (`ResultEntry.file`). */
+  result(callId: string): ResultEntry | undefined {
+    return this.#results.get(callId);
   }
 
   get(id: string): SessionEntry | undefined {

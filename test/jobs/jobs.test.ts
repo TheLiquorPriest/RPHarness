@@ -195,11 +195,11 @@ describe("a job an agent starts", () => {
   });
 
   test("the day's job tokens take a token read again from the cache at the player's weight, a tenth by default, and in full with the weight at 1", async () => {
-    /** What a second start is answered, once a first job's one call sent 100 tokens without the cache, read 9,000 from it, and wrote 50. */
+    /** What a second start is answered, once a first job's one call sent 100 tokens without the cache, read 9,000 from it, and wrote 50. The keeper runs on a connection of its own: what its provider reports of its short request is no count of the lead's. */
     const counted = async (config: string): Promise<string> => {
       const s = (open = await stage({
         config,
-        files: { ".agents/lead.md": LEAD, ".agents/keeper.md": KEEPER() },
+        files: { ".agents/lead.md": LEAD, ".agents/keeper.md": KEEPER("fixture-line") },
         answers: routed([start("start-1"), reply("The tower is quiet."), start("start-2"), reply("Still quiet.")], [{ pieces: [{ text: "Fixture count: seven." }], usage: { input: 100, cacheRead: 9_000, output: 50 } }]),
       }));
       await s.turn(request("t1", { lead: "lead" }));

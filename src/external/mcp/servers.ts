@@ -135,6 +135,8 @@ export class McpServers {
               description: text?.description ?? tool.description ?? "",
               parameters: tool.inputSchema,
               switchable: { kind: "mcp-server", name: server.name, target: McpServers.target(server) },
+              // One its server marks as reading only is a reading tool: the harness gives it `whole` and `into`.
+              ...(tool.readOnly === true ? { reading: true as const } : {}),
               run: (args, ctx) => this.#call(ctx.scope.user, server, tool.name, name, args, ctx.signal, terms, words),
             };
           }),

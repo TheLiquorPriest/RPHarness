@@ -43,7 +43,7 @@ export interface SettingAdvice {
 /** A setting as the code that reads it declares it: what a page needs to show it, to check a value before writing it, and to say what it is for. */
 export interface SettingDef {
   /**
-   * The key as a config file writes it, dotted (`limits.turn.calls`), with a named part where a file chooses the name: `<connection>` where a setting set per connection names its connection, `<definition>` where a setting set per agent definition names the definition (`agents.<definition>.sampling.temperature`), `<profile>` where a setting set per profile names the profile, `<selector>` what a profile's row is for: a definition's name, `lane:<lane>`, `tier:<tier>` or `*`, and `<key>` where a setting set for each standing session names the session by its key (`standing.<key>.profile`; `gm`, `character:<id>`, `ensemble:<slug>`). A key may hold two named parts, `<profile>` then `<selector>` (`profiles.<profile>.<selector>.effort`).
+   * The key as a config file writes it, dotted (`limits.turn.calls`), with a named part where a file chooses the name: `<connection>` where a setting set per connection names its connection, `<definition>` where a setting set per agent definition names the definition (`agents.<definition>.sampling.temperature`), `<profile>` where a setting set per profile names the profile, `<selector>` what a profile's row is for: a definition's name, `lane:<lane>`, `tier:<tier>` or `*`, `<key>` where a setting set for each standing session names the session by its key (`standing.<key>.profile`; `gm`, `character:<id>`, `ensemble:<slug>`), and `<tool>` where a setting set per tool names the tool (`results.door.<tool>`). A key may hold two named parts, `<profile>` then `<selector>` (`profiles.<profile>.<selector>.effort`).
    * A time or a size ends with its unit (`Ms`, `Seconds`, `Minutes`, `Hours`, `Days`, `Bytes`, `KiB`, `MiB`, `Chars`, `Tokens`, `Words`, `Lines`, `Feet`; under `limits` the last part is the unit itself: `limits.turn.seconds`), which a page shows beside it; a count names what it counts.
    */
   readonly key: string;
@@ -52,6 +52,12 @@ export interface SettingDef {
   readonly advice?: readonly SettingAdvice[];
   /** What holds where no level sets it, as a config file writes it: null for nothing, whose meaning `unset` gives where it has one, else `none`. */
   readonly default: JsonValue;
+  /**
+   * For a key with one named part: the value shipped for some names, apart from `default`, which
+   * holds for every other name (`results.door.skill_load: ~`). A value a level sets for a name stands
+   * over its shipped value, as over any default.
+   */
+  readonly defaults?: Readonly<Record<string, JsonValue>>;
   /** What no value means, in a page's words, where the default is null or `~` may be set: "no limit". */
   readonly none?: string;
   /**

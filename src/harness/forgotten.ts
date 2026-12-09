@@ -166,3 +166,74 @@ export async function agentFilesOf(files: Environment["files"], user: string, ch
   }
   return [...out].sort();
 }
+
+/** Who a window's files name: its members as written (`@<key>` or a definition's name) and the writers of its lines. */
+async function windowNames(files: Environment["files"], at: { user: string; chat: string; session: string }, folder: string): Promise<{ members: string[]; writers: string[] }> {
+  const members: string[] = [];
+  const writers: string[] = [];
+  for (const file of ["record.jsonl", "said.jsonl", "versions.jsonl"]) {
+    const read = await files.read(at, `${folder}${file}`);
+    if (read.status !== "read") continue;
+    for (const raw of read.text.split("\n")) {
+      if (raw.trim() === "") continue;
+      let line: Record<string, unknown>;
+      try {
+        line = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      for (const field of ["by", "from"]) if (typeof line[field] === "string") writers.push(line[field] as string);
+      if (typeof line["owner"] === "string") members.push(line["owner"]);
+      for (const field of ["writers", "readers"]) if (Array.isArray(line[field])) for (const one of line[field] as unknown[]) if (typeof one === "string") members.push(one);
+      if (Array.isArray(line["add"])) for (const one of line["add"] as unknown[]) if (typeof one === "object" && one !== null && typeof (one as { who?: unknown }).who === "string") members.push((one as { who: string }).who);
+    }
+  }
+  return { members, writers };
+}
+
+/**
+ * What is shared with a session that stays, stays whole. A window goes whole only where every
+ * member it names is the key of a forgotten session and every line in it was written by a
+ * forgotten session; a member named by a definition's name is open to every agent of it in the
+ * chat, so such a window is the chat's own and stays. Within a taken folder, a key that is not a
+ * kept standing session's is the folder's own session's (its lead's, its helpers'); everyone (`*`)
+ * is the turn's own. A taken folder that holds a window that stays is not named whole: every other
+ * file of it is named instead. A chat-level window (`Places.windows`) goes whole only where every
+ * member and every writer is a taken standing session's key. Answers the folders and files to name.
+ */
+export async function windowsOf(files: Environment["files"], user: string, chat: string, session: string, folders: readonly string[], keptKeys: ReadonlySet<string>, takenKeys: ReadonlySet<string>): Promise<{ folders: string[]; files: string[] }> {
+  const at = { user, chat, session };
+  const outFolders: string[] = [];
+  const outFiles: string[] = [];
+  const keptIn = (names: { members: string[]; writers: string[] }): boolean =>
+    names.members.some((one) => one !== "*" && (!one.startsWith("@") || keptKeys.has(one.slice(1)))) || names.writers.some((one) => keptKeys.has(one));
+  for (const folder of folders) {
+    const found = await files.find(at, { by: "glob", pattern: "**/windows/*/record.jsonl", path: folder, limit: Number.POSITIVE_INFINITY });
+    const staying: string[] = [];
+    if (found.status === "found") {
+      for (const hit of found.hits) {
+        const window = hit.path.slice(0, hit.path.length - "record.jsonl".length);
+        if (keptIn(await windowNames(files, at, window))) staying.push(window);
+      }
+    }
+    if (staying.length === 0) {
+      outFolders.push(folder);
+      continue;
+    }
+    const every = await files.find(at, { by: "glob", pattern: "**/*", path: folder, limit: Number.POSITIVE_INFINITY });
+    if (every.status === "found") for (const hit of every.hits) if (hit.type === "file" && !staying.some((window) => hit.path.startsWith(window))) outFiles.push(hit.path);
+  }
+  const chatWindows = (await files.places(at)).windows;
+  if (chatWindows !== undefined && takenKeys.size > 0) {
+    const found = await files.find(at, { by: "glob", pattern: "*/record.jsonl", path: chatWindows, limit: Number.POSITIVE_INFINITY });
+    if (found.status === "found") {
+      for (const hit of found.hits) {
+        const window = hit.path.slice(0, hit.path.length - "record.jsonl".length);
+        const names = await windowNames(files, at, window);
+        const ours = (one: string): boolean => takenKeys.has(one.startsWith("@") ? one.slice(1) : one);
+        if (names.members.length > 0 && names.members.every(ours) && names.writers.every(ours)) outFolders.push(window);
+      }
+    }
+  }
+  return { folders: outFolders, files: outFiles.sort() };
+}

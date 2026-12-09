@@ -1760,3 +1760,8 @@ function heardEvent(heard: Heard, wake: boolean, taken: "start" | "request" | "l
 }
 
 export type { CauseIds };
+
+/** Every standing session's key the chat's list names. */
+export async function standingKeysOf(store: StorePort, user: string, chat: string): Promise<string[]> {
+  return Object.keys(keysOf(await store.get({ user }, chatKeys(chat))));
+}

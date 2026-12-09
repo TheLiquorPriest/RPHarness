@@ -235,3 +235,33 @@ test("F: s1 forgotten under whose turn a standing session's helper ran: the help
   const db = readFileSync(join(s.dir, "files", "chats", "wren-hale", CHAT, "rph.sqlite"));
   expect(db.includes(mark("gm", "delegated"))).toBe(true);
 }, 120_000);
+
+test("G: a window shared with a session that stays stays whole; a chat-level window only the forgotten session held goes whole", async () => {
+  const s = (open = await stage({
+    durable: true,
+    files: {
+      ".agents/chief.md": def("chief", "say, window"),
+      ".agents/gm.md": "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [window, window_write]\n---\nFixture GM: rule on what you are asked.\n",
+    },
+    answers: [
+      { pieces: [{ call: "window", args: { make: { name: "table", life: "scene", members: [{ who: "@gm", as: "writer" }], parts: [{ name: "notes", text: mark("one", "table") }] } }, id: "w-1" }] },
+      { pieces: [{ call: "say", args: { to: "@gm", text: mark("one", "say"), wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "window", args: { make: { name: "ledger", life: "chat", members: [], parts: [{ name: "notes", text: mark("gm", "ledger") }] } }, id: "w-2" }] },
+      { pieces: [{ text: mark("gm", "answer") }] },
+      { pieces: [{ text: `<reply>${mark("one", "reply-t1")}</reply>` }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief", scope: scope("s1", "t1"), prompt: [{ role: "user", content: mark("one", "prompt-t1") }] }))).outcome.status).toBe("released");
+  expect(Object.keys(holding(s.dir, [mark("gm", "ledger")])).length).toBeGreaterThan(0);
+  // s1 forgotten, the standing session kept: s1's window, which the standing session is a member of, stays whole; the rest of s1 goes.
+  const one = await s.harness.sessions.forget(scope("s1", "t1"));
+  if (!("folders" in one)) throw new Error(`Not forgotten: ${JSON.stringify(one)}`);
+  expect(one.folders).not.toContain("sessions/s1/");
+  expect(Object.keys(holding(s.dir, [mark("one", "table")])).length).toBeGreaterThan(0);
+  expect(holding(s.dir, [mark("one", "prompt-t1"), mark("one", "reply-t1")])).toEqual({});
+  // The standing session forgotten: the chat-level window only it held goes whole.
+  const gm = await s.harness.sessions.forget(scope("st-gm", "t1"));
+  if (!("folders" in gm)) throw new Error(`Not forgotten: ${JSON.stringify(gm)}`);
+  expect(gm.folders.some((folder) => folder.includes("ledger"))).toBe(true);
+  expect(holding(s.dir, [mark("gm", "ledger")])).toEqual({});
+}, 120_000);

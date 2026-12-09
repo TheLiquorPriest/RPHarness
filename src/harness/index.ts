@@ -30,7 +30,7 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { type AgentStart, agentFilesOf, answersOfCalls, filesOf, foldersOf, heldOutside, takeOutside } from "./forgotten";
+import { type AgentStart, agentFilesOf, answersOfCalls, filesOf, foldersOf, heldOutside, takeOutside, windowsOf } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -49,8 +49,8 @@ import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
-import { StandingRecords } from "../durable/standing";
-import { Standing, standingAgentsOf } from "../standing/standing";
+import { StandingRecords, standingSession } from "../durable/standing";
+import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
 import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
@@ -443,9 +443,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
               // The taken helpers that ran in a kept session's run: a helper is its starter's, whatever run it ran in.
               const helpers = starts.flatMap((start) => (start.handle !== undefined && start.ranIn?.turn !== undefined && !taken.sessions.has(start.ranIn.session) ? [{ handle: start.handle, session: start.ranIn.session, turn: start.ranIn.turn }] : []));
               const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, { ...taken, helpers });
-              const folders = await foldersOf(env.files, scope.user, scope.chat, taken.sessions);
-              const files = [...new Set([...(await filesOf(env, scope.user, scope.chat, taken.sessions, folders)), ...(await agentFilesOf(env.files, scope.user, scope.chat, starts, folders))])].sort();
-              const answersOf = (callIds: readonly string[]) => answersOfCalls(env.files, scope.user, scope.chat, scope.session, callIds, folders);
+              const sessionFolders = await foldersOf(env.files, scope.user, scope.chat, taken.sessions);
+              // What is shared with a session that stays stays whole: a taken folder holding such a window is named file by file around it; a chat-level window only the taken standing sessions held goes whole.
+              const keys = await standingKeysOf(env.store, scope.user, scope.chat);
+              const takenKeys = new Set(keys.filter((key) => taken.sessions.has(standingSession(key))));
+              const tree = await windowsOf(env.files, scope.user, scope.chat, scope.session, sessionFolders, new Set(keys.filter((key) => !takenKeys.has(key))), takenKeys);
+              const folders = tree.folders;
+              const files = [...new Set([...tree.files, ...(await filesOf(env, scope.user, scope.chat, taken.sessions, sessionFolders)), ...(await agentFilesOf(env.files, scope.user, scope.chat, starts, sessionFolders))])].sort();
+              const answersOf = (callIds: readonly string[]) => answersOfCalls(env.files, scope.user, scope.chat, scope.session, callIds, sessionFolders);
               // The handles of the taken agents that ran in a kept session's run: the standing sessions' agents, and the helpers that ran there.
               const rows = { standing: (await standingAgentsOf(env.store, scope.user, scope.chat, taken.sessions)).map((one) => one.handle), helpers: helpers.map((one) => one.handle) };
               return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, answersOf, rows, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });

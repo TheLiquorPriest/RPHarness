@@ -35,7 +35,7 @@ function clock() {
 }
 
 const MODEL = { id: "claude-sonnet-4-5", api: "anthropic-messages", provider: "anthropic" } as Model<Api>;
-const ANSWER = { role: "assistant", content: [], stopReason: "stop", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 } } as unknown as AssistantMessage;
+const ANSWER = { role: "assistant", content: [], stopReason: "stop", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } as unknown as AssistantMessage;
 const MINUTES = 60_000;
 
 /** A request of `by` under the session, due a read four minutes on while `working` says so; `read` counts the reads made of it. */
@@ -46,6 +46,7 @@ function sentBy(by: string, working: () => boolean, made: string[], heard: Layer
     soonest: 5 * MINUTES,
     margin: 1 * MINUTES,
     model: MODEL,
+    priced: false,
     options: { cacheRetention: "short", sessionId: "user/session-a" },
     read: async () => {
       made.push(by);

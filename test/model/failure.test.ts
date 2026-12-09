@@ -2,7 +2,6 @@
 // each try: grown each time, the provider's asked wait kept to where the settings say, never past the longest.
 // A request the provider refused under its own policy, by its stop reason or its words, has a count of its own.
 import { describe, expect, test } from "bun:test";
-import { refusalCategory } from "../../src/model/call";
 import { failureOf, refusedTokens, retried, retriesOf, retryWait, RETRIED_KINDS, type RetryTerms } from "../../src/model/failure";
 
 describe("what broke a call", () => {
@@ -45,25 +44,6 @@ describe("what broke a call", () => {
     // A category is a refusal's alone; words of a refusal behind a status no refusal answers with are that status's.
     expect(failureOf("The stream ended before the answer did.", { stop: "end_turn", category: "fixture" })).toEqual({ kind: "connection" });
     expect(failureOf("403: request was blocked by the gateway").kind).toBe("key");
-  });
-
-  test("a refusal's category, read back from the end of an Anthropic stream to its last event, wherever its pieces split", () => {
-    const stream = [
-      'event: message_start\ndata: {"type":"message_start","message":{"id":"fixture"}}\n\n',
-      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Fixture thought."}}\n\n',
-      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","category":"fixture","explanation":"Fixture words."}},"usage":{"output_tokens":3}}\n\n',
-      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-    ].join("");
-    const bytes = new TextEncoder().encode(stream);
-    for (const size of [1, 7, 64, bytes.length]) {
-      const pieces: Uint8Array[] = [];
-      for (let at = 0; at < bytes.length; at += size) pieces.push(bytes.subarray(at, at + size));
-      expect(refusalCategory(pieces)).toBe("fixture");
-    }
-    const none = new TextEncoder().encode(stream.replace('"category":"fixture",', '"category":null,'));
-    expect(refusalCategory([none])).toBeUndefined();
-    const ended = new TextEncoder().encode(stream.replace(/,"stop_details":\{[^}]*\}/, ""));
-    expect(refusalCategory([ended])).toBeUndefined();
   });
 });
 

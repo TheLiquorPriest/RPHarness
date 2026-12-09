@@ -26,19 +26,20 @@
 // reads them at the levels every chat shares; an agent's call reads them at its chat's levels. A desk
 // is kept only for a user the host answered for: one whose documents the host refused leaves none.
 
-import type { StreamFn } from "@earendil-works/pi-agent-core";
-import type { Api, Model, Provider } from "@earendil-works/pi-ai";
-import { cleanupSessionResources, createAssistantMessageEventStream, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
+import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/pi-ai";
+import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { ConnectionView, Effort, JsonObject, JsonValue, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
 import type { Connection } from "./book";
-import { Book } from "./book";
+import { Book, providerIdOf, withoutValues } from "./book";
 import type { CallDeps } from "./call";
-import { agentShapeOf, makeCall, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
+import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
+import { type ConnectionProvider, type Listed, connectionProvider } from "./provider";
+import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { isRecord } from "../contract/json";
 import { KINDS, builtInProviders, kindOf } from "./kinds";
@@ -118,6 +119,8 @@ export interface ModelLayer extends ModelSource {
   toolSecret(user: string, name: string): Promise<string | undefined>;
   /** His MCP servers' sign-ins as the secrets document keeps them (`SecretsDoc.servers`), by `mcp__<server>|<address>`: for the external side's sign-ins alone, never a page's, a trace's or a model's. */
   serverSignIns(user: string): ServerSignIns;
+  /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts), each holding no secret of his. The harness's own, for its seats: never handed to a host. */
+  models(user: string): Models;
   /** Ends open sign-ins and waits for the documents to be written. */
   close(): Promise<void>;
 }
@@ -203,7 +206,6 @@ interface Desk {
   book: Book;
   calls: CallDeps;
   signIn: SignInApi & { close(): void };
-  streamFn: StreamFn;
 }
 
 export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
@@ -215,8 +217,6 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
   registerLazyOAuthFlows();
 
-  /** Each model `agentModel` made, with the user's choice it was made for. */
-  const made = new WeakMap<Model<Api>, UserChoice>();
   /** Each user's desk, by the user, made the first time the layer acts for him. */
   const desks = new Map<string, Desk>();
 
@@ -226,18 +226,40 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     if (known !== undefined) return known;
     // A key given for another place than its connection goes to waits on the host's switches, asked for the connection at its place.
     const switchedOn = async (thing: Switchable): Promise<boolean> => deps.switches !== undefined && (await deps.switches.state(user, thing)) === "on";
-    const book = new Book({ store: deps.store, scope: { user }, log: deps.log, switchedOn });
+    /** Each connection's provider as set, by the connection's id, with the connection it was set for (provider.ts). */
+    const set = new Map<string, string>();
+    // His connections' providers follow his connections: set when one is new, replaced when it changed, deleted when it went.
+    const changed = (connections: readonly Connection[]): void => {
+      const now = new Set<string>();
+      for (const c of connections) {
+        const kind = kindOf(c.provider);
+        if (kind === undefined) continue;
+        now.add(c.id);
+        // A provider holds no secret: it is set for the connection without its headers' values, and a value changed alone replaces none (its auth reads them at each call).
+        const bare = withoutValues(c);
+        const as = JSON.stringify(bare);
+        if (set.get(c.id) === as) continue;
+        set.set(c.id, as);
+        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal)));
+      }
+      for (const id of set.keys()) {
+        if (now.has(id)) continue;
+        set.delete(id);
+        pi.deleteProvider(providerIdOf(id));
+      }
+    };
+    const book = new Book({ store: deps.store, scope: { user }, log: deps.log, switchedOn, changed });
     const pi = createModels({ credentials: book.credentials, authContext: NOWHERE });
     for (const provider of [...builtInProviders(), ...(deps.providers ?? [])]) pi.setProvider(provider);
-    const calls: CallDeps = { pi, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const request: CallDeps["request"] = (model, context, options) => {
+      const provider = pi.getProvider(model.provider);
+      if (provider === undefined) throw new Error(`The connection names a provider that isn't offered.`);
+      return provider.streamSimple(model, normalizeContext(context), options);
+    };
+    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
-    // A model made for another user's agent is none of this desk's: its call goes on no connection of his.
-    const streamFn = streamFunction(calls, (model) => {
-      const choice = made.get(model);
-      return choice?.user === user ? choice : undefined;
-    });
-    const desk: Desk = { book, calls, signIn, streamFn };
+    const desk: Desk = { book, calls, signIn };
     desks.set(user, desk);
     // A user the host refused, as one it does not serve, keeps no desk: his name holds nothing here.
     void book.answered.then((answered) => {
@@ -268,22 +290,25 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
 
   /**
    * A compatible server's own list of its models (`GET …/models`, Anthropic's under `/v1`), with what
-   * it says of each one's limits: no redirect followed, since its key and headers would go with it,
-   * and no more of it read than `calls.maxModelListMiB`. A list has no chat in view: its settings are the
-   * levels every chat shares.
+   * it says of each one's limits, asked with the key and headers the connection's auth resolved
+   * (provider.ts): no redirect followed, since its key and headers would go with it, and no more of it
+   * read than `calls.maxModelListMiB`. A list has no chat in view: its settings are the levels every
+   * chat shares.
    */
-  const serverModels = async (desk: Desk, c: Connection, api: string): Promise<(ModelChoice & { reported: ModelLimitsEntry })[]> => {
-    const { book, calls } = desk;
+  const serverModels = async (calls: CallDeps, c: Connection, resolved: AuthResult, signal: AbortSignal): Promise<Listed[]> => {
     const settings = await calls.settings({ user: calls.user });
-    // Its key and headers' values go only where they were given for, or where the host's switches have the connection on.
-    const signing = await book.signing(c);
-    if ("waits" in signing) throw new Error(signing.waits);
-    const key = c.auth === "key" ? signing.key : undefined;
+    const secrets = async (): Promise<string[]> => calls.book.secretValues();
+    // What its auth found that keeps it from being signed is said in the auth's own words.
+    const { unmade } = unmadeIn(resolved.env);
+    if (unmade !== undefined) throw new Error(unmade.words);
+    const api = c.api ?? kindOf(c.provider)?.apis[0];
+    const key = c.auth === "key" ? resolved.auth.apiKey : undefined;
     const anthropic = api === "anthropic-messages";
     const signs: Record<string, string> = key === undefined ? {} : anthropic ? { "x-api-key": key } : { authorization: `Bearer ${key}` };
+    const headers = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
     const wait = deadline(settings, (ms) => `it didn't answer within ${ms}.`);
     try {
-      const response = await deps.fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...signing.headers }, redirect: "error", signal: wait.signal });
+      const response = await deps.fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...headers }, redirect: "error", signal: AbortSignal.any([signal, wait.signal]) });
       const text = await cappedText(response, settings.listMost * MEGABYTE);
       if (text === null) throw new Error(`${response.ok ? "" : `${response.status}: `}its answer is larger than ${settings.listMost} MB, more than is read. ${settingWords(MODELS.listMost)} says how much of it is read.`);
       if (!response.ok) throw new Error(failureWords(`${response.status}: ${text}`));
@@ -302,7 +327,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       });
     } catch (error) {
       const words = errorWords(wait.signal.aborted ? wait.signal.reason : error);
-      throw new Error(redact(`The server didn't list its models: ${REDIRECT_REFUSED.test(words) ? REDIRECT_WORDS : words}`, await book.secretValues(), settings));
+      throw new Error(redact(`The server didn't list its models: ${REDIRECT_REFUSED.test(words) ? REDIRECT_WORDS : words}`, await secrets(), settings));
     } finally {
       wait.clear();
     }
@@ -336,10 +361,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         const ended = signal === undefined ? timed.signal : AbortSignal.any([signal, timed.signal]);
         const shape = await shapeOf(calls, { connectionId: id, model: null, effort: "off" });
         const context = normalizeContext({ messages: [{ role: "user", content: terms.texts.testPrompt, timestamp: deps.now() }] });
-        const out = createAssistantMessageEventStream();
         // A test says how the connection stands now: it is never made again, and keeps nothing in the provider's cache.
-        await makeCall(calls, shape, context, { maxTokens: terms.settings.testRoom, sampling: {}, serialTools: false, cacheRetention: "none", retries: 0, carried: {} }, terms, ended, out);
-        const result = await out.result();
+        const result = await onConnection(calls, shape, context, { maxTokens: terms.settings.testRoom, sampling: {}, serialTools: false, cacheRetention: "none", retries: 0, carried: {} }, terms, ended).result();
         if (result.stopReason !== "error" && result.stopReason !== "aborted") return { ok: true, ms: deps.now() - t0, model: result.responseModel ?? result.model };
         return { ok: false, ms: deps.now() - t0, error: timed.signal.aborted ? errorWords(timed.signal.reason) : (result.errorMessage ?? "") };
       } catch (error) {
@@ -356,7 +379,14 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
       if (!kind.needsBaseUrl) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
-      const listed = await serverModels(desk, c, c.api ?? kind.apis[0]);
+      // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
+      const id = providerIdOf(c.id);
+      const provider = calls.pi.getProvider(id) as ConnectionProvider | undefined;
+      if (provider === undefined) throw new Error("That connection is no longer there: reload the page.");
+      const { errors } = await calls.pi.refresh({ providers: [id], force: true });
+      const failed = errors.get(id);
+      if (failed !== undefined) throw failed;
+      const listed = provider.listed();
       // What the server says of each model's limits is kept with the connection, for a model pi doesn't know.
       await book.noteReported(c, Object.fromEntries(listed.filter((m) => Object.keys(m.reported).length > 0).map((m) => [m.id, m.reported])));
       return listed.map(({ id, name }) => ({ id, name }));
@@ -386,11 +416,10 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const desk = deskOf(choice.user);
       // An agent whose connection is gone is made on the default's, as its calls go (`agentShapeOf`).
       const shape = await agentShapeOf(desk.calls, choice);
-      // A model of the agent's own: its user's stream function knows the agent's choice by it.
       const model: Model<Api> = { ...shape.model };
-      made.set(model, { ...choice });
       const cacheLong = getPromptCacheTtlMs(model, { cacheRetention: "long" });
-      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: desk.streamFn, limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
+      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands.
+      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: streamFunction(desk.calls, { ...choice }), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
     },
     async sentEffort(choice) {
       const shape = await shapeOf(deskOf(choice.user).calls, choice).catch(() => undefined);
@@ -406,6 +435,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     turnStarting: (user) => deskOf(user).book.refresh(),
     toolSecret: (user, name) => deskOf(user).book.toolSecret(name),
     serverSignIns: (user) => ({ load: (key) => deskOf(user).book.serverSignIn(key), save: (key, state) => deskOf(user).book.setServerSignIn(key, state) }),
+    models: (user) => deskOf(user).calls.pi,
     async close() {
       for (const desk of desks.values()) {
         desk.signIn.close();

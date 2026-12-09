@@ -34,12 +34,13 @@
 // of an earlier turn's. A cache mark (`cache_control`) is let go too: the provider places its own,
 // and a mark changes nothing of what the model is told.
 
-import type { AssistantMessage, ImageContent, Message, TextContent, Tool, ToolCall, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
-import { createAssistantMessageEventStream, normalizeContext } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEventStream, ImageContent, Message, TextContent, Tool, ToolCall, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import type { JsonObject, PassError, PassRequest, PassResult, PassSink } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import type { CallAsk, CallDeps, CallShape } from "./call";
-import { cacheOf, makeCall, shapeOf, signingOf, termsOf } from "./call";
+import { cacheOf, onConnection, shapeOf, termsOf } from "./call";
+import { unmadeCodeOf } from "./unmade";
 import { isRecord } from "../contract/json";
 import type { Sampling } from "./kinds";
 import type { ModelEffort } from "./source";
@@ -530,16 +531,15 @@ export async function passRequest(deps: CallDeps, request: PassRequest, sink: Pa
   let shape: CallShape;
   try {
     shape = await shapeOf(deps, { connectionId: request.connection, model: null, effort: effortOf(body) });
-    await signingOf(deps.book, shape.connection, shape.kind);
   } catch (error) {
     return fail("no-connection", errorWords(error));
   }
-  const out = createAssistantMessageEventStream();
+  let out: AssistantMessageEventStream;
   try {
     refuseUntaken(body.messages, shape);
     const call = shape.model.api === "openai-completions" ? whole(body, shape, terms.settings) : carried(body, shape, terms.settings);
     // A request passed through goes as it came: a system message in its middle goes in place unmarked.
-    void makeCall(deps, shape, call.context, call.ask, { ...terms, texts: { ...terms.texts, markNote: undefined } }, signal, out);
+    out = onConnection(deps, shape, call.context, call.ask, { ...terms, texts: { ...terms.texts, markNote: undefined } }, signal);
   } catch (error) {
     if (error instanceof NotCarried) return fail("not-carried", notPassedWords(error.message));
     throw error;
@@ -548,7 +548,8 @@ export async function passRequest(deps: CallDeps, request: PassRequest, sink: Pa
     if (event.type === "text_delta") sink.content(event.delta);
     else if (event.type === "thinking_delta") sink.reasoning(event.delta);
     else if (event.type === "done") return sink.finish(resultOf(event.message));
-    else if (event.type === "error") return fail(event.reason === "aborted" ? "stopped" : "provider", event.error.errorMessage ?? "");
+    // A call its connection could not sign was never sent: the connection is what failed.
+    else if (event.type === "error") return fail(event.reason === "aborted" ? "stopped" : unmadeCodeOf(event.error) !== undefined && unmadeCodeOf(event.error) !== "redirected" ? "no-connection" : "provider", event.error.errorMessage ?? "");
   }
   const result = await out.result();
   if (result.stopReason === "error" || result.stopReason === "aborted") return fail(result.stopReason === "aborted" ? "stopped" : "provider", result.errorMessage ?? "");

@@ -362,6 +362,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           day,
           {
             cachedWeight: settings.cachedWeight,
+            // It holds limits alone: calls and tokens, never a cost, which its own agents' count (`usage`) reports.
+            limits: true,
             ...(ask.over !== undefined ? { under: ask.over } : {}),
             ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}),
             ended: () => {

@@ -30,8 +30,7 @@
 // or a value for a connection's new place lets go of what it doesn't give again of the old one; what
 // a server reported stays only while the connection goes to that server; a new connection starts
 // with only what it is given, whatever was kept under its id before. A connection that signs in goes
-// to its provider's own address, as does one of a provider whose calls can't go through the layer's
-// own fetch (Google's, which would follow a redirect elsewhere and take the key with it); an address
+// to its provider's own address, as does one of a provider that takes none of its own (Google's); an address
 // holds no name or password. A save refuses a key shorter than `calls.minSecretChars`, from which length
 // a secret is taken out of a server's words wherever it stands (words.ts); a header's value may be
 // any length.
@@ -137,6 +136,8 @@ export interface BookDeps {
   log(text: string): void;
   /** Whether the host's switches have a thing on (§16): asked for a connection whose key and headers' values were given for another place than it goes to, or kept with no place. */
   switchedOn(thing: Switchable): Promise<boolean>;
+  /** Told the connections the book holds each time they are read or written anew: the layer keeps a provider for each (provider.ts). */
+  changed?(connections: readonly Connection[]): void;
 }
 
 /** What a call on a connection may send of its secrets: its key and headers' values; or, where they wait to be switched on at its place, the words that say so. */
@@ -162,7 +163,20 @@ function isHeaderNames(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
 
-/** Limits by model id, as kept: each a window and a longest reply in tokens and whether it takes pictures, audio and video, any of them there; null when it isn't that. */
+/** A price per million tokens: a number, none at least. */
+function isPrice(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** A model's price as kept (`ModelLimitsEntry.cost`); null when it isn't that. */
+function priceOf(value: unknown): ModelLimitsEntry["cost"] | null {
+  if (!isRecord(value)) return null;
+  const { input, output, cacheRead, cacheWrite } = value;
+  if (!isPrice(input) || !isPrice(output) || (cacheRead !== undefined && !isPrice(cacheRead)) || (cacheWrite !== undefined && !isPrice(cacheWrite))) return null;
+  return { input, output, ...(cacheRead !== undefined ? { cacheRead } : {}), ...(cacheWrite !== undefined ? { cacheWrite } : {}) };
+}
+
+/** Limits by model id, as kept: each a window and a longest reply in tokens, whether it takes pictures, audio and video, and its price, any of them there; null when it isn't that. */
 function limitRecord(value: unknown): Record<string, ModelLimitsEntry> | null {
   if (!isRecord(value)) return null;
   const out: Record<string, ModelLimitsEntry> = {};
@@ -171,12 +185,15 @@ function limitRecord(value: unknown): Record<string, ModelLimitsEntry> | null {
     const { contextWindow, maxTokens, pictures, audio, video } = entry;
     if ((contextWindow !== undefined && !isTokenCount(contextWindow)) || (maxTokens !== undefined && !isTokenCount(maxTokens))) return null;
     if ((pictures !== undefined && typeof pictures !== "boolean") || (audio !== undefined && typeof audio !== "boolean") || (video !== undefined && typeof video !== "boolean")) return null;
+    const cost = entry.cost === undefined ? undefined : priceOf(entry.cost);
+    if (cost === null) return null;
     const kept: ModelLimitsEntry = {
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       ...(pictures !== undefined ? { pictures } : {}),
       ...(audio !== undefined ? { audio } : {}),
       ...(video !== undefined ? { video } : {}),
+      ...(cost !== undefined ? { cost } : {}),
     };
     if (Object.keys(kept).length > 0) out[model] = kept;
   }
@@ -258,7 +275,7 @@ function checked(input: ConnectionInput, id: string): Connection {
   const baseUrl = typeof input.baseUrl === "string" && input.baseUrl.trim() !== "" ? addressOf(input.baseUrl) : undefined;
   // A sign-in's token is good at its provider alone, so its calls go nowhere else.
   if (baseUrl !== undefined && input.auth === "signin") throw new Error(`A connection that signs in to ${kind.name} goes to ${kind.name}'s own address: leave the address out.`);
-  if (baseUrl !== undefined && kind.ownAddress === true) throw new Error(`A ${kind.name} connection goes to its provider's own address: its calls can't be kept from following a redirect, which would take its key elsewhere. Leave the address out.`);
+  if (baseUrl !== undefined && kind.ownAddress === true) throw new Error(`A ${kind.name} connection goes to its provider's own address. Leave the address out.`);
   if (kind.needsBaseUrl && baseUrl === undefined) throw new Error(`An ${kind.name} connection needs the server's address.`);
   const api = typeof input.api === "string" && input.api !== "" ? input.api : undefined;
   if (api !== undefined && !kind.apis.includes(api)) throw new Error(`${kind.name} connections speak ${kind.apis.join(" or ")}, not ${api}.`);
@@ -324,6 +341,23 @@ function valuesOf(given: Readonly<Record<string, string | null>>, kept: Readonly
 /** A connection with each header's value (`valuesOf`). */
 function withValues(connection: Connection, kept: Readonly<Record<string, string>> | undefined): Connection {
   return connection.headers === undefined ? connection : { ...connection, headers: valuesOf(connection.headers, kept) };
+}
+
+/** A connection that holds no secret: its headers named, none with a value. What a provider is set for (provider.ts) is of this type alone. */
+export type BareConnection = Omit<Connection, "headers"> & { headers?: Record<string, null> };
+
+/** A connection without its headers' values (their names kept): what is held of it where no secret may be, as its provider is (provider.ts). */
+export function withoutValues(connection: Connection): BareConnection {
+  const { headers, ...rest } = connection;
+  return headers === undefined ? rest : { ...rest, headers: Object.fromEntries(Object.keys(headers).map((name): [string, null] => [name, null])) };
+}
+
+/** The prefix of the id of a connection's provider among the user's pi-ai models. */
+const CONNECTION_PROVIDER = "connection:";
+
+/** The id of a connection's provider among the user's pi-ai models (provider.ts). */
+export function providerIdOf(connectionId: string): string {
+  return `${CONNECTION_PROVIDER}${connectionId}`;
 }
 
 /** The place of an entry of the connections document as it came, read well or not; undefined for one that names no provider or address as a connection does. */
@@ -489,7 +523,7 @@ export class Book {
       return rest;
     });
     this.given = read.given;
-    this.kept = { connections, default: read.given.default };
+    this.hold({ connections, default: read.given.default });
     if (moved.length > 0) {
       await this.writeConnections(moved, [], read.given.default);
       // Its place is learned once this is written, so that a write that fails is made again at the next read.
@@ -607,7 +641,13 @@ export class Book {
     }
     const read = readConnections(doc);
     this.given = read.given;
-    this.kept = { connections: read.connections.map((c) => withValues(c, own(this.secrets?.headers, c.id))), default: chosen };
+    this.hold({ connections: read.connections.map((c) => withValues(c, own(this.secrets?.headers, c.id))), default: chosen });
+  }
+
+  /** The connections as the book now holds them, its listener told. */
+  private hold(kept: Kept): void {
+    this.kept = kept;
+    this.deps.changed?.(kept.connections);
   }
 
   /**
@@ -902,7 +942,8 @@ export class Book {
 
   /** pi-ai's view of the sign-ins: read, list, change one at a time per provider, and forget. */
   readonly credentials: CredentialStore = {
-    read: async (providerId) => this.signin(providerId),
+    // A connection's provider keeps nothing here: its key is read by its own auth (provider.ts), where a document that can't be read is said in the book's words. Nothing is read for it.
+    read: async (providerId) => (providerId.startsWith(CONNECTION_PROVIDER) ? undefined : this.signin(providerId)),
     list: async () => Object.keys((await this.secretsNow()).signins).map((providerId) => ({ providerId, type: "oauth" as const })),
     modify: (providerId, fn, options) =>
       this.signinChange(

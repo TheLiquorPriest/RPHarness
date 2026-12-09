@@ -197,6 +197,21 @@ test("where the classifier fails, each question goes to the judging model as wit
   expect(s.logged.filter((line) => line.message.startsWith("A rule's question was put to the judging model"))).toEqual([{ level: "warn", message: "A rule's question was put to the judging model: the classifier named for rules' questions could not answer it.", fields: { rule: "fixture-reward", path: "@global/.rules/fixture-reward.md", code: "failed", connection: "fixture-classifier" } }]);
 });
 
+test("a classifier that answers how likely yes is past 0 to 1 gave no answer: the question goes to the judging model with that cause, and the rule fires as the judge says", async () => {
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier: scriptedClassifier([{ probability: 1.5 }, { probability: -0.2 }]),
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\nrepeat: always\nbar: 0\n") },
+    answers: routed([{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }], [{ pieces: [{ text: "No." }] }, { pieces: [{ text: "No." }] }]),
+  }));
+  const { outcome } = await s.turn(request("t1", { lead: "lead" }));
+  expect(outcome.status).toBe("released");
+  expect(judged(s)).toBe(2);
+  expect(s.trace.of("rule_fired")).toEqual([]);
+  expect(s.trace.of("rule_unclassified").map((record) => record.event.failure)).toEqual([1.5, -0.2].map((probability) => ({ code: "no_answer", connection: "fixture-classifier", model: "scripted-classifier", tries: 1, probability })));
+  expect(s.logged.filter((line) => line.message.startsWith("A rule's question was put to the judging model")).map((line) => line.fields?.["code"])).toEqual(["no_answer"]);
+});
+
 test("a rule that names its own judge is asked of that judge though a classifier is named", async () => {
   const classifier = scriptedClassifier([]);
   const s = (open = await stage({

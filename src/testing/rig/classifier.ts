@@ -92,6 +92,7 @@ export function scriptedClassifier(answers: readonly ClassifierAnswer[], options
         if (failure !== undefined) return { status: "failed", failure, usage, tries: 1 };
         const answer = result.answers[ask.name];
         if (answer?.type !== "bool") return { status: "failed", failure: { code: "no_answer", connection: ask.connection, model: model.id, tries: 1 }, usage, tries: 1 };
+        if (!(answer.probability >= 0 && answer.probability <= 1)) return { status: "failed", failure: { code: "no_answer", connection: ask.connection, model: model.id, tries: 1, probability: answer.probability }, usage, tries: 1 };
         return { status: "answered", connection: ask.connection, model: model.id, probability: answer.probability, usage, tries: 1 };
       },
       classifierCannot: async () => options.cannot,

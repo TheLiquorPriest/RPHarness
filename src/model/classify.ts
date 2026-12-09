@@ -338,5 +338,7 @@ export async function classify(deps: CallDeps, ask: ClassifyAsk, call: ClassifyC
   if (answer.stopReason !== "stop") return { status: "failed", failure: signal?.aborted === true ? { code: "stopped" } : { code: "connection_gone", connection: connection.name }, ...usage, tries: record.tries };
   const answered = answer.answers[ask.name];
   if (answered?.type !== "bool") return { status: "failed", failure: { code: "no_answer", connection: connection.name, model: model.id, tries: record.tries }, ...usage, tries: record.tries };
+  // How likely yes is, past 0 to 1, is no answer: some APIs check only that it is a number.
+  if (!(answered.probability >= 0 && answered.probability <= 1)) return { status: "failed", failure: { code: "no_answer", connection: connection.name, model: model.id, tries: record.tries, probability: answered.probability }, ...usage, tries: record.tries };
   return { status: "answered", connection: connection.name, model: model.id, probability: answered.probability, usage: record.spent, tries: record.tries };
 }

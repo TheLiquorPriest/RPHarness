@@ -83,6 +83,17 @@ describe("classify", () => {
     await r.done();
   });
 
+  test("how likely yes is, past 0 to 1, is no answer: billed, counted, not tried again, and given back as it came", async () => {
+    for (const likely of [1.5, -0.2]) {
+      const r = rig({ script: () => answered(likely), global: GLOBAL });
+      await withRouter(r);
+      const result = await r.layer.classify!(ASK, { scope: { user: USER } });
+      expect(result).toMatchObject({ status: "failed", failure: { code: "no_answer", connection: "Router", model: D1, tries: 1, probability: likely }, usage: { calls: 1, input: 40, cost: { total: 0.0000009 } } });
+      expect(r.sent).toHaveLength(1);
+      await r.done();
+    }
+  });
+
   test("what keeps a question from a classifier is found before any call: no key, a chat model named, a provider that classifies nothing, a text past its window, a connection gone", async () => {
     const r = rig({ script: () => answered(0.9), global: GLOBAL });
     await withRouter(r, null);

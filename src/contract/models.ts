@@ -307,7 +307,8 @@ export type Drawn =
  * `UnmadeCode`: the call could not be signed, or the connection is gone. `too_long`: the text judged is
  * past the classifier's window (`window`), by the one count (`tokens`). `too_big`: it is more than the connection's
  * whole minute takes. `failed`: the provider failed, as `kind` says, after `tries` tries, `said` its own words where
- * it gave any. `no_answer`: it answered with no answer to the question (a refusal among them), after `tries` tries.
+ * it gave any. `no_answer`: it answered with no answer to the question (a refusal among them), or with how likely yes is
+ * past 0 to 1 (`probability`, as it gave it), after `tries` tries.
  * `stopped`: the run's signal stopped it, and the question goes nowhere.
  */
 export type ClassifyFailure =
@@ -318,7 +319,7 @@ export type ClassifyFailure =
   | { code: "too_long"; connection: string; model: string; window: number; tokens: number }
   | { code: "too_big"; connection: string; max: number; value: number }
   | { code: "failed"; connection: string; model: string; kind: CallFailureKind; status?: number; said?: string; tries: number }
-  | { code: "no_answer"; connection: string; model: string; tries: number }
+  | { code: "no_answer"; connection: string; model: string; tries: number; probability?: number }
   | { code: "stopped" };
 
 /**

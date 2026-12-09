@@ -374,8 +374,8 @@ export class McpServers {
               description: text?.description ?? clean(tool.description ?? ""),
               parameters: cleanedJson(normalizeMcpInputSchema(tool.inputSchema), clean) as JsonObject,
               switchable: { kind: "mcp-server", name: server.name, target: McpServers.target(server) },
-              // One its server marks as reading only is a reading tool: the harness gives it `whole` and `into`.
-              ...(tool.annotations?.readOnlyHint === true ? { reading: true as const } : {}),
+              // One its server marks as reading only is a reading tool (the harness gives it `whole` and `into`), and touches nothing another call changes: it may run beside them. Any other runs alone.
+              ...(tool.annotations?.readOnlyHint === true ? { reading: true as const, parallel: true as const } : {}),
               run: (args, ctx) => this.#call(server, tool.name, name, args, ctx, terms, words),
             };
           }),

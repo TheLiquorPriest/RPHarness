@@ -5,6 +5,7 @@
 import type { AgentRef, RunScope } from "./common";
 import type { JsonSchema, JsonValue } from "./json";
 import type { Switchable } from "./switches";
+import type { CallPermission } from "./trace";
 
 /**
  * What a tool may touch, which is what the user's permissions are decided by (§16): `read` changes
@@ -78,6 +79,14 @@ export interface ToolCtx {
    * where the caller can ask no reader: it is one itself, or the run makes no agents.
    */
   reader?(question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
+  /** For a tool that gives `lanes`: each lane's permission, by lane, the user's word among them where he was asked. */
+  permissions?: Readonly<Record<string, CallPermission>>;
+}
+
+/** One lane a call of a tool writes to, and what of the call the user is shown for it. */
+export interface CallLane {
+  lane: string;
+  args: JsonValue;
 }
 
 /**
@@ -106,6 +115,24 @@ export interface HostTool {
    * the answer in, in place of the caller's context. A tool that takes either already keeps its own.
    */
   reading?: true;
+  /**
+   * It may run beside the other calls of its answer: what it does touches nothing another call of
+   * the answer reads or changes (it only reads, or each call changes a thing of its own). None: the
+   * host's tools without it keep the answer's order among themselves (each waits for the earlier ones
+   * of its answer to end), so that what two of them do to the same thing happens in that order; RPH's
+   * own tools run beside them.
+   */
+  parallel?: true;
+  /**
+   * For a tool of the write tier whose one call may write to several lanes: the lanes a call writes to, each with what
+   * of its arguments writes there, read before the call runs (it may read what the host keeps; it changes nothing).
+   * Asked once per call; each lane at most once (one named twice is the tool's fault: the call is answered as failed and
+   * never runs). Each lane's setting, and the user's word on a lane set to Confirm, reach the tool on
+   * `ToolCtx.permissions`; nothing refuses the call, and a lane set to Never or declined is the tool's to hold back,
+   * saying which and why. Empty: the call writes to no lane and runs. Absent: the tool's own `lane` is asked, and Never
+   * or a decline refuses the call, as ever. A tool of the external tier is asked under `external`, whatever it gives here.
+   */
+  lanes?(args: JsonValue, ctx: ToolCtx): Promise<readonly CallLane[]>;
   /**
    * What it does and what it takes (§6.8): the body of the host's editable file for it (§5.4
    * "Tools") and nothing else. When an agent uses a tool is said by its definition and the guides,

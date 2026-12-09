@@ -34,10 +34,11 @@ test("a host's tool the lead does not list is found, called through tool_use as 
   const asked: string[] = [];
   const approvals: ApprovalsPort = {
     permission: async (_scope, lane) => (lane === "world" ? "confirm" : "auto"),
-    ask: async (_scope, ask) => {
+    asked: async (_scope, ask) => {
       asked.push(`${ask.tool}:${ask.lane}`);
       return { go: true };
     },
+    settled: async () => undefined,
   };
   const s = (open = await stage({
     files: { ".rules/fixture-fog.md": RULE },

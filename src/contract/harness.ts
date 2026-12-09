@@ -14,6 +14,21 @@ import type { ListedFact } from "./facts";
 import type { JsonObject, JsonSchema, JsonValue } from "./json";
 import type { PromptMapApi } from "./prompt";
 import type { ExternalApi, SwitchState } from "./switches";
+import type { ApprovalAnswer } from "./approvals";
+
+// ---------------------------------------------------------------- approvals
+
+/** What an answer did: reached the question that waited (its call goes on), or found it `settled` (answered already, or taken down) or `unknown` (no such question). */
+export type ApprovalDelivery = { answered: true } | { answered: false; why: "settled" | "unknown" };
+
+/** The user's word on a question a call waits on (`ApprovalsPort.asked`), from whichever client he gave it in. */
+export interface ApprovalsApi {
+  /**
+   * His word on the question of `id`, as `ApprovalAsk.id` gave it. The host authenticates the sender: the harness
+   * checks only that the question is his. A question kept across a restart is answered the same way.
+   */
+  answer(user: string, id: string, answer: ApprovalAnswer): Promise<ApprovalDelivery>;
+}
 
 // ---------------------------------------------------------------- jobs
 
@@ -1388,6 +1403,8 @@ export interface Harness {
   sessions: SessionsApi;
   /** The chat's shared windows, read whole: always there. */
   windows: WindowsApi;
+  /** The user's word on the questions RPH's calls wait on: always there. */
+  approvals: ApprovalsApi;
   rules: RulesApi;
   live: LiveApi;
   usage: UsageApi;

@@ -29,6 +29,7 @@ import { SessionBook } from "../sessions/book";
 import { RunRecords } from "../durable/runs";
 import type { Seat } from "../durable/seat";
 import { Seats } from "../durable/seats";
+import { approvalsApi } from "../durable/approvals";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
@@ -121,6 +122,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, {
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
+    ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
     settings: async (owner) => {
       const scope: Scope | UserScope = owner.chat !== undefined ? { user: owner.user, chat: owner.chat, session: owner.session } : { user: owner.user };
       return (await readSettings(loadGuidance(env.files, scope), env, scope)).durable;
@@ -351,6 +353,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
+    approvals: approvalsApi(seats, env.durable),
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {

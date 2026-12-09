@@ -19,10 +19,10 @@ import { expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ApprovalAsk, ApprovalsPort, TraceRecord } from "../../src/contract";
+import type { ApprovalAsk, ApprovalSettled, ApprovalsPort, TraceRecord } from "../../src/contract";
 import { type Answer, gate, type RecordedRequest, type Reply } from "../../src/testing/rig";
 import { CHAT, type HostToolFixture, request, type Stage, stage, stageAt, textOf, USER } from "../harness/support";
-import { all, whose } from "../standing/support";
+import { all, until, whose } from "../standing/support";
 
 const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say, listen, window, task, lamp_light]\n---\nFixture chief: you run the turn.\n";
 const GM = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [say, window, lamp_check]\n---\nFixture GM: rule on what you are asked.\n";
@@ -80,18 +80,20 @@ function calling(key: string, tool: string): (record: TraceRecord) => boolean {
   return (record) => record.event.kind === "tool_started" && record.event.tool === tool && (record.agent?.key === key || record.agent?.definition === key);
 }
 
-/** An approvals port that asks about every lane, and that a test answers or never answers. */
-function approvals(answer: ((ask: ApprovalAsk) => Promise<{ go: true }>) | undefined): ApprovalsPort & { asked: ApprovalAsk[] } {
-  const asked: ApprovalAsk[] = [];
+/** The host's approvals port: every lane set to Confirm, each question kept (the owner's word comes through the harness), and what it was told; in the process that is killed, ready is said as a question is kept. */
+function approvals(): ApprovalsPort & { told: ApprovalAsk[]; settledWith: [string, ApprovalSettled][] } {
+  const told: ApprovalAsk[] = [];
+  const settledWith: [string, ApprovalSettled][] = [];
   return {
-    asked,
+    told,
+    settledWith,
     permission: async () => "confirm",
-    ask: (_scope, ask) => {
-      asked.push(ask);
-      if (answer !== undefined) return answer(ask);
-      process.stdout.write("ready\n");
-      return new Promise(() => undefined);
+    asked: async (_scope, ask) => {
+      told.push(ask);
+      if (process.env.WAITS_CHILD !== undefined) process.stdout.write("ready\n");
+      return undefined;
     },
+    settled: async (_scope, id, how) => void settledWith.push([id, how]),
   };
 }
 
@@ -129,7 +131,7 @@ async function child(name: Case, dir: string): Promise<void> {
         return { pieces: [{ text: "Fixture watch: I look out." }, { call: "lamp_check", args: {}, id: "l-watch" }] };
     }
   };
-  const port = name === "approval" ? approvals(undefined) : undefined;
+  const port = name === "approval" ? approvals() : undefined;
   const s = await stageAt(dir, { durable: true, files: FILES, ...(name === "place" ? { config: "limits:\n  chat:\n    agentsAtOnce: 1\n" } : {}), tools: { lamp_check: HANGS, lamp_light }, ...(port !== undefined ? { approvals: port } : {}), answers: Array(16).fill(answer) });
   const ready = (): void => void process.stdout.write("ready\n");
   switch (name) {
@@ -152,7 +154,7 @@ async function child(name: Case, dir: string): Promise<void> {
       await s.trace.seen(calling("gm", "lamp_check"));
       return ready();
     case "approval":
-      // Ready is said by the port, as the question is asked.
+      // Ready is said by the port, as the question is kept.
       void s.turn(request("t1", { lead: "chief" }));
       return;
     case "listen":
@@ -277,7 +279,7 @@ if (process.env.WAITS_CHILD !== undefined) {
 
   test.failing("the owner's approval of a call in a turn, cut by a restart while it was asked, is asked again with the same call, and on his yes the call runs once the turn is gone on with (fails today: the call asked about is not kept across the restart; the turn's run is taken up, and its call answered as cut off and never asked again)", async () => {
     let ran = 0;
-    const port = approvals(async () => ({ go: true }));
+    const port = approvals();
     const lamp_light: HostToolFixture = {
       tier: "write",
       lane: "lamp",
@@ -289,10 +291,15 @@ if (process.env.WAITS_CHILD !== undefined) {
     };
     const { s, asked } = await after("approval", () => ({ pieces: [{ text: REPLY }] }), { approvals: port, tools: { lamp_light } });
     try {
-      await wentOn(s);
-      expect(port.asked.map((one) => one.callId)).toEqual(["w-1"]);
+      const going = s.turn(request("t1", { lead: "chief", resume: {} }));
+      // The question is told to the host, not the trace: waited for as it comes.
+      await until(s, () => port.told.length > 0);
+      expect(port.told.map((one) => one.callId)).toEqual(["w-1"]);
+      expect(await s.harness.approvals.answer(USER, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+      expect((await going).outcome.status).toBe("released");
       expect(ran).toBe(1);
       expect(resultOf(asked.chief[0]!, "w-1")).toContain(LIT);
+      expect(port.settledWith).toEqual([[port.told[0]!.id, { answered: { go: true } }]]);
     } finally {
       await s.close();
     }

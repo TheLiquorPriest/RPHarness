@@ -120,6 +120,8 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
       family: FAMILY,
       tier: "external",
       reading: true,
+      // It lists a server's resources, changing nothing: it may run beside the other calls of its answer.
+      parallel: true,
       description: text?.description ?? "",
       parameters: argumentsOf({ server: { type: "string" }, cursor: { type: "string" } }, [], text),
       run: async (args, ctx) => {
@@ -169,6 +171,8 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
     family: FAMILY,
     tier: "external",
     reading: true,
+    // It reads a resource, changing nothing: it may run beside the other calls of its answer.
+    parallel: true,
     description: readText?.description ?? "",
     parameters: argumentsOf({ server: { type: "string" }, uri: { type: "string" } }, ["server", "uri"], readText),
     run: async (args, ctx) => {

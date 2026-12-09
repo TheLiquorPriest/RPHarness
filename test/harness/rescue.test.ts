@@ -12,6 +12,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunScope } from "../../src/contract";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { Seat } from "../../src/durable/seat";
+import { WINDOW } from "../../src/durable/edits";
+import { entriesOf } from "../../src/durable/view";
 import type { KeptWindow } from "../../src/loop/window";
 import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
@@ -197,9 +200,21 @@ test("a durable thread holds an answer laid whole under a large window, its wind
   const first = new WatchedSink();
   await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", first);
   expect(answered(s.model.requests[1]!.messages, "r-1")).toBe(LEDGER);
-  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it, only the size it was counted at.
-  const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/*.json").scan({ cwd: s.dir, absolute: true }));
-  const windows = (await Promise.all(kept.map((path) => Bun.file(path).json()))) as KeptWindow[];
+  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it, only the size it was counted at. Each state it kept is in its conversation's record, read once nothing holds the chat's database.
+  await s.restart(true);
+  const [file] = [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+  const seat = await Seat.open({ file: file!, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+  const windows: KeptWindow[] = [];
+  try {
+    const conversation = await seat.find(`talk:${THREAD.session}:keeper`, seat.own);
+    const handle = conversation === undefined ? undefined : await seat.harness.conversation(conversation, seat.own);
+    for (const entry of handle === undefined ? [] : await entriesOf(handle, seat.own)) {
+      const data = entry.data;
+      if (entry.kind === WINDOW && typeof data === "object" && data !== null && !Array.isArray(data) && typeof data["kept"] === "object") windows.push(data["kept"] as unknown as KeptWindow);
+    }
+  } finally {
+    await seat.close();
+  }
   expect(windows.some((window) => window.things.some((thing) => thing.name === "call:r-2"))).toBe(true);
   for (const window of windows) expect(window.things.map((thing) => thing.name)).not.toContain("call:r-1");
 

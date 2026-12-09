@@ -168,8 +168,8 @@ test("a lead's turn an earlier line ended refused after a let-go is gone on with
   await heldToRecord("halted", requests);
 });
 
-// The line as it is writes a kept window's file again as the window goes on; this build reads an earlier one and writes it never (4.88, its commit 8, "the earlier build carried", turns this plain).
-test.failing("a kept window's file an earlier line wrote stays as it was when its turn is gone on with", async () => {
+// This build reads a kept window's file an earlier line wrote, and writes it never: what the window keeps is in the conversation's record.
+test("a kept window's file an earlier line wrote stays as it was when its turn is gone on with", async () => {
   const { before, after } = await haltedGoneOn();
   unchanged(before, after, true);
 });

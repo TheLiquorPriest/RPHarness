@@ -29,7 +29,7 @@ import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues
 import { factFields, factsNamed } from "../files/facts";
 import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
-import type { Window } from "../loop/window";
+import type { KeptWindow, Window } from "../loop/window";
 import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import { ratioOn, type Ratios } from "../model/ratio";
@@ -1397,13 +1397,18 @@ export class Turn {
     // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
     // among it; and what the host asked the turn to start with let go (`letGo`), put in place before
     // its first call. A run that goes on with one that ended unfinished opens it as that run left it,
-    // or as it stood at the point the run goes back to: what was let go stays let go. Each change is
-    // kept at the point of the lead's work it was made at, for a later run that goes back there.
+    // or as it stood at the point the run goes back to, as the session's conversation kept it (its kept file, where its seat is in memory): what
+    // was let go stays let go. Each change is kept at the point of the lead's work it was made at, for
+    // a later run that goes back there.
+    const upTo = req.resume?.from;
+    const resumedOn = resuming !== undefined ? this.#held().seat : undefined;
+    const keptBefore = resumedOn !== undefined ? await resumedOn.windowKept(await resumedOn.conversation(scope.session, this.#waits(resumedOn)), upTo, this.#waits(resumedOn)) : undefined;
     const leadWindow = await windows.open(this.#lead, {
       session: scope.session,
       ratio: leadRatio,
       rescue: rescueOf(leadGate, this.#lead),
-      ...(resuming !== undefined ? { again: true, ...(req.resume?.from !== undefined ? { upTo: req.resume.from } : {}) } : {}),
+      ...(this.#held().seat.kept ? {} : { files: true }),
+      ...(resuming !== undefined ? { again: true, ...(upTo !== undefined ? { upTo } : {}), ...(keptBefore !== undefined ? { kept: keptBefore } : {}) } : {}),
       point: () => workPoints(file.log, scope.turn, this.#workFrom).points.length,
       placed: leadPlaced({
         ...(this.#prompt !== undefined && promptAt.size > 0 ? { prompt: { turn: this.#prompt, at: promptAt, lore } } : {}),

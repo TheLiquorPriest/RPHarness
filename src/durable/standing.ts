@@ -40,17 +40,17 @@
 // Every read and write of these records runs under the seat's own context (`Seat.own`): a record of
 // the session (an item given, a stretch begun, taken or ended) is written whole, and none of its
 // callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
 import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
-import { itemsOf, type RunAbout, type Seat } from "./seat";
+import { itemsOf, keptState, type RunAbout, type Seat, textsIn, workItems } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
-import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
+import { entriesOf, type Item, natural, ownInput, QUEUED, VIEW } from "./view";
+import { WINDOW as WINDOW_KEPT } from "./edits";
 
 /** A session's index, by its key: its stretches as they began, its inbox as given, and the items of it no stretch took. */
 export type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
@@ -85,9 +85,10 @@ export const ITEM = defineDocFamily<JsonObject, JsonObject>({
 });
 
 /**
- * A stretch's window as it left it, by the stretch's id: `{ kept }`, the `KeptWindow` as JSON, each
- * thing's text named by the hash it is kept under (`textHash`, a `TEXT` document). One a build before
- * this one wrote holds its texts inline (`text`), and is read as it is.
+ * A stretch's window as an earlier build kept it, by the stretch's id: `{ kept }`, the `KeptWindow`
+ * as JSON, each thing's text named by the hash it is kept under (`textHash`, a `TEXT` document), or,
+ * by a build before that, held inline (`text`). Read where the stretch's work keeps no state of its
+ * window in its conversation's record (`rph.window`), and written no more.
  */
 export const WINDOW = defineDocFamily<JsonObject, null>({
   kind: "rph.stretch-window",
@@ -99,9 +100,8 @@ export const WINDOW = defineDocFamily<JsonObject, null>({
 });
 
 /**
- * A text a stretch's window keeps of a thing let go or at hand, by its sha-256 in hex: `{ text }`.
- * Written once, in the commit that writes the first window naming it, before that window; never
- * removed while the seat stands, so every window that names it finds it.
+ * A text an earlier build's stretch window kept of a thing let go or at hand, by its sha-256 in hex:
+ * `{ text }`. Read for the window documents that name it; written no more.
  */
 export const TEXT = defineDocFamily<JsonObject, null>({
   kind: "rph.window-text",
@@ -118,9 +118,11 @@ export const TEXT = defineDocFamily<JsonObject, null>({
  * were taken at work: urgent words at a request, or by `listen`); `handed`, the items laid in its
  * input, by name with each text's hash (absent in a record written before it was kept: none; held by
  * a later stretch only while its work holds that input); `fired`, the rules `repeat: once per
- * session` given to its session in it, by `<rule> <definition>` (absent: none).
+ * session` given to its session in it, by `<rule> <definition>` (absent: none); `givenBack`, it gave
+ * back what it took, its input never laid or taken out of its work before any request went (absent:
+ * it did not, or a build before this one wrote it).
  */
-type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems; fired?: string[] };
+type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems; fired?: string[]; givenBack?: true };
 
 /** An inbox item as its document keeps it, with the stretch that took it. */
 type StoredItem = InboxItem & { taken?: { stretch: string; at: number } };
@@ -155,33 +157,6 @@ function isStrings(value: unknown): value is string[] {
 }
 
 /** A value as JSON, copied whole: what a document stores. */
-/**
- * A kept window as its document holds it, in the commit that writes it: each thing's text written
- * once, as a document of its own under its sha-256 (one written already is not written again), and
- * named in the window by that hash.
- */
-async function storedWindow(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], kept: JsonObject): Promise<JsonObject> {
-  const things = kept["things"];
-  if (!Array.isArray(things)) return kept;
-  const stored: JsonValue[] = [];
-  for (const thing of things) {
-    if (!isObject(thing) || typeof thing["text"] !== "string") {
-      // One whose text could not be read is stored naming its text, as one whose text was read is: the next read tries it again.
-      if (isObject(thing) && typeof thing["textHash"] === "string") {
-        const { unreadable: _unreadable, ...named } = thing;
-        stored.push(named as JsonObject);
-      } else stored.push(thing as JsonValue);
-      continue;
-    }
-    const { text, ...rest } = thing;
-    const hash = createHash("sha256").update(text, "utf8").digest("hex");
-    const doc = await tx.doc(TEXT, hash, null);
-    if (typeof doc["text"] !== "string") doc["text"] = text;
-    stored.push({ ...(rest as JsonObject), textHash: hash });
-  }
-  return { ...kept, things: stored };
-}
-
 function plain<T>(value: T): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
@@ -321,8 +296,6 @@ class StandingRecord implements SessionRecord {
   readonly #held = new Map<string, HeldSeat>();
   /** The conversation each stretch begun here runs on, until it ends: what an owner's stop of one a close left names. */
   readonly #conversations = new Map<string, number>();
-  /** Each stretch's window to keep, the newest only, and its writes one after another. */
-  readonly #windows = new Map<string, { pending?: JsonObject; chain: Promise<void> }>();
 
   constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.key = key;
@@ -401,19 +374,33 @@ class StandingRecord implements SessionRecord {
       });
       const byId = new Map(all.map((one) => [one.id, one]));
       const { base, replayed } = lineRule(ended, places, byId);
-      const entries = await entriesOf(await this.#conversation(seat, conversation), seat.own);
+      const handle = await this.#conversation(seat, conversation);
+      const entries = await entriesOf(handle, seat.own);
       // The items each stretch on the line took at work, for the words its own work is laid with.
       const takenAtWork = new Map<string, StoredItem>();
       for (const one of ended) {
         if (!places.has(one.turn)) continue;
         for (const item of one.took.slice(one.opening ?? one.took.length)) takenAtWork.set(item, this.#item(item, await seat.harness.snapshot(ITEM, item, seat.own)));
       }
-      const work = new Work(this.session, entries, byId, takenAtWork);
+      // The work a stretch on the start's chain held as it stood at its last entry, where Pi's context of it says so: it made a request, before each of which its gate laid the work there. The first such, back from the start, is the last the chain needs.
+      const laidAt = new Map<string, Item[]>();
+      for (let at = base; at?.last !== undefined; at = at.base !== undefined ? byId.get(at.base) : undefined) {
+        const { from, last } = at;
+        const range = entries.filter((entry) => entry.id > from && entry.id <= last);
+        // An earlier build's record of its work is read as that build wrote it.
+        if (range.some((entry) => entry.kind === VIEW)) break;
+        // One that gave back what it took has no work of its own there: its input was taken out before any request of it went.
+        if (at.givenBack === true || !range.some((entry) => entry.kind === "pi.assistant")) continue;
+        const end = range.at(-1);
+        if (end !== undefined) laidAt.set(at.id, workItems(await handle.context(seat.own, { at: end.id }), await seat.callsUnderWay(conversation, seat.own)));
+        break;
+      }
+      const work = new Work(this.session, entries, byId, takenAtWork, laidAt);
       const items = [...(base !== undefined ? work.of(base) : []), ...replayed.flatMap((one) => work.own(one))];
       // The entries the work holds by their place: what a stretch was handed is held while its input is among them.
       const holding = new Set(items.flatMap((item) => ("e" in item ? [item.e] : [])));
       const view = seat.byReference(entries, items);
-      const window = base !== undefined ? await this.#kept(seat, base.id) : undefined;
+      const window = base !== undefined ? await this.#kept(seat, base, entries) : undefined;
       const record: StoredStretch = {
         id,
         turn: start.turn,
@@ -463,34 +450,6 @@ class StandingRecord implements SessionRecord {
     }
   }
 
-  keepWindow(stretch: string, kept: KeptWindow): void {
-    let window = this.#windows.get(stretch);
-    if (window === undefined) {
-      window = { chain: Promise.resolve() };
-      this.#windows.set(stretch, window);
-    }
-    const one = window;
-    one.pending = plain(kept);
-    one.chain = one.chain.then(async () => {
-      const value = one.pending;
-      if (value === undefined) return;
-      one.pending = undefined;
-      try {
-        await this.#onSeat(stretch, (seat) =>
-          seat.harness.commit(async (tx) => {
-            const stored = await storedWindow(tx, value);
-            const doc = await tx.doc(WINDOW, stretch, null);
-            doc.kept = stored;
-          }, seat.own),
-        );
-      } catch (error) {
-        // Kept for the stretch's end, which writes it with its record.
-        one.pending ??= value;
-        this.#log.warn("A standing session's window could not be kept now; its stretch's end keeps it.", { session: this.session, stretch, error: error instanceof Error ? error.message : String(error) });
-      }
-    });
-  }
-
   async letGo(): Promise<void> {
     await this.#seats.letGo(this.#owner);
   }
@@ -516,12 +475,9 @@ class StandingRecord implements SessionRecord {
   }
 
   async end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void> {
-    const window = this.#windows.get(stretch);
-    await window?.chain;
     const held = this.#held.get(stretch);
     try {
-      await this.#onSeat(stretch, (seat) => this.#ended(seat, stretch, status, end, window?.pending));
-      this.#windows.delete(stretch);
+      await this.#onSeat(stretch, (seat) => this.#ended(seat, stretch, status, end));
     } finally {
       if (held !== undefined) {
         this.#held.delete(stretch);
@@ -541,7 +497,6 @@ class StandingRecord implements SessionRecord {
     const held = this.#held.get(stretch);
     if (held === undefined) return;
     this.#held.delete(stretch);
-    this.#windows.delete(stretch);
     stateOf(held.seat).live.delete(stretch);
     await held.close();
   }
@@ -620,8 +575,8 @@ class StandingRecord implements SessionRecord {
     return settled;
   }
 
-  /** Writes a stretch's end: its status, the time, what it ended with, its last entry, and the window it kept where that was not yet written. One whose input is not in its work gives back what it took. */
-  async #ended(seat: Seat, stretch: string, status: StretchStatus, end: StretchEnd | undefined, kept?: JsonObject): Promise<void> {
+  /** Writes a stretch's end: its status, the time, what it ended with and its last entry. One whose input is not in its work gives back what it took. */
+  async #ended(seat: Seat, stretch: string, status: StretchStatus, end: StretchEnd | undefined): Promise<void> {
     const conversation = await seat.conversation(this.#conversationKey(), seat.own);
     // What was given to it while it worked is stored before its last entry is read.
     await seat.queued(conversation, seat.own);
@@ -639,11 +594,6 @@ class StandingRecord implements SessionRecord {
         if (end.window !== undefined) existing.window = plain(end.window);
         if (end.error !== undefined) existing.error = end.error;
       }
-      if (kept !== undefined) {
-        const stored = await storedWindow(tx, kept);
-        const window = await tx.doc(WINDOW, stretch, null);
-        window.kept = stored;
-      }
       if (!laid || end?.givenBack === true) await this.#givingBack(tx, stretch, existing, stored);
     }, seat.own);
   }
@@ -651,7 +601,7 @@ class StandingRecord implements SessionRecord {
   /** Whether a stretch's input is in its work: the conversation holds an input written after `from`, its start, up to `last`. */
   async #laid(seat: Seat, from: number, last: number): Promise<boolean> {
     const entries = await entriesOf(await this.#conversation(seat, await seat.conversation(this.#conversationKey(), seat.own)), seat.own, from);
-    return entries.some((entry) => entry.kind === INPUT && entry.id <= last);
+    return entries.some((entry) => ownInput(entry) && entry.id <= last);
   }
 
   /**
@@ -668,9 +618,10 @@ class StandingRecord implements SessionRecord {
       back.add(id);
     }
     const { handed: _handed, ...rest } = stored;
-    const after: StoredStretch = { ...rest, took: stored.took.filter((id) => !back.has(id)), opening: 0 };
+    const after: StoredStretch = { ...rest, took: stored.took.filter((id) => !back.has(id)), opening: 0, givenBack: true };
     doc.took = after.took;
     doc.opening = 0;
+    doc.givenBack = true;
     delete doc.handed;
     if (back.size > 0) {
       const index = await tx.doc(INDEX, this.key, null);
@@ -710,11 +661,21 @@ class StandingRecord implements SessionRecord {
     return Promise.all(index.stretches.map(async (id) => this.#stretch(id, await seat.harness.snapshot(STRETCH, id, seat.own))));
   }
 
-  async #kept(seat: Seat, stretch: string): Promise<KeptWindow | undefined> {
-    const doc = await seat.harness.snapshot(WINDOW, stretch, seat.own);
+  /**
+   * The window a stretch left: the newest state its loop kept in its conversation's record within its
+   * work (`rph.window`), or, where it kept none there, the document an earlier build kept it in.
+   */
+  async #kept(seat: Seat, stretch: StoredStretch, entries: readonly EntryRecord[]): Promise<KeptWindow | undefined> {
+    const { from, last } = stretch;
+    for (const entry of entries.toReversed()) {
+      if (entry.id <= from || (last !== undefined && entry.id > last) || entry.kind !== WINDOW_KEPT) continue;
+      const kept = isObject(entry.data) ? entry.data["kept"] : undefined;
+      if (isObject(kept) && isObject(entry.data)) return keptState(entry.data as JsonObject, textsIn(entries));
+    }
+    const doc = await seat.harness.snapshot(WINDOW, stretch.id, seat.own);
     if (doc === undefined || doc["kept"] === undefined) return undefined;
     const kept = doc["kept"];
-    if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch, "is not an object", doc);
+    if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch.id, "is not an object", doc);
     const read = JSON.parse(JSON.stringify(kept)) as { things?: unknown };
     // Each text named by its hash, read from its own document; one that cannot be read leaves its thing listed, and unreadable.
     if (Array.isArray(read.things)) {
@@ -728,7 +689,7 @@ class StandingRecord implements SessionRecord {
         } else {
           // It keeps naming its text: the window keeps the hash with it, and the next read of the store tries again.
           thing["unreadable"] = true;
-          this.#log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session: this.session, stretch, hash });
+          this.#log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session: this.session, stretch: stretch.id, hash });
         }
       }
     }
@@ -807,7 +768,7 @@ function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | 
 }
 
 function stretchRecord(stored: StoredStretch): StretchRecord {
-  const { from: _from, last: _last, opening: _opening, handed: _handed, fired: _fired, ...record } = stored;
+  const { from: _from, last: _last, opening: _opening, handed: _handed, fired: _fired, givenBack: _givenBack, ...record } = stored;
   return record;
 }
 
@@ -910,18 +871,21 @@ class Work {
   readonly #byId: ReadonlyMap<string, StoredStretch>;
   /** The items stretches took at work, by their ids. */
   readonly #takenAtWork: ReadonlyMap<string, StoredItem>;
+  /** The work stretches held as Pi's context held it at their last entries, by their ids (`StandingRecord.begin`). */
+  readonly #laidAt: ReadonlyMap<string, Item[]>;
   readonly #of = new Map<string, Item[]>();
 
-  constructor(session: string, entries: readonly EntryRecord[], byId: ReadonlyMap<string, StoredStretch>, takenAtWork: ReadonlyMap<string, StoredItem>) {
+  constructor(session: string, entries: readonly EntryRecord[], byId: ReadonlyMap<string, StoredStretch>, takenAtWork: ReadonlyMap<string, StoredItem>, laidAt: ReadonlyMap<string, Item[]>) {
     this.#session = session;
     this.#entries = entries;
     this.#byId = byId;
     this.#takenAtWork = takenAtWork;
+    this.#laidAt = laidAt;
   }
 
-  /** Its work as it stood at its last entry: its last record of its work and the entries after it, or, where it wrote none, the work it began from. */
+  /** Its work as it stood at its last entry: as Pi's context held it there; an earlier build's, its last record of its work and the entries after it; or, where neither says, the work it began from with its own. */
   of(stretch: StoredStretch): Item[] {
-    const known = this.#of.get(stretch.id);
+    const known = this.#of.get(stretch.id) ?? this.#laidAt.get(stretch.id);
     if (known !== undefined) return known;
     const range = this.#range(stretch);
     const at = range.findLastIndex((entry) => entry.kind === VIEW);
@@ -937,19 +901,23 @@ class Work {
 
   /**
    * Its own work alone: its input, its answers and its calls' results, in their natural order, with
-   * what was given to its agent at work and went into a request (`rph.queued`, held whole by a record
-   * of its work) after the message of its own it followed there. Urgent words it took at work that no
-   * message of that work holds go straight after its input, in the order taken, so that its work
-   * never reads as if it turned without cause.
+   * what was given to its agent at work: placed by Pi where it joined (a steer, as an input of its
+   * own; a follow-up, as an answer's continuation), or, by an earlier build, held whole by a record
+   * of its work (`rph.queued`) and laid after the message of its own it followed there. Urgent words
+   * it took at work that no message of that work holds go straight after its input, in the order
+   * taken, so that its work never reads as if it turned without cause.
    */
   own(stretch: StoredStretch): Item[] {
+    // One that gave back what it took had its input taken out of its work before any request of it went: it has no work of its own.
+    if (stretch.givenBack === true) return [];
     const range = this.#range(stretch);
-    const found = natural(range);
     const queued = new Set<string>();
     for (const entry of range) {
       const message = isObject(entry.data) ? entry.data["message"] : undefined;
       if (entry.kind === QUEUED && message !== undefined) queued.add(JSON.stringify(message));
     }
+    // An earlier build gave what was followed up as data of its own; this one, Pi's continuation.
+    const found = natural(range, queued.size === 0);
     // Each one heard, once, where a record of the work first held it: after the message of this stretch's own before it there.
     const heard: { m: Message; after?: { e: number; i: number } }[] = [];
     const placed = new Set<string>();
@@ -975,7 +943,7 @@ class Work {
       unheard.push({ m: { role: "user", content: item.text, timestamp: item.taken?.at ?? item.at } });
     }
     const own = found.map(({ item }) => item);
-    const input = range.find((entry) => entry.kind === INPUT)?.id;
+    const input = range.find(ownInput)?.id;
     let inputEnd = 0;
     while (inputEnd < own.length && own[inputEnd]!.e === input) inputEnd += 1;
     const anchored = new Set(own.map(({ e, i }) => `${e}:${i}`));
@@ -991,9 +959,10 @@ class Work {
 
   /** The entry its input was written in: the first after its start within its work; none where it laid none. */
   input(stretch: StoredStretch): number | undefined {
+    if (stretch.givenBack === true) return undefined;
     const last = stretch.last;
     if (last === undefined) return undefined;
-    return this.#entries.find((entry) => entry.kind === INPUT && entry.id > stretch.from && entry.id <= last)?.id;
+    return this.#entries.find((entry) => ownInput(entry) && entry.id > stretch.from && entry.id <= last)?.id;
   }
 
   #range(stretch: StoredStretch): EntryRecord[] {

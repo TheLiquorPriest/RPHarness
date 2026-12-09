@@ -447,7 +447,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     pending.add(settled);
     void settled.finally(() => pending.delete(settled));
   };
-  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in the job's `cache/window/`, so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them; a stretch's own run finds the windows of the turn it is tagged with too.
+  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in its conversation's record (in the job's `cache/window/` where its seat is in memory), so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them; a stretch's own run finds the windows of the turn it is tagged with too.
   const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell, ask.owner !== undefined) : undefined;
   const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), pictureTokens: () => settings.tokens.pictureTokens, track: tell, log: env.log, ...(shared !== undefined ? { shared } : {}) });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.

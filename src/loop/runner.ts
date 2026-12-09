@@ -599,14 +599,17 @@ export class AgentRunner {
     }
     this.#opening = openingBlock(options.instructions, options.tools ?? []);
     this.#context = [...(options.context ?? [])];
-    // Its opening block, its tools and the run's fixed context go with each request from pi's request
-    // hook (`#prepare`), never through pi's state: pi's transcript holds only the agent's own work, and
-    // pi declares no tool into it.
+    // Its opening block, its tools and the run's fixed context go with each request as its work lays
+    // it (`LoopOptions.laid`): a seat writes the fixed context and what the gate put in place into its
+    // conversation's record, and lays each request from it.
     const made: LoopOptions = {
       model: options.model,
       ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
       prepareRequest: () => this.#prepare(),
       failedAttempt: (earlier) => this.#failedAttempt(earlier),
+      gate: () => this.#gate(),
+      laid: () => ({ opening: this.#opening, fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
+      kept: () => this.#o.point?.kept?.(),
       restarted: (partial) => this.#restarted(partial),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
       // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
@@ -1185,12 +1188,12 @@ export class AgentRunner {
   }
 
   /**
-   * pi's request hook, before every request (§13.3): the run's point first, where it has one; then
-   * the request's context, the same for every request of the work (the opening block, the run's fixed
-   * context, the agent's own work), and the call's model, effort, sampling and longest answer,
-   * decided for this request alone.
+   * pi's gate before every request (a seat's `beforeTurn`, §13.3): every step that changes what the
+   * request carries, done before the request is laid from the conversation's record, so that what
+   * it put in place is written there first: the owner's hold and words, a change told, what is handed
+   * again, the run's point, the room of a start, and the tools its model is offered now.
    */
-  async #prepare(): Promise<AgentRequestUpdate> {
+  async #gate(): Promise<void> {
     const stint = this.#stint;
     try {
       // The tools its requests declare are its loop's, as its engine resolves them; they never change over its life.
@@ -1228,8 +1231,6 @@ export class AgentRunner {
           throw new Error(room.refused(start));
         }
       }
-      // The rules on what it writes, as the files stand at the start of this call.
-      await this.#o.stream?.fresh?.();
       // The tools loaded by search that its model is offered now are what its work declares: one loaded or brought back since its last request, or one a handoff or a summary left out, is declared after its work so far; one let go is taken away there; one whose declaration is no longer what the work declares (its host changed it) is taken away and declared again as it stands now.
       if (this.#loads) {
         const declared = this.#declaredInWork();
@@ -1244,6 +1245,22 @@ export class AgentRunner {
         const notes = removed.flatMap((name) => this.#letGo.get(name)?.line ?? []).join("\n");
         if (added.length > 0 || removed.length > 0) this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: notes, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed.map((name) => ({ name })) } : {}), timestamp: this.#clock.now() }];
       }
+    } catch (error) {
+      if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  }
+
+  /**
+   * pi's request hook, before every request, after its gate (`#gate`): the call's model, effort,
+   * sampling and longest answer, decided for this request alone; and the request's context, the same
+   * for every request of the work (the opening block, the run's fixed context, the agent's own work).
+   */
+  async #prepare(): Promise<AgentRequestUpdate> {
+    const stint = this.#stint;
+    try {
+      // The rules on what it writes, as the files stand at the start of this call.
+      await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
       return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };

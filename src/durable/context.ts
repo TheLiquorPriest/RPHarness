@@ -177,13 +177,17 @@ function withoutDiagnostics(message: ToolResultMessage): ToolResultMessage {
 export interface LayOptions {
   /** The agent's opening comes first in its requests (every agent's but the writer's, whose opening follows its prompt where it was written). */
   first: boolean;
-  /** The opening's text where it is not the text of Pi's baseline (the runner's own opening block, until the opening is laid as Pi's sections); absent: the baseline's. */
+  /** The opening's text where it is not the text of Pi's baseline; absent: the baseline's. */
   opening?: string;
+  /** The runner's own opening block, laid as it is in the baseline's place (null: the runner lays none, as the writer's runner does); over `opening`. */
+  openingMessage?: SystemMessage | null;
   /** What a key of the opening's sections stands for, for the words of an update. */
   keyOf(key: string): OpeningKey | undefined;
   notices: PromptPart | undefined;
   /** The runner's words for a call with no result, or one Pi Durable ended as cut off. */
   words: NoResultWords;
+  /** Told of each result laid in the runner's words for a call stopped before it finished. */
+  cut?(laid: ToolResultMessage): void;
 }
 
 /**
@@ -194,48 +198,80 @@ export interface LayOptions {
  * runner's words (`madeUpWorded`); each result Pi Durable ended as cut off (by its diagnostics, or
  * marked so where an earlier build's work was carried) in the runner's words for a call stopped before
  * it finished, and every result without the block Pi Durable rendered its diagnostics in. Read from
- * Pi's structure and the record alone: the same context gives the same request.
+ * Pi's structure and the record alone: the same context gives the same request. A system message of
+ * the harness's that Pi leads its context with (Pi moves the first system message to the front where
+ * only user messages come before it) is laid where its entry stands, as the runner sends it.
  */
 export function requestLaid(view: ContextView, options: LayOptions): LaidRequest {
-  const sources = sourcesOf(view);
   const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+  const { messages: inOrder, sources } = whereWritten(view, sourcesOf(view));
   // The baseline: the first system entry Pi wrote in the range, after its head marker where it has one.
   const head = view.head?.id;
   const at = view.entries.findIndex((entry) => entry.kind === SystemEntry.kind && (head === undefined || entry.id > head));
   const baseline = at < 0 ? undefined : view.contributions[at]?.find((message): message is SystemMessage => message.role === "system");
-  const baselineAt = baseline === undefined ? -1 : view.messages.indexOf(baseline);
+  const baselineAt = baseline === undefined ? -1 : inOrder.indexOf(baseline);
   const messages: Message[] = [];
   const from: Source[] = [];
   let stopped: string | undefined;
   let openingAt = 0;
-  view.messages.forEach((message, i) => {
+  inOrder.forEach((message, i) => {
     const source = sources[i];
     if (i === baselineAt) {
       openingAt = messages.length;
       return;
     }
+    // Under the runner's own opening, every system entry of Pi's (its baseline, and what it declares of the tools later) is Pi's alone: the runner declares the tools its work loads in messages of its own.
+    if (options.openingMessage !== undefined && source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
     if (message.role === "assistant") stopped = message.stopReason;
     let laid: Message | undefined = message;
-    if (baselineAt >= 0 && i > baselineAt && sectioned(message)) laid = updateWorded(message, view.messages.slice(i + 1), options.keyOf, options.notices);
+    if (baselineAt >= 0 && i > baselineAt && sectioned(message)) laid = updateWorded(message, inOrder.slice(i + 1), options.keyOf, options.notices);
     else if (message.role === "toolResult") {
       const entry = source !== undefined && "entry" in source ? entries.get(source.entry) : undefined;
       const codes = diagnosticsOf(entry);
       const cut = madeUp(message) ? (stopped === "length" ? "short" : "stopped") : codes.some((code) => CUT_CODES[code] === true) || carriedCut(entry, message) ? "stopped" : undefined;
       if (cut !== undefined) {
         const text = (cut === "short" ? options.words.cutShort : options.words.unfinished)?.({ tool: message.toolName });
-        laid = { ...message, content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true };
+        const worded: ToolResultMessage = { ...message, content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true };
+        if (cut === "stopped") options.cut?.(worded);
+        laid = worded;
       } else if (codes.length > 0) laid = withoutDiagnostics(message);
     }
     if (laid === undefined) return;
+    // A user message of no content (an empty continuation, a start that gave nothing) says nothing and is never sent.
+    if (laid.role === "user" && (laid.content === "" || (Array.isArray(laid.content) && laid.content.length === 0))) return;
     messages.push(laid);
     from.push(source);
   });
   const text = options.opening ?? (baseline !== undefined ? getSystemMessageText(baseline) : "");
-  const opening = createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
+  const opening = options.openingMessage !== undefined ? (options.openingMessage ?? undefined) : createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
   if (opening !== undefined) {
     const place = options.first ? 0 : openingAt;
     messages.splice(place, 0, opening);
     from.splice(place, 0, undefined);
   }
   return { messages, sources: from };
+}
+
+/**
+ * Pi's context's messages in the order their entries stand, with their sources: a system message of
+ * an entry of the harness's that Pi moved to the front (its `leadWithSystem`, where only user
+ * messages came before it) goes back after the messages of the entries before its own. Pi's own
+ * system entries stay where Pi lays them.
+ */
+function whereWritten(view: Pick<ContextView, "entries" | "messages">, sources: readonly Source[]): { messages: readonly Message[]; sources: readonly Source[] } {
+  const first = view.messages[0];
+  const source = sources[0];
+  if (first?.role !== "system" || source === undefined || !("entry" in source)) return { messages: view.messages, sources };
+  const place = new Map(view.entries.map((entry, at) => [entry.id, at]));
+  const own = place.get(source.entry);
+  if (own === undefined || view.entries[own]?.kind === SystemEntry.kind) return { messages: view.messages, sources };
+  let before = 1;
+  while (before < sources.length) {
+    const next = sources[before];
+    const at = next !== undefined && "entry" in next ? place.get(next.entry) : undefined;
+    if (at === undefined || at >= own) break;
+    before += 1;
+  }
+  if (before === 1) return { messages: view.messages, sources };
+  return { messages: [...view.messages.slice(1, before), first, ...view.messages.slice(before)], sources: [...sources.slice(1, before), source, ...sources.slice(before)] };
 }

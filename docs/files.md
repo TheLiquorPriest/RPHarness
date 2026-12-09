@@ -273,15 +273,17 @@ is put in place at the agent's next request, all of it in one step. Each change 
 measured on the request as the changes before it leave it, and the answer says what it holds of each
 thing, what each later call is spared (the size the trace's `window` record gives) and what the
 change costs once (`limits.cachedWeight`, `limits.cacheWriteWeight`). A trace `window` record tells
-each change. What is let go, and what the window holds in a message of its own making (a handoff's
-fresh window, a thing brought back after the work), is kept whole in `cache/window/<session>.json` in
-the turn's folder (the session's for a run with no turn), so a job that goes on after a restart, and
-a turn's run that goes on with one that ended unfinished, finds it as it was: let go still, a handoff
-it made in place of its work up to the call that asked it with what came after standing as it stood,
-and a thing it brought back after the work where it came back. A turn's lead's file also names the
-point of its work it was written at (`at`, how many whole answers the work held) and the points a
-copy of it was kept at (`points`), each copy in `cache/window/<session>@<point>.json`: a run that goes
-back to a point finds the window as it stood there.
+each change. What a request carries is the agent's conversation in the session's database as it
+stands: what the window changed before a request is written there, as changes of the entries it
+changed, before that request goes out, and a handoff begins the conversation again from its fresh
+window. Beside those changes the window's own state is kept there (`rph.window`): what is let go, and
+what it holds in a message of its own making (a handoff's fresh window, a thing brought back after
+the work), each with the point of the work it was kept at. So a job that goes on after a restart, and
+a turn's run that goes on with one that ended unfinished, finds it as it was, let go still, and a run
+that goes back to a point of its work finds the window as it stood there. A build before this one
+kept that state in `cache/window/<session>.json` in the turn's folder (the session's for a run with
+no turn), with copies at points as `cache/window/<session>@<point>.json`; such a file is still read,
+once, by the run that goes on from it, and written no more.
 A rule reads the agent's window by the facts `window.tokens` (its whole next request) and
 `window.resultTokens` (the results of its calls in it).
 

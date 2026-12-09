@@ -137,3 +137,76 @@ export function editsOf(view: Pick<ContextView, "entries" | "contributions">, la
   });
   return { edits, appended };
 }
+
+/** The entry kind of what a gate writes into the record of a request it put changes in place in: the edits, and the window's state where it changed (`rph.window`). */
+export const WINDOW = "rph.window";
+
+/** What of a message a request sends and a model reads, by which the record's copy and the runner's are the same message: never when it was made, what it cost or the details beside it. */
+export function sentOf(message: Message): string {
+  switch (message.role) {
+    case "user":
+      return JSON.stringify(["user", message.content]);
+    case "assistant":
+      return JSON.stringify(["assistant", message.content, message.stopReason]);
+    case "toolResult":
+      return JSON.stringify(["toolResult", message.toolCallId, message.toolName, message.content, message.isError]);
+    case "system":
+      return JSON.stringify(["system", message.content, message.toolsAdded ?? null, (message.toolsRemoved ?? []).map((tool) => tool.name)]);
+  }
+}
+
+/**
+ * The spans of `had` (the record's request, as laid) that `wanted` (the runner's) puts other
+ * messages in place of: the fewest messages of `had` replaced, by the longest run of messages both
+ * hold alike, in order (`sentOf`). None where they are the same.
+ */
+export function spansBetween(had: readonly Message[], wanted: readonly Message[]): Span[] {
+  const a = had.map(sentOf);
+  const b = wanted.map(sentOf);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA -= 1;
+    endB -= 1;
+  }
+  if (start === endA && start === endB) return [];
+  const n = endA - start;
+  const m = endB - start;
+  const width = m + 1;
+  // The longest run alike from each pair of places on, over what differs between the two.
+  const longest = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      longest[i * width + j] = a[start + i] === b[start + j] ? (longest[(i + 1) * width + j + 1] ?? 0) + 1 : Math.max(longest[(i + 1) * width + j] ?? 0, longest[i * width + j + 1] ?? 0);
+    }
+  }
+  const spans: Span[] = [];
+  let open: { from: number; to: number; messages: Message[] } | undefined;
+  const close = (): void => {
+    if (open !== undefined) spans.push(open);
+    open = undefined;
+  };
+  let i = 0;
+  let j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && a[start + i] === b[start + j]) {
+      close();
+      i += 1;
+      j += 1;
+      continue;
+    }
+    open ??= { from: start + i, to: start + i, messages: [] };
+    if (j < m && (i === n || (longest[i * width + j + 1] ?? 0) >= (longest[(i + 1) * width + j] ?? 0))) {
+      const message = wanted[start + j];
+      if (message !== undefined) open.messages.push(message);
+      j += 1;
+    } else {
+      i += 1;
+      open.to = start + i;
+    }
+  }
+  close();
+  return spans;
+}

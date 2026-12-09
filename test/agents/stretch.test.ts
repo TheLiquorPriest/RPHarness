@@ -95,7 +95,7 @@ async function staged(models: Record<string, Answer[]>): Promise<{ s: Stage; fak
         loop: await seat.loop(),
         loops: seat.seat.teamLoops(`st-character-c-12-${n}`),
         stretch: { first: true },
-        window: { keep: () => undefined },
+        window: {},
         ...input,
       });
       if (!("runner" in made)) throw new Error(`No stretch was made: ${textOf(made)}`);
@@ -209,7 +209,7 @@ test("a standing session's next stretch is weighed with the work its conversatio
       loop: await seat.seat.loop(conversation, n === 1 ? { fresh: true } : { fresh: false }, seat.seat.own),
       loops: seat.seat.teamLoops("st-mara-c-12"),
       stretch: n === 1 ? { first: true } : { first: false, since: "t0", sinceAt: 1 },
-      window: { keep: () => undefined },
+      window: {},
     });
   const first = await make(1);
   if (!("runner" in first)) throw new Error(textOf(first));

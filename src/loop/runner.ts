@@ -415,8 +415,10 @@ export class AgentRunner {
   readonly #tools = new Map<string, AgentTool<JsonSchema, JsonValue | undefined>>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
-  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither). The run's point never touches it (R-119). */
-  readonly #opening: SystemMessage | undefined;
+  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentLoop.declared`). The run's point never touches it (R-119). */
+  #opening: SystemMessage | undefined;
+  /** Its opening declares the tools as its loop's engine resolves them. */
+  #declared = false;
   /** The run's fixed context (`RunnerOptions.context`), as the run's point last left it. */
   readonly #context: AgentMessage[];
   /** What `changed` last said: the same is not told twice. */
@@ -787,6 +789,11 @@ export class AgentRunner {
   async #prepare(): Promise<AgentRequestUpdate> {
     const stint = this.#stint;
     try {
+      // The tools its requests declare are its loop's, as its engine resolves them; they never change over its life.
+      if (!this.#declared && this.#pi.declared !== undefined) {
+        this.#opening = createInitialSystemMessage(this.#o.instructions, await this.#pi.declared());
+        this.#declared = true;
+      }
       const hold = this.#o.trace.hold;
       if (stint !== undefined && hold !== undefined && stint.halt === undefined) {
         await this.#held(stint, hold);

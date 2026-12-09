@@ -1,17 +1,20 @@
 // The tools a conversation of the seat holds are Pi's own (4.84): each declared to Pi Durable with
 // the description and the schema the agent holds, so that what Pi keeps of a conversation (its
 // system entries, from which a request rebuilt from the database is made) says what each tool is
-// and takes. Every text is invented.
+// and takes; and two agents on one seat that hold a tool of one name differently are each offered
+// it as their own, and their requests declare it so. Every text is invented.
 import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Cursor } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
 import { entriesOf } from "../../src/durable/view";
+import { memorySeat } from "../../src/testing/rig";
 import { CHAT, request, said, stage, USER } from "../harness/support";
+import { rigAgent, tool, user } from "../loop/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tide_table]\n---\nFixture keeper.\n";
 
-test.failing("the tools Pi Durable keeps declared for a conversation are each the agent's own, with its description and its schema, none hollow (fails today: the seat declares each tool with no description and an open schema; turned plain by 4.84)", async () => {
+test("the tools Pi Durable keeps declared for a conversation are each the agent's own, with its description and its schema, none hollow", async () => {
   const s = await stage({
     durable: true,
     files: { ".agents/keeper.md": KEEPER },
@@ -47,5 +50,22 @@ test.failing("the tools Pi Durable keeps declared for a conversation are each th
     }
   } finally {
     await seat.close();
+  }
+});
+
+test("two agents on one seat that hold a tool of one name differently are each offered it, and declare it in their requests, as their own agent holds it", async () => {
+  const rig = await memorySeat();
+  try {
+    const plain = tool("tide_table", async () => said("High water at noon."));
+    const worded = { ...plain, description: "Fixture: the harbour master's own tide table.", parameters: { type: "object", properties: { day: { type: "integer" } }, required: ["day"] } };
+    const first = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Noted." }] }], { tools: [plain], loop: await rig.loop("keeper-1") });
+    const second = await rigAgent({ id: "master-1", definition: "master" }, [{ pieces: [{ text: "Noted." }] }], { tools: [worded], loop: await rig.loop("master-1") });
+    await first.clock.settle(first.runner.start({ messages: [user("The tide?")] }).done);
+    await second.clock.settle(second.runner.start({ messages: [user("The tide?")] }).done);
+    const declared = (requests: typeof first.scripted.requests) => requests[0]!.tools.map(({ name, description, parameters }) => ({ name, description, parameters }));
+    expect(declared(first.scripted.requests)).toEqual([{ name: "tide_table", description: plain.description, parameters: plain.parameters }]);
+    expect(declared(second.scripted.requests)).toEqual([{ name: "tide_table", description: worded.description, parameters: worded.parameters }]);
+  } finally {
+    await rig.close();
   }
 });

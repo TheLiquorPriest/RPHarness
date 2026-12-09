@@ -7,6 +7,14 @@
 // access is RPH's own: one model of no limits of its own (pi durable compacts nothing by it), whose
 // requests the seat hands to the loop of the conversation that makes them.
 //
+// Each tool is Pi's own, declared as it is: the base registration of a name in `rph` carries the
+// description and schema of the first agent on the seat that holds it, and every conversation
+// selects, besides `rph`, one extension of wraps (`rph.as.<digest>`) that makes each tool it holds
+// what its agent holds: its definition's wording, the arguments its file leaves out taken out, those
+// the harness adds put in. A conversation is offered exactly its agent's tools, in its definition's
+// order (`modelTools`), and the opening of its requests declares them as Pi resolves them, so that
+// what Pi keeps of a conversation (its system entries) is what its agent was offered.
+//
 // Its store is one of pi durable's two a seat opens: its SQLite storage over the database the host's
 // `durable` port places (kept), or its memory storage (`MemoryStorage`), where the host gives no
 // such port or the database could not be opened, which keeps nothing past the seat's close. Every
@@ -15,13 +23,14 @@
 // pi durable's own retries and compaction are off: RPH's own make a failed call again and compact,
 // as the runner and its point do. Everything of pi durable that RPH reaches is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
@@ -91,6 +100,9 @@ const SEAT_MODEL: Model<Api> = {
   maxTokens: 0,
 };
 
+/** The extension of RPH's own on every seat: its tools, tasks and hooks. */
+const RPH = "rph";
+
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
 const KEYS = defineDocFamily<{ id: number }, number>({
   kind: "rph.key",
@@ -158,7 +170,10 @@ export class Seat {
   readonly #items = new WeakMap<object, { e: number; i: number }>();
   /** Each loop's messages written as its input, and its answers that ended whole, in order, not yet found among the entries. */
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
+  /** Each tool by its name, registered in `rph` as the first agent on the seat to hold it holds it. */
   readonly #tools = new Map<string, ToolRegistration>();
+  /** The extensions of wraps installed, by name (`rph.as.<digest>`): one for each set of tools as agents hold them. */
+  readonly #wraps = new Set<string>();
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
@@ -258,6 +273,8 @@ export class Seat {
           steeringMode: "all",
           followUpMode: "all",
           afterFailedRun: "keep",
+          // A conversation selects `rph` and, by its own configuration, its agent's wraps alone: never another agent's. The extension is found by its name as it is installed.
+          extensions: [defineExtension({ name: RPH })],
         },
         conversationCreated: async (tx, conversation) => {
           if (conversation.parent === undefined && conversation.owner === undefined) await configure(tx, conversation.id, agent);
@@ -692,30 +709,64 @@ export class Seat {
     return handle;
   }
 
-  /** A loop's conversation offers its tools; a fresh loop's work begins with a record of what it starts from (`fresh`). Under the seat's own context: its run waits on it. */
+  /**
+   * A loop's conversation offers its agent's tools as its agent holds them, through the wraps of its
+   * own extension (`#wrapsOf`), exactly those and in its definition's order; a fresh loop's work
+   * begins with a record of what it starts from (`fresh`). Under the seat's own context: its run waits on it.
+   */
   async #prepare(loop: DurableLoop, fresh: readonly AgentMessage[] | undefined): Promise<void> {
     const context = this.own;
     let added = false;
-    for (const name of loop.toolNames) {
-      if (this.#tools.has(name)) continue;
-      this.#tools.set(name, this.#tool(name));
+    for (const tool of loop.tools) {
+      if (this.#tools.has(tool.name)) continue;
+      this.#tools.set(tool.name, this.#tool(tool));
       added = true;
     }
     if (added) this.#install();
+    const wraps = this.#wrapsOf(loop.tools);
     const handle = await this.#conversation(loop.conversation, context);
-    const tools = loop.toolNames.flatMap((name) => {
-      const tool = this.#tools.get(name);
-      return tool !== undefined ? [tool] : [];
+    const tools = loop.tools.flatMap((tool) => {
+      const registered = this.#tools.get(tool.name);
+      return registered !== undefined ? [registered] : [];
     });
-    await handle.configure({ tools }, context);
+    await handle.configure({ tools, modelTools: tools, extensions: { add: [wraps] } }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
     if (fresh !== undefined) await this.record(loop, fresh);
+  }
+
+  /**
+   * The extension of wraps that makes each of `tools` what its agent holds (its description and
+   * schema), installed the first time an agent holds that set: one for each set, named by its digest,
+   * so that two agents that hold their tools alike share one.
+   */
+  #wrapsOf(tools: readonly AgentTool<any>[]): Extension {
+    const held = tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters as JsonObject }));
+    const name = `${RPH}.as.${createHash("sha256").update(JSON.stringify(held)).digest("hex").slice(0, 16)}`;
+    const extension = defineExtension({
+      name,
+      wraps: held.flatMap((as) => {
+        const base = this.#tools.get(as.name);
+        return base === undefined ? [] : [wrapTool(base, (tool) => ({ ...tool, description: as.description, parameters: as.parameters }))];
+      }),
+    });
+    if (!this.#wraps.has(name)) {
+      this.#registry.install(extension);
+      this.#wraps.add(name);
+    }
+    return extension;
+  }
+
+  /** The tools a loop's conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. */
+  async declared(loop: DurableLoop): Promise<Tool[]> {
+    await this.#ready.get(loop);
+    const handle = await this.#conversation(loop.conversation, this.own);
+    return (await handle.agent(this.own)).tools.map((tool) => toToolDeclaration(tool));
   }
 
   #install(): void {
     this.#registry.install(
       defineExtension({
-        name: "rph",
+        name: RPH,
         tools: [...this.#tools.values()],
         tasks: [END, ...this.#tasks.values()],
         hooks: [
@@ -772,16 +823,21 @@ export class Seat {
   }
 
   /**
-   * The tool of one name: its call runs in the loop of the conversation that made it. pi durable bounds no output of it: what the model reads of a
-   * result is RPH's to bound (`results.clipChars`). What the call itself spent (a picture drawn) is its result's `usage`, which pi durable keeps
-   * on the result and in the conversation's ledger (`pi.usage.tools`).
+   * The tool of one name, declared as the agent that first held it on the seat holds it (each
+   * conversation's wraps make it what its own agent holds), offered only where a conversation's
+   * `modelTools` names it (`deferred`), and run in the loop of the conversation that made the call.
+   * pi durable bounds no output of it: what the model reads of a result is RPH's to bound
+   * (`results.clipChars`). What the call itself spent (a picture drawn) is its result's `usage`,
+   * which pi durable keeps on the result and in the conversation's ledger (`pi.usage.tools`).
    */
-  #tool(name: string): ToolRegistration {
+  #tool(held: AgentTool<any>): ToolRegistration {
     return defineTool({
-      name,
-      description: "",
-      parameters: { type: "object" },
+      name: held.name,
+      description: held.description,
+      parameters: held.parameters as JsonObject,
+      deferred: true,
       replay: "unsafe",
+      ...(held.executionMode === "sequential" ? { executionMode: "sequential" as const } : {}),
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (_args, api, callContext): Promise<ToolExecutionResult> => {
         const loop = this.#loops.get(api.conversationId);

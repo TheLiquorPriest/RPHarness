@@ -1,6 +1,6 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { ConnectionRatios } from "../model/ratio";
@@ -32,6 +32,12 @@ export interface AgentLoop {
   steer(message: AgentMessage): void;
   followUp(message: AgentMessage): void;
   abort(): void;
+  /**
+   * The tools its requests offer, each as a request declares it, as the engine under it resolves
+   * them (a seat's loop: Pi, with each tool as its agent holds it): what the runner's opening declares
+   * from its first request on. None: the runner declares its own.
+   */
+  declared?(): Promise<Tool[]>;
 }
 
 /**

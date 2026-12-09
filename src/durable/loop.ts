@@ -10,7 +10,7 @@
 // The agent's own work as the runner sees it (`state.messages`) is the loop's; what pi durable
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
@@ -110,9 +110,14 @@ export class DurableLoop implements AgentLoop {
     return this.#answer !== undefined && !this.#messages.includes(this.#answer);
   }
 
-  /** The tools it holds, by the names its conversation offers them under. */
-  get toolNames(): string[] {
-    return this.#tools.map((tool) => tool.name);
+  /** The tools it holds, as its agent holds them, in its definition's order. */
+  get tools(): readonly AgentTool<any>[] {
+    return this.#tools;
+  }
+
+  /** The tools its conversation offers, as Pi resolves them, each as a request declares it: what its requests open with. */
+  declared(): Promise<Tool[]> {
+    return this.#seat.declared(this);
   }
 
   /** Whether its loop ran the call `callId` of the round under way (else pi durable answered it itself). */

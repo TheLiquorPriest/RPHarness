@@ -255,8 +255,8 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(await modelsNamed(file)).toEqual(["rig/model-of-keeper-1"]);
     const changed = rewritten(before!, rowsOf(file));
     expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: [] });
-    // What moved is pi durable's control of the run the open ended, and the session's own record as it settles a stretch cut and the next takes its item, as for one this build left.
-    expect(new Set([...changed.document_revisions, ...changed.tasks])).toEqual(new Set(["pi.live", "pi.generation", "rph.inbox", "rph.stretch", "rph.standing"]));
+    // What moved is pi durable's control of the run the open ended, its ledger (its latest state alone, which gains the next stretch's spend under its model), and the session's own record as it settles a stretch cut and the next takes its item, as for one this build left.
+    expect(new Set([...changed.document_revisions, ...changed.tasks])).toEqual(new Set(["pi.live", "pi.usage", "pi.generation", "rph.inbox", "rph.stretch", "rph.standing"]));
   });
 
   test("a branch's first open copies the source chat's database, and its stretch starts as the source stood at the branch point", async () => {

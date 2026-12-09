@@ -544,6 +544,8 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (message?.role !== "assistant") continue;
       const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
       const thinking = message.content.map((part) => (part.type === "thinking" ? part.thinking : "")).join("");
+      // A call stopped before anything of its answer came wrote nothing and answered nothing: pi durable keeps it for what it spent, and the thread reads as though it was not made.
+      if (message.stopReason === "aborted" && message.content.length === 0) continue;
       const failed = message.stopReason === "error" || message.stopReason === "aborted";
       if (text !== "" || thinking !== "" || failed) out.push({ id: idOf(entry, 0), at: timeOf(message), kind: "agent", agent: ref, text, ...(thinking !== "" ? { thinking } : {}), ...(failed ? { error: true as const } : {}) });
       message.content.forEach((part, i) => {

@@ -538,8 +538,8 @@ export async function passRequest(deps: CallDeps, request: PassRequest, sink: Pa
   try {
     refuseUntaken(body.messages, shape);
     const call = shape.model.api === "openai-completions" ? whole(body, shape, terms.settings) : carried(body, shape, terms.settings);
-    // A request passed through goes as it came: a system message in its middle goes in place unmarked.
-    out = onConnection(deps, shape, call.context, call.ask, { ...terms, texts: { ...terms.texts, markNote: undefined } }, signal);
+    // A request passed through goes as it came: a system message in its middle goes in place unmarked. Each try that failed is said in the log, with its facts.
+    out = onConnection(deps, shape, call.context, { ...call.ask, tried: (failed) => deps.log("A try at a request passed through failed.", { ...failed }) }, { ...terms, texts: { ...terms.texts, markNote: undefined } }, signal);
   } catch (error) {
     if (error instanceof NotCarried) return fail("not-carried", notPassedWords(error.message));
     throw error;

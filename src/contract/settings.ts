@@ -78,6 +78,8 @@ export interface SettingDef {
   readonly name?: string;
   /** One line on what it is for, on the Settings page. Words for the owner, never sent to a model; every setting RPH lists has them. */
   readonly about?: string;
+  /** For one that takes one of some values (`oneOf`), what the Settings page calls each value that has words of its own, by the value as a config file writes it; a value without is shown as written. Words for the owner, never sent to a model. */
+  readonly values?: Readonly<Record<string, string>>;
   /**
    * Where the setting now lives, for one that is a key of an agent's files or of a profile's folder
    * (`4.01-definitions.md`, sections 6 and 8.1): no config file's value of it is read. `file` is the

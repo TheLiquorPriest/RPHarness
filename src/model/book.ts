@@ -668,10 +668,12 @@ export class Book {
       if (place === null) delete places[id];
       else places[id] = place;
     }
+    // The secrets are written first and held with the connections, after both are written, with nothing awaited between: a call made while they are written finds the connections and their keys as they stood.
+    let held: (() => void) | undefined;
     if (secrets !== undefined) {
       const keys = change.keys ?? secrets.keys;
       const at = this.placesFor(keys, values, places);
-      if (changed || !samePlaces(at, secrets.places)) await this.writeSecrets(keys, values, at);
+      if (changed || !samePlaces(at, secrets.places)) held = await this.savedSecrets(keys, values, at);
     }
     // An entry the book can't read goes back exactly as the host gave it, which the host keeps whole whatever it holds: a save changes nothing of the user's but its own change.
     const asGiven = entries as StoredConnection[];
@@ -682,6 +684,7 @@ export class Book {
       throw new Error(NOT_WRITTEN);
     }
     const read = readConnections(doc);
+    held?.();
     this.given = read.given;
     this.hold({ connections: read.connections.map((c) => withValues(c, own(this.secrets?.headers, c.id))), default: chosen });
   }
@@ -698,8 +701,13 @@ export class Book {
    * written is never written: the book then holds them at once.
    */
   private async writeSecrets(keys?: Record<string, string>, headers?: Record<string, Record<string, string>>, places?: Record<string, string>, tools?: Record<string, string>, servers?: Record<string, JsonObject>): Promise<void> {
+    (await this.savedSecrets(keys, headers, places, tools, servers))();
+  }
+
+  /** Writes the secrets as `writeSecrets` does, and answers the step that makes the book hold them, for a caller that holds them together with what it writes after. */
+  private async savedSecrets(keys?: Record<string, string>, headers?: Record<string, Record<string, string>>, places?: Record<string, string>, tools?: Record<string, string>, servers?: Record<string, JsonObject>): Promise<() => void> {
     const secrets = this.secrets;
-    if (secrets === undefined) return;
+    if (secrets === undefined) return () => undefined;
     const next = { keys: keys ?? secrets.keys, headers: headers ?? secrets.headers, tools: tools ?? secrets.tools, servers: servers ?? secrets.servers };
     const at = places ?? this.placesFor(next.keys, next.headers, secrets.places);
     const doc: SecretsDoc = {
@@ -719,11 +727,13 @@ export class Book {
         throw new Error(SECRETS_NOT_WRITTEN);
       }
     }
-    secrets.keys = next.keys;
-    secrets.headers = next.headers;
-    secrets.places = at;
-    secrets.tools = next.tools;
-    secrets.servers = next.servers;
+    return () => {
+      secrets.keys = next.keys;
+      secrets.headers = next.headers;
+      secrets.places = at;
+      secrets.tools = next.tools;
+      secrets.servers = next.servers;
+    };
   }
 
   /** Of `places`, those of the connections that have a key or headers' values kept: the secrets keep a place beside what was given for it alone. */

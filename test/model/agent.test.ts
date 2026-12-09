@@ -7,7 +7,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { JsonValue } from "../../src/contract";
 import type { LoopTool } from "../../src/loop";
 import type { Rig, SeatedAgent } from "./support";
-import { anthropicStream, anthropicTurn, bodyOf, eventStream, rig, seatedAgent, textOf, USER } from "./support";
+import { anthropicStream, anthropicTurn, bodyOf, eventStream, MemoryStore, rig, seatedAgent, textOf, USER } from "./support";
 import type { UserMessage } from "@earendil-works/pi-ai";
 
 const KEY = "sk-ant-api03-0123456789abcdef";
@@ -136,6 +136,35 @@ describe("a turn on the layer's model, run by an agent's runner on a seat", () =
     expect(kinds.filter((kind) => kind === "call_failed")).toEqual([]);
     expect(run.recorder.records.flatMap((record) => (record.event.kind === "connection_stand_in" ? [record.event] : []))).toEqual([{ kind: "connection_stand_in", named: gull.id, used: "Harbour" }]);
     expect(bodyOf(r.sent[0]).model).toBe("claude-sonnet-4-5");
+  });
+
+  test("a call made while a connection's removal is half written goes on the connection as it stood, its key with it: the book's connections and their keys change together", async () => {
+    // The store holds the connections' document open once the removal has written the secrets.
+    let hold: PromiseWithResolvers<void> | undefined;
+    const entered = Promise.withResolvers<void>();
+    const store = new (class extends MemoryStore {
+      override async saveConnections(...args: Parameters<MemoryStore["saveConnections"]>): Promise<void> {
+        if (hold !== undefined) {
+          entered.resolve();
+          await hold.promise;
+        }
+        return super.saveConnections(...args);
+      }
+    })();
+    r = rig({ store, script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
+    const harbour = await r.layer.api.save(USER, { name: "Harbour", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    await r.layer.api.setDefault(USER, harbour.id);
+    const gull = await r.layer.api.save(USER, { name: "Gull", provider: "anthropic", auth: "key", model: "claude-opus-4-6" }, "sk-ant-api03-gull0123456789abcdef");
+    const run = await seatedAgent(await r.layer.agentModel({ user: USER, connectionId: gull.id, model: null, effort: "off" }));
+    hold = Promise.withResolvers<void>();
+    const removed = r.layer.api.remove(USER, gull.id);
+    await entered.promise;
+    const outcome = await run.ask([said("Where is Ilse?")]);
+    hold.resolve();
+    await removed;
+    expect(outcome.text).toBe("At the quay.");
+    expect(run.recorder.records.filter((record) => record.event.kind === "call_failed")).toEqual([]);
+    expect(r.sent.map((sent) => [bodyOf(sent).model, sent.headers["x-api-key"]])).toEqual([["claude-opus-4-6", "sk-ant-api03-gull0123456789abcdef"]]);
   });
 
   test("a call's connection is read as it stands at the time of the call: a key changed since goes with the next call", async () => {

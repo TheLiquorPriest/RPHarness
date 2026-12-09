@@ -21,11 +21,24 @@ export interface FileToolsDeps {
   sizes: SizesOf;
   /** A write went through: for the intent record of the two-step form, which the lead writes itself (§10.7). */
   written?(scope: RunScope, by: { id: string; definition: string }, done: Written): Promise<void>;
+  /** The kind of picture a file's bytes are, by their first bytes (`type`), and of those a model takes, as the harness's picture processor reads them whole (`taken`; `Images`); none: no file is read as a picture. */
+  pictures?: { type(head: Uint8Array): string | undefined; taken(bytes: Uint8Array): Promise<string | undefined> };
 }
 
 export function refusal(words: Words, refused: Refused) {
   return answer(words(`refused_${refused.reason}`, { path: refused.path, writable: refused.writable }), true);
 }
+
+/** The ending a file of each kind of picture a model takes is named with. */
+const ENDINGS: Readonly<Record<string, string>> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+
+/** The ending a file holding a picture of `mimeType` is named with; undefined for a kind no model takes. */
+export function pictureEnding(mimeType: string): string | undefined {
+  return ENDINGS[mimeType.toLowerCase()];
+}
+
+/** The first bytes a file is looked at by for whether it may be a picture. */
+const HEAD = 16;
 
 /** A path as the view reads it: no `./`, no leading `/`, its `..` resolved where it stays in the view. */
 function viewPath(path: string): string {
@@ -112,6 +125,16 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       const range = (question === undefined && (how === "whole" || how === "gist")) || (start === undefined && end === undefined) ? undefined : { start: start ?? 1, ...(end !== undefined ? { end } : {}) };
       const reach = await reachOf(deps.files, ctx);
       if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));
+      // A file whose bytes are a picture of a kind a model takes comes back as that picture, whole: lines, a part, the gist, a question or a window are not for it. Any other file is read as text.
+      const head = deps.pictures === undefined ? undefined : await deps.files.readBytes(ctx.scope, path, { offset: 0, length: HEAD });
+      if (head?.status === "bytes" && deps.pictures?.type(head.data) !== undefined) {
+        const bytes = await deps.files.readBytes(ctx.scope, path);
+        const picture = bytes.status === "bytes" ? await deps.pictures?.taken(bytes.data) : undefined;
+        if (bytes.status === "bytes" && picture !== undefined) {
+          if (question !== undefined || (how !== undefined && how !== "whole") || start !== undefined || end !== undefined || given["into"] !== undefined) return answer(deps.words("picture_range", { path: bytes.path }), true);
+          return { content: [{ type: "image", data: Buffer.from(bytes.data).toString("base64"), mimeType: picture }] };
+        }
+      }
       const read = await deps.files.read(ctx.scope, path, range);
       if (read.status === "refused") return refusal(deps.words, read);
       if (read.status === "missing") return answer(deps.words(read.folder === true ? "folder" : "missing", { path: read.path }), true);

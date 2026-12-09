@@ -143,9 +143,9 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
   }
 }
 
-/** A message's tokens, by the model layer's estimate. */
-function weigh(messages: readonly AgentMessage[], ratio: number): number {
-  return promptTokens(messages as Message[], ratio);
+/** Messages' tokens, by the one count: pi-ai's estimate at `ratio`, each picture at `pictureTokens`. */
+function weigh(messages: readonly AgentMessage[], ratio: number, pictureTokens: number): number {
+  return promptTokens(messages as Message[], ratio, pictureTokens);
 }
 
 function textOf(message: AgentMessage): string {
@@ -185,7 +185,7 @@ export function workItems(messages: readonly AgentMessage[]): JsonObject[] {
  * newest `keep` tokens, which stay whole; the cut never falls between a call and its result. With
  * `prior`, the summary of the run's own work it begins with. Undefined when nothing older is left.
  */
-export function olderWork(messages: readonly AgentMessage[], start: number, keep: number, ratio: number, summaries: ReadonlyMap<AgentMessage, string>): { from: number; to: number; prior?: string } | undefined {
+export function olderWork(messages: readonly AgentMessage[], start: number, keep: number, ratio: number, pictureTokens: number, summaries: ReadonlyMap<AgentMessage, string>): { from: number; to: number; prior?: string } | undefined {
   let from = start;
   while (from < messages.length && (messages[from] as Message).role !== "assistant" && !summaries.has(messages[from]!)) from += 1;
   if (from >= messages.length) return undefined;
@@ -194,7 +194,7 @@ export function olderWork(messages: readonly AgentMessage[], start: number, keep
   let kept = 0;
   while (to > from && kept < keep) {
     to -= 1;
-    kept += weigh([messages[to]!], ratio);
+    kept += weigh([messages[to]!], ratio, pictureTokens);
   }
   // Whole calls only: a result stays with the call it answers.
   while (to > from && (messages[to] as Message | undefined)?.role === "toolResult") to -= 1;
@@ -203,110 +203,56 @@ export function olderWork(messages: readonly AgentMessage[], start: number, keep
   return { from, to, ...(prior !== undefined ? { prior } : {}) };
 }
 
-/**
- * Compaction for one agent's run: its point before each request (`point`), and the summary calls,
- * which the lead's compaction of its session's earlier turns makes through it too.
- */
-export class Compactor {
-  readonly #d: CompactorDeps;
-  /** The summaries of the run's own work put in place, by the message that holds each. */
-  readonly #summaries = new Map<AgentMessage, string>();
-  /** Whether the run's first call is still to be checked for the reasons only it has. */
-  #first = true;
-  /** The signal of the request being checked: a stop of the work ends the compaction's own calls. */
-  #signal: AbortSignal | undefined;
+/** What a summarizer makes its calls with: the agent's own model, connection and terms, each call in a session of its own; and his hooks, asked before each summary. */
+export type SummarizerDeps = Pick<CompactorDeps, "agent" | "trace" | "model" | "connection" | "terms" | "texts" | "budget" | "ids" | "log" | "ended" | "keep" | "loop" | "track" | "stopped" | "hooks">;
 
-  constructor(deps: CompactorDeps) {
+/** One summary to make: why, the parts as they stand, its material laid out by `layout` (`summary` the one it follows, `turns` what it stands for), and the room a call of it has. */
+export interface SummaryAsk {
+  reason: CompactReason;
+  parts: { compaction: TemplatePart | undefined; carried: TemplatePart | undefined };
+  layout: MaterialFields;
+  summary: string | undefined;
+  turns: readonly JsonObject[];
+  /** The model's window less the reserve: what one call of it may be sent. */
+  fits: number;
+  /** The request the summary is made for: its stop ends the summary's calls. */
+  signal?: AbortSignal;
+}
+
+/** The run's own work as a summary's material, laid out by the carried part's `run`: its calls and results as `workItems` lays them, after `prior`, a summary of its own written before, which it follows. What the run was started with is not in `work`: it is laid again as it is. */
+export function runMaterial(work: readonly AgentMessage[], prior: string | undefined): Pick<SummaryAsk, "layout" | "summary" | "turns"> {
+  return { layout: (before, turns) => ({ run: true, compacting: true, ...(before !== undefined ? { summary: before } : {}), turns: [...turns] }), summary: prior, turns: [{ items: workItems(work) }] };
+}
+
+/**
+ * The summaries of an agent's compactions (§11): his hooks asked first, then the compaction part's
+ * instructions with the material the carried part lays out, on the agent's own model and connection,
+ * one call, or one a piece, oldest first, where the material is more than one call takes.
+ */
+export class Summarizer {
+  readonly #d: SummarizerDeps;
+
+  constructor(deps: SummarizerDeps) {
     this.#d = deps;
   }
 
-  #stopped(): boolean {
-    return this.#d.stopped?.() === true || this.#signal?.aborted === true;
-  }
-
-  /** The run's point before each request (§11). */
-  point(window: number | undefined): RequestPoint {
-    return { ...(window !== undefined && window > 0 ? { window } : {}), reserve: this.#d.settings.reserveTokens, resend: this.#d.settings.overflowTries, check: (request) => this.check(request) };
+  #stopped(signal: AbortSignal | undefined): boolean {
+    return this.#d.stopped?.() === true || signal?.aborted === true;
   }
 
   /** The characters to a token its agent is counted at: as its runner counts it now (`RunTrace.ratioOf`), after a fallback or under a stand-in too; before its first call, its connection's. */
-  #ratio(): number {
+  ratio(): number {
     return this.#d.trace.ratioOf(this.#d.agent.id) ?? ratioOn(this.#d.terms, this.#d.connection);
   }
 
-  /** What to put in place before `request` goes out: nothing, or the spans the compaction gives. */
-  async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
+  /** A summary of `ask`'s material, or undefined when none was written: a hook blocked it, the run stopped, or a call gave none. */
+  async summarize(ask: SummaryAsk): Promise<string | undefined> {
     const d = this.#d;
-    const ratio = this.#ratio();
-    const window = request.window ?? 0;
-    const fits = window > 0 ? window - request.reserve : Number.POSITIVE_INFINITY;
-    const refused = request.refused !== undefined;
-    const tight = refused || request.tokens > fits;
-    const start = request.call === 1 && this.#first ? d.earlier?.starting() : undefined;
-    this.#first = false;
-    this.#signal = request.signal;
-    if ((!tight && start === undefined) || this.#stopped()) return undefined;
-    const reason: CompactReason = refused ? "refused" : tight ? "would-not-fit" : start!;
-    const keep = Math.min(d.settings.keepRecentTokens, Number.isFinite(fits) ? Math.floor(fits / 2) : d.settings.keepRecentTokens);
-    const earlier = d.earlier?.left() === true;
-    const own = tight ? olderWork(request.messages, request.context.to, keep, ratio, this.#summaries) : undefined;
-    const fields = { ...(d.trace.scope.turn !== undefined ? { turn: d.trace.scope.turn } : {}), run: d.trace.run, agent: d.agent.id, tokens: request.tokens, ...(window > 0 ? { window, reserve: request.reserve } : {}) };
-    if (!earlier && own === undefined) {
-      if (tight) d.log.warn(refused ? "A call was refused as too long, and its run has nothing left to summarize; it ends as the provider answered." : "A call would not fit its model's window less the reserve, and its run has nothing left to summarize; it goes out as it is.", fields);
-      return undefined;
-    }
-    const parts = await d.parts();
-    if ((parts.compaction?.render().text.trim() ?? "") === "") {
-      d.log.warn("Nothing can be summarized: the compaction part is empty or missing. The run goes on as it is.", fields);
-      return undefined;
-    }
-    await d.before?.(request);
-    if (this.#stopped()) return undefined;
-
-    const messages = [...request.messages];
-    const spans: RequestSpan[] = [];
-    let size = request.tokens;
-    const told = (of: "turns" | "run", before: number, keptTurns?: number): void =>
-      d.trace.event(d.agent, undefined, { kind: "compacted", session: d.session, reason, of, before, after: size, ...(keptTurns !== undefined ? { keptTurns } : {}) });
-    const summarize: Summarize = async (layout, summary, turns) => {
-      // His before-compaction hooks, with what is about to be summarized: a block keeps the carried block as it is; `summary` replaces the one written; what they add goes after it.
-      const hooked = await d.hooks?.run("before-compaction", { scope: scopeJson(d.trace.scope), agent: agentJson(d.agent), reason, ...(summary !== undefined ? { summary } : {}), turns: [...turns] }, { agent: d.agent }, request.signal);
-      if (hooked?.blocked !== undefined) return undefined;
-      const made = hooked?.summary ?? (await this.#summarize(parts, layout, summary, turns, fits));
-      return made === undefined || hooked === undefined || hooked.added.length === 0 ? made : joined([made, ...hooked.added]);
-    };
-    if (earlier) {
-      const done = await d.earlier!.compact(summarize, { reason, before: size });
-      if (done !== undefined) {
-        // Where the block it stands in place of is in the request: the agent's own window may have moved it.
-        const at = messages.indexOf(done.replaces);
-        if (at >= request.context.from && at < request.context.to) {
-          const before = size;
-          size += weigh([done.message], ratio) - weigh([messages[at]!], ratio);
-          messages[at] = done.message;
-          spans.push({ from: at, to: at + 1, messages: [done.message] });
-          told("turns", before, done.keptTurns);
-        }
-      }
-    }
-    // The run's own older calls, when no earlier turn was left to summarize or the call still would not fit.
-    if (tight && !this.#stopped() && (spans.length === 0 || (!refused && size > fits))) {
-      const work = olderWork(messages, request.context.to, keep, ratio, this.#summaries);
-      if (work !== undefined) {
-        const summary = await summarize((prior, turns) => ({ run: true, compacting: true, ...(prior !== undefined ? { summary: prior } : {}), turns: [...turns] }), work.prior, [{ items: workItems(messages.slice(work.prior !== undefined ? work.from + 1 : work.from, work.to)) }]);
-        if (summary !== undefined && !this.#stopped()) {
-          const text = parts.carried?.render({ run: true, summary }).text.trim() || summary;
-          const message: AgentMessage = { role: "user", content: text, timestamp: d.trace.clock.now() };
-          this.#summaries.set(message, summary);
-          const before = size;
-          size += weigh([message], ratio) - weigh(messages.slice(work.from, work.to), ratio);
-          spans.push({ from: work.from, to: work.to, messages: [message] });
-          d.written?.(summary, { reason, before, after: size });
-          told("run", before);
-        }
-      }
-    }
-    return spans.length > 0 ? spans : undefined;
+    // His before-compaction hooks, with what is about to be summarized: a block keeps the carried block as it is; `summary` replaces the one written; what they add goes after it.
+    const hooked = await d.hooks?.run("before-compaction", { scope: scopeJson(d.trace.scope), agent: agentJson(d.agent), reason: ask.reason, ...(ask.summary !== undefined ? { summary: ask.summary } : {}), turns: [...ask.turns] }, { agent: d.agent }, ask.signal);
+    if (hooked?.blocked !== undefined) return undefined;
+    const made = hooked?.summary ?? (await this.#pieces(ask));
+    return made === undefined || hooked === undefined || hooked.added.length === 0 ? made : joined([made, ...hooked.added]);
   }
 
   /**
@@ -314,23 +260,23 @@ export class Compactor {
    * model's window less the reserve takes, one a piece, oldest first, each piece's summary handed to
    * the next as the summary its material follows.
    */
-  async #summarize(parts: { compaction: TemplatePart | undefined; carried: TemplatePart | undefined }, layout: MaterialFields, summary: string | undefined, turns: readonly JsonObject[], fits: number): Promise<string | undefined> {
+  async #pieces(ask: SummaryAsk): Promise<string | undefined> {
     const d = this.#d;
-    const ratio = this.#ratio();
-    const instructions = parts.compaction?.render().text.trim() ?? "";
-    if (instructions === "" || turns.length === 0) {
+    const ratio = this.ratio();
+    const instructions = ask.parts.compaction?.render().text.trim() ?? "";
+    if (instructions === "" || ask.turns.length === 0) {
       d.log.warn("Nothing can be summarized: the compaction part, or what it would summarize, is empty. The run goes on as it is.", { agent: d.agent.id });
       return undefined;
     }
     const laid = (before: string | undefined, piece: readonly JsonObject[]): string => {
-      const fields = layout(before, piece);
-      return fields === undefined ? "" : (parts.carried?.render(fields).text.trim() ?? "");
+      const fields = ask.layout(before, piece);
+      return fields === undefined ? "" : (ask.parts.carried?.render(fields).text.trim() ?? "");
     };
-    let written = summary;
-    let left: readonly JsonObject[] = turns;
+    let written = ask.summary;
+    let left: readonly JsonObject[] = ask.turns;
     while (left.length > 0) {
-      const { piece, rest } = nextPiece(left, fits, (some) => tokensOf(instructions, ratio) + tokensOf(laid(written, some), ratio));
-      const next = await this.#call(instructions, laid(written, piece));
+      const { piece, rest } = nextPiece(left, ask.fits, (some) => tokensOf(instructions, ratio) + tokensOf(laid(written, some), ratio));
+      const next = await this.#call(instructions, laid(written, piece), ask.signal);
       if (next === undefined) return undefined;
       written = next;
       left = rest;
@@ -344,9 +290,9 @@ export class Compactor {
    * or thread (§10.2). Its summary, or undefined when the run stopped or the call gave none, which the
    * log is told.
    */
-  async #call(instructions: string, material: string): Promise<string | undefined> {
+  async #call(instructions: string, material: string, signal: AbortSignal | undefined): Promise<string | undefined> {
     const d = this.#d;
-    if (this.#stopped()) return undefined;
+    if (this.#stopped(signal)) return undefined;
     const session = d.ids();
     const summarizing: AgentRef = { id: d.ids(), definition: d.agent.definition, ...(d.agent.job !== undefined ? { job: d.agent.job } : {}) };
     const keep = d.keep?.(summarizing);
@@ -377,10 +323,110 @@ export class Compactor {
       untrack();
       d.ended(session);
     }
-    if (this.#stopped()) return undefined;
+    if (this.#stopped(signal)) return undefined;
     const summary = outcome.status === "done" ? outcome.text.trim() : "";
     if (summary !== "") return summary;
     d.log.warn("A compaction's summary could not be written; the run goes on as it is.", { agent: d.agent.id, status: outcome.status, ...(outcome.error !== undefined ? { error: outcome.error } : {}) });
     return undefined;
+  }
+}
+
+/**
+ * Compaction for one agent's run: its point before each request (`point`), which has its summaries
+ * made by the agent's `Summarizer`, the lead's compaction of its session's earlier turns too.
+ */
+export class Compactor {
+  readonly #d: CompactorDeps;
+  readonly #summarizer: Summarizer;
+  /** The summaries of the run's own work put in place, by the message that holds each. */
+  readonly #summaries = new Map<AgentMessage, string>();
+  /** Whether the run's first call is still to be checked for the reasons only it has. */
+  #first = true;
+  /** The signal of the request being checked: a stop of the work ends the compaction's own calls. */
+  #signal: AbortSignal | undefined;
+
+  constructor(deps: CompactorDeps) {
+    this.#d = deps;
+    this.#summarizer = new Summarizer(deps);
+  }
+
+  #stopped(): boolean {
+    return this.#d.stopped?.() === true || this.#signal?.aborted === true;
+  }
+
+  /** The run's point before each request (§11). */
+  point(window: number | undefined): RequestPoint {
+    return { ...(window !== undefined && window > 0 ? { window } : {}), reserve: this.#d.settings.reserveTokens, resend: this.#d.settings.overflowTries, check: (request) => this.check(request) };
+  }
+
+  /** What to put in place before `request` goes out: nothing, or the spans the compaction gives. */
+  async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
+    const d = this.#d;
+    const ratio = this.#summarizer.ratio();
+    const pictures = d.terms.pictureTokens;
+    const window = request.window ?? 0;
+    const fits = window > 0 ? window - request.reserve : Number.POSITIVE_INFINITY;
+    const refused = request.refused !== undefined;
+    const tight = refused || request.tokens > fits;
+    const start = request.call === 1 && this.#first ? d.earlier?.starting() : undefined;
+    this.#first = false;
+    this.#signal = request.signal;
+    if ((!tight && start === undefined) || this.#stopped()) return undefined;
+    const reason: CompactReason = refused ? "refused" : tight ? "would-not-fit" : start!;
+    const keep = Math.min(d.settings.keepRecentTokens, Number.isFinite(fits) ? Math.floor(fits / 2) : d.settings.keepRecentTokens);
+    const earlier = d.earlier?.left() === true;
+    const own = tight ? olderWork(request.messages, request.context.to, keep, ratio, pictures, this.#summaries) : undefined;
+    const fields = { ...(d.trace.scope.turn !== undefined ? { turn: d.trace.scope.turn } : {}), run: d.trace.run, agent: d.agent.id, tokens: request.tokens, ...(window > 0 ? { window, reserve: request.reserve } : {}) };
+    if (!earlier && own === undefined) {
+      if (tight) d.log.warn(refused ? "A call was refused as too long, and its run has nothing left to summarize; it ends as the provider answered." : "A call would not fit its model's window less the reserve, and its run has nothing left to summarize; it goes out as it is.", fields);
+      return undefined;
+    }
+    const parts = await d.parts();
+    if ((parts.compaction?.render().text.trim() ?? "") === "") {
+      d.log.warn("Nothing can be summarized: the compaction part is empty or missing. The run goes on as it is.", fields);
+      return undefined;
+    }
+    await d.before?.(request);
+    if (this.#stopped()) return undefined;
+
+    const messages = [...request.messages];
+    const spans: RequestSpan[] = [];
+    let size = request.tokens;
+    const told = (of: "turns" | "run", before: number, keptTurns?: number): void =>
+      d.trace.event(d.agent, undefined, { kind: "compacted", session: d.session, reason, of, before, after: size, ...(keptTurns !== undefined ? { keptTurns } : {}) });
+    const summarize: Summarize = (layout, summary, turns) => this.#summarizer.summarize({ reason, parts, layout, summary, turns, fits, ...(request.signal !== undefined ? { signal: request.signal } : {}) });
+    if (earlier) {
+      const done = await d.earlier!.compact(summarize, { reason, before: size });
+      if (done !== undefined) {
+        // Where the block it stands in place of is in the request: the agent's own window may have moved it.
+        const at = messages.indexOf(done.replaces);
+        if (at >= request.context.from && at < request.context.to) {
+          const before = size;
+          size += weigh([done.message], ratio, pictures) - weigh([messages[at]!], ratio, pictures);
+          messages[at] = done.message;
+          spans.push({ from: at, to: at + 1, messages: [done.message] });
+          told("turns", before, done.keptTurns);
+        }
+      }
+    }
+    // The run's own older calls, when no earlier turn was left to summarize or the call still would not fit.
+    if (tight && !this.#stopped() && (spans.length === 0 || (!refused && size > fits))) {
+      const work = olderWork(messages, request.context.to, keep, ratio, pictures, this.#summaries);
+      if (work !== undefined) {
+        const material = runMaterial(messages.slice(work.prior !== undefined ? work.from + 1 : work.from, work.to), work.prior);
+        const summary = await summarize(material.layout, material.summary, material.turns);
+        if (summary !== undefined && !this.#stopped()) {
+          const text = parts.carried?.render({ run: true, summary }).text.trim() || summary;
+          const message: AgentMessage = { role: "user", content: text, timestamp: d.trace.clock.now() };
+          this.#summaries.set(message, summary);
+          const before = size;
+          size += weigh([message], ratio, pictures) - weigh(messages.slice(work.from, work.to), ratio, pictures);
+          spans.push({ from: work.from, to: work.to, messages: [message] });
+          d.written?.(summary, { reason, before, after: size });
+          told("run", before);
+        }
+      }
+    }
+    return spans.length > 0 ? spans : undefined;
   }
 }

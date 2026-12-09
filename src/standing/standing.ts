@@ -931,6 +931,7 @@ export class Standing implements StandingApi {
     let status: StretchStatus = "failed";
     let words = "";
     let failure: string | undefined;
+    let givenBack = false;
     let ended: StretchRecord["status"] | undefined;
     let outcome: RunOutcome | undefined;
     let own: OwnerRun | undefined;
@@ -1015,11 +1016,14 @@ export class Standing implements StandingApi {
           stretch: { id: stretch.id, key: session.key, turn, cause: begun.record.cause, ...(begun.record.base !== undefined ? { base: begun.record.base } : {}), ...(begun.record.replayed.length > 0 ? { replayed: begun.record.replayed } : {}), took: { words: woke, payloads: items.length - woke } },
         });
         for (const item of items) trace?.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
-        stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
+        // Its first request, the work its conversation goes on from and this input among it, is weighed as it is about to go, once its run's point did what it does: past its room it is not sent, and the stretch fails with the words that say the sizes.
+        stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}), ...(made.room !== undefined ? { room: made.room } : {}) });
         // Nor where that run's time ran out by then, or, for the turn's own work, its turn's run ended at its time's limit: it ends at that limit before its first request.
         const hit = own === undefined ? undefined : this.#binding(chat, own, turn, ofTurn)?.timeUp;
         if (hit !== undefined) made.runner.limit(hit);
         const done = await stretch.work.done;
+        // Refused for its size as its first request was about to go: its input was taken out of its work, and what it took goes back to the inbox for its next piece.
+        if (done.tooLarge !== undefined) givenBack = true;
         // As its work ended: a stop that reached it once its agent's work had ended whole stopped nothing of it.
         status = done.status;
         words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
@@ -1032,7 +1036,7 @@ export class Standing implements StandingApi {
         if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
       }
       const tokens = made.runner.windowSize().tokens;
-      await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null } });
+      await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null }, ...(givenBack ? { givenBack: true as const } : {}) });
       ended = status;
       if (!warm) {
         this.#d.ended?.(chat.user, record.session);

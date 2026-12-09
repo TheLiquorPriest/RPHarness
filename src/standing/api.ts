@@ -14,7 +14,7 @@ import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
 import type { PlaceLine } from "../loop/line";
 import type { TextChannel } from "../loop/channel";
-import type { AgentRunner } from "../loop/runner";
+import type { AgentRunner, WorkOptions } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { LoopMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window, WindowDeps } from "../loop/window";
@@ -65,6 +65,8 @@ export interface StretchEnd {
   words: string;
   window?: { tokens: number; of: number | null };
   error?: string;
+  /** Its input was taken out of its work before any request of it went (a piece refused for its size as its first request was about to go): what it took goes back to the inbox, as for one whose input was never laid. */
+  givenBack?: true;
 }
 
 /** One stretch as the session's record keeps it. */
@@ -209,6 +211,8 @@ export interface MadeStretch {
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
   input?(text: string): Promise<AgentMessage>;
+  /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
+  room?: WorkOptions["room"];
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */
   warmAfter?: boolean;
 }

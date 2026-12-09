@@ -10,9 +10,10 @@
 //
 // The agent's own work as the runner sees it (`state.messages`) is the loop's; what pi durable
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
-import type { AgentEvent, AgentMessage, AgentOptions, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, type FoundCall, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type SpentAside } from "../loop/types";
+import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
+import { type AgentLoop, type FoundCall, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type SpentAside } from "../loop/types";
 import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import type { JsonValue } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
@@ -37,7 +38,7 @@ export class DurableLoop implements AgentLoop {
   /** Its conversation's provider session, by which the seat's model finds the loop a request is for. */
   provider: string | undefined;
   readonly #seat: Seat;
-  readonly #o: AgentOptions;
+  readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
@@ -75,7 +76,7 @@ export class DurableLoop implements AgentLoop {
   /** How each run of its work is made in its agent's span (`rph.agent`), where its seat keeps telemetry. */
   readonly span: AgentSpan | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly LoopHeldTool[], view: AgentMessage[], calls: LoopCalls, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
+  constructor(seat: Seat, conversation: ConversationId, options: LoopOptions, tools: readonly LoopHeldTool[], view: AgentMessage[], calls: LoopCalls, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
     this.#seat = seat;
     this.span = span;
     this.conversation = conversation;
@@ -90,6 +91,11 @@ export class DurableLoop implements AgentLoop {
     this.#model = initial.model;
     this.configuredModel = initial.model;
     this.#thinkingLevel = initial.thinkingLevel ?? "off";
+  }
+
+  /** The count its agent's requests are made at, as its runner has it now: what the seat gives Pi Durable with the model its conversation is configured to. None where its runner gave none. */
+  estimate(): EstimateOptions | undefined {
+    return this.#o.estimate?.();
   }
 
   get state(): AgentLoop["state"] {

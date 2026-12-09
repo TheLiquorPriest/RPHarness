@@ -4,7 +4,9 @@
 // shown, made again under the line that says where the reply stands; a call the provider refused
 // under its own policy, made again and then carried to the connection for refused calls (the other
 // kind); a call a rule cut, gone on under the rule's line; and a request refused as too long, sent
-// again once room was made. Every request is held to the record beside this file
+// again once room was made: the session's earlier turns summarized, and, past by far, the run's own older
+// calls (4.86, its record made before Pi's compaction takes the job). No request may carry any of Pi's own words
+// for a compaction (`wire-record.ts`, `PI_WORDS`). Every request is held to the record beside this file
 // (`fixtures/wire-failures/<case>.json`), made on the line where the harness ran its own loop of
 // tries (before 4.85), so that what a try made by Pi's means sends shows as the difference it is.
 // To make the record again: `RPH_WIRE_RECORD=1 bun test test/harness/wire-failures.test.ts`.
@@ -27,7 +29,9 @@ type Step =
   /** An answer whose stream breaks after this text. */
   | { broken: string }
   /** An answer the provider stopped as refused under its own policy. */
-  | { refused: true };
+  | { refused: true }
+  /** An answer that calls the list tool with one long line (4.86): the run's own work grows by it. */
+  | { note: string };
 
 const REPLY = "<reply>The sea is grey and high.</reply>";
 const REPLIED: Step = { text: REPLY };
@@ -67,8 +71,8 @@ function breaking(text: string): ReadableStream<Uint8Array> {
   });
 }
 
-/** One answer, in the form the address speaks. */
-function answer(step: Step, anthropic: boolean): Response {
+/** One answer, in the form the address speaks; `input`, the tokens an Anthropic answer reports its request came to, where not the fixed few. */
+function answer(step: Step, anthropic: boolean, input?: number): Response {
   const stream = (text: string | ReadableStream<Uint8Array>): Response => new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
   if ("status" in step) return new Response(failureBody(anthropic, step), { status: step.status, headers: { "content-type": "application/json" } });
   if ("refused" in step) {
@@ -81,17 +85,25 @@ function answer(step: Step, anthropic: boolean): Response {
     const begun = anthropicTurn({ text: step.broken }).filter((event) => event.type === "message_start" || event.type === "content_block_start" || event.type === "content_block_delta");
     return stream(breaking(anthropicStream(begun)));
   }
-  return stream(anthropic ? anthropicStream(anthropicTurn({ text: step.text })) : chatStream([chunk({ role: "assistant", content: step.text }), chunk({}, "stop")]));
+  const usage = input !== undefined ? { usage: { input, output: 5 } } : {};
+  if ("note" in step) {
+    const args = { items: [{ text: step.note, done: false }] };
+    return stream(anthropic ? anthropicStream(anthropicTurn({ tool: { id: `toolu_${step.note.length}_${step.note.slice(-2)}`, name: "todo", input: args }, ...usage })) : chatStream([chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${step.note.slice(-2)}`, type: "function", function: { name: "todo", arguments: JSON.stringify(args) } }] }), chunk({}, "tool_calls")]));
+  }
+  return stream(anthropic ? anthropicStream(anthropicTurn({ text: step.text, ...usage })) : chatStream([chunk({ role: "assistant", content: step.text }), chunk({}, "stop")]));
 }
 
-/** A provider's server for every connection of the case: each request kept as it came, and answered with the next step. */
-function server(steps: readonly Step[]): { fetch: typeof globalThis.fetch; wired: Wired[] } {
+/**
+ * A provider's server for every connection of the case: each request kept as it came, and answered with the next step.
+ * `counted`: an Anthropic answer reports its request at a token for every four characters of its body, as a provider counts.
+ */
+function server(steps: readonly Step[], counted = false): { fetch: typeof globalThis.fetch; wired: Wired[] } {
   const wired: Wired[] = [];
   const respond = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const request = await kept(input, init);
     wired.push(request);
     const step = steps[wired.length - 1] ?? REPLIED;
-    return answer(step, request.url.includes("/messages"));
+    return answer(step, request.url.includes("/messages"), counted ? Math.ceil(request.body.length / 4) : undefined);
   };
   return { fetch: Object.assign(respond, { preconnect: (): void => undefined }), wired };
 }
@@ -111,18 +123,28 @@ interface Case {
   /** A second connection, saved beside the case's own: the one for refused calls. */
   spare?: Kind;
   files?: Record<string, string>;
+  /** Its answers report their requests as a provider counts them (`server`), where the fixed few would make every count tiny. */
+  counted?: true;
 }
 
 const RULE = { ".rules/no-guessing.md": "---\ndescription: Fixture rule.\nagents: [lead]\nscope: [text]\ncondition: 'I might guess'\n---\nFixture: do not guess at a name.\n" };
 
+/** A long line on the lead's list, its last two characters telling the calls apart. */
+function long(n: number): Step {
+  return { note: `${"Fixture note: the harbour wall has a crack below the third bollard, the keeper wants a mason. ".repeat(30)}n${n}` };
+}
+
 function cases(kind: Kind): Case[] {
   const tooLong = kind === "anthropic" ? { status: 400, type: "invalid_request_error", words: "prompt is too long: 33037 tokens > 32000 maximum" } : { status: 400, type: "invalid_request_error", words: "This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens." };
+  // Past by far, so the run's own older calls are summarized (4.86).
+  const farTooLong = kind === "anthropic" ? { status: 400, type: "invalid_request_error", words: "prompt is too long: 90000 tokens > 32000 maximum" } : { status: 400, type: "invalid_request_error", words: "This model's maximum context length is 8192 tokens. However, your messages resulted in 30000 tokens." };
   return [
     { name: `${kind}-busy`, kind, config: NO_WAIT, turns: [[{ status: 503, type: "overloaded_error", words: "Overloaded" }, REPLIED]] },
     { name: `${kind}-broken-after-shown`, kind, config: NO_WAIT, turns: [[{ broken: "<reply>The sea is grey" }, { text: "<reply> and high.</reply>" }]] },
     { name: `${kind}-refused-carried`, kind, config: `${NO_WAIT}  refusalFallback: ${KINDS[OTHER[kind]].name}\n`, spare: OTHER[kind], turns: [[{ refused: true }, { refused: true }, REPLIED]] },
     { name: `${kind}-rule-cut`, kind, config: NO_WAIT, files: RULE, turns: [[{ text: "I might guess the keeper's name." }, REPLIED]] },
     { name: `${kind}-too-long`, kind, config: `${NO_WAIT}compaction:\n  keepTurns: 2\n`, turns: [[noted(1)], [noted(2)], [noted(3)], [tooLong, { text: "Fixture summary: the sea was watched." }, noted(4)]] },
+    { name: `${kind}-too-long-run`, kind, config: `${NO_WAIT}compaction:\n  keepRecentTokens: 500\n`, counted: true, turns: [[long(1), long(2), long(3), farTooLong, { text: "Fixture summary: three lines on the wall were noted." }, REPLIED]] },
   ];
 }
 
@@ -139,7 +161,7 @@ afterEach(async () => {
 
 /** Plays the case's turns and gives every request its servers received. */
 async function played(c: Case): Promise<Wired[]> {
-  const { fetch, wired } = server(c.turns.flat());
+  const { fetch, wired } = server(c.turns.flat(), c.counted === true);
   // Every client goes out through the layer's own fetch: the process's own refuses.
   globalThis.fetch = Object.assign(
     async (): Promise<Response> => {
@@ -184,6 +206,13 @@ const CHECKS: Readonly<Record<string, (requests: readonly Wired[]) => void>> = {
     expect(holds(refused, "Fixture summary: the sea was watched.")).toBe(false);
     expect(summary?.body).not.toBe(refused?.body ?? "");
     expect(holds(again, "Fixture summary: the sea was watched.")).toBe(true);
+  },
+  // The run's own older calls at a refusal (4.86): summarized, and the request made again with the summary in their place.
+  "too-long-run": (requests) => {
+    const [refused, summary, again] = requests.slice(-3);
+    expect(holds(summary, "Write what the lead must still have")).toBe(true);
+    expect(holds(refused, "Fixture summary: three lines on the wall were noted.")).toBe(false);
+    expect(holds(again, "Fixture summary: three lines on the wall were noted.")).toBe(true);
   },
 };
 

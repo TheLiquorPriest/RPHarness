@@ -54,6 +54,9 @@ import { KEYS, REPEATS, type Seat, TOOLS } from "./seat";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES, TURNS } from "./turns";
 
+/** The log's line for a forget whose rewrite and fold could not be made now. */
+export const FORGET_UNFOLDED = "A forgotten session is out of its chat's database, but the database could not be rewritten and its log folded now, so the log may still hold what was taken. It is tried again when the chat's database closes, at the next forget or press of the chat, and at its next open.";
+
 /** A forget under way, by its session: its step, and what it takes out. */
 const FORGETTING = defineDocFamily<JsonObject, null>({
   kind: "rph.forgetting",
@@ -274,7 +277,7 @@ async function finish(seat: Seat, session: string, note: Note, hooks: ForgetHook
       cause = error instanceof Error ? error.message : String(error);
     }
     if (!folded) {
-      hooks.log.warn("WORDS forget.unfolded", { ...(seat.chat !== undefined ? { chat: seat.chat } : {}), session, ...(cause !== undefined ? { cause } : {}) });
+      hooks.log.warn(FORGET_UNFOLDED, { ...(seat.chat !== undefined ? { chat: seat.chat } : {}), session, ...(cause !== undefined ? { cause } : {}) });
       return "unfolded";
     }
     ms = performance.now() - began;

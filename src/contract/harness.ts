@@ -60,7 +60,7 @@ export interface JobView {
   scope: RunScope;
   /** Nothing starts a job but an agent's `job_start` or the user (§13.5). */
   startedBy: AgentRef | "user";
-  /** WORDS: the session it was started in: the session of the agent that started it (a job's own session, for a job a job started), or the one the user's start named. A forget of that session takes the job with it. Absent from a record an earlier build kept, and from a job the user started for no session. */
+  /** The session it was started in: the session of the agent that started it (a job's own session, for a job a job started), or the one the user's start named. A forget of that session takes the job with it. Absent from a record an earlier build kept, and from a job the user started for no session. */
   startedIn?: string;
   started: number;
   ended?: number;
@@ -504,16 +504,16 @@ export interface ForgetTaken {
   entries: number;
   bytes: number;
   done: boolean;
-  /** WORDS: every session the forget takes: the one asked, the sessions whose root it is, and the own sessions of every job they started, however deep. */
+  /** Every session the forget takes: the one asked, the sessions whose root it is, and the own sessions of every job they started, however deep. */
   sessions: string[];
-  /** WORDS: every job the forget takes, by its id: each job those sessions started, a job's job among them; their records go from the host's store. */
+  /** Every job the forget takes, by its id: each job those sessions started, a job's job among them; their records go from the host's store. */
   jobs: string[];
-  /** WORDS: every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these. */
+  /** Every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these. */
   folders: string[];
   earlier: string[];
-  /** WORDS: the chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
+  /** The chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
   rewrite?: { ms: number; before: number; after: number };
-  /** WORDS: what was taken is out of the chat's database, and its file and log are not yet rewritten and folded (another connection reads it); tried again when the chat's database next closes, at the next forget or press of the chat, and at its next open, until it is made. */
+  /** What was taken is out of the chat's database, and its file and log are not yet rewritten and folded (another connection reads it); tried again when the chat's database next closes, at the next forget or press of the chat, and at its next open, until it is made. */
   unfolded?: true;
   uncarried?: SeatUnkept;
 }
@@ -534,7 +534,7 @@ export interface EarlierStore {
   state: { carried: number; inPart?: SeatUnkept } | { uncarried: SeatUnkept } | { forgotten: number } | EarlierDuplicate;
 }
 
-/** WORDS: another database of the root `of` (a copy of its folder left beside it, say), which is carried in its place; this one was left as it lies and is never carried, and the host may show it and remove it. */
+/** Another database of the root `of` (a copy of its folder left beside it, say), which is carried in its place; this one was left as it lies and is never carried, and the host may show it and remove it. */
 export interface EarlierDuplicate {
   duplicate: { of: string };
 }
@@ -801,7 +801,7 @@ export interface RunView {
 /** A run that waits on the carry of its chat's earlier databases (`CarryProgress`), since `since` (milliseconds since 1970): shaped as one more thing a run waits on. */
 export type CarryWait = { on: "carry"; since: number } & CarryProgress;
 
-/** WORDS: A run whose open of its chat's database waits for another process that reads it alone to let it go, since `since` (milliseconds since 1970), for up to `durable.readerWaitMs`; then it is refused as held (`seat_held`). */
+/** A run whose open of its chat's database waits for another process that has it open to let it go, since `since` (milliseconds since 1970), for up to `durable.readerWaitMs`; then it is refused as held (`seat_held`). */
 export type HeldWait = { on: "held"; since: number };
 
 /** What a run waits on now. */

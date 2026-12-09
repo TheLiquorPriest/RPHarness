@@ -44,6 +44,8 @@ const DAY = 24 * 60 * 60 * 1000;
 const WRITER_WAITING = ".writer-waiting";
 /** How often a writer waiting on a reader tries the database again. */
 const HELD_RETRY_MS = 20;
+/** The log's line for a forget whose finishing failed. */
+const FORGET_UNFINISHED = "A session's forgetting could not be finished. It is tried again when the chat's database closes, at the next forget or press of the chat, and at its next open.";
 
 /** The file of Pi's telemetry the harness keeps beside a database: in its folder, named for it, so it goes where the database goes. */
 export function telemetryFile(database: string): string {
@@ -767,7 +769,7 @@ export class Seats {
         const chat = owner.chat;
         if (chat === undefined || readOnly) return seat;
         // A forget a kill cut, or whose fold could not be made, is finished before anything runs.
-        await finishForgets(seat, this.#hooks(owner.user, chat)).catch((error: unknown) => this.#log.warn("A session's forgetting, cut off before it ended, could not be finished; it is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) }));
+        await finishForgets(seat, this.#hooks(owner.user, chat)).catch((error: unknown) => this.#log.warn(FORGET_UNFINISHED, { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) }));
         if (roots === undefined) return seat;
         try {
           const carrying = this.#carryingOf(owner.user, chat);
@@ -907,7 +909,7 @@ export class Seats {
       // A forget whose fold could not be made is tried again as the database closes.
       .then(async (seat) => {
         const chat = seat.chat;
-        if (open.writes && chat !== undefined) await finishForgets(seat, this.#hooks(open.user, chat)).catch((error: unknown) => this.#log.warn("A session's forgetting, cut off before it ended, could not be finished; it is tried again the next time the chat's database is opened.", { user: open.user, chat, cause: error instanceof Error ? error.message : String(error) }));
+        if (open.writes && chat !== undefined) await finishForgets(seat, this.#hooks(open.user, chat)).catch((error: unknown) => this.#log.warn(FORGET_UNFINISHED, { user: open.user, chat, cause: error instanceof Error ? error.message : String(error) }));
         await seat.close();
       })
       .catch((error: unknown) => this.#log.error(open.chat ? "A chat's database could not be closed." : "A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))

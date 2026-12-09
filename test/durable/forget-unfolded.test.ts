@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FORGET_UNFOLDED as UNFOLDED } from "../../src/durable/forget";
 import { Seat } from "../../src/durable/seat";
 import { CHAT, request, type Stage, stageAt, USER } from "../harness/support";
 
@@ -17,7 +18,6 @@ const reply = (text: string) => ({ pieces: [{ text: `<reply>${text}</reply>` }] 
 const at = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
 // The word only s1 held: its third reply, after the turn s2 was forked at.
 const WORDS = ["ZQ1-t3-mark"];
-const UNFOLDED = "WORDS forget.unfolded";
 
 /** While `refused`, every rewrite and fold of a chat's database is refused, as a reader of it refuses them. */
 const fold = { refused: false };

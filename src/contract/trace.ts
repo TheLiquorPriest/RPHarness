@@ -263,7 +263,7 @@ export interface WindowItem {
  * differ: its copy could not be made, pi durable refused to move the copy on, a record in it could
  * not be read, the chat's own database could not be written, as on a full disk); the chat plays on,
  * and the carry is tried again once the earlier database has changed (its file or its `-wal`), and
- * once at each start. WORDS: `seat_changed_in_copy`: the same, where the earlier database changed
+ * once at each start. `seat_changed_in_copy`: the same, where the earlier database changed
  * while it was copied (a process of an earlier build writing it); no `cause`. `seat_carried_in_part`:
  * an earlier build's database of one of the chat's root sessions was written again by that build
  * after it was carried; the lines it gained were carried (`lines`, how many pieces, by session), and

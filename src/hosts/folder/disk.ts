@@ -36,6 +36,11 @@ export async function writeJson(disk: HostDisk, path: string, value: unknown, mo
  * waits for the line given before it to the same file, then appends in the file's own turn of
  * changes (`HostDisk.one`, whose turns follow the order their paths resolve in, not the order
  * given). A line that cannot be written is reported to `failed`, and the lines after it still go.
+ *
+ * An append costs about a sixth more than it did on Node's own calls, for two things of Pi's that
+ * stay as they are: the queue resolves the file's canonical path at each call (a `realpath`, about
+ * 38 µs), and Pi's `appendFile` makes the file's folder at each call. No cache is kept around the
+ * queue: its key is what makes two spellings of one file take turns.
  */
 export class Appender {
   readonly #disk: HostDisk;

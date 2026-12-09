@@ -239,6 +239,8 @@ describe("a job gone on with after a restart", () => {
     }));
     const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "reader", brief: "Read the ledger." }));
     await s.trace.seen((record) => record.event.kind === "call_started" && record.event.call === 3);
+    // The model holds that call a few turns of the event loop after its run starts it.
+    await s.model.received(3);
     const sizeIn = (listed: string | undefined): number => Number(/call:r-1: the result of ledger, (\d+) tokens/.exec(listed ?? "")?.[1]);
     const resultIn = (id: string): string | undefined => {
       for (const req of s.model.requests) {

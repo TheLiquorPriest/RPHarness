@@ -29,8 +29,8 @@ export interface ModelTexts {
   picturesAnswer: ((tool: string) => string) | undefined;
   /** The tools-as-text file filled in with one use's fields (tools-text.ts); undefined: tools offered as text go with no words. */
   toolsText: ((fields: Fields) => string) | undefined;
-  /** What stands as the user's first message on an API that takes no conversation beginning with the assistant's words (`notices.md` `notice_first_message`); undefined: the line is deleted. */
-  firstMessage: string | undefined;
+  /** What stands as the user's first message on an API that takes no conversation beginning with the assistant's words (`notices.md` `notice_first_message`), read from its file when it is asked, on a request to such an API alone; undefined: the line is deleted. */
+  firstMessage(): Promise<string | undefined>;
 }
 
 /** A template part's text, its fields filled in; undefined for a part that is not there, is not a template, or says nothing. */
@@ -49,7 +49,7 @@ function lineOf(part: PromptPart | undefined, name: string): ((tool: string) => 
 /** The model layer's texts as the scope's levels give them now. */
 export async function modelTexts(files: FilesPort, scope: Scope | UserScope): Promise<ModelTexts> {
   const guidance = loadGuidance(files, scope);
-  const [signin, note, test, notices, tools, turnNotices] = await Promise.all([guidance.part("signin-line"), guidance.part("system-note"), guidance.part("connection-test"), guidance.part("tool-notices"), guidance.part("tools-as-text"), guidance.part("notices")]);
+  const [signin, note, test, notices, tools] = await Promise.all([guidance.part("signin-line"), guidance.part("system-note"), guidance.part("connection-test"), guidance.part("tool-notices"), guidance.part("tools-as-text")]);
   return {
     signinLine: rendered(signin),
     markNote: note?.format === "template" ? (text) => note.render({ text }).text.trimEnd() : undefined,
@@ -57,6 +57,9 @@ export async function modelTexts(files: FilesPort, scope: Scope | UserScope): Pr
     emptyAnswer: lineOf(notices, "empty_answer"),
     picturesAnswer: lineOf(notices, "pictures_answer"),
     toolsText: tools?.format === "template" ? (fields) => tools.render(fields).text.trim() : undefined,
-    firstMessage: turnNotices?.format === "lines" && turnNotices.names.includes("notice_first_message") ? turnNotices.line("notice_first_message", {}) : undefined,
+    firstMessage: async () => {
+      const turnNotices = await guidance.part("notices");
+      return turnNotices?.format === "lines" && turnNotices.names.includes("notice_first_message") ? turnNotices.line("notice_first_message", {}) : undefined;
+    },
   };
 }

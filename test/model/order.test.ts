@@ -194,7 +194,7 @@ describe("a Bedrock conversation laid in turns", () => {
     const payload = opened();
     inTurns(payload, undefined, OPENING);
     expect(payload["system"]).toEqual([{ text: OPENING }, { cachePoint: { type: "default" } }]);
-    expect((payload["messages"] as unknown[])[0]).toEqual({ role: "user", content: [{ text: PRESET }] });
+    expect((payload["messages"] as unknown[])[0]).toEqual({ role: "user", content: [{ text: `\n\n${PRESET}` }] });
   });
 
   test("with the line deleted and no prompt's text in the system (or no opening known): the system's text whole, its point with it", () => {

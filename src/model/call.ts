@@ -425,8 +425,8 @@ interface PayloadChanges {
   prefix: boolean;
   /** The transcript holds a picture given by its web address (`PICTURE_ADDRESS`): each is sent by that address. */
   addresses: boolean;
-  /** On Bedrock's Converse, how its conversation is laid in turns (transcript.ts `inTurns`): the user's first message where it would begin with the assistant's words, and the agent's opening. */
-  turns?: { first: string | undefined; opening: string | undefined };
+  /** On Bedrock's Converse, how its conversation is laid in turns (transcript.ts `inTurns`): the user's first message where it would begin with the assistant's words, read as the request goes, and the agent's opening. */
+  turns?: { first(): Promise<string | undefined>; opening: string | undefined };
 }
 
 /**
@@ -505,7 +505,7 @@ function fitBudget(payload: unknown, room: number, answerLeast: number, least: n
 
 function changePayload(api: string, payload: unknown, changes: PayloadChanges): unknown {
   if (!isRecord(payload)) return undefined;
-  const { sampling, serial, providerDefault, thinking, uncapped, signin, prefix, addresses, turns } = changes;
+  const { sampling, serial, providerDefault, thinking, uncapped, signin, prefix, addresses } = changes;
   if (addresses) addressed(payload);
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
   switch (api) {
@@ -551,7 +551,6 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       setAll(inference, sampling, { top_p: "topP", stop: "stopSequences" });
       if (uncapped) delete inference.maxTokens;
       payload.inferenceConfig = inference;
-      if (turns !== undefined) inTurns(payload, turns.first, turns.opening);
       break;
     }
     case "pi-messages":
@@ -922,6 +921,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, its thinking budget fitted to the call's room by its shape, and its cache marks fitted. */
     const shaped = async (payload: unknown, sent: Model<Api>, how: PayloadChanges): Promise<unknown> => {
       const changed = changePayload(model.api, payload, how) ?? payload;
+      // Bedrock's conversation in turns: the notices' file is read here, for this API alone.
+      if (how.turns !== undefined && isRecord(changed)) inTurns(changed, await how.turns.first(), how.turns.opening);
       const going = (await theirs?.(changed, sent)) ?? changed;
       if (room !== undefined && fitBudget(going, room, settings.answerLeastTokens, leastThinking) === "without") withoutThinking();
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);

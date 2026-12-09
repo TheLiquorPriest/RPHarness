@@ -121,8 +121,8 @@ export function inTurns(payload: Record<string, unknown>, first: string | undefi
       const texts = system.filter((block): block is Record<string, unknown> => isRecord(block) && typeof block["text"] === "string");
       const head = texts[0];
       const text = head === undefined ? "" : String(head["text"]);
-      // pi-ai joins the system's leading texts with a blank line: the prompt's begins after the one that follows the opening.
-      const own = opening !== undefined && opening !== "" && text.startsWith(opening) && text.length > opening.length ? text.slice(opening.length).replace(/^\n\n/, "") : undefined;
+      // The prompt's text as it stood after the opening, the line breaks pi-ai put between them kept at its head, as the opening's own block leaves them on Anthropic's Messages.
+      const own = opening !== undefined && opening !== "" && text.startsWith(opening) && text.length > opening.length ? text.slice(opening.length) : undefined;
       if (head !== undefined && own !== undefined) {
         head["text"] = opening;
         messages.unshift({ role: "user", content: [{ text: own }] });

@@ -73,6 +73,8 @@ export function addUsage(into: Usage, usage: Usage, ended = into.calls): void {
   into.output += usage.output;
   if (usage.reasoning !== undefined) into.reasoning = (into.reasoning ?? 0) + usage.reasoning;
   if (usage.imageOutput !== undefined) into.imageOutput = (into.imageOutput ?? 0) + usage.imageOutput;
+  // The harness's estimate of calls no provider reported, summed apart.
+  if (usage.estimated !== undefined) into.estimated = { calls: (into.estimated?.calls ?? 0) + usage.estimated.calls, input: (into.estimated?.input ?? 0) + usage.estimated.input, output: (into.estimated?.output ?? 0) + usage.estimated.output };
 }
 
 /** A usage without its cost: what a count that holds limits alone is given (`BudgetCount.limits`). */

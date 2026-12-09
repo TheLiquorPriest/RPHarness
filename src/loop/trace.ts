@@ -2,7 +2,7 @@
 // writer, so records are numbered from 1 with no gap across all of them, and each carries the agent
 // and the run it belongs to.
 import type { TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { AgentOperation, AgentRef, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
+import type { AgentOperation, AgentRef, RunOutcome, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
 import { rphSpans } from "./telemetry";
 import { type ConnectionRatios, ratioOn } from "../model/ratio";
 import type { LoopClock, RunHold } from "./types";
@@ -35,7 +35,7 @@ export class RunTrace {
   /** What the run is, from its start record: its span's kind. */
   #kind: string | undefined;
   /** The run's span (`rph.run`), on the telemetry of the seat its first agent's work ran on, held open until the run ends. */
-  #span: { on: TelemetryContext; span: Promise<TelemetrySpan>; end(status: string): void } | undefined;
+  #span: { on: TelemetryContext; span: Promise<TelemetrySpan>; end(outcome: RunOutcome): void } | undefined;
   /** The run has ended: work after it (a sub-agent kept past its turn) is spanned on its own. */
   #ended = false;
 
@@ -77,7 +77,7 @@ export class RunTrace {
     if (event.kind === "run_started") this.#kind ??= event.run;
     else if (event.kind === "run_ended") {
       this.#ended = true;
-      this.#span?.end(event.outcome.status);
+      this.#span?.end(event.outcome);
     }
     this.#seq += 1;
     const record: AgentRecord = { seq: this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, ...(parent ? { parent } : {}), event };
@@ -112,10 +112,12 @@ export class RunTrace {
     this.#span = {
       on: telemetry,
       span: opened.promise,
-      end: (status) => {
+      end: (outcome) => {
+        const { status } = outcome;
         void opened.promise.then((made) => {
           made.setAttributes({ "run.status": status });
-          if (status === "failed") made.setStatus({ status: "error" });
+          // A failed run's span carries its failure's kind, as a call's does.
+          if (status === "failed") made.setStatus({ status: "error", error: { name: "error", message: outcome.error?.code ?? "failed" } });
           ended.resolve();
         });
       },

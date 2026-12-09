@@ -26,7 +26,7 @@ function streamed(body: string): Response {
 }
 
 /** A turn whose provider refuses with words that quote the prompt (`refused`), or answers with a tool round then a reply. */
-async function played(refused: boolean, telemetry?: TelemetryContext): Promise<{ s: Stage; status: string }> {
+async function played(refused: boolean, telemetry?: TelemetryContext, config = ""): Promise<{ s: Stage; status: string }> {
   let n = 0;
   const fetch = Object.assign(
     async () => {
@@ -36,7 +36,7 @@ async function played(refused: boolean, telemetry?: TelemetryContext): Promise<{
     },
     { preconnect: (): void => undefined },
   );
-  const s = (open = await stage({ fetch, answers: [], durable: true, config: "calls:\n  retries: 0\n", files: { ".agents/chief.md": CHIEF }, ...(telemetry !== undefined ? { around: (env) => Object.assign(env, { telemetry }) } : {}) }));
+  const s = (open = await stage({ fetch, answers: [], durable: true, config: `calls:\n  retries: 0\n${config}`, files: { ".agents/chief.md": CHIEF }, ...(telemetry !== undefined ? { around: (env) => Object.assign(env, { telemetry }) } : {}) }));
   const saved = await s.harness.models.save(USER, { name: "Harbour", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" }, KEY);
   await s.harness.models.setDefault(USER, saved.id);
   const { outcome } = await s.turn(request("t1", { lead: "chief", prompt: [{ role: "user", content: `I climb ${MARK} to the lamp.` }] }));
@@ -51,6 +51,8 @@ test("a provider's words that quote the prompt are nowhere in a host's telemetry
   expect(JSON.stringify(telemetry.getSpans()) + JSON.stringify(telemetry.getMetrics())).not.toContain(MARK);
   const request = telemetry.getSpans().find((span) => span.name === "pi.ai.request");
   expect(request?.status).toEqual({ status: "error", error: { name: "provider_error", message: "invalid" } });
+  // The failed run's span carries its failure's kind, as the call's does.
+  expect(telemetry.getSpans().find((span) => span.name === "rph.run")?.status).toEqual({ status: "error", error: { name: "error", message: "provider" } });
   // Every attribute let through is one a schema declares.
   for (const span of telemetry.getSpans()) expect(span.name.startsWith("pi.") || span.name.startsWith("rph.")).toBe(true);
 });
@@ -91,21 +93,40 @@ function failing(at: "startSpan" | "rejects" | "silent" | "span" | "after" | "me
   return context;
 }
 
-test("a host's context that throws, rejects, never calls back, fails in its spans or after them, or whose metrics throw: each turn is answered and the harness closes, the failures said once each", async () => {
-  const lines: { what: unknown }[] = [];
+test("a host's context that throws, rejects, never calls back, fails in its spans or after them, or whose metrics throw: each turn is answered and the harness closes, each failure of the host said once", async () => {
+  const said: Record<string, unknown[]> = {};
   for (const at of ["startSpan", "rejects", "silent", "span", "after", "metrics"] as const) {
     const { s, status } = await played(false, failing(at, new InMemoryTelemetryContext()));
     expect([at, status]).toEqual([at, "released"]);
     expect(s.trace.of("call_ended").length).toBe(2);
     await s.restart(true);
-    lines.push(...s.logged.filter((line) => line.message === "The host's telemetry failed; the work goes on, and that record is lost.").map((line) => ({ what: line.fields?.["what"] })));
+    const whats = s.logged.filter((line) => line.message === "The host's telemetry failed; the work goes on, and that record is lost.").map((line) => line.fields?.["what"]);
+    // Once for each call of this host's that failed, however many records it lost.
+    expect(new Set(whats).size).toBe(whats.length);
+    said[at] = whats;
     await open?.close();
     open = undefined;
   }
-  // Once for each call of the host's that failed, in the whole process.
-  const whats = lines.map((line) => line.what);
-  expect(new Set(whats).size).toBe(whats.length);
-  expect(whats).toEqual(expect.arrayContaining(["startSpan", "setAttributes", "metrics"]));
+  expect([said["startSpan"], said["span"], said["metrics"]]).toEqual([["startSpan"], expect.arrayContaining(["setAttributes"]), ["metrics"]]);
+});
+
+test("a host's context that never opens a span is let go after telemetry.sinkWaitSeconds, said once, and what waited on it dropped: a span it opens late ends at once", async () => {
+  const held: ((span: TelemetrySpan) => unknown)[] = [];
+  const kept = new InMemoryTelemetryContext();
+  const silent: TelemetryContext = {
+    startSpan: <T>(_options: unknown, callback: (span: TelemetrySpan) => T | Promise<T>): Promise<T> => {
+      held.push(callback as (span: TelemetrySpan) => unknown);
+      return new Promise<T>(() => undefined);
+    },
+  };
+  const { s, status } = await played(false, silent, "telemetry:\n  sinkWaitSeconds: 1\n");
+  expect(status).toBe("released");
+  expect(held.length).toBeGreaterThan(0);
+  await Bun.sleep(1_200);
+  const lines = s.logged.filter((line) => line.message === "The host's telemetry failed; the work goes on, and that record is lost.");
+  expect(lines.map((line) => [line.fields?.["what"], line.fields?.["error"]])).toEqual([["startSpan", "The host's telemetry did not take the record within 1 seconds."]]);
+  // Opened at last, past the bound: its record was let go, and it ends at once, waiting on nothing.
+  await kept.startSpan({ name: "fixture.late" }, (span) => expect(held[0]!(span)).toBeUndefined());
 });
 
 test("records a failed store loses are counted with those dropped, and said at the close; the failure itself once, as it happens", async () => {

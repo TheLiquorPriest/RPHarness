@@ -34,6 +34,8 @@ export const DURABLE = worded(
     telemetryDays: { key: "telemetry.keepDays", takes: { type: "whole", least: 0 }, advise: { above: 30 }, default: 7, perConnection: false, levels: PROCESS, at: "durable.telemetry.keepDays" },
     // chord's own bound on what waits to be stored: an ordinary turn makes about 34 records, stored once a second.
     telemetryQueue: { key: "telemetry.queuedSpans", takes: { type: "whole", least: 1 }, advise: { below: 100 }, default: 10_000, perConnection: false, levels: PROCESS, at: "durable.telemetry.queuedSpans" },
+    // A host's context opens a span at once; ten seconds is long past any that is only slow.
+    telemetryWait: { key: "telemetry.sinkWaitSeconds", takes: { type: "whole", least: 1 }, default: 10, perConnection: false, levels: PROCESS, at: "durable.telemetry.sinkWaitMs", ms: true },
   },
   DURABLE_WORDS,
 );

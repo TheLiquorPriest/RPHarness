@@ -182,7 +182,8 @@ describe("redirects", () => {
     const listing = await made.layer.api.save(USER, { name: "Moved", provider: "openai-compatible", auth: "key", ...moved }, SERVER_KEY);
     const redirected = "the server answered with a redirect to another address, which isn't followed, so that the connection's key and headers never go with it: give the connection the address it moved to.";
     await expect(made.layer.api.models(USER, listing.id)).rejects.toThrow(`The server didn't list its models: ${redirected}`);
-    expect((await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK)).errorMessage).toBe(`The call wasn't made: ${redirected}`);
+    const refused = await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK);
+    expect([refused.errorMessage, refused.diagnostics?.map((d) => d.type)]).toEqual([`The call wasn't made: ${redirected}`, ["redirected"]]);
     const offered = KINDS.filter((kind) => kind.ownAddress !== true);
     expect(offered.map((kind) => kind.id)).toEqual(["anthropic", "openai", "openrouter", "deepseek", "xai", "groq", "mistral", "openai-compatible", "anthropic-compatible"]);
     for (const kind of offered) {

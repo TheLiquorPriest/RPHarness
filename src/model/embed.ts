@@ -15,7 +15,8 @@
 import type { Embedded, JsonValue } from "../contract";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
-import { type CallDeps, throttleOf } from "./call";
+import { type CallDeps, providerIdOf, throttleOf } from "./call";
+import { unmadeIn } from "./unmade";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
 import { KINDS, type ProviderKind, kindOf } from "./kinds";
@@ -144,16 +145,19 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
         });
   if (signal?.aborted === true) return failed(STOPPED);
 
-  const signing = await deps.book.signing(connection);
-  if ("waits" in signing) return failed(signing.waits);
-  const key = connection.auth === "key" ? signing.key : undefined;
-  if (connection.auth === "key" && key === undefined) return failed(`The connection "${connection.name}" has no key: add one on the Connections page.`);
+  // Its key and headers' values are the ones its connection's auth resolves (provider.ts), or what keeps it from signing.
+  const resolved = await deps.pi.getAuth(providerIdOf(connection.id), signal !== undefined ? { signal } : {});
+  if (resolved === undefined) return failed(`The connection "${connection.name}" names a provider that isn't offered.`);
+  const { unmade } = unmadeIn(resolved.env);
+  if (unmade !== undefined && (connection.auth !== "signin" || unmade.code === "connection_waits")) return failed(unmade.words);
+  const key = connection.auth === "key" ? resolved.auth.apiKey : undefined;
+  const given = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
   const base = addressOf(deps, kind, connection);
   const google = wire.shape === "google" ? (model.startsWith("models/") ? model : `models/${model}`) : undefined;
   // Google's API takes its key as the address's `key` parameter, the others as a bearer header.
   const url = google !== undefined ? `${base}/${google.split("/").map(encodeURIComponent).join("/")}:batchEmbedContents${key === undefined ? "" : `?key=${encodeURIComponent(key)}`}` : `${base}${wire.shape === "openai" ? wire.path : ""}`;
   const signs: Record<string, string> = key === undefined || google !== undefined ? {} : { authorization: `Bearer ${key}` };
-  const headers = { "content-type": "application/json", accept: "application/json", ...signs, ...signing.headers };
+  const headers = { "content-type": "application/json", accept: "application/json", ...signs, ...given };
   const bodyOf = (batch: readonly string[]): string => JSON.stringify(google !== undefined ? { requests: batch.map((text) => ({ model: google, content: { parts: [{ text }] } })) } : { model, input: batch });
 
   /** One go at a request, held to the provider wait. */

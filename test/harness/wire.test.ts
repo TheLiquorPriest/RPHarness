@@ -6,6 +6,17 @@
 // is made of, or of the order of its bytes, shows here as the difference it is: the provider's
 // prompt cache keys on those bytes.
 //
+// One change was made to the record on purpose since: each call now tells pi-ai's clients to wait as
+// long as a timer can for a response's headers (its own watch for silence and its caller's signal
+// end it), so the Anthropic and OpenAI clients' `x-stainless-timeout` header reads 2147483 seconds,
+// where Anthropic's read 600 and OpenAI's was not sent. Nothing else of any request changed when the
+// layer moved under Pi.
+//
+// Four cases set numbers of thinking tokens (`calls.thinkingBudgets`, and a connection's own over
+// it) on a model that thinks to a number, on Anthropic's API and on Google's: each request carries the
+// number as set, one under Anthropic's least among them. Every other case sets none, and its requests
+// are as they were.
+//
 // The turns: the lead notes a line on its list (a tool call), then replies; then a second turn the
 // same way, so that the second turn's requests stand on the first's (the cache's front). The prompt
 // holds a system message at depth. Two cases play the two-step form, whose narrator continues a
@@ -137,6 +148,8 @@ interface Case {
   /** The two-step form, with the drafted guidance, the lead RPE's (`author`), and the preset's prefilled start at the prompt's end. */
   prefill?: string;
   files?: Record<string, string>;
+  /** The global config file. */
+  config?: string;
 }
 
 const KEY = "sk-wire-0123456789abcdefghij";
@@ -159,6 +172,10 @@ const CASES: readonly Case[] = [
   { name: "mistral", connection: { name: "Mistral", provider: "mistral", auth: "key", model: "ministral-14b-latest" }, key: KEY },
   { name: "compatible-completions-headers", connection: { name: "Harbour", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "fixture-model", headers: { "x-gateway-token": "wire-gateway-0123456789" } } },
   { name: "compatible-responses", connection: { name: "Harbour responses", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8082/v1", api: "openai-responses", model: "fixture-model" }, key: KEY },
+  { name: "anthropic-budget", connection: { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-haiku-4-5" }, key: "sk-ant-api03-wire-0123456789abcdefghij", config: "calls:\n  thinkingBudgets:\n    high: 6000\n" },
+  { name: "anthropic-budget-connection", connection: { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-haiku-4-5" }, key: "sk-ant-api03-wire-0123456789abcdefghij", config: "calls:\n  thinkingBudgets:\n    high: 6000\nconnections:\n  Anthropic:\n    thinkingBudgets:\n      high: 900\n" },
+  { name: "google-budget", connection: { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, key: KEY, config: "calls:\n  thinkingBudgets:\n    high: 3000\n" },
+  { name: "google-budget-connection", connection: { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, key: KEY, config: "calls:\n  thinkingBudgets:\n    high: 3000\nconnections:\n  Gemini:\n    thinkingBudgets:\n      high: 700\n" },
   { name: "compatible-tools-as-text", connection: { name: "Harbour text", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8083/v1", model: "fixture-model" }, turns: [[{ text: REPLY }]], files: { ".agents/lead.md": LEAD_AS_TEXT } },
 ];
 
@@ -179,7 +196,7 @@ async function played(c: Case): Promise<Wired[]> {
   const { fetch, wired } = server(turns.flat());
   // Google's client goes out through the process's own fetch alone.
   globalThis.fetch = fetch;
-  const s = (open = await stage({ fetch, answers: [], ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}) }));
+  const s = (open = await stage({ fetch, answers: [], ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
   if (c.signin !== undefined) await s.env.models.saveSecrets({ user: USER }, { v: 1, keys: {}, signins: { [c.signin.provider]: { type: "oauth", access: c.signin.access, refresh: "wire-refresh", expires: 4_102_444_800_000 } } });
   const saved = await s.harness.models.save(USER, c.connection, c.key);
   await s.harness.models.setDefault(USER, saved.id);

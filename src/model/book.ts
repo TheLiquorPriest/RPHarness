@@ -135,6 +135,8 @@ export interface BookDeps {
   log(text: string): void;
   /** Whether the host's switches have a thing on (§16): asked for a connection whose key and headers' values were given for another place than it goes to, or kept with no place. */
   switchedOn(thing: Switchable): Promise<boolean>;
+  /** Told the connections the book holds each time they are read or written anew: the layer keeps a provider for each (provider.ts). */
+  changed?(connections: readonly Connection[]): void;
 }
 
 /** What a call on a connection may send of its secrets: its key and headers' values; or, where they wait to be switched on at its place, the words that say so. */
@@ -502,7 +504,7 @@ export class Book {
       return rest;
     });
     this.given = read.given;
-    this.kept = { connections, default: read.given.default };
+    this.hold({ connections, default: read.given.default });
     if (moved.length > 0) {
       await this.writeConnections(moved, [], read.given.default);
       // Its place is learned once this is written, so that a write that fails is made again at the next read.
@@ -620,7 +622,13 @@ export class Book {
     }
     const read = readConnections(doc);
     this.given = read.given;
-    this.kept = { connections: read.connections.map((c) => withValues(c, own(this.secrets?.headers, c.id))), default: chosen };
+    this.hold({ connections: read.connections.map((c) => withValues(c, own(this.secrets?.headers, c.id))), default: chosen });
+  }
+
+  /** The connections as the book now holds them, its listener told. */
+  private hold(kept: Kept): void {
+    this.kept = kept;
+    this.deps.changed?.(kept.connections);
   }
 
   /**

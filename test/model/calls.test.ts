@@ -291,6 +291,25 @@ describe("a call that failed before any piece of its answer came", () => {
     expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 400, overflow: true } }]);
   });
 
+  test("a refusal's category, which pi-ai's answer does not carry, is read from Anthropic's own events and handed on with the facts; one that names none hands on none", async () => {
+    for (const category of ["fixture", null]) {
+      const events = [
+        { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-4-5", content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } },
+        { type: "message_delta", delta: { stop_reason: "refusal", stop_details: { type: "refusal", category, explanation: "Fixture words." } }, usage: { output_tokens: 3 } },
+        { type: "message_stop" },
+      ];
+      const made = rig({ script: () => eventStream(anthropicStream(events)) });
+      r = made;
+      const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+      const heard: LayerEvent[] = [];
+      const options: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
+      await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, options));
+      expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 200, stop: "refusal", ...(category !== null ? { category } : {}) } }]);
+      await made.done();
+      r = undefined;
+    }
+  });
+
   test("a 5xx or a 429 whose words Pi calls an overflow is a request too long for its model: never made again here", async () => {
     for (const status of [500, 429]) {
       await anthropicFailure(() => failed(status, { type: "error", error: { type: "api_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
@@ -399,6 +418,8 @@ describe("a call its connection can't make", () => {
     const unnamed = await made.layer.api.save(USER, { name: "No model", provider: "anthropic", auth: "key" }, ANTHROPIC_KEY);
     const answer = async (connectionId: string): Promise<string | undefined> => (await call(await made.layer.agentModel({ user: USER, connectionId, model: null, effort: "off" }), ASK)).errorMessage;
     expect(await answer(keyless.id)).toBe('The connection "Claude" has no key: add one on the Connections page.');
+    // Its answer says why by its code too.
+    expect((await call(await made.layer.agentModel({ user: USER, connectionId: keyless.id, model: null, effort: "off" }), ASK)).diagnostics?.map((d) => [d.type, d.details])).toEqual([["no_key", { connection: "Claude" }]]);
     await expect(made.layer.agentModel({ user: USER, connectionId: unnamed.id, model: null })).rejects.toThrow('The connection "No model" names no model');
     // A connection named that is no longer there: the default stands in, with its own model.
     expect((await made.layer.agentModel({ user: USER, connectionId: "gone", model: null })).model.id).toBe("claude-sonnet-4-5");

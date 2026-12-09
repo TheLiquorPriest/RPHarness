@@ -15,13 +15,20 @@
 // from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
 // once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
 // reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
-// for a refusal on Anthropic's API the category its stream gave, which pi-ai drops: the stream's
-// pieces are held while the call is under way for that alone). pi-ai's own retries stay off. As each
-// request goes out, the run is told what it asked of the provider's cache (cache.ts).
+// for a refusal on Anthropic's API the category its stream gave, which pi-ai's answer does not carry:
+// it is read from the provider's own events as pi-ai hands them over, `onProviderStreamEvent`; the
+// status and an asked wait come by pi-ai's `onResponse`). pi-ai's own retries stay off, and its
+// clients' own wait for a response's headers is as long as a timer can be: a call is ended by its
+// watch for silence and its caller's signal. As each request goes out, the run is told what it asked
+// of the provider's cache (cache.ts).
 //
 // Every request carries everything it is about, so that what an agent was sent can be read back
 // whole: Anthropic's message threads, where pi-ai sends a later request only what is new and the
 // server keeps the rest, are off unless the connection turns them on.
+//
+// A call goes through pi-ai's `Models` to its connection's provider (provider.ts), whose auth gives it
+// its key and its headers' values, or what keeps it from being signed (unmade.ts), and which makes
+// the call here (`makeCall`).
 //
 // What leaves with a call goes only where its connection says: the call follows no redirect, since
 // its key and headers would go with it to an address nobody gave them for, and neither a key nor a
@@ -54,7 +61,7 @@
 import { createHash } from "node:crypto";
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import type { AnthropicMessagesCompat, Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
+import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
@@ -81,9 +88,18 @@ import { levelBelow, refusesEffort } from "./effort";
 import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPlace } from "./transcript";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
 import type { Warmer } from "./warm";
+import { type Unmade, type UnmadeCode, UnmadeCall } from "./unmade";
+
+/** The id of a connection's provider among the user's pi-ai models (provider.ts). */
+export function providerIdOf(connectionId: string): string {
+  return `connection:${connectionId}`;
+}
 
 export interface CallDeps {
+  /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts). */
   pi: MutableModels;
+  /** Sends one request of a call to pi-ai's own provider of its model's provider id (a kind's, never a connection's), its key and headers already in `options`. */
+  request(model: Model<Api>, context: Context, options: SimpleStreamOptions): AssistantMessageEventStream;
   book: Book;
   /** The user the calls are made for: a scope that names him alone reads the levels every chat shares. */
   user: string;
@@ -200,22 +216,7 @@ export function retentionOf(settings: ModelSettings, connection: Connection, own
 }
 
 /** What a keyless call carries as its key: pi-ai's OpenAI and Anthropic clients need one, and a server that asks for none ignores it. */
-const NO_KEY = "none";
-
-/**
- * How a call on a connection signs, and the headers it sends: its key, the sign-in (read by pi-ai),
- * or the key-shaped nothing of a keyless server; and its headers' values. What waits for the host's
- * switches (book.ts) keeps the call from being made, in words that say so.
- */
-export async function signingOf(book: Book, connection: Connection, kind: ProviderKind): Promise<{ apiKey: string | undefined; headers: Record<string, string> | undefined }> {
-  if (connection.auth === "signin" && (await book.signin(kind.id)) === undefined) throw new Error(`There is no sign-in to ${kind.name}, which the connection "${connection.name}" uses: sign in on the Connections page.`);
-  const signing = await book.signing(connection);
-  if ("waits" in signing) throw new Error(signing.waits);
-  if (connection.auth === "none") return { apiKey: NO_KEY, headers: signing.headers };
-  if (connection.auth === "signin") return { apiKey: undefined, headers: signing.headers };
-  if (signing.key === undefined) throw new Error(`The connection "${connection.name}" has no key: add one on the Connections page.`);
-  return { apiKey: signing.key, headers: signing.headers };
-}
+export const NO_KEY = "none";
 
 /**
  * The model a call goes to: its provider's catalogue entry where it lists the model, at the address
@@ -249,15 +250,14 @@ function askedLevel(effort: ModelEffort | undefined, connection: Connection): Mo
   return effort;
 }
 
-/** The shape of a call on a choice (`CallShape`). Rejects in words that say what to do when its connection can't be used. */
-export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: AgentChoice): Promise<CallShape> {
-  const connection = await deps.book.connection(choice.connectionId);
-  if (connection === null) throw new Error(choice.connectionId === null ? "There is no default connection: add one on the Connections page, or pick one for this agent." : "This call's connection is no longer there: pick another on the Connections page.");
-  const kind = kindOf(connection.provider);
-  if (kind === undefined) throw new Error(`The connection "${connection.name}" names a provider that isn't offered.`);
-  const id = choice.model ?? connection.model;
-  if (id === undefined || id === "") throw new Error(`The connection "${connection.name}" names no model, and neither does this agent: pick one on the Connections page or in the agent's settings.`);
-  const { model: found, listed, carried } = modelFor(deps.pi, kind, connection, id);
+/**
+ * A model as a connection reaches it (`modelFor`), with its figures as resolved (limits.ts): its
+ * window, its longest reply, what it takes in and its price, which pi-ai fits a call's room to and
+ * prices it by; and the compatibility flags the connection sends it with. What one call asks beyond
+ * that (its effort) is the call's own (`shapeOf`).
+ */
+export function modelOn(pi: MutableModels, kind: ProviderKind, connection: Connection, id: string): { model: Model<Api>; limits: ModelLimits } {
+  const { model: found, listed, carried } = modelFor(pi, kind, connection, id);
   const limits = limitsOf(listed, own(connection.reported, id), own(connection.limits, id), carried);
   // pi-ai fits a call's room to the window, and an Anthropic call's to the longest reply, by these two: they are the limits as resolved, 0 where nobody knows one. It takes pictures where someone said it does.
   // It prices the call by the model's price: a catalogue's whole (its tiers with it), else the one the user entered or the server listed.
@@ -267,6 +267,18 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.needsBaseUrl ? { supportsDeveloperRole: false } : {}) } };
   // Every request carries everything (see the head of this file); a connection that turns threads on gets pi-ai's own default, which is Anthropic's own endpoint alone.
   if (model.api === "anthropic-messages" && connection.messageThreads !== true) model = { ...model, compat: { ...(model.compat as AnthropicMessagesCompat | undefined), supportsMessageThreads: false } };
+  return { model, limits };
+}
+
+/** The shape of a call on a choice (`CallShape`). Rejects in words that say what to do when its connection can't be used. */
+export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: AgentChoice): Promise<CallShape> {
+  const connection = await deps.book.connection(choice.connectionId);
+  if (connection === null) throw new Error(choice.connectionId === null ? "There is no default connection: add one on the Connections page, or pick one for this agent." : "This call's connection is no longer there: pick another on the Connections page.");
+  const kind = kindOf(connection.provider);
+  if (kind === undefined) throw new Error(`The connection "${connection.name}" names a provider that isn't offered.`);
+  const id = choice.model ?? connection.model;
+  if (id === undefined || id === "") throw new Error(`The connection "${connection.name}" names no model, and neither does this agent: pick one on the Connections page or in the agent's settings.`);
+  const { model, limits } = modelOn(deps.pi, kind, connection, id);
   const asked = askedLevel(choice.effort, connection);
   if (asked === null) {
     // The provider's own default: pi-ai sends no switch for a level it has no value for.
@@ -369,12 +381,9 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
   return payload;
 }
 
-/** What a failed call says, refined where pi-ai's own words would mislead: a sign-in it couldn't renew, a redirect it was told not to follow. */
-function failedWith(message: AssistantMessage, kind: ProviderKind): string {
-  const said = message.errorMessage ?? "The model's answer ended in an error, with no words for it.";
-  if (/^OAuth (?:refresh|auth derivation) failed\b/.test(said)) return `The ${kind.name} sign-in couldn't be renewed: sign in again on the Connections page.`;
-  if (REDIRECT_REFUSED.test(said)) return `The call wasn't made: ${REDIRECT_WORDS}`;
-  return failureWords(said);
+/** What a failed call says, in plain words. */
+function failedWith(message: AssistantMessage): string {
+  return failureWords(message.errorMessage ?? "The model's answer ended in an error, with no words for it.");
 }
 
 /** A call's watch for silence: told of each request sent, of each sign of life, of the answer's beginning, and let go when the call ends. */
@@ -449,20 +458,40 @@ interface Wire {
   redirected?: boolean;
   /** The wait a failed request's response asked for before the next try, in milliseconds. */
   asked?: number;
-  /**
-   * The pieces of the latest response as they came, held by reference while the call is under way
-   * (where the call asks it: Anthropic's API, whose refusal's category pi-ai drops): what the
-   * provider said of a refusal (`stop_details`) is read from them, and only for a refusal.
-   */
-  pieces?: Uint8Array[];
+  /** The category an Anthropic answer gave its refusal, from the `stop_details` of its `message_delta` event, which pi-ai's answer does not carry. */
+  category?: string;
 }
 
 /**
- * The fetch a call's client goes out through: it follows no redirect, notes on `wire` what each
- * request met, and hands each piece of the response to `alive` as it passes; where `held`, each piece
- * of a response its server took is held on `wire` too (`Wire.pieces`).
+ * Notes on `wire` the status of each response and the wait a failed one asked for, as pi-ai's
+ * `onResponse` hands them over (Anthropic's, OpenAI's and Mistral's APIs; Google's client gives none),
+ * before the caller's own hook hears them.
  */
-function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now: () => number, held = false): typeof globalThis.fetch {
+function responseHook(wire: Wire, now: () => number, theirs: SimpleStreamOptions["onResponse"]): NonNullable<SimpleStreamOptions["onResponse"]> {
+  return async (response, model) => {
+    wire.status = response.status;
+    const asked = response.status >= 400 ? askedWait(new Headers(response.headers), now()) : undefined;
+    if (asked !== undefined) wire.asked = asked;
+    await theirs?.(response, model);
+  };
+}
+
+/** Notes on `wire` the category of an Anthropic refusal, from the provider's own events as pi-ai's `onProviderStreamEvent` hands them over, before the caller's own hook hears them. */
+function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEvent"]): NonNullable<SimpleStreamOptions["onProviderStreamEvent"]> {
+  return (event, model) => {
+    if (isRecord(event) && event.type === "message_delta" && isRecord(event.delta) && isRecord(event.delta.stop_details)) {
+      const category = event.delta.stop_details.category;
+      if (typeof category === "string" && category !== "") wire.category = category;
+    }
+    theirs?.(event, model);
+  };
+}
+
+/**
+ * The fetch a call's client goes out through: it follows no redirect, notes on `wire` a redirect
+ * refused and a server never reached, and hands each piece of the response to `alive` as it passes.
+ */
+function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {
@@ -475,17 +504,11 @@ function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void
       wire.unreached = init?.signal?.aborted !== true && !redirected;
       throw error;
     }
-    wire.status = response.status;
-    const asked = response.status >= 400 ? askedWait(response.headers, now()) : undefined;
-    if (asked !== undefined) wire.asked = asked;
     if (response.body === null) return response;
-    const pieces: Uint8Array[] | undefined = held && response.ok ? [] : undefined;
-    if (pieces !== undefined) wire.pieces = pieces;
     const body = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(piece, out) {
           alive();
-          pieces?.push(piece);
           out.enqueue(piece);
         },
       }),
@@ -495,49 +518,13 @@ function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void
   return Object.assign(watched, { preconnect: fetch.preconnect });
 }
 
-/** Anthropic's event that ends an answer, which carries why it stopped. */
-const STOP_EVENT = '"message_delta"';
-const STOP_DETAILS = '"stop_details"';
-
-/**
- * The category an Anthropic answer gave its refusal: from the `stop_details` of its `message_delta`
- * event, read from the end of the response back to that event and no further; undefined where it
- * gave none, or the event is not there to read.
- */
-export function refusalCategory(pieces: readonly Uint8Array[]): string | undefined {
-  const decoder = new TextDecoder();
-  let tail = "";
-  for (let i = pieces.length - 1; i >= 0; i -= 1) {
-    const piece = pieces[i];
-    if (piece !== undefined) tail = decoder.decode(piece) + tail;
-    const at = tail.lastIndexOf(STOP_DETAILS);
-    if (at < 0) {
-      if (tail.includes(STOP_EVENT)) return undefined;
-      continue;
-    }
-    const start = tail.lastIndexOf("\n", at);
-    // Its line begins in an earlier piece.
-    if (start < 0 && i > 0) continue;
-    const end = tail.indexOf("\n", at);
-    const line = tail.slice(start + 1, end < 0 ? undefined : end).replace(/^data:\s*/, "");
-    try {
-      const event: unknown = JSON.parse(line);
-      const details = isRecord(event) && isRecord(event.delta) ? event.delta.stop_details : undefined;
-      return isRecord(details) && typeof details.category === "string" && details.category !== "" ? details.category : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
 /** An answer that ended before anything of it came: the call couldn't be made, or was stopped first. */
-function emptyAnswer(model: Model<Api>, stopReason: "error" | "aborted", words: string, at: number): AssistantMessage {
+export function emptyAnswer(model: Model<Api>, stopReason: "error" | "aborted", words: string, at: number): AssistantMessage {
   return { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason, errorMessage: words, timestamp: at };
 }
 
 /** Ends `out` with an answer that ended in an error or a stop. */
-function endWith(out: AssistantMessageEventStream, error: AssistantMessage): void {
+export function endWith(out: AssistantMessageEventStream, error: AssistantMessage): void {
   out.push({ type: "error", reason: error.stopReason === "aborted" ? "aborted" : "error", error });
 }
 
@@ -552,7 +539,7 @@ const STOPPED = Symbol("stopped");
  * Makes one call (see the head of this file) under its terms as its caller read them, its events
  * pushed to `out` as they come: whatever happens, `out` ends with a `done` or an `error` event.
  */
-export async function makeCall(deps: CallDeps, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined, out: AssistantMessageEventStream): Promise<void> {
+export async function makeCall(deps: CallDeps, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined, out: AssistantMessageEventStream, signed: Given): Promise<void> {
   const { settings, texts } = terms;
   const { connection, kind, model, limits } = shape;
   // Ends a call that went silent, beside the caller's own signal, with words that say so.
@@ -581,7 +568,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     if (signal?.aborted === true) return { ...message, content: [...message.content], stopReason: "aborted", errorMessage: message.errorMessage ?? stopWords(signal) };
     // The silence's own words, which hold no secret.
     if (quiet.signal.aborted) return { ...message, content: [...message.content], stopReason: "error", errorMessage: errorWords(quiet.signal.reason) };
-    return { ...message, content: [...message.content], stopReason: "error", errorMessage: redact(failedWith(message, kind), await secrets(), settings) };
+    // A redirect is never followed: the call wasn't made, and its answer says so by its code too.
+    if (wire.redirected === true) return { ...message, content: [...message.content], stopReason: "error", errorMessage: `The call wasn't made: ${REDIRECT_WORDS}`, diagnostics: [...(message.diagnostics ?? []), { type: "redirected" satisfies UnmadeCode, timestamp: deps.now() }] };
+    return { ...message, content: [...message.content], stopReason: "error", errorMessage: redact(failedWith(message), await secrets(), settings) };
   };
   /** What its latest request met; and whether a request went out at all, so a failure before one is a call never made. */
   const wire: Wire = {};
@@ -589,7 +578,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   /** What the layer knew of the latest request's failure besides its words: with `ending`, the answer it ended in, its provider's stop reason, and for a refusal the category its provider gave. */
   const factsOf = (ending?: AssistantMessage): FailureFacts => {
     const stop = ending?.rawStopReason;
-    const category = stop === "refusal" && wire.pieces !== undefined ? refusalCategory(wire.pieces) : undefined;
+    const category = stop === "refusal" ? wire.category : undefined;
     return {
       ...(wire.status !== undefined ? { status: wire.status } : {}),
       ...(wire.unreached === true ? { unreached: true } : {}),
@@ -610,7 +599,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Its run is told the call is priced, where anybody knows the model's price: the cost pi-ai reckons of it is then a cost, not a nothing.
     if (limits.cost !== null) ask.heard?.({ kind: "priced" });
-    const { apiKey, headers } = await signingOf(deps.book, connection, kind);
+    // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
+    if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
+    const { apiKey, headers } = signed;
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
     const most = limits.maxTokens?.tokens;
     const room = ask.maxTokens !== undefined ? Math.min(ask.maxTokens, most ?? Number.POSITIVE_INFINITY) : most;
@@ -624,14 +615,24 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     let reasoning = level === undefined || level === "off" ? undefined : level;
     const leftToProvider = ask.reasoning === undefined && shape.providerDefault;
     const openAI = model.api === "openai-completions" || model.api === "openai-responses";
+    // The numbers of thinking tokens the user set, the connection's own over the general ones: given to pi-ai only where he set one.
+    const set = budgetsOf(settings, connection);
     // An Anthropic model that thinks to a budget gets the budget on top of the room it was asked for; the budget is taken out of the room instead, so the call writes no more than it was allowed.
     const budgetAt = (thinksAt: ThinkingLevel | undefined): Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> => {
       const budgetLevel = clampReasoning(thinksAt);
       if (room !== undefined && thinksAt !== undefined && budgetLevel !== undefined && model.api === "anthropic-messages" && !compatSays(model, "forceAdaptiveThinking")) {
+        const own = set[budgetLevel];
+        // A number the user set is sent as he set it, held back only as far as the room needs; a provider that refuses it fails the call.
+        if (own !== undefined) {
+          const thinking = Math.max(0, Math.min(own, room - MIN_ANSWER_TOKENS));
+          return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
+        }
         const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? MIN_ANSWER_TOKENS, room - MIN_ANSWER_TOKENS);
         if (thinking >= MIN_ANSWER_TOKENS) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
+        return { maxTokens: room };
       }
-      return room === undefined ? {} : { maxTokens: room };
+      // Elsewhere pi-ai is given the numbers the user set (Google's API takes them), and keeps its own for the rest.
+      return { ...(room === undefined ? {} : { maxTokens: room }), ...(Object.keys(set).length > 0 ? { thinkingBudgets: set } : {}) };
     };
     const budget = budgetAt(reasoning);
 
@@ -688,14 +689,20 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...ask.carried,
       signal: ended,
       // Google's client takes no fetch but the process's own (pi-ai refuses another), which is why its connections take no address of their own: only pi-ai's events tell of its life.
-      // Anthropic's API names a refusal's category in its stream, which pi-ai drops: its pieces are held for it while the call is under way.
-      ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, wire, watching.alive, deps.now, model.api === "anthropic-messages") }),
+      ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, wire, watching.alive) }),
+      onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
+      // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
+      onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
       ...budget,
       ...(reasoning !== undefined ? { reasoning } : {}),
       ...(typeof temperature === "number" ? { temperature } : {}),
       ...(openAI && Object.keys(rest).length > 0 ? { samplingParams: rest } : {}),
       ...(apiKey !== undefined ? { apiKey } : {}),
       ...(headers !== undefined ? { headers } : {}),
+      ...(signed.env !== undefined ? { env: signed.env } : {}),
+      ...(signed.identity !== undefined ? { identity: signed.identity } : {}),
+      // pi-ai's clients wait ten minutes for a response's headers unless told otherwise; a call here waits on its own watch for silence, and its caller's signal.
+      timeoutMs: ask.carried.timeoutMs ?? LONGEST_TIMER,
       ...(ask.toolChoice !== undefined && !toolsAsText ? { toolChoice: ask.toolChoice } : {}),
       cacheRetention: ask.cacheRetention,
       ...(ask.sessionId !== undefined ? { sessionId: sessionKey(deps.user, ask.sessionId) } : {}),
@@ -731,12 +738,10 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           let used: number | undefined;
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
-            const answer = await deps.pi
-              .streamSimple(sentTo, { messages }, { ...reading, ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, {}, () => undefined, deps.now) }), onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) })
-              .result();
+            const answer = await deps.request(sentTo, { messages }, { ...reading, ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, {}, () => undefined) }), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
             const { input, cacheRead, cacheWrite, output } = answer.usage;
             if (input + cacheRead + cacheWrite + output > 0) used = input + cacheRead + cacheWrite + output;
-            return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer, kind), await secrets(), settings) } : answer;
+            return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer), await secrets(), settings) } : answer;
           } finally {
             taken.hold.settle(used);
           }
@@ -790,7 +795,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       // Each try is judged on its own answer.
       overflow = false;
       watching.sent();
-      const events = deps.pi.streamSimple(sentTo, { messages }, options);
+      const events = deps.request(sentTo, { messages }, options);
       const iterator = events[Symbol.asyncIterator]();
       /** The answer as far as it came. */
       let partial: AssistantMessage | undefined;
@@ -860,7 +865,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       delete wire.unreached;
       delete wire.asked;
       delete wire.redirected;
-      delete wire.pieces;
+      delete wire.category;
       const failed = await attempt();
       if (failed === undefined) return;
       // The try ended: the wait for its answer to begin ends with it, so nothing waits on a request no longer out; the next try starts its own.
@@ -900,20 +905,32 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.
-    const thrown = emptyAnswer(model, "error", networkWords(errorWords(error)), deps.now());
+    const made = emptyAnswer(model, "error", networkWords(errorWords(error)), deps.now());
+    // A call its connection could not sign says why by its code too.
+    const thrown = error instanceof UnmadeCall ? { ...made, diagnostics: [{ type: error.unmade.code, timestamp: made.timestamp, details: error.unmade.data }] } : made;
     judge(thrown);
     const ending = { ...thrown, errorMessage: redact(thrown.errorMessage ?? "", await secrets(), settings) };
     report(ending);
     endWith(out, ending);
   } finally {
     watch?.stop();
-    // What was held of the answer goes with the call: a warm read set on its request outlives it.
-    delete wire.pieces;
     unhook?.();
     hold?.settle(spent);
     // A call that ended before its request went out was no call; its run hears so before it reads the end.
     if (!sending) ask.heard?.({ kind: "call_unmade" });
   }
+}
+
+/** The numbers of thinking tokens the user set for a connection's calls, by level: its own (by its id, then its name) over the general ones; a level with none set is left out. */
+function budgetsOf(settings: ModelSettings, connection: Connection): ThinkingBudgets {
+  const byConnection = settings.connectionThinkingBudgets;
+  const own = [connection.id, connection.name].flatMap((key) => (Object.hasOwn(byConnection, key) ? [byConnection[key]] : []));
+  const out: ThinkingBudgets = {};
+  for (const level of ["minimal", "low", "medium", "high"] as const) {
+    const value = own.map((o) => o?.[level]).find((v) => v !== null && v !== undefined) ?? settings.thinkingBudgets[level];
+    if (value !== null && value !== undefined) out[level] = value;
+  }
+  return out;
 }
 
 /** The sampling a stream function's options ask for, by its usual names: `temperature`, and the rest in `samplingParams`. */
@@ -953,8 +970,21 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}) } } : {}) };
 }
 
+/**
+ * What pi-ai's `Models` gave a call on a connection's provider beside its request's options: the key
+ * and headers the connection's auth resolved, the `env` it goes on with, the identity, and where the
+ * connection could not sign it, what its auth found (unmade.ts), in place of a key.
+ */
+export interface Given {
+  apiKey?: string;
+  headers?: SimpleStreamOptions["headers"];
+  env?: Record<string, string>;
+  identity?: SimpleStreamOptions["identity"];
+  unmade?: Unmade;
+}
+
 /** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */
-function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings): CallAsk {
+export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings): CallAsk {
   const { identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload } = options;
   const carried = Object.fromEntries(Object.entries({ identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload }).filter(([, v]) => v !== undefined)) as CallAsk["carried"];
   return {
@@ -975,28 +1005,65 @@ function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, 
 }
 
 /**
- * pi's stream function over the layer's calls (see the head of this file). The model it is handed
- * must be one the layer made for an agent (`choiceOf`): the call is shaped from that agent's choice
- * as the connection stands at the time of the call, so a key, a model or a limit changed since takes
- * effect at once, and made under the terms at its agent's chat's levels as they stand then.
+ * pi's stream function over the layer's calls (see the head of this file), for one agent's choice:
+ * the call is shaped from it as the connection stands at the time of the call, so a key, a model or a
+ * limit changed since takes effect at once, and made under the terms at its agent's chat's levels as
+ * they stand then. It goes through pi-ai's `Models` to its connection's provider (provider.ts), which
+ * signs it and makes it.
  */
-export function streamFunction(deps: CallDeps, choiceOf: (model: Model<Api>) => UserChoice | undefined): StreamFn {
+export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
   return (model, context, given = {}) => {
     // The runner's own options ride beside pi-ai's (`LayerOptions`).
     const options: SimpleStreamOptions & LayerOptions = given;
     const out = createAssistantMessageEventStream();
-    const choice = choiceOf(model);
     void (async () => {
       try {
-        if (choice === undefined) throw new Error("This model wasn't made by the model layer, so the call has no connection to go on: ask the layer for the agent's model.");
         const shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
-        await makeCall(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, out);
+        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal), out);
       } catch (error) {
         endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
       }
     })();
     return out;
   };
+}
+
+/** A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts). */
+export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined): AssistantMessageEventStream {
+  const call: ConnectionCall = { shape, ask, terms };
+  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), [CONNECTION_CALL]: call };
+  const answer = deps.pi.streamSimple({ ...shape.model, provider: providerIdOf(shape.connection.id) }, context, options);
+  const out = createAssistantMessageEventStream();
+  void (async () => {
+    for await (const event of answer) {
+      // pi-ai ended it before the connection's stream had it (stopped while its key was asked for): it was no call, its run hears so before it reads the end, and a stop is said in the stop's own words.
+      if (event.type === "error" && call.reached !== true) {
+        ask.heard?.({ kind: "call_unmade" });
+        if (signal?.aborted === true) return endWith(out, emptyAnswer(shape.model, "aborted", stopWords(signal), deps.now()));
+      }
+      out.push(event);
+    }
+    out.end(await answer.result());
+  })();
+  return out;
+}
+
+/** What a call through `Models` carries for its connection's stream, under `CONNECTION_CALL` in its options: the shape, the ask and the terms the layer made of it. */
+export interface ConnectionCall {
+  shape: CallShape;
+  ask: CallAsk;
+  terms: CallTerms;
+  /** Set once the connection's stream has the call: from then on, the call itself says whether it was made. */
+  reached?: true;
+}
+
+/** The key of a request's options a `ConnectionCall` rides under: the layer's own, which pi-ai passes on and no provider reads. */
+export const CONNECTION_CALL = "rphConnectionCall";
+
+/** Each event of `from` pushed to `out` as it comes, and `out` ended with its result. */
+async function forward(from: AssistantMessageEventStream, out: AssistantMessageEventStream): Promise<void> {
+  for await (const event of from) out.push(event);
+  out.end(await from.result());
 }

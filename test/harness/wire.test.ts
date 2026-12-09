@@ -24,10 +24,12 @@
 // Sign-ins and keys are invented.
 //
 // The runs' cases hold the requests of each kind of run that moved onto a seat after the lead's
-// (4.82): an agent started by `task` or by `delegate`, a judge, a tag check, and a compaction's save
-// and summary, each on four kinds of connection. Their record was made at `bbbde18`, where the judge,
-// the tag check and the compaction still ran on pi-agent-core's `Agent`; it is never made again for
-// them.
+// (4.82): an agent started by `task` or by `delegate`, a judge, a tag check, a compaction's save
+// and summary, and a helper a standing session's stretch starts by `task`, each on four kinds of
+// connection. Their record was made at `bbbde18`, where the judge, the tag check and the compaction
+// still ran on pi-agent-core's `Agent`; the stretch's helper's at `fbd7462`, once a standing
+// session's records stamped the host's clock (before, its inbox's heading carried the machine's
+// time), where the helper still ran on `Agent`. It is never made again for them.
 //
 // What a request carries of the machine it runs on (its platform, its architecture, the runtime's
 // version, which some clients put in their headers) is written in the record as a name in angle
@@ -178,17 +180,21 @@ interface Case {
   after?: (s: Stage, connection: string) => Promise<void>;
   /** How many requests are made, where more than the turns' steps. */
   requests?: number;
+  /** The host gives each root session a database whatever the mode the file runs in: a standing session has its record there alone. */
+  durable?: true;
 }
 
 // The agents of the cases that hold each kind of run this patch moves onto a seat (4.82): an agent
-// started by `task` or by `delegate`, a judge of a `question:` rule, a tag check, and a compaction's
-// save and summary. Each is played on four kinds of connection, one of each
+// started by `task` or by `delegate`, a judge of a `question:` rule, a tag check, a compaction's
+// save and summary, and a standing session's stretch's helper. Each is played on four kinds of connection, one of each
 // way a request is written (Anthropic's Messages, OpenAI's Responses, a chat-completions server's
 // through OpenRouter, Google's Gemini): what a run's path hands the provider (its session, its
 // effort, its identity, its messages) reaches the wire through those writers alone. The kinds the
 // lead's cases add over these write the same bodies with another sign-in, address or listing.
 const CHIEF = (tools: string) => `---\nname: chief\ndescription: Fixture lead of the wire's runs.\nmodel: default\ntools: [${tools}]\ngiven:\n  - prompt:*\n  - briefing\n---\nFixture chief: you run the turn and answer between <reply> and </reply>.\n`;
 const SCRIBE = "---\nname: scribe\ndescription: Fixture reader of logs.\nmodel: default\ntools: []\n---\nFixture scribe: read what you are handed.\n";
+const GM = "---\nname: gm\ndescription: Fixture keeper of the harbour's log.\nmodel: default\nstanding: true\ntools: [task]\n---\nFixture GM: rule on what you are asked.\n";
+const GM_STEPS: StepClass = { marker: "Fixture GM: rule on what you are asked.", steps: [{ call: "task", args: { agent: "scribe", pieces: [{ brief: "Fixture brief: read the log." }] } }, { text: "Fixture ruling: the log is kept." }] };
 const SCRIBE_SAYS: StepClass = { marker: "Fixture scribe: read what you are handed.", steps: [{ text: "The log is kept." }] };
 const QUESTION = "Does it promise a reward?";
 const JUDGED = `---\ndescription: Fixture - a reward promised.\nagents: [chief]\nscope: [text]\nquestion: ${QUESTION}\ninterrupt: always\n---\nFixture rule: no reward is promised here.\n`;
@@ -228,6 +234,18 @@ const RUN_CASES: { name: string; run: Omit<Case, "name" | "connection" | "key"> 
         await s.harness.sessions!.compact({ user: USER, chat: CHAT, session: "s1" });
         expect((await s.turn(request("t4", { lead: "lead", carry: "continuing", parent: "t3" }))).outcome.status).toBe("released");
       },
+    },
+  },
+  // The lead says to the GM, which stands, and waits; the GM's stretch starts a scribe by `task`, which answers it.
+  {
+    name: "stretch-helper",
+    run: {
+      lead: "chief",
+      durable: true,
+      files: { ".agents/chief.md": CHIEF("say"), ".agents/gm.md": GM, ".agents/scribe.md": SCRIBE },
+      turns: [[{ call: "say", args: { to: "@gm", text: "Fixture words: is the log kept?", wait: true } }, { text: REPLY }]],
+      classes: [SCRIBE_SAYS, GM_STEPS],
+      requests: 5,
     },
   },
 ];
@@ -292,7 +310,7 @@ async function played(c: Case): Promise<Wired[]> {
     },
     { preconnect: (): void => undefined },
   );
-  const s = (open = await stage({ fetch, answers: [], ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
+  const s = (open = await stage({ fetch, answers: [], ...(c.durable === true ? { durable: true } : {}), ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
   if (c.signin !== undefined) await s.env.models.saveSecrets({ user: USER }, { v: 1, keys: {}, signins: { [c.signin.provider]: { type: "oauth", access: c.signin.access, refresh: "wire-refresh", expires: 4_102_444_800_000 } } });
   const saved = await s.harness.models.save(USER, c.connection, c.key);
   await s.harness.models.setDefault(USER, saved.id);

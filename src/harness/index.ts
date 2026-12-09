@@ -424,16 +424,23 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     }),
 
     rules: {
-      // A question rule whose question cannot be put is listed as not in force, with what it lacks (§17.2), never left to answer "no"; one whose classifier cannot answer it stays in force, with why its questions go to the judging model.
+      // A question rule whose question cannot be put is listed as not in force, with what it lacks (§17.2), never left to answer "no"; one whose question would go to a classifier that cannot answer it (it names no judge of its own) stays in force, with why its questions go to the judging model.
       list: async (scope) => {
         const guidance = loadGuidance(env.files, scope);
         const views = await guidance.rules(env.switches);
         if (!views.some((view) => view.trigger === "question" && view.inForce)) return views;
         const settings = await readSettings(guidance, env, scope);
         const judge = await questionsCannot(guidance, layer.api, scope.user, settings.judge);
+        if (judge !== undefined) return views.map((view) => (view.trigger === "question" && view.inForce ? { ...view, inForce: false, why: "judge" as const, judge } : view));
         const classifier = await classifierCannotView(guidance, options.models ?? layer, scope.user, settings.classifier);
-        if (judge === undefined && classifier === undefined) return views;
-        return views.map((view) => (view.trigger !== "question" || !view.inForce ? view : judge !== undefined ? { ...view, inForce: false, why: "judge" as const, judge } : { ...view, classifier }));
+        if (classifier === undefined) return views;
+        return Promise.all(
+          views.map(async (view) => {
+            if (view.trigger !== "question" || !view.inForce) return view;
+            const when = (await guidance.rule(view.name))?.when;
+            return when?.trigger === "question" && when.judge !== undefined ? view : { ...view, classifier };
+          }),
+        );
       },
       // One writer per fact: a host fact under one of RPH's names is listed marked, and said in the log.
       facts: async () => {

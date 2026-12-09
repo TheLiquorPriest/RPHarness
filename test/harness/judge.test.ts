@@ -211,18 +211,21 @@ test("a rule that names its own judge is asked of that judge though a classifier
   expect(s.trace.of("rule_fired").map((record) => record.event.firing.rule)).toEqual(["fixture-reward"]);
 });
 
-test("a classifier whose connection is gone is shown on the Rules page with the rule still in force, and its questions go to the judging model", async () => {
+test("a classifier whose connection is gone is shown on the Rules page on a rule whose question would go to it, the rule still in force, and not on one that names its own judge; its questions go to the judging model", async () => {
   const s = (open = await stage({
     config: CLASSIFIED,
     classifier: scriptedClassifier([], { cannot: { code: "connection_gone", connection: "fixture-classifier" } }),
-    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("") },
-    answers: routed([{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }], [{ pieces: [{ text: "No." }] }]),
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule(""), ".rules/fixture-judged.md": rule("judge: fixture-judge\n") },
+    answers: routed([{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }], [{ pieces: [{ text: "No." }] }, { pieces: [{ text: "No." }] }]),
   }));
   const views = await s.harness.rules.list(request("t0").scope);
   expect(views.find((view) => view.name === "fixture-reward")).toMatchObject({ inForce: true, classifier: "connection" });
+  const judgedRule = views.find((view) => view.name === "fixture-judged");
+  expect(judgedRule?.inForce).toBe(true);
+  expect(judgedRule?.classifier).toBeUndefined();
   await s.turn(request("t1", { lead: "lead" }));
-  expect(s.trace.of("rule_unclassified").map((record) => record.event.failure.code)).toEqual(["connection_gone"]);
-  expect(judged(s)).toBe(1);
+  expect(s.trace.of("rule_unclassified").map((record) => [record.event.rule, record.event.failure.code])).toEqual([["fixture-reward", "connection_gone"]]);
+  expect(judged(s)).toBe(2);
 });
 
 test("what the classifier spent is kept in Pi's ledger of the asking agent's conversation, under the classifier's model, and no conversation is made for it", async () => {

@@ -11,6 +11,8 @@ import type { ConnectionList, ConnectionView, Effort } from "../../src/contract"
 import { loadGuidance } from "../../src/files";
 import { parseDefinition } from "../../src/files/definitions";
 import { definitionRun, runMeans } from "../../src/harness/means";
+import { readSettings } from "../../src/harness/settings";
+import { unreadOf } from "../../src/harness/settings/carried";
 import { type Bench, bench, scope } from "../files/support";
 
 let b: Bench | undefined;
@@ -132,4 +134,14 @@ test("~ at a nearer level takes back a farther one's: his connection goes back t
 test("a profile name no folder holds is no profile", async () => {
   b = await bench({ shipped: { ".agents/scribe.md": SCRIBE }, global: profile("quiet", { _all: 'effort: "minimal"\n' }) });
   expect(await runOf("scribe", { profile: "gone" })).toMatchObject({ connection: "Lantern", model: "lantern-model", effort: "low", from: { connection: { by: "key", ours: true }, model: { by: "connection" }, effort: { by: "key", ours: true } }, profile: null });
+});
+
+test("a profile's table is read from his own level's file alone: a chat's table names a profile in force that is none, and is said, whole, as set at a level it was never read from, with no place", async () => {
+  b = await bench({ shipped: { ".agents/scribe.md": SCRIBE }, chat: { "config.yml": 'profile: "chatty"\nprofiles:\n  chatty:\n    "*":\n      effort: "high"\n' } });
+  const guidance = loadGuidance(b.host.files, scope);
+  const host = { files: b.host.files, log: LOG };
+  const settings = await readSettings(guidance, host, scope);
+  expect(settings.profile).toBe("chatty");
+  expect(await runOf("scribe", { profile: "chatty" })).toMatchObject({ effort: "low", from: { effort: { by: "key", ours: true } }, profile: null });
+  expect(await unreadOf(guidance, host, scope)).toEqual([{ level: "chat", path: "config.yml", line: 2, key: ["profiles"], value: { chatty: { "*": { effort: "high" } } }, none: "level", levels: ["global"] }]);
 });

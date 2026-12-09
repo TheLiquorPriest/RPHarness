@@ -75,12 +75,12 @@ export const AGENTS = worded(
     // 0: a sub-agent is sent no message after its first answer.
     messages: { key: `${LIMIT}.messages`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.messages`, noneKept: true, file: inConfig("limits.messages") },
     // Release 1.2.2's patch 4.04 (tasks file, section 4.1): what kind of agent it is (`agent.yml`) and its sizes (`context.yml`), each as its definition says where no level sets it.
-    hearsAtWork: { key: `${OWN}.hearsAtWork`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.hearsAtWork`, file: { file: "agent.yml", key: "hearsAtWork" } },
-    thinkingCrosses: { key: `${SIZES}.thinkingCrosses`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.thinkingCrosses`, file: inContext("sizes.thinkingCrosses") },
-    tellTokens: { key: `${SIZES}.tellTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "never told", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.tellTokens`, file: inContext("sizes.tellTokens") },
-    tellAtSceneEnd: { key: `${SIZES}.tellAtSceneEnd`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.tellAtSceneEnd`, file: inContext("sizes.tellAtSceneEnd") },
-    compactAtCloseTokens: { key: `${SIZES}.compactAtCloseTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "nothing summarized at a close", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.compactAtCloseTokens`, file: inContext("sizes.compactAtCloseTokens") },
-    compactAtWorkTokens: { key: `${SIZES}.compactAtWorkTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "only when a request would not fit its model", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.compactAtWorkTokens`, file: inContext("sizes.compactAtWorkTokens") },
+    hearsAtWork: { key: `${OWN}.hearsAtWork`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.hearsAtWork`, file: { file: "agent.yml", key: "hearsAtWork" }, filesOnly: true },
+    thinkingCrosses: { key: `${SIZES}.thinkingCrosses`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.thinkingCrosses`, file: inContext("sizes.thinkingCrosses"), filesOnly: true },
+    tellTokens: { key: `${SIZES}.tellTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "never told", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.tellTokens`, file: inContext("sizes.tellTokens"), filesOnly: true },
+    tellAtSceneEnd: { key: `${SIZES}.tellAtSceneEnd`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.tellAtSceneEnd`, file: inContext("sizes.tellAtSceneEnd"), filesOnly: true },
+    compactAtCloseTokens: { key: `${SIZES}.compactAtCloseTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "nothing summarized at a close", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.compactAtCloseTokens`, file: inContext("sizes.compactAtCloseTokens"), filesOnly: true },
+    compactAtWorkTokens: { key: `${SIZES}.compactAtWorkTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "only when a request would not fit its model", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.compactAtWorkTokens`, file: inContext("sizes.compactAtWorkTokens"), filesOnly: true },
   },
   AGENTS_WORDS,
 );

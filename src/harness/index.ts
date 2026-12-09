@@ -35,7 +35,7 @@ import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
-import { unreadProblems } from "./settings/carried";
+import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
 import { type OpenTurn, Turn, type TurnCore } from "./turn";
@@ -507,6 +507,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const guidance = loadGuidance(env.files, scope);
         return (await comparing(guidance, env, scope, await layer.api.list(scope.user).catch(() => undefined))).all();
       },
+      // The keys a config file sets where they are no longer read, each with where it lives now: what a host's carry writes and records (`carried.ts`).
+      unread: (scope) => unreadOf(loadGuidance(env.files, scope), env, scope),
     },
 
     models: layer.api,

@@ -968,6 +968,26 @@ export interface RunsOnCompared {
   differ: { key: string; today: JsonValue; now: JsonValue }[];
 }
 
+/**
+ * A key of a config file that is no longer read and that the host's record does not hold with its
+ * value (`FilesPort.carried`): where it lives now, or why it has no place (`4.01-definitions.md`,
+ * section 8.1). A host's carry writes its places and records it; the harness says the same keys in
+ * words, at their lines, among a scope's problems.
+ */
+export interface UnreadKey {
+  level: LayerLevel;
+  /** The config file, in the agents' view, and the key's line there. */
+  path: string;
+  line?: number;
+  key: readonly string[];
+  value: JsonValue;
+  /** Where a carry writes it, at the same level: each a file under the agents' folder (or, with `profile`, under that profile's folder), a key there with its section, and the value written. Absent where it has none. */
+  places?: readonly { file: string; key: string; value: JsonValue; profile?: string }[];
+  /** Why it has no place, or (`agent`) what of it has none: `entry`, `never`, `level` (not read at this level; `levels` those it was read from), `lead` (a profile for the lead's own session), `agent` (a whole agent's entry: its model and effort have no form). */
+  none?: "entry" | "never" | "level" | "lead" | "agent";
+  levels?: readonly LayerLevel[];
+}
+
 /** A definition in force for a scope, as `definitions.list` gives it: with what it runs on. */
 export interface ListedDefinition extends DefinitionView {
   runsOn: DefinitionRun;
@@ -1156,6 +1176,8 @@ export interface DefinitionsApi {
    * names, where it names one. How many runs were compared, and each that differs. A read.
    */
   compareAll(scope: Scope | UserScope): Promise<{ compared: number; differing: RunsOnCompared[] }>;
+  /** Every per-agent key the scope's config files set that is no longer read and that the host has not carried (`FilesPort.carried`), each with where it lives now. A read. */
+  unread(scope: Scope | UserScope): Promise<UnreadKey[]>;
 }
 
 /** How one skill stands before one definition's agents at a scope, as a run reads it. */

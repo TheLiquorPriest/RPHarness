@@ -78,7 +78,7 @@ const GONE: Readonly<Record<string, string>> = { ...TRACE_GONE };
 
 /** The settings of some groups as a host sees them: every entry with its words, and not where the harness keeps its value. */
 export function listOf(groups: readonly Group[]): readonly ListedSetting[] {
-  return frozen(groups.flatMap((group) => Object.values(group).map(({ at: _at, ms: _ms, noneKept: _kept, advise: _advise, ...listed }) => listed)));
+  return frozen(groups.flatMap((group) => Object.values(group).map(({ at: _at, ms: _ms, noneKept: _kept, advise: _advise, filesOnly: _files, ...listed }) => listed)));
 }
 
 /** Every setting RPH lists, as a config file writes it, each with its name and what it is for: an agent's own, which its files now hold, with where it lives. */
@@ -488,7 +488,7 @@ export type SettingsHost = Pick<Environment, "files" | "log" | "settingKeys">;
 export async function readSettings(guidance: Guidance, host: SettingsHost, scope: Scope | UserScope): Promise<Settings> {
   const [levels, moves, carried] = await Promise.all([levelConfigs(guidance, host.files, scope, host.log), guidance.moved(), host.files.carried?.(scope) ?? []]);
   const settings = settingsFrom(GROUPS, levels, host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
-  logUnread(host.log, unreadKeys(levels, carried, moves));
+  logUnread(host.log, unreadKeys(levels, carried, moves, typeof settings.lead === "string" ? moves.definition(settings.lead) : undefined));
   if (moves.none) return settings;
   return { ...settings, ...(typeof settings.lead === "string" ? { lead: moves.definition(settings.lead) } : {}), ...(typeof settings.reader === "string" ? { reader: moves.definition(settings.reader) } : {}) };
 }

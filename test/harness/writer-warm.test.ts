@@ -5,10 +5,13 @@
 // stands is read the same way between its `write_reply` calls. Nothing is read once the reply is
 // released, nor once the turn is stopped, nor with `calls.cacheWarm` off; a live writer that stands,
 // its reply released in the middle of its stretch, has its session ended once the stretch has
-// settled. Every text is invented.
+// settled. A warm read's spend is kept with its writer's conversation in Pi's ledger. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { anthropicStream, anthropicTurn, eventStream, scriptedFetch, type Sent } from "../model/support";
-import { request, type Stage, stage, USER } from "./support";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Cursor, UsageDoc } from "@earendil-works/pi-durable";
+import { Seat } from "../../src/durable/seat";
+import { CHAT, request, type Stage, stage, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -119,6 +122,45 @@ test("the writer is read once more between its parts, before its cache lapses, a
   expect(read).toHaveLength(1);
   const ended = s.trace.of("call_ended").find((record) => record.agent?.id === read[0]?.agent?.id);
   expect(ended?.event.usage.cacheRead).toBe(900);
+});
+
+test("a warm read's spend is kept with its writer's conversation in Pi's ledger, under the connection and model the conversation is configured to", async () => {
+  const served = provider();
+  const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": SCRIBE }, fetch: served.fetch, answers: [], durable: true }));
+  const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+  await s.harness.models.setDefault(USER, saved.id);
+  const { turn } = await heldBetweenParts(s, served);
+  s.clock.advance(DUE);
+  await until(() => served.sent.some((one) => isWarm(one) && isScribe(one)));
+  served.open();
+  expect((await turn).outcome.status).toBe("released");
+  const traced = s.trace.of("call_ended").reduce((n, record) => n + record.event.usage.cacheRead, 0);
+  expect(traced).toBeGreaterThanOrEqual(900);
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+  await s.restart(true);
+  const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+  try {
+    const keys = new Set<string>();
+    let read = 0;
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await seat.harness.commit((tx) => tx.scanConversations({}, 500, cursor), BACKGROUND_CONTEXT);
+      for (const record of page.items) {
+        const usage = await seat.harness.snapshot(UsageDoc, record.id, BACKGROUND_CONTEXT);
+        for (const [key, spent] of Object.entries(usage?.models ?? {})) {
+          keys.add(key);
+          read += spent.cacheRead;
+        }
+      }
+      if (page.next === undefined) break;
+      cursor = page.next;
+    }
+    // Every request on the user's account, the warm read among them, under the conversation's own key.
+    expect([...keys]).toEqual([`connection:${saved.id}/claude-sonnet-4-5`]);
+    expect(read).toBe(traced);
+  } finally {
+    await seat.close();
+  }
 });
 
 test("a writer that stands is read once more between its `write_reply` calls the same way: its last stretch's request", async () => {

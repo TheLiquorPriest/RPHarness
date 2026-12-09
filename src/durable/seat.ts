@@ -23,8 +23,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Usage as PiUsage } from "@earendil-works/pi-ai";
+import { MemoryStorage, recordUsage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -69,6 +69,8 @@ interface SeatRunOptions {
    * the task that owns it. Told as its agent's loop goes on with a new run, once.
    */
   lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
+  /** Told of a warm read's spend that could not be kept with its conversation (`warmed`): the run's and the day's records still count it. */
+  unkept?(conversation: ConversationId, error: unknown): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** Pi's telemetry it opens Pi with, made once its store is open (`SeatTelemetry`); none, or none made: Pi's own no-op. */
@@ -199,6 +201,7 @@ export class Seat {
   /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
   readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
   #lost: SeatOptions["lost"];
+  #unkept: SeatOptions["unkept"];
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
@@ -277,6 +280,7 @@ export class Seat {
     });
     const seat = new Seat(harness, registry, options.report, db, own, telemetry);
     seat.#lost = options.lost;
+    seat.#unkept = options.unkept;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     seat.#install();
@@ -700,6 +704,16 @@ export class Seat {
     record.scanned = Math.max(record.scanned, record.at);
     record.base = items;
     record.placed = placed;
+  }
+
+  /**
+   * A warm read of a loop's last request spent `usage`: kept in its conversation's ledger
+   * (`pi.usage`), under the model its conversation is configured to, as the requests of its runs are,
+   * in a commit of its own under the seat's own context.
+   */
+  warmed(loop: DurableLoop, usage: PiUsage): void {
+    const { provider, id } = loop.configuredModel;
+    void this.harness.commit((tx) => recordUsage(tx, loop.conversation, "models", `${provider}/${id}`, usage), this.own).catch((error: unknown) => this.#unkept?.(loop.conversation, error));
   }
 
   /** Notes an answer of a loop's that ended whole: pi durable keeps it as an entry, which a record finds it by. */

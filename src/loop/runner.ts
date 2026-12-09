@@ -2145,6 +2145,16 @@ export class AgentRunner {
     // Its own call is counted beside the agent's work's, in no limit on calls.
     this.#budget.aside(usage);
     this.#budget.callEnded();
+    // Kept with the agent's conversation's spend in pi's own form: what was sent apart from what the cache answered and kept, and a read no price is known for, and no bill, marked unpriced.
+    const cost = event.cost;
+    this.#pi.warmed?.({
+      input,
+      cacheRead,
+      cacheWrite,
+      output,
+      totalTokens: input + cacheRead + cacheWrite + output,
+      cost: cost !== undefined ? { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(cost.totalFromProvider === true ? { totalFromProvider: true } : {}) } : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+    });
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
     tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#on.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
     tell({ kind: "call_started", call: this.#warms, connection: this.#on.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });

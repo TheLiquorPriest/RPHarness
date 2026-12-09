@@ -43,6 +43,8 @@ export interface AgentLoop {
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
   /** The span the tool call being run here is made in, where its loop's seat keeps telemetry (Pi's phase of the call): what a model call the tool makes is observed under. */
   callTelemetry?(): TelemetrySpan | undefined;
+  /** A warm read of its last request spent `usage` (pi-ai's form, an unpriced read marked): kept with its conversation's spend, where its seat keeps one. */
+  warmed?(usage: PiUsage): void;
 }
 
 /**

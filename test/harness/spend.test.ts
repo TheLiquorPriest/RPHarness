@@ -172,10 +172,13 @@ test("a turn's cost is given by agent and by call, what the cache read and wrote
   expect(usage?.total.cost?.total).toBeCloseTo((chief.cost?.total ?? 0) + (scribe.cost?.total ?? 0), 12);
 });
 
-test("a helper's spend is counted once: in its own conversation, never in its lead's tool answer, and the database's whole is every call once", async () => {
+test("a helper's spend is counted once: in its own conversation, never in its lead's tool answer, and the database's whole is every call once, under the connection that served it", async () => {
   const s = await helped();
   const calls = byAgent(s);
+  const connection = (await s.harness.models.list(USER)).connections[0]!.id;
   const { conversations, total } = await ledgers(s);
+  // Pi keys each call by the model its conversation asked it of: the connection's, never its kind's.
+  expect(Object.keys(total.models)).toEqual([`connection:${connection}/claude-sonnet-4-6`]);
   const chief = conversations.find((one) => one.tools?.includes("task") === true);
   expect(chief).toBeDefined();
   // The lead's tool answer carries no usage of the helper's: no bucket of its tools holds the task.

@@ -449,6 +449,11 @@ either the name or your id to reach it.
   `Places.windows`; a scene's window read as the line stands; the reply as the window `reply` under
   the reply tools; `window:<name>` given to a member and not to another.
 
+Every run of the kit, whole or of one part, also plays a turn whose first model call's stream drops:
+the call is made again inside the same run, as Pi's retries make it, and the turn's reply is
+released. A host whose install leaves out the patches RPH runs Pi with (`patchedDependencies` and
+the files in `patches/`, above) fails it.
+
 The kit does not check that a branched chat's sessions begin as its source's stood: that needs a host
 that makes a branch, and no host the kit plays makes one. Its `source` case asks only that a chat made
 new has none.

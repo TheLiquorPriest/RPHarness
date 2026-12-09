@@ -156,8 +156,8 @@ export interface WindowDeps {
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, as they stand. */
   weights(): { cached: number; write: number };
   words(): Promise<WindowWords>;
-  /** What to keep whole for after a restart, after each change put in place. None: nothing is kept. */
-  keep?(kept: KeptWindow): void;
+  /** What to keep whole for after a restart, after each change put in place, at most once a request. `sizesOnly`: nothing changed since it was last kept but the sizes of answers come in (`KeptWindow.sizes`). None: nothing is kept. */
+  keep?(kept: KeptWindow, sizesOnly?: boolean): void;
   /** A message the window put in place of one its builder placed: marks the copy as the original was marked (`requests.ts` `placed`). */
   copied?(from: AgentMessage, to: AgentMessage): void;
   /** The run's shared windows, which `open` opens into the window and whose changes it shows, each laid out by the role they give the agent. None: none opens. */
@@ -759,7 +759,7 @@ export class Window {
     // What the request holds from here, for what the window says of it until the next.
     this.#last = now;
     if (!moved) {
-      if (compacted || this.#seenMoved || this.#sized || this.#unkept) this.#d.keep?.(this.kept());
+      if (compacted || this.#seenMoved || this.#sized || this.#unkept) this.#d.keep?.(this.kept(), !compacted && !this.#seenMoved && !this.#unkept);
       this.#seenMoved = false;
       this.#sized = false;
       this.#unkept = false;

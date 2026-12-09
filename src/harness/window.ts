@@ -288,24 +288,30 @@ export class Windows {
   /**
    * Makes an agent's window over what its builder placed, its session's kept file read back where
    * the run goes on in a session it worked in before (`again`: a job carried on or resumed, a turn's
-   * run that goes on with one that ended unfinished). `upTo`: the run goes back to that point of the
-   * agent's work, and the window is read back as it stood there (the copy kept at the latest point
-   * not past it; none where it had changed at none). `point`: how many whole answers the agent's work
-   * holds now, for an agent whose work can be gone back to: each write is kept as a copy at its point
-   * too. `keep`: a standing session's stretch, whose window its session's record keeps (`kept`, as
-   * its start kept it, and each change after into `keep`), and no file of the run's.
+   * run that goes on with one that ended unfinished), once every write of it made so far has landed.
+   * `upTo`: the run goes back to that point of the agent's work, and the window is read back as it
+   * stood there (the copy kept at the latest point not past it, none where it had changed at none,
+   * with the sizes its answers were first counted at). `point`: how many whole answers the agent's
+   * work holds now, for an agent whose work can be gone back to: each write where the window changed
+   * is kept as a copy at its point too. `keep`: a standing session's stretch, whose window its
+   * session's record keeps (`kept`, as its start kept it, and each change after into `keep`), and no
+   * file of the run's.
    */
   async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window> {
     const path = made.keep !== undefined ? undefined : await this.#path(made.session);
     let kept: KeptFile | undefined = made.kept;
     if (made.again === true && path !== undefined) {
+      // A window opened again within the run that wrote it reads what it last kept, not a write still on its way.
+      await this.#writes.get(path);
       kept = await this.#read(path);
       const { upTo } = made;
       if (kept !== undefined && upTo !== undefined && (kept.at ?? 0) > upTo) {
         const stood = (kept.points ?? []).filter((point) => point <= upTo);
         const last = stood.at(-1);
-        kept = last === undefined ? undefined : await this.#read(pointPath(path, last));
-        if (kept !== undefined) kept.points = stood;
+        // An answer's size is the one it was first counted at, whatever point it is read back at: a write that changed only sizes keeps no copy of its own.
+        const sizes = kept.sizes;
+        const copy = last === undefined ? undefined : await this.#read(pointPath(path, last));
+        kept = copy === undefined ? (sizes !== undefined ? { things: [], sizes } : undefined) : { ...copy, points: stood, ...(sizes !== undefined || copy.sizes !== undefined ? { sizes: { ...sizes, ...copy.sizes } } : {}) };
       }
     }
     // The points of this work a copy was kept at, those past where the run went back to left out: a copy is read only along the work that kept it.
@@ -320,7 +326,7 @@ export class Windows {
         weights: () => this.#d.weights(),
         pictureTokens: () => this.#d.pictureTokens(),
         words: async () => (await this.words()).window,
-        ...(made.keep !== undefined ? { keep: made.keep } : path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }) } : {}),
+        ...(made.keep !== undefined ? { keep: made.keep } : path !== undefined ? { keep: (state: KeptWindow, sizesOnly?: boolean) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }, sizesOnly === true) } : {}),
         ...(this.#d.shared !== undefined ? { shared: this.#d.shared } : {}),
         copied: (from, to) => {
           const block = placedAs(from);
@@ -352,13 +358,16 @@ export class Windows {
 
   /**
    * Writes what a window keeps whole, after its write before, the run's end waiting for it; a write
-   * that fails is logged, and the window goes on. `point`: the point of the agent's work it is written
-   * at, and the points copies were kept at before: it is kept as that point's copy too, and the file
-   * names the point and every point with a copy.
+   * that fails is logged, and the window goes on. `point`: the point of the agent's work it is
+   * written at, and the points copies were kept at before. Where the window changed (`sizesOnly`
+   * false), it is kept as that point's copy too, which going back to the point reads (`open`'s
+   * `upTo`), and the file names every point with a copy; where only the sizes of answers come in
+   * changed, the file alone is written, a copy reading its sizes from it.
    */
-  #keep(path: string, state: KeptWindow, point?: { at: number; points: number[] }): void {
+  #keep(path: string, state: KeptWindow, point: { at: number; points: number[] } | undefined, sizesOnly: boolean): void {
     const writes: [string, string][] = [];
     if (point === undefined) writes.push([path, JSON.stringify(state)]);
+    else if (sizesOnly) writes.push([path, JSON.stringify({ ...state, at: point.at, points: point.points })]);
     else {
       while (point.points.length > 0 && point.points.at(-1)! >= point.at) point.points.pop();
       point.points.push(point.at);

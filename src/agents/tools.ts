@@ -8,7 +8,7 @@
 // host staged under the turn; `say` speaks to a standing session or into a shared window, and
 // `listen` takes what was said back (`say.ts`, `listen.ts`). Each is described by its file in
 // `.tools/`; what they do is the turn's team's (`TeamWork`).
-import type { JsonValue, ToolCtx } from "../contract";
+import type { AgentRef, JsonValue, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
 import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy } from "../tools/kit";
 
@@ -126,6 +126,12 @@ export interface TeamWork {
   drop(call: DropCall, ctx: ToolCtx): Promise<LoopToolResult>;
   say(call: SayCall, ctx: ToolCtx): Promise<LoopToolResult>;
   listen(call: ListenCall, ctx: ToolCtx): Promise<LoopToolResult>;
+  /**
+   * What `say`'s `to` or `agent_drop`'s `agent` names, as that tool finds it, for the order of one
+   * answer's calls (`LoopTool.touches`): a shared window is one of `windows`; a session is
+   * `agent:<its key>`, whether named by its name or the host's id; a helper is `agent:<its id>`.
+   */
+  named(as: "say" | "drop", words: string, agent: AgentRef): Promise<string[]>;
 }
 
 /** A text argument with something in it. */
@@ -305,8 +311,8 @@ export function agentMessage(work: TeamWork, own: ToolText | undefined): OwnTool
 export function agentDrop(work: TeamWork, own: ToolText | undefined): OwnTool {
   return {
     name: "agent_drop",
-    // It lets go of the agent it names: calls of one answer that name that agent take effect in the answer's order.
-    touches: (args) => touchedBy("agent", args, "agent"),
+    // It lets go of the agent it names, as it finds it (a helper by its handle, a session by its name or the host's id for it): calls of one answer that name that agent take effect in the answer's order.
+    touches: (args, agent) => work.named("drop", text(fieldsOf(args), "agent") ?? "", agent),
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

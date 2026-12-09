@@ -7,7 +7,9 @@
 // path leave the second's text; a write and a read of one path give the read what the order says,
 // either way round; two changes of one record of the host's apply in order; a write, a read of
 // another path and a read of the same path in one answer; two writes to two paths at work at the
-// same time; a `todo` beside two `delegate` calls, the two helpers at work at the same time.
+// same time; a `todo` beside two `delegate` calls, the two helpers at work at the same time. A call
+// names the thing itself, not the way it was written: one file by any spelling of its path, one
+// character by its name or the host's id for it.
 // Everything here is invented.
 import { expect, test } from "bun:test";
 import type { JsonValue } from "../../src/contract";
@@ -213,4 +215,86 @@ test("a todo beside two delegate calls in one answer: the two helpers are at wor
   });
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
   expect(helping).toBe(2);
+});
+
+test("two writes of one answer to one file written two ways apply in the answer's order: the second waits for the first to end, and its text stays", async () => {
+  for (const second of ["./persistent-workspace/rope.md", "/persistent-workspace/rope.md", "persistent-workspace//rope.md"]) {
+    const begun = gate();
+    const held = gate();
+    const order: string[] = [];
+    const s = await stage({
+      files: { ".agents/lead.md": LEAD },
+      // The files themselves, as the host keeps them: the first write is held once it has begun.
+      filesPort: (inner) => ({
+        ...inner,
+        write: async (scope, path, op, by) => {
+          const text = "text" in op ? op.text : "";
+          if (by !== "harness" && text === "Fixture rope: four coils.\n") {
+            order.push("first begins");
+            begun.open();
+            await held.opened;
+          }
+          if (by !== "harness") order.push(text);
+          return inner.write(scope, path, op, by);
+        },
+      }),
+      answers: [
+        {
+          pieces: [
+            { call: "file_write", args: { path: "persistent-workspace/rope.md", op: "write", text: "Fixture rope: four coils.\n" }, id: "w-1" },
+            { call: "file_write", args: { path: second, op: "write", text: "Fixture rope: two coils.\n" }, id: "w-2" },
+          ],
+        },
+        REPLY,
+      ],
+    });
+    const turn = s.turn(request("t1", { lead: "lead" }));
+    await begun.opened;
+    // Everything that can happen while the first write is held has happened: the second has not begun.
+    await s.clock.idle();
+    expect(order).toEqual(["first begins"]);
+    held.open();
+    expect((await turn).outcome.status).toBe("released");
+    expect(order).toEqual(["first begins", "Fixture rope: four coils.\n", "Fixture rope: two coils.\n"]);
+    const kept = await s.host.files.read(request("t1").scope, "persistent-workspace/rope.md");
+    expect(kept.status === "read" ? kept.text : "").toBe("Fixture rope: two coils.\n");
+    await s.close();
+  }
+});
+
+test("two says of one answer to one character, by its name and by the host's id for it, take effect in the answer's order: each is heard by a stretch of its own, the second once the first has answered", async () => {
+  const id = "kc-41";
+  const name = "Ilse Marrow";
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: []\n---\nFixture character: you are {{plays}}.\n";
+  const answered = gate();
+  const s = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
+    names: { agent: () => ({}), played: async (_scope, plays) => (plays === name || plays === id ? { id, name } : undefined) },
+    answers: [
+      {
+        pieces: [
+          { call: "say", args: { to: `@character:${name}`, text: "Fixture words: where is the key?", wait: true }, id: "s-1" },
+          { call: "say", args: { to: `@character:${id}`, text: "Fixture words: and the lamp?", wait: true }, id: "s-2" },
+        ],
+      },
+      // The first stretch's answer is held until everything that can happen meanwhile has happened.
+      async () => (await answered.opened, { pieces: [{ text: "Fixture Ilse: under the mat." }] }),
+      { pieces: [{ text: "Fixture Ilse: on the sill." }] },
+      { pieces: [{ text: "<reply>Ilse answers.</reply>" }] },
+    ],
+  });
+  const turn = s.turn(request("t1", { lead: "chief" }));
+  await s.trace.seen((record) => record.event.kind === "stretch_began");
+  await s.clock.idle();
+  expect(s.trace.of("stretch_began")).toHaveLength(1);
+  answered.open();
+  expect((await turn).outcome.status).toBe("released");
+  const began = s.trace.of("stretch_began").map((record) => record.event.stretch.key);
+  expect(began).toEqual([`character:${id}`, `character:${id}`]);
+  const asked = (nth: number) => s.model.requests[nth]!.messages.map((message) => textOf(message)).join("\n");
+  expect(asked(1)).toContain("Fixture words: where is the key?");
+  expect(asked(1)).not.toContain("Fixture words: and the lamp?");
+  expect(asked(2)).toContain("Fixture words: and the lamp?");
+  await s.close();
 });

@@ -1828,17 +1828,37 @@ export class Team implements TeamWork {
   }
 
   /** A session a handle names to `agent_message` or `agent_drop`: `@<key>` or `@<definition>:<words>` as `say` writes it, a session the caller said words to, or the handle of a stretch of one this run. */
-  async #named(handle: string, ctx: ToolCtx): Promise<Reached | undefined> {
+  async #named(handle: string, agent: AgentRef): Promise<Reached | undefined> {
     if (this.#d.standing === undefined || this.#chat() === undefined) return undefined;
     const target = targetOf(handle);
     if ("session" in target) {
-      const reached = await this.#reach(target.session.definition, target.session.words, ctx.agent);
+      const reached = await this.#reach(target.session.definition, target.session.words, agent);
       if (reached !== undefined) return reached;
-      return this.#spoken.get(ctx.agent.id)?.has(target.session.written) === true ? { key: target.session.written } : undefined;
+      return this.#spoken.get(agent.id)?.has(target.session.written) === true ? { key: target.session.written } : undefined;
     }
-    if (this.#spoken.get(ctx.agent.id)?.has(handle) === true) return { key: handle };
-    for (const [key, handles] of this.#d.shared?.handles ?? []) if (handles.includes(handle) && this.#spoken.get(ctx.agent.id)?.has(key) === true) return { key };
+    if (this.#spoken.get(agent.id)?.has(handle) === true) return { key: handle };
+    for (const [key, handles] of this.#d.shared?.handles ?? []) if (handles.includes(handle) && this.#spoken.get(agent.id)?.has(key) === true) return { key };
     return undefined;
+  }
+
+  async named(as: "say" | "drop", words: string, agent: AgentRef): Promise<string[]> {
+    if (as === "drop") {
+      // As `drop` finds it: a helper by its handle, else a session its caller said words to.
+      const handle = words.trim();
+      if (handle === "") return [];
+      const member = this.#members.get(handle);
+      if (member !== undefined) return [`agent:${member.ref.id}`];
+      return [`agent:${(await this.#named(handle, agent))?.key ?? handle}`];
+    }
+    // As `say` finds it: a shared window by its name, else the session the host finds for the words.
+    const to = (await this.#d.guidance.moved()).address(words.trim());
+    if (to === "") return [];
+    const target = targetOf(to);
+    if ("window" in target) return ["windows"];
+    const scope = this.#chat();
+    const standing = this.#d.standing;
+    const resolved = scope === undefined || standing === undefined ? undefined : await standing.resolve(scope, target.session.definition, target.session.words);
+    return [`agent:${resolved !== undefined && !("nobody" in resolved) ? resolved.key : target.session.written}`];
   }
 
   /** A session as the one what goes with words is found for (as `delegate` finds it for the agent it starts): its address, its definition, its key, whom it plays, its lane and tier. */
@@ -1986,7 +2006,7 @@ export class Team implements TeamWork {
     const member = this.#members.get(call.agent);
     // A session (`@<key>`, or one the caller said words to) goes on from its own work: the message is said to it, and the call waits for its answer. `keep` changes nothing there.
     if (member === undefined) {
-      const session = await this.#named(call.agent, ctx);
+      const session = await this.#named(call.agent, ctx.agent);
       if (session !== undefined) {
         if (call.consent !== undefined) await this.#consent(await this.#sessionRef(session), call.consent, ctx);
         return this.#toSession(session, { agent: session.key, brief: call.message, attach: [], ...(call.for !== undefined ? { for: call.for } : {}) }, ctx, loaded, true, false);
@@ -2186,7 +2206,7 @@ export class Team implements TeamWork {
     const member = this.#members.get(call.agent);
     // A session the caller said words to: what each stretch of it wrote this turn is dropped, by its handle, as any agent's.
     if (member === undefined) {
-      const session = await this.#named(call.agent, ctx);
+      const session = await this.#named(call.agent, ctx.agent);
       if (session !== undefined) return this.#dropSession(session, ctx, words);
     }
     if (member === undefined || member.ref.parent !== ctx.agent.id) return answer(words("no_handle", { agent: call.agent }), true);

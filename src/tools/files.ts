@@ -5,8 +5,8 @@
 // chat's level (`Places.reads`, `Places.unreached`), these tools reach only what it leaves them
 // there, by every way in.
 import { posix } from "node:path";
-import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy, whole, type Words } from "./kit";
+import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, JsonValue, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
+import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, type PartOf, partWithLine, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
@@ -31,6 +31,12 @@ export function refusal(words: Words, refused: Refused) {
 function viewPath(path: string): string {
   const clean = posix.normalize(path.trim() === "" ? "." : path.trim()).replace(/^\/+/, "");
   return clean === "." ? "" : clean;
+}
+
+/** What a file tool's call names (`LoopTool.touches`): the file at its path as the view reads it, so `a.md`, `./a.md` and `//a.md` are one file; nothing where it sends no path. */
+function fileTouched(args: JsonValue): string[] {
+  const path = text(fieldsOf(args), "path");
+  return path === undefined || path.trim() === "" ? [] : [`file:${viewPath(path)}`];
 }
 
 /**
@@ -86,7 +92,7 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     family: "files",
     tier: "read",
     // It reads what its path names: a call of one answer after a write of that path reads what was written.
-    touches: (args) => touchedBy("file", args, "path"),
+    touches: fileTouched,
     // It reads a file, or asks a reader a question of it (a model call, asked again): run again after a crash cut it off, it does so again and changes nothing anyone keeps.
     replay: "safe",
     reading: true,
@@ -143,7 +149,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
     family: "files",
     tier: "read",
     // It reads what its path names: a call of one answer after a write of that path reads what was written.
-    touches: (args) => touchedBy("file", args, "path"),
+    touches: fileTouched,
     // It lists files: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
     replay: "safe",
     reading: true,
@@ -240,7 +246,7 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
     family: "files",
     tier: "write",
     // It writes the file its path names: calls of one answer that name that path take effect in the answer's order.
-    touches: (args) => touchedBy("file", args, "path"),
+    touches: fileTouched,
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

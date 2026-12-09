@@ -986,7 +986,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
       judge(failed);
       // Its status is the one its response gave (`Wire.status`), else the one its words lead with.
-      const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed));
+      const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed), again);
       // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
       if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {
         const ending = await failure(failed);

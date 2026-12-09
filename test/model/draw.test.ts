@@ -147,6 +147,51 @@ describe("draw", () => {
     await r.done();
   });
 
+  test("each failed try is told once, the last too, where pi-ai's engine has no try left to ask about it; each counts its call", async () => {
+    const r = rig({ script: () => failed(503, { error: { message: "upstream busy" } }), global: GLOBAL(FLUX) });
+    await withConnection(r);
+    const result = await r.clock.settle(r.layer.api.draw(USER, { prompt: "a quay" }));
+    expect(result).toMatchObject({ status: "failed", failure: { code: "failed", kind: "overloaded", status: 503, tries: 3 }, usage: { calls: 3 } });
+    expect(r.sent).toHaveLength(3);
+    expect(r.logs).toEqual(Array(3).fill("A try at drawing a picture failed."));
+    expect(r.logFields.map((f) => [f?.tries, f?.retries, f?.retried, f?.wait ?? null])).toEqual([
+      [1, 2, true, 0],
+      [2, 2, true, 0],
+      [3, 2, false, null],
+    ]);
+    await r.done();
+  });
+
+  test("a 200 whose body says a failure is made again as a whole call, as the settings say", async () => {
+    let tries = 0;
+    const r = rig({
+      script: () => {
+        tries += 1;
+        return tries === 1 ? json({ error: { message: "upstream fault", code: 502 } }) : drawn();
+      },
+      global: GLOBAL(FLUX),
+    });
+    await withConnection(r);
+    expect(await r.clock.settle(r.layer.api.draw(USER, { prompt: "a quay" }))).toMatchObject({ status: "drawn", usage: { calls: 2 } });
+    expect(r.sent).toHaveLength(2);
+    expect(r.logFields).toHaveLength(1);
+    expect(r.logFields[0]).toMatchObject({ tries: 1, retried: true });
+    await r.done();
+  });
+
+  test("a stop during the wait between tries ends the call with nothing more sent", async () => {
+    const r = rig({ script: () => new Response(JSON.stringify({ error: { message: "slow down" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "30" } }), global: GLOBAL(FLUX) });
+    await withConnection(r);
+    const stop = new AbortController();
+    const drawing = r.layer.api.draw(USER, { prompt: "a quay" }, stop.signal);
+    await r.clock.idle();
+    expect(r.logFields).toEqual([expect.objectContaining({ tries: 1, retried: true, wait: 30_000 })]);
+    stop.abort();
+    expect(await drawing).toMatchObject({ status: "failed", failure: { code: "stopped" }, usage: { calls: 1 } });
+    expect(r.sent).toHaveLength(1);
+    await r.done();
+  });
+
   test("a connection with no key draws nothing and sends nothing", async () => {
     const r = rig({ script: () => drawn(), global: GLOBAL(FLUX) });
     await withConnection(r, null);

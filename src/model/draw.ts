@@ -11,11 +11,15 @@
 // `pictures.api` names one of the APIs its provider's image models speak; its price is then the
 // provider's bill where it gives one, else none.
 //
+// The tries are pi-ai's: its engine for a whole call (`retryAssistantCall`, by this repository's patch
+// of pi-ai) makes each try a whole `generateImages`, and the decision and the wait it asks for are the
+// user's `calls.*` and the connection's own, the wait on the layer's clock. A failed try is judged by
+// `failureOf` on what the layer's fetch saw (the status, a server not reached, a redirect refused, the
+// provider's own body), never by pi-ai's words, and each is told once. pi-ai's tries inside a request
+// (`maxRetries`) are set to none, as for a conversation's call: a 200 whose body says a failure is
+// judged after the request and is made again only as a whole call.
+//
 // What stays the layer's own, each with its case:
-// - The tries. pi-ai's own for an image call (`maxRetries`) wait by its fixed rule and tell nothing,
-//   so the user's `calls.*` could not hold; a failed try is judged by `failureOf` on what the layer's
-//   fetch saw (the status, a server not reached, a redirect refused, the provider's own body) and made
-//   again as every call is, each told. pi-ai's retries are set to none (4.85 moves tries onto Pi).
 // - The wait for each try (`pictures.waitSeconds`): the layer's own timer on the call's signal, so a
 //   try that never answered is known as a timeout by structure. pi-ai's `timeoutMs` would end it in
 //   words of pi-ai's, by which alone it could be told from any other failure.
@@ -27,13 +31,14 @@
 // fetch, which follows no redirect, so the connection's key goes nowhere but where it was given for.
 
 import type { AssistantImages, ImageApi, ImageContent, ImageModel, ImagesContext, ImagesOptions, Usage as PiUsage } from "@earendil-works/pi-ai";
+import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
 import type { CallFailureKind, DrawAsk, DrawFailure, Drawn, DrawnPicture, Scope, UnmadeCode, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { addUsage, emptyUsage, usageOf } from "../loop/budget";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
 import { type CallDeps, throttleOf } from "./call";
-import { askedWait, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
+import { askedWait, type CallFailure, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { kindOf, type ProviderKind } from "./kinds";
 import { unmadeIn } from "./unmade";
 import { failureWords, REDIRECT_REFUSED, redact } from "./words";
@@ -185,7 +190,8 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     const { unmade, env } = unmadeIn(options?.env);
     if (unmade !== undefined) return fail({ code: unmade.code, connection: connection.name });
     const own = deps.pi.getProvider(kind.id);
-    if (own?.generateImages === undefined) return fail({ code: "draws_none", connection: connection.name, provider: kind.id });
+    const generateImages = own?.generateImages;
+    if (own === undefined || generateImages === undefined) return fail({ code: "draws_none", connection: connection.name, provider: kind.id });
     // An address its own auth gave stands over the connection's, as for a chat call; any other a model names is left aside. A kind that takes no address of a connection's goes to its provider's.
     const providerAddress = deps.pi.getModelOfType("image", kind.id, model.id)?.baseUrl ?? own.baseUrl ?? "";
     const baseUrl = given.has(model.baseUrl) ? model.baseUrl : kind.takesAddress ? (connection.baseUrl ?? providerAddress) : providerAddress;
@@ -204,59 +210,99 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     if ("tooBig" in taken) return fail({ code: "too_big", connection: connection.name, max: taken.tooBig.max, value: taken.tooBig.value });
     const terms = retryTermsOf(settings);
     const secrets = await deps.book.secretValues().catch(() => [] as string[]);
+    // What the model wrote is cleaned as a provider's failed body is: no secret of the connection goes on in it.
+    const clean = (text: string): string => redact(text, secrets, settings);
     let spentTokens: number | undefined;
-    try {
-      for (let tried = 0; ; tried += 1) {
-        const seen: Seen = {};
-        const late = new AbortController();
-        const timer = deps.setTimeout(() => late.abort(), settings.pictures.wait);
-        let answer: AssistantImages;
-        try {
-          // pi-ai makes the SDK's client as the try begins: what would steer it is taken out of the environment first, as for a chat call (index.ts `request`). Its fetch, the layer's, cleans it again as the request leaves.
-          deps.unsteer();
-          answer = await own.generateImages(sent, context, {
-            ...rest,
-            ...(env !== undefined ? { env } : {}),
-            signal: signal === undefined ? late.signal : AbortSignal.any([signal, late.signal]),
-            fetch: seeingFetch(deps.fetch, seen, deps.now),
-            maxRetries: 0,
-          });
-        } finally {
-          deps.clearTimeout(timer);
-        }
-        record.tries += 1;
-        const used = answer.usage === undefined ? undefined : { ...usageOf(answer.usage, isPriced), calls: 1 };
-        // A try whose answer reported no spend (a refusal before any picture) counts its call and no tokens, and on a priced model nothing spent, as a chat call broken before its answer does.
-        const spent = used ?? { ...emptyUsage(), calls: 1, ...(isPriced ? { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } : {}) };
-        if (answer.usage !== undefined) record.piSpent = addPiUsage(record.piSpent, answer.usage);
-        addUsage(record.spent, spent);
-        if (answer.usage !== undefined) spentTokens = (spentTokens ?? 0) + answer.usage.totalTokens;
-        // What the model wrote is cleaned as a provider's failed body is: no secret of the connection goes on in it.
-        const clean = (text: string): string => redact(text, secrets, settings);
-        // A picture that came back whole was drawn and paid for: it is given back, whatever stopped after. Nothing more is sent after a stop.
-        // Its words are joined first and cleaned as one, so that a secret split across two of its parts does not pass.
-        if (answer.stopReason === "stop" && answer.output.some((part) => part.type === "image")) {
-          const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"));
-          return { ...answer, output: [...answer.output.filter((part) => part.type !== "text"), ...(said !== "" ? [{ type: "text" as const, text: said }] : [])] };
-        }
-        if (signal?.aborted === true) return fail({ code: "stopped" }, "aborted");
-        if (answer.stopReason === "stop") {
-          const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")).trim();
-          return fail({ code: "no_picture", connection: connection.name, model: model.id, tries: record.tries, ...(said !== "" ? { said } : {}) });
-        }
-        if (seen.redirected === true) {
-          record.told({ kind: "try_failed", connection: connection.name, model: model.id, failure: "redirected", tries: record.tries, retries: 0, retried: false, ...(used !== undefined ? { usage: used } : {}) });
-          return fail({ code: "redirected", connection: connection.name });
-        }
-        const said = seen.body === undefined ? undefined : redact(failureWords(`${seen.status ?? ""}: ${seen.body}`), secrets, settings);
-        const failure = failureOf(said ?? "", { ...(seen.status !== undefined ? { status: seen.status } : {}), ...(seen.unreached === true ? { unreached: true } : {}), ...(late.signal.aborted ? { silent: true } : {}), ...(seen.asked !== undefined ? { asked: seen.asked } : {}) });
-        const retries = retriesOf(terms, failure, connection.retries);
-        const again = retried(terms, failure, tried, retries);
-        const wait = again ? retryWait(terms, tried, failure.asked) : undefined;
-        record.told({ kind: "try_failed", connection: connection.name, model: model.id, failure: failure.kind, tries: record.tries, retries, retried: again, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(said !== undefined ? { said } : {}), ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}), ...(used !== undefined ? { usage: used } : {}) });
-        if (!again) return fail({ code: "failed", connection: connection.name, model: model.id, kind: failure.kind, tries: record.tries, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(said !== undefined ? { said } : {}) });
-        if (!(await pause(deps, wait ?? 0, signal))) return fail({ code: "stopped" }, "aborted");
+    /** What ended the call, where a try did: a picture, a stop, a model that drew none. */
+    let ended: AssistantImages | undefined;
+    /** The last try, where it failed: what its fetch saw, judged (none for a redirect refused, never tried again), what it spent, and whether it was told. */
+    let failed: { failure?: CallFailure; said?: string; used?: Usage; told: boolean } | undefined;
+    /** One try, a whole call on pi-ai's provider of the kind: its spend counted, and its end judged by what the layer's fetch saw, never by pi-ai's words. */
+    const one = async (): Promise<AssistantImages> => {
+      ended = undefined;
+      failed = undefined;
+      const seen: Seen = {};
+      const late = new AbortController();
+      const timer = deps.setTimeout(() => late.abort(), settings.pictures.wait);
+      let answer: AssistantImages;
+      try {
+        // pi-ai makes the SDK's client as the try begins: what would steer it is taken out of the environment first, as for a chat call (index.ts `request`). Its fetch, the layer's, cleans it again as the request leaves.
+        deps.unsteer();
+        answer = await generateImages.call(own, sent, context, {
+          ...rest,
+          ...(env !== undefined ? { env } : {}),
+          signal: signal === undefined ? late.signal : AbortSignal.any([signal, late.signal]),
+          fetch: seeingFetch(deps.fetch, seen, deps.now),
+          maxRetries: 0,
+        });
+      } finally {
+        deps.clearTimeout(timer);
       }
+      record.tries += 1;
+      const used = answer.usage === undefined ? undefined : { ...usageOf(answer.usage, isPriced), calls: 1 };
+      // A try whose answer reported no spend (a refusal before any picture) counts its call and no tokens, and on a priced model nothing spent, as a chat call broken before its answer does.
+      const spent = used ?? { ...emptyUsage(), calls: 1, ...(isPriced ? { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } : {}) };
+      if (answer.usage !== undefined) record.piSpent = addPiUsage(record.piSpent, answer.usage);
+      addUsage(record.spent, spent);
+      if (answer.usage !== undefined) spentTokens = (spentTokens ?? 0) + answer.usage.totalTokens;
+      // A picture that came back whole was drawn and paid for: it is given back, whatever stopped after. Nothing more is sent after a stop.
+      // Its words are joined first and cleaned as one, so that a secret split across two of its parts does not pass.
+      if (answer.stopReason === "stop" && answer.output.some((part) => part.type === "image")) {
+        const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"));
+        ended = { ...answer, output: [...answer.output.filter((part) => part.type !== "text"), ...(said !== "" ? [{ type: "text" as const, text: said }] : [])] };
+        return ended;
+      }
+      if (signal?.aborted === true) {
+        ended = fail({ code: "stopped" }, "aborted");
+        return ended;
+      }
+      if (answer.stopReason === "stop") {
+        const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")).trim();
+        ended = fail({ code: "no_picture", connection: connection.name, model: model.id, tries: record.tries, ...(said !== "" ? { said } : {}) });
+        // Said to pi-ai's engine as a call that did not fail, so that it is not made again.
+        return { ...ended, stopReason: "stop" };
+      }
+      if (seen.redirected === true) failed = { ...(used !== undefined ? { used } : {}), told: false };
+      else {
+        const said = seen.body === undefined ? undefined : redact(failureWords(`${seen.status ?? ""}: ${seen.body}`), secrets, settings);
+        const failure = failureOf(said ?? "", { ...(seen.status !== undefined ? { status: seen.status } : {}), ...(seen.unreached === true ? { unreached: true } : {}), ...(late.signal.aborted ? { silent: true } : {}), ...(seen.asked !== undefined ? { asked: seen.asked } : {}) }, terms);
+        failed = { failure, ...(said !== undefined ? { said } : {}), ...(used !== undefined ? { used } : {}), told: false };
+      }
+      // A failed try, as pi-ai's engine knows one; pi-ai's words stay with it, unread.
+      return { ...answer, stopReason: "error" };
+    };
+    /** Tells the last failed try: made again after `wait`, or not. */
+    const tell = (last: NonNullable<typeof failed>, retries: number, wait?: number): void => {
+      last.told = true;
+      const { failure, said, used } = last;
+      const usage = used !== undefined ? { usage: used } : {};
+      if (failure === undefined) return record.told({ kind: "try_failed", connection: connection.name, model: model.id, failure: "redirected", tries: record.tries, retries: 0, retried: false, ...usage });
+      record.told({ kind: "try_failed", connection: connection.name, model: model.id, failure: failure.kind, tries: record.tries, retries, retried: wait !== undefined, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(said !== undefined ? { said } : {}), ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}), ...usage });
+    };
+    try {
+      // pi-ai's engine of tries for a whole call, its decision the user's: a failure is made again where its kind is switched on and a try is left, after the wait the settings give, on the layer's clock.
+      const answer = await retryAssistantCall(one, { enabled: true, maxRetries: Math.max(terms.refusals, connection.retries ?? terms.retries), baseDelayMs: terms.wait }, signal, {
+        decide: (_answer, attempt) => {
+          const last = failed;
+          if (last?.failure === undefined) return undefined;
+          const tried = attempt - 1;
+          const retries = retriesOf(terms, last.failure, connection.retries);
+          const wait = retried(terms, last.failure, tried, retries) ? retryWait(terms, tried, last.failure.asked) : undefined;
+          tell(last, retries, wait);
+          return wait;
+        },
+        sleep: async (ms, stop) => {
+          if (!(await pause(deps, ms, stop))) throw new Error("stopped");
+        },
+      });
+      if (ended !== undefined) return ended;
+      // A stop during a wait between tries: nothing more is sent.
+      if (answer.stopReason === "aborted" || failed === undefined) return fail({ code: "stopped" }, "aborted");
+      // The last try, where the engine had no try left to ask about it.
+      if (!failed.told) tell(failed, failed.failure === undefined ? 0 : retriesOf(terms, failed.failure, connection.retries));
+      const { failure, said } = failed;
+      if (failure === undefined) return fail({ code: "redirected", connection: connection.name });
+      return fail({ code: "failed", connection: connection.name, model: model.id, kind: failure.kind, tries: record.tries, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(said !== undefined ? { said } : {}) });
     } finally {
       taken.hold.settle(spentTokens);
     }

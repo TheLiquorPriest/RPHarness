@@ -1,0 +1,68 @@
+diff --git a/dist/env/index.d.ts b/dist/env/index.d.ts
+index e30c237f1916874ff593c7f5fa70c0f5c86c046c..49f3b7a072f6c369157e8bf0dbfff3e19298828c 100644
+--- a/dist/env/index.d.ts
++++ b/dist/env/index.d.ts
+@@ -263,6 +263,11 @@ export interface ShellExecOptions {
+      * as `info.skipped`. Without it, every chunk is delivered.
+      */
+     window?: ShellOutputWindow;
++    /**
++     * Written to the command's standard input, which is then closed. Without it the command's standard input is empty.
++     * An environment that cannot give a command input fails it with `spawn_error`.
++     */
++    stdin?: string | Uint8Array;
+ }
+ /**
+  * The tail of the combined output a caller keeps, and how often it samples it. An environment that transfers output
+diff --git a/dist/env/node.js b/dist/env/node.js
+index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c838bb5b7 100644
+--- a/dist/env/node.js
++++ b/dist/env/node.js
+@@ -659,6 +659,9 @@ export class NodeExecutionEnv {
+             program = first;
+             args = rest;
+         }
++        // Input and a command that goes on stdin cannot share the one stream.
++        if (options?.stdin !== undefined && stdinCommand !== undefined)
++            return err(new ExecutionError("spawn_error", "This shell reads its command on stdin, so the command cannot be given input"));
+         try {
+             await access(cwd, constants.F_OK);
+         }
+@@ -788,7 +791,7 @@ export class NodeExecutionEnv {
+                     cwd,
+                     detached: process.platform !== "win32",
+                     env: getShellEnv(this.shellEnv, envCommand === undefined ? options?.env : { ...options?.env, [SHELL_COMMAND_ENV_VAR]: envCommand }, options?.inheritEnv),
+-                    stdio: [stdinCommand === undefined ? "ignore" : "pipe", "pipe", "pipe"],
++                    stdio: [stdinCommand === undefined && options?.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+                     windowsHide: true,
+                 });
+                 if (child.pid)
+@@ -797,6 +800,11 @@ export class NodeExecutionEnv {
+                     child.stdin?.on("error", () => { });
+                     child.stdin?.end(stdinCommand);
+                 }
++                else if (options?.stdin !== undefined) {
++                    // A command that exits without reading its input closes the pipe; that is not an error of the call.
++                    child.stdin?.on("error", () => { });
++                    child.stdin?.end(options.stdin);
++                }
+             }
+             catch (error) {
+                 const cause = toError(error);
+diff --git a/package.json b/package.json
+index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b168fcb303 100644
+--- a/package.json
++++ b/package.json
+@@ -36,6 +36,12 @@
+ 			"import": "./dist/tool-search/index.js",
+ 			"default": "./dist/tool-search/index.js"
+ 		},
++		"./search": {
++			"source": "./src/search.ts",
++			"types": "./dist/search.d.ts",
++			"import": "./dist/search.js",
++			"default": "./dist/search.js"
++		},
+ 		"./tools": {
+ 			"source": "./src/tools/index.ts",
+ 			"types": "./dist/tools/index.d.ts",

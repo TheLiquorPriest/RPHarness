@@ -3,6 +3,7 @@
 // reach), the host's switches (§16), and a call of a found tool run as itself through the gate.
 // The harness gives these (`ToolReach`); tool search only works out where each tool stands for the
 // agent that asks.
+import { CODEMODE_TOOL_NAME } from "@earendil-works/pi-durable/codemode";
 import type { AgentRef, JsonValue, Switchable, SwitchesPort, SwitchState, ToolCtx } from "../../contract";
 import type { ToolStates } from "../../files/api";
 import type { LoopTool, LoopToolResult } from "../../loop/types";
@@ -10,6 +11,9 @@ import type { LoopTool, LoopToolResult } from "../../loop/types";
 /** The two tools tool search is made of. Neither is ever found by a search or carried by `tool_use`. */
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_USE = "tool_use";
+
+/** Tools no search reaches: the carriers themselves, and code mode, whose script runs only as its model's own call (a script's calls are nested under that call). */
+const UNFOUND: ReadonlySet<string> = new Set([TOOL_SEARCH, TOOL_USE, CODEMODE_TOOL_NAME]);
 
 /** A tool as tool search reads it: the registry's, with its family. */
 export interface ReachableTool extends LoopTool {
@@ -84,7 +88,7 @@ export function reachableName(held: readonly { name: string }[], outOfReach: rea
   if (!names.has(TOOL_SEARCH) || !names.has(TOOL_USE)) return () => false;
   const out = new Set(outOfReach);
   return (name) => {
-    if (name === TOOL_SEARCH || name === TOOL_USE || names.has(name)) return false;
+    if (UNFOUND.has(name) || names.has(name)) return false;
     const tool = find(name);
     return tool !== undefined && tool.switchable === undefined && !unreached(tool, out, states);
   };
@@ -119,7 +123,7 @@ export class Reach {
   }
 
   async standing(tool: ReachableTool | undefined): Promise<Standing> {
-    if (tool === undefined || tool.name === TOOL_SEARCH || tool.name === TOOL_USE) return { at: "unreached" };
+    if (tool === undefined || UNFOUND.has(tool.name)) return { at: "unreached" };
     const fixed = this.#fixed.has(tool.name);
     if (!fixed && unreached(tool, this.#outOfReach, this.#states)) return { at: "unreached" };
     if (tool.switchable !== undefined) {

@@ -1876,6 +1876,12 @@ export class AgentRunner {
     made.content.splice(0, made.content.length, ...content);
   }
 
+  /** Whether a program the agent runs (a script) may call a tool of `name`: one it holds whose callers let a program call it. */
+  #scriptMay(name: string): boolean {
+    const tool = this.#own.get(name);
+    return tool !== undefined && (tool.callers === undefined || tool.callers.includes("tools"));
+  }
+
   /** The runner's words for a call that never ran because the agent holds no tool of its name (`unavailable`), or because its arguments were cut short or did not fit. */
   #notRun(stint: Stint, callId: string, toolName: string, unavailable: boolean): string | undefined {
     const texts = this.#o.texts;
@@ -1985,6 +1991,11 @@ export class AgentRunner {
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
     if (this.#carriers.has(name)) return undefined;
+    // A script's call of a tool it may not call (one the model alone calls, or one its agent does not hold) is answered as a call of a tool nobody holds, and never runs.
+    if (scriptCallOf(id) !== undefined && !this.#scriptMay(name)) {
+      const line = this.#o.texts.notFound?.({ tool: name });
+      return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
+    }
     const call: GateCall = { agent: this.agent, callId: id, tool: name, args, ...(pass !== undefined ? { pass } : {}) };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
@@ -2498,7 +2509,7 @@ export class AgentRunner {
       ...(pi !== undefined ? { pi } : {}),
       pictured: (usage, model) => this.#pi.spent?.(usage, { of: "picture", model }),
       classified: (usage, model) => this.#pi.spent?.(usage, { of: "classify", model }),
-      holds: (held) => this.#own.has(held),
+      scriptMay: (held) => this.#scriptMay(held),
       scope: this.#o.trace.scope,
       agent: this.agent,
       run: this.#o.trace.run,

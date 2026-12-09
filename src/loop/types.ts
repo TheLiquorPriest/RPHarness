@@ -231,8 +231,8 @@ export interface LoopToolCtx extends ToolCtx {
   pictured?(usage: PiUsage, model: string): void;
   /** A question the tool put to a classifier spent `usage`, asked of `model`: kept with the agent's conversation's spend under that model, as a rule's question is. */
   classified?(usage: PiUsage, model: string): void;
-  /** Whether the agent holds a tool of `name` in its run: what a program it runs (a script) may call. */
-  holds?(name: string): boolean;
+  /** Whether a program the agent runs (a script) may call a tool of `name`: one it holds in its run whose `callers` let a program call it. */
+  scriptMay?(name: string): boolean;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
   /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */

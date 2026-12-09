@@ -280,11 +280,11 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
       if (sandbox === undefined) throw new Error("The harness's sandbox for scripts is closed.");
       const guidance = deps.guidance.as(ctx.agent.definition);
       const part = lines(await guidance.part(CODEMODE_ANSWERS));
-      // What its script lists and calls: the agent's own tools a program may call, and none other the seat holds for another agent.
-      const holds = ctx.holds;
-      const api = holds === undefined ? pi.api : (Object.create(pi.api, { agent: { value: async (...given: Parameters<typeof pi.api.agent>) => {
+      // What its script lists and calls: the agent's own tools a program may call; none the model alone calls, and none the seat holds for another agent.
+      const may = ctx.scriptMay;
+      const api = may === undefined ? pi.api : (Object.create(pi.api, { agent: { value: async (...given: Parameters<typeof pi.api.agent>) => {
         const agent = await pi.api.agent(...given);
-        return { ...agent, callable: agent.callable.filter((tool) => holds(tool.name)) };
+        return { ...agent, callable: agent.callable.filter((tool) => may(tool.name)) };
       } } }) as typeof pi.api);
       const { terms } = deps;
       const options: CodemodeToolOptions = {

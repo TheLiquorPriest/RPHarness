@@ -1361,8 +1361,8 @@ export class Seat {
       parameters: held.general.parameters,
       deferred: true,
       replay: held.replay ?? "unsafe",
-      // Who may call it, said tool by tool (code mode the model's alone, so a script starts no script); every other, the model and a script alike.
-      ...(held.callers !== undefined ? { callers: held.callers } : {}),
+      // A program's alone (code mode's model calls) is kept from the model by Pi. One the model alone calls is kept from a script by the harness (`LoopToolCtx.scriptMay`, the runner's steps), not by Pi, whose nested calls also carry a tool the model reaches through `tool_use`.
+      ...(held.callers !== undefined && !held.callers.includes("model") ? { callers: held.callers } : {}),
       // Its input's form held at the provider, where the tool says one (code mode's grammar), as Pi's own tool says it.
       ...(held.constrainedSampling !== undefined ? { constrainedSampling: held.constrainedSampling } : {}),
       // A schema no data can be checked by is not given Pi, whose own check of it would fault the call: its data is left out of every answer (`#misfitOf`).

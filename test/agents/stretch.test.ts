@@ -91,6 +91,8 @@ async function staged(models: Record<string, Answer[]>): Promise<{ s: Stage; fak
         plays: { id: "c-12", name: "Mara" },
         handle: n === 1 ? "character_c-12" : `character_c-12-${n}`,
         loop: (options) => new Agent(options),
+        // What the stretch starts runs in memory here: none of these cases starts anyone.
+        loops: { child: async () => undefined, fork: async () => undefined, own: async () => undefined },
         stretch: { first: true },
         window: { keep: () => undefined },
         ...input,

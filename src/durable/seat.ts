@@ -118,10 +118,18 @@ const END = defineTask<null, { phase: "end" }, AfterToolsDecision>({
 
 /** The tool call being run, for what a call starts beneath itself (a sub-agent, an instance, a fork), and the call's own context. */
 interface Call {
+  seat: Seat;
   api: ToolExecutionApi;
   loop: DurableLoop;
   context: Context;
 }
+
+/**
+ * The tool call being run, of whichever seat, one store for the process: where one seat's run works
+ * inside another's call (a standing session's stretch a turn's `say` woke), the innermost call is the
+ * one being run, and each seat answers for its own call alone.
+ */
+const CALLS = new AsyncLocalStorage<Call>();
 
 function isMessage(message: AgentMessage): message is Message {
   if (!("role" in message)) return false;
@@ -151,7 +159,6 @@ export class Seat {
   /** Each loop's messages written as its input, and its answers that ended whole, in order, not yet found among the entries. */
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
   readonly #tools = new Map<string, ToolRegistration>();
-  readonly #calls = new AsyncLocalStorage<Call>();
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
@@ -490,7 +497,7 @@ export class Seat {
 
   /** What a call of the tool being run starts beneath itself: a conversation of its own, owned by the call, so that a stop of the caller reaches it. None outside a seat's tool call. */
   async child(): Promise<ConversationId | undefined> {
-    const call = this.#calls.getStore();
+    const call = this.#call();
     if (call === undefined) return undefined;
     return call.api.commit(async (tx) => (await tx.createConversation({ ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
   }
@@ -501,7 +508,7 @@ export class Seat {
    * caller's work up to and with that answer, which it starts from. None outside a seat's tool call.
    */
   async fork(callId: string): Promise<{ conversation: ConversationId; work: AgentMessage[] } | undefined> {
-    const call = this.#calls.getStore();
+    const call = this.#call();
     if (call === undefined) return undefined;
     const caller = call.loop;
     await this.record(caller);
@@ -523,8 +530,14 @@ export class Seat {
 
   /** The tool call of the seat being run where this is asked, and its context, for what that call starts beneath itself in its own commits; none outside one. */
   current(): { api: ToolExecutionApi; context: Context } | undefined {
-    const call = this.#calls.getStore();
+    const call = this.#call();
     return call === undefined ? undefined : { api: call.api, context: call.context };
+  }
+
+  /** The tool call being run where this is asked, where it is this seat's: none outside one, and none inside another seat's. */
+  #call(): Call | undefined {
+    const call = CALLS.getStore();
+    return call?.seat === this ? call : undefined;
   }
 
   /** Lets go of every agent's loop: nothing holds the seat, so no agent's work on it goes on. */
@@ -651,7 +664,7 @@ export class Seat {
 
   /** Runs `work` as the tool call `api` is, under `context`, the call's own: what it starts beneath itself is owned by the call. */
   inCall<T>(api: ToolExecutionApi, loop: DurableLoop, context: Context, work: () => Promise<T>): Promise<T> {
-    return this.#calls.run({ api, loop, context }, work);
+    return CALLS.run({ seat: this, api, loop, context }, work);
   }
 
   /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`). */

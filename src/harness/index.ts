@@ -26,7 +26,7 @@ import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
-import { Seats } from "../durable/seats";
+import { type SeatSettings, Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
@@ -39,7 +39,8 @@ import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings, readSettingsOf } from "./settings";
+import { DURABLE } from "./settings/durable";
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
@@ -122,6 +123,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
   seats.named = (user, chat) => earlierRoots(env.store, user, chat);
+  // A database's every open reads its user's own durable settings, the first of a process too.
+  seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;
   // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.
   const keeping = {
     env,

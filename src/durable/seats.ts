@@ -170,6 +170,8 @@ export class Seats {
   readonly #memory = new Map<string, Open>();
   /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
   latest: SeatSettings;
+  /** Reads a user's own settings to open by, each time a database opens: absent, each holder's are taken. */
+  settingsOf: ((user: string) => Promise<SeatSettings>) | undefined;
 
   /**
    * The chat's earlier root sessions, as the host's store names them: what each open of a chat's
@@ -225,6 +227,7 @@ export class Seats {
     this.roots = undefined;
     this.named = undefined;
     this.outside = undefined;
+    this.settingsOf = undefined;
     this.ancestors = undefined;
     this.carrying = undefined;
     this.#models = models;
@@ -735,7 +738,9 @@ export class Seats {
     };
   }
 
-  async #holding(port: DurablePort, owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+  async #holding(port: DurablePort, owner: SeatOwner, given: SeatSettings): Promise<HeldSeat> {
+    // The user's own settings, read each time: the first open of a process takes them as every later one does, whoever holds it.
+    const settings = (await this.settingsOf?.(owner.user)) ?? given;
     this.latest = settings;
     const readOnly = port.readOnly === true;
     const file = realFile(await placeOf(port, owner), !readOnly);

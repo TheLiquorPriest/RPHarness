@@ -45,7 +45,7 @@ import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, JsonValue, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
-import { refusedCount, refusedMaximum } from "../model/failure";
+import { refusedTokens } from "../model/failure";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
 import type { SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
 import { laidOut, roleIn, whoOf } from "../windows/kept";
@@ -784,20 +784,24 @@ export class Window {
    * own count where its refusal gives one, else at the connection's ratio; refused, at least one goes.
    * The agent is told which, in one message after its work, and each comes back by its name. Where
    * the model's window is not known, the most its refusal names stands as the window for that request
-   * (`refusedMaximum`); where it names none either, one answer goes at each refusal, the largest
-   * first, and the request is sent again. Gives what was done, the request's tokens as it then stands
-   * (scaled to the provider's own count, where its refusal gave one), and whether it then fits (where
-   * no window is known, it is sent to see); undefined where nothing was turned.
+   * (`refusedTokens`); where the refusal says only how far past its most the request went, it fits
+   * once that much and the reserve go; where it names none of these, one answer goes at each refusal,
+   * the largest first, and the request is sent again. Gives what was done, the request's tokens as it
+   * then stands (scaled to the provider's own count, where its refusal gave one), and whether it then
+   * fits (where no window is known, it is sent to see); undefined where nothing was turned.
    */
   async #rescue(request: PendingRequest, scene: Scene): Promise<{ done: Done; tokens: number; fits: boolean } | undefined> {
     const rescue = this.#d.rescue;
     if (rescue === undefined) return undefined;
     const refused = request.refused !== undefined;
-    const window = request.window !== undefined && request.window > 0 ? request.window : refused ? refusedMaximum(request.refused ?? "") : undefined;
-    const room = window === undefined ? undefined : window - request.reserve;
+    const named = refused ? refusedTokens(request.refused ?? "") : {};
+    const window = request.window !== undefined && request.window > 0 ? request.window : named.maximum;
+    // Past its most by so much, and no more said: it fits once that much and the reserve go, by this count.
+    const past = named.count === undefined && named.past !== undefined ? request.tokens - named.past - request.reserve : undefined;
+    const room = window === undefined ? past : Math.min(window - request.reserve, past ?? Number.POSITIVE_INFINITY);
     if (!refused && (room === undefined || request.tokens <= room)) return undefined;
     // The provider's count of what it refused, where it said: what this count falls short of it by holds for what is left.
-    const counted = refused ? refusedCount(request.refused ?? "") : undefined;
+    const counted = named.count;
     const scale = counted !== undefined && request.tokens > 0 && counted > request.tokens ? counted / request.tokens : 1;
     const ratio = this.#d.ratio();
     let tokens = request.tokens;

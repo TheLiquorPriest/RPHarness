@@ -31,7 +31,7 @@
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
@@ -674,7 +674,11 @@ export class AgentRunner {
       const cut = stint.cut;
       if (cut === undefined) {
         try {
-          if (failure === undefined && stint.halt === undefined) next = (await this.#retry(stint)) ?? (await this.#resend(stint));
+          if (failure === undefined && stint.halt === undefined) {
+            // What broke the call, judged once: a request too long for its model is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind.
+            const broke = this.#broke(stint);
+            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries)));
+          }
         } catch (error) {
           failure = error instanceof Error ? error.message : String(error);
         }
@@ -900,27 +904,32 @@ export class AgentRunner {
     this.#pi.state.messages = work;
   }
 
+  /** What broke the stint's last call, where it ended in a failure (`failureOf`, with what the model layer knew of it and the provider its model is of), and its connection's own count of retries: judged once, for its resend or its retry. */
+  #broke(stint: Stint): { failure: CallFailure; retries: number | undefined } | undefined {
+    const last = stint.last;
+    const facts = stint.facts ?? {};
+    stint.facts = undefined;
+    if (last?.stopReason !== "error") return undefined;
+    // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
+    return { failure: failureOf(last.errorMessage ?? "", last.rawStopReason !== undefined ? { ...facts, stop: last.rawStopReason } : facts, last.provider), retries: facts.retries };
+  }
+
   /**
    * After a call failed (§13.2), where trying again can help (its kind's switch on, a try left):
    * what the broken call produced leaves the transcript (its thinking, its text, a tool call it had
    * not finished, so no tool runs from a call that did not end whole), and after the wait the call goes
    * out again, a call like any other against every limit. Where some of the reply had been shown, it
    * goes on from where that ends, under the line that says so, and what it writes is joined to it as
-   * after a rule's cut; else it goes out as it was. A prompt too long for the model is the run's
-   * point's to make room for (`#resend`). A request the provider refused under its own policy is kept
-   * whole where the settings ask it, and once its own tries are spent goes on the connection for
-   * refusals where one is named (`#fallBack`). Gives the work that sends it again.
+   * after a rule's cut; else it goes out as it was. A request the provider refused under its own
+   * policy is kept whole where the settings ask it, and once its own tries are spent goes on the
+   * connection for refusals where one is named (`#fallBack`). Gives the work that sends it again.
    */
-  async #retry(stint: Stint): Promise<(() => Promise<void>) | undefined> {
+  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined): Promise<(() => Promise<void>) | undefined> {
     const terms = this.#o.terms.retry;
     const last = stint.last;
-    const facts = stint.facts ?? {};
-    stint.facts = undefined;
-    if (terms === undefined || last?.stopReason !== "error" || isContextOverflow(last)) return undefined;
+    if (terms === undefined || last === undefined) return undefined;
     const words = last.errorMessage ?? "";
-    // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
-    const failure = failureOf(words, last.rawStopReason !== undefined ? { ...facts, stop: last.rawStopReason } : facts);
-    const retries = retriesOf(terms, failure, facts.retries);
+    const retries = retriesOf(terms, failure, connectionRetries);
     const wait = retried(terms, failure, stint.retried, retries) ? retryWait(terms, stint.retried, failure.asked) : undefined;
     const tries = stint.retried + 1;
     const refused = failure.kind === "refused" ? { words, ...(failure.category !== undefined ? { category: failure.category } : {}), connection: this.#on.connection, model: last.model } : undefined;
@@ -1014,7 +1023,7 @@ export class AgentRunner {
   }
 
   /**
-   * After the provider refused a call as too long (§11): the refused answer leaves the transcript,
+   * After the provider refused a call as too long (§11, `failureOf`'s `too-long`): the refused answer leaves the transcript,
    * and the run's point is asked about the request again, with the provider's words. Where it puts
    * something in place, the call goes out again on it, as many times in a row as the run's setting
    * says; else the work ends on the provider's refusal. Gives the work that sends it again.
@@ -1022,7 +1031,7 @@ export class AgentRunner {
   async #resend(stint: Stint): Promise<(() => Promise<void>) | undefined> {
     const point = this.#o.point;
     const last = stint.last;
-    if (point === undefined || last === undefined || stint.resent >= point.resend || !isContextOverflow(last)) return undefined;
+    if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
     stint.resent += 1;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
     if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;

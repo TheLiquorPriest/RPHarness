@@ -13,6 +13,7 @@
 // past the longest they allow; a provider that asks for a wait (a `Retry-After` header, or "try
 // again in 6s" in its words) is waited for where the settings keep to it.
 
+import { type AssistantMessage, isContextOverflow } from "@earendil-works/pi-ai";
 import type { CallFailureKind } from "../contract";
 
 /** The kinds of failure making a call again can help, each with its own switch. */
@@ -48,7 +49,6 @@ export interface CallFailure {
 
 /** A status at the head of the layer's words ("529: Overloaded"). */
 const STATUS = /^(\d{3}):/;
-const TOO_LONG = /prompt is too long|context[_ ]length|maximum context|context window|input is too long|too many input tokens/i;
 const CREDIT = /insufficient[_ ](?:balance|quota|funds|credits?)|out of credits?|credit balance|exceeded your current quota|billing|payment required/i;
 const KEY = /invalid[_ ](?:api[_ ])?key|incorrect api key|unauthori[sz]ed|authentication|sign-in couldn't be renewed|permission denied|forbidden/i;
 const OVERLOADED = /overloaded|rate[_ ]limit|too many requests|slow down|at capacity|server is busy|try again later/i;
@@ -56,28 +56,74 @@ const CONNECTION = /closed or reset|connection was refused|was refused|could not
 const TIMEOUT = /timed out|timeout|went silent|gave no answer/i;
 const SERVER = /internal server error|server error|bad gateway|service unavailable|\bapi_error\b/i;
 
+/** A number in a provider's words, its thousands marked or not. */
+const N = String.raw`(\d[\d,]*)`;
 /**
- * The tokens a provider's refusal of a request as too long says the request came to, where its words
- * give them: Anthropic's ("prompt is too long: 205000 tokens > 200000 maximum"), OpenAI's ("your
- * messages resulted in 130000 tokens", "you requested 140000 tokens"), Google's ("The input token
- * count (1196265) exceeds the maximum"). Undefined where they give none.
+ * The tokens a refusal says the request came to, by the provider's words as pi-ai's own list of
+ * them gives them (`utils/overflow.js`): Anthropic's, OpenAI's (its messages alone where it parts
+ * them from the answer's room), OpenRouter's, Google's, xAI's, Mistral's, the OpenAI-compatible
+ * servers', Poolside's, Together AI's, GitHub Copilot's, Kimi's and DS4's.
  */
-export function refusedCount(words: string): number | undefined {
-  const found = /(\d[\d,]*)\s*tokens?\s*>\s*\d/i.exec(words) ?? /resulted in (\d[\d,]*) tokens/i.exec(words) ?? /requested (\d[\d,]*) tokens/i.exec(words) ?? /input token count \((\d[\d,]*)\)/i.exec(words);
-  const tokens = found?.[1] === undefined ? Number.NaN : Number(found[1].replaceAll(",", ""));
-  return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+const COUNTS = [
+  String.raw`${N}\s*tokens?\s*>\s*\d`,
+  String.raw`resulted in ${N} tokens`,
+  String.raw`\(${N} in the messages`,
+  String.raw`requested (?:about )?${N} tokens`,
+  String.raw`input token count \(${N}\)`,
+  String.raw`(?:prompt|request) contains ${N} tokens`,
+  String.raw`input length \(?${N}\)? exceeds`,
+  String.raw`input \(${N} tokens\) is longer`,
+  String.raw`prompt token count of ${N}`,
+  String.raw`\(requested: ${N}\)`,
+  String.raw`prompt has ${N} tokens?`,
+].map((source) => new RegExp(source, "i"));
+/** The most tokens a refusal says the model takes, by the same providers' words, and DashScope's most input. */
+const MAXIMA = [
+  String.raw`tokens?\s*>\s*${N}`,
+  String.raw`maximum context length (?:is |of |\()${N}`,
+  String.raw`maximum number of tokens allowed \(${N}\)`,
+  String.raw`maximum prompt length is ${N}`,
+  String.raw`maximum allowed input length of ${N}`,
+  String.raw`context length \(${N} tokens\)`,
+  String.raw`exceeds the limit of ${N}`,
+  String.raw`exceeded model token limit: ${N}`,
+  String.raw`configured context size is ${N}`,
+  String.raw`too large for model with ${N} maximum context length`,
+  String.raw`range of input length should be \[\d+, *${N}\]`,
+].map((source) => new RegExp(source, "i"));
+/** How far past its most a refusal says the request went, where that is what it gives: Ollama's. */
+const PAST = new RegExp(String.raw`exceeded (?:max )?context length by ${N} tokens?`, "i");
+
+/** The first number one of `patterns` finds in `words`. */
+function numberIn(words: string, patterns: readonly RegExp[]): number | undefined {
+  for (const pattern of patterns) {
+    const found = pattern.exec(words)?.[1];
+    const tokens = found === undefined ? Number.NaN : Number(found.replaceAll(",", ""));
+    if (Number.isFinite(tokens) && tokens > 0) return tokens;
+  }
+  return undefined;
 }
 
 /**
- * The most tokens a provider's refusal of a request as too long says its model takes, where its
- * words give it: Anthropic's ("205000 tokens > 200000 maximum"), OpenAI's ("This model's maximum
- * context length is 128000 tokens"), Google's ("exceeds the maximum number of tokens allowed
- * (1048576)"). Undefined where they give none.
+ * What a provider's refusal of a request as too long says of it, where its words say it: the tokens
+ * the request came to (`count`), the most its model takes (`maximum`), and how far past that the
+ * request went (`past`, where that is all it gives). Each is absent where the words give none.
  */
-export function refusedMaximum(words: string): number | undefined {
-  const found = /tokens?\s*>\s*(\d[\d,]*)/i.exec(words) ?? /maximum context length is (\d[\d,]*)/i.exec(words) ?? /maximum number of tokens allowed \((\d[\d,]*)\)/i.exec(words);
-  const tokens = found?.[1] === undefined ? Number.NaN : Number(found[1].replaceAll(",", ""));
-  return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+export function refusedTokens(words: string): { count?: number; maximum?: number; past?: number } {
+  const count = numberIn(words, COUNTS);
+  const maximum = numberIn(words, MAXIMA);
+  const past = numberIn(words, [PAST]);
+  return { ...(count !== undefined ? { count } : {}), ...(maximum !== undefined ? { maximum } : {}), ...(past !== undefined ? { past } : {}) };
+}
+
+/** An answer that ended in `words`, as pi-ai's judge of an overflow reads one. */
+function failedWith(words: string, provider: string): AssistantMessage {
+  return { role: "assistant", content: [], api: "openai-completions", provider, model: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: words, timestamp: 0 };
+}
+
+/** Whether a failure is a request too long for its model, as pi-ai judges it (`isContextOverflow`): the same judge the run's resend goes by. */
+function overflows(words: string, provider: string | undefined): boolean {
+  return isContextOverflow(failedWith(words, provider ?? ""));
 }
 
 /**
@@ -113,8 +159,8 @@ export function askedWait(headers: Headers, now: number): number | undefined {
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 }
 
-/** What a status says broke the call, given its words. */
-function byStatus(status: number, words: string): CallFailureKind {
+/** What a status says broke the call, given its words and the provider its model is of: a request too long for its model as pi-ai knows one (`isContextOverflow`) where the status says no other kind. */
+function byStatus(status: number, words: string, provider: string | undefined): CallFailureKind {
   if (status === 401 || status === 403) return "key";
   if (status === 402) return "credit";
   if (status === 408 || status === 504) return "timeout";
@@ -122,14 +168,17 @@ function byStatus(status: number, words: string): CallFailureKind {
   if (status === 429) return CREDIT.test(words) ? "credit" : "overloaded";
   if (status === 503 || status === 529) return "overloaded";
   if (status >= 500) return "server";
-  return TOO_LONG.test(words) ? "too-long" : "invalid";
+  return overflows(words, provider) ? "too-long" : "invalid";
 }
 
 /**
  * What broke a call, by what the layer knew of it and else by its words. A refusal is known by the
- * provider's stop reason first; by its words only where its server answered no status, or 400.
+ * provider's stop reason first; by its words only where its server answered no status, or 400. A
+ * request too long for its model is known as pi-ai knows it (`isContextOverflow`, with `provider`,
+ * the one the model is of), where no status says another kind: the one judge of it, which the run
+ * goes by when it makes room and sends it again.
  */
-export function failureOf(words: string, facts: FailureFacts = {}): CallFailure {
+export function failureOf(words: string, facts: FailureFacts = {}, provider?: string): CallFailure {
   const said = Number(STATUS.exec(words.trim())?.[1]);
   const status = facts.status !== undefined && facts.status >= 400 ? facts.status : said >= 400 && said <= 599 ? said : undefined;
   const asked = facts.asked ?? askedIn(words);
@@ -137,12 +186,12 @@ export function failureOf(words: string, facts: FailureFacts = {}): CallFailure 
   const kind: CallFailureKind = refused
     ? "refused"
     : status !== undefined
-      ? byStatus(status, words)
+      ? byStatus(status, words, provider)
       : facts.unmade === true
         ? "unmade"
         : facts.silent === true
           ? "timeout"
-          : TOO_LONG.test(words)
+          : overflows(words, provider)
             ? "too-long"
             : CREDIT.test(words)
               ? "credit"

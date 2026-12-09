@@ -57,6 +57,36 @@ test("the rescue's order: of two answers of different sizes where one suffices, 
   expect(answered(again.messages, "r-2")).toStartWith("[file_read answered ");
 });
 
+test("a refusal in other providers' words is counted by the numbers they give: xAI's count, Ollama's how far past; two answers go where one would not do", async () => {
+  // The request fits once 9,000 go: more than the ledger's line spares alone, counted at the provider's count.
+  const xai = (req: RecordedRequest): Reply => {
+    const tokens = promptTokens(req.messages, 3.2);
+    return { pieces: [], end: { error: `This model's maximum prompt length is 64000 but the request contains ${Math.ceil((ROOM * tokens) / (tokens - 9_000))} tokens` } };
+  };
+  const counted = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), xai, REPLY]);
+  expect((await counted.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(counted.model.requests[3]!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(answered(counted.model.requests[3]!.messages, "r-2")).toStartWith("[file_read answered ");
+  await counted.close();
+
+  // Past by 8,000 with a reserve of 1,000: the request fits once 9,000 go, more than one ledger's line spares.
+  const past = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: LEDGER_PATH, whole: true }, "r-2"), { pieces: [], end: { error: "prompt too long; exceeded max context length by 8000 tokens" } }, REPLY], {}, ["file_read"], "compaction:\n  reserveTokens: 1000\n");
+  expect((await past.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(past.model.requests[3]!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(answered(past.model.requests[3]!.messages, "r-2")).toStartWith("[file_read answered ");
+});
+
+test("a refusal as too long in words pi-ai knows and the harness's own words did not (Groq's, llama.cpp's): its largest answer becomes its line and it goes again; refused again past its tries, the work ends named too long", async () => {
+  for (const words of ["400: Please reduce the length of the messages or completion.", "the request exceeds the available context size, try increasing it"]) {
+    const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), { pieces: [], end: { error: words } }, { pieces: [], end: { error: words } }]);
+    const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+    expect(answered(s.model.requests[3]!.messages, "r-1")).toStartWith("[file_read answered ");
+    expect([words, outcome]).toMatchObject([words, { status: "failed", error: { code: "provider", broke: { failure: "too-long" } } }]);
+    await s.close();
+    open = undefined;
+  }
+});
+
 test("back by name: after a rescue, window brings the answer back by its name, and the next request holds it whole again", async () => {
   const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), TOO_LONG(70_000), call("window", { bring_back: ["call:r-1"] }, "w-1"), REPLY], {}, ["file_read", "window"]);
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");

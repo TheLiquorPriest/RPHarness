@@ -3,7 +3,7 @@
 // A request the provider refused under its own policy, by its stop reason or its words, has a count of its own.
 import { describe, expect, test } from "bun:test";
 import { refusalCategory } from "../../src/model/call";
-import { failureOf, retried, retriesOf, retryWait, RETRIED_KINDS, type RetryTerms } from "../../src/model/failure";
+import { failureOf, refusedTokens, retried, retriesOf, retryWait, RETRIED_KINDS, type RetryTerms } from "../../src/model/failure";
 
 describe("what broke a call", () => {
   test("by its status, then by its words", () => {
@@ -92,5 +92,59 @@ describe("the wait before a try", () => {
     expect(retried({ ...terms, kinds: [] }, { kind: "refused" }, 0)).toBe(true);
     expect(retried(terms, { kind: "refused" }, 1)).toBe(false);
     expect(retried({ ...terms, refusals: 0 }, { kind: "refused" }, 0)).toBe(false);
+  });
+});
+
+describe("a request too long for its model", () => {
+  test("is known by the judge the run sends it again by: Groq's words, llama.cpp's, z.ai's and Google's, with a status that says no other kind or none", () => {
+    expect(failureOf("400: Please reduce the length of the messages or completion.").kind).toBe("too-long");
+    expect(failureOf("the request exceeds the available context size, try increasing it").kind).toBe("too-long");
+    expect(failureOf('{"code":"1261","message":"Prompt too long"}', { status: 400 }).kind).toBe("too-long");
+    expect(failureOf("The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)").kind).toBe("too-long");
+    // A limit on tokens a minute is no request too long for its model.
+    expect(failureOf("Rate limit reached: too many tokens per minute.").kind).toBe("overloaded");
+    // Where a status says another kind, it is that kind, whatever the words.
+    expect(failureOf("429: Too many tokens per minute.").kind).toBe("overloaded");
+    expect(failureOf("Too many tokens in the queue.", { status: 503 }).kind).toBe("overloaded");
+  });
+
+  test("its refusal's count, its model's most and how far past it, from each provider's words as the library gives them", () => {
+    const cases: [string, ReturnType<typeof refusedTokens>][] = [
+      ["prompt is too long: 213462 tokens > 200000 maximum", { count: 213_462, maximum: 200_000 }],
+      ["This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.", { count: 130_000, maximum: 128_000 }],
+      ["This model's maximum context length is 128000 tokens. However, you requested 140000 tokens (130000 in the messages, 10000 in the completion).", { count: 130_000, maximum: 128_000 }],
+      ["Requested token count exceeds the model's maximum context length of 131072 tokens", { maximum: 131_072 }],
+      ["Input length (265330) exceeds model's maximum context length (262144).", { count: 265_330, maximum: 262_144 }],
+      ["The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)", { count: 1_196_265, maximum: 1_048_575 }],
+      ["This model's maximum prompt length is 131072 but the request contains 537812 tokens", { count: 537_812, maximum: 131_072 }],
+      ["This endpoint's maximum context length is 200000 tokens. However, you requested about 230000 tokens", { count: 230_000, maximum: 200_000 }],
+      ["Input length 140000 exceeds the maximum allowed input length of 131072 tokens.", { count: 140_000, maximum: 131_072 }],
+      ["The input (140000 tokens) is longer than the model's context length (131072 tokens).", { count: 140_000, maximum: 131_072 }],
+      ["prompt token count of 140000 exceeds the limit of 128000", { count: 140_000, maximum: 128_000 }],
+      ["Your request exceeded model token limit: 262144 (requested: 300000)", { count: 300_000, maximum: 262_144 }],
+      ["Prompt has 140000 tokens, but the configured context size is 131072 tokens", { count: 140_000, maximum: 131_072 }],
+      ["Prompt contains 140000 tokens and is too large for model with 131072 maximum context length", { count: 140_000, maximum: 131_072 }],
+      ["Range of input length should be [1, 129024]", { maximum: 129_024 }],
+      ["prompt too long; exceeded max context length by 1200 tokens", { past: 1_200 }],
+    ];
+    for (const [words, named] of cases) expect([words, refusedTokens(words)]).toEqual([words, named]);
+  });
+
+  test("a refusal that names no number gives none", () => {
+    for (const words of [
+      "prompt is too long",
+      '413 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+      "Your input exceeds the context window of this model",
+      "litellm.ContextWindowExceededError: litellm.BadRequestError: Context Window exceeded for given call.",
+      "Please reduce the length of the messages or completion",
+      "the request exceeds the available context size, try increasing it",
+      "tokens to keep from the initial prompt is greater than the context length",
+      'github-copilot API error (413): {"message":"failed to parse request","code":""}',
+      "invalid params, context window exceeds limit",
+      "400 status code (no body)",
+      '{"code":"1261","message":"Prompt too long"}',
+      '{"code":"1261","message":"Prompt exceeds max length"}',
+    ])
+      expect([words, refusedTokens(words)]).toEqual([words, {}]);
   });
 });

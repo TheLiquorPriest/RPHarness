@@ -671,7 +671,7 @@ export class Turn {
     );
     this.#shared = sharedWindows;
     this.#draft = sharedWindows.reply();
-    const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
+    const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: this.#c.external.shell, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
     const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
     this.#windows = windows;
     this.#hooks = hooks;

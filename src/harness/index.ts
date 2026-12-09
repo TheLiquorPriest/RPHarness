@@ -19,6 +19,7 @@ import { Ratios } from "../model/ratio";
 import { tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -113,7 +114,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     ...(seats !== undefined && env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
-  const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
+  // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
+  const machine = new NodeExecutionEnv({ cwd: process.cwd() });
+  const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
@@ -351,7 +354,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const run = ids();
         let seq = 0;
         const trace: HookTrace = { event: (agent, parent, event) => port.event({ seq: ++seq, run, scope, at: env.clock.now(), ...(agent !== undefined ? { agent } : {}), ...(parent !== undefined ? { parent } : {}), event }) };
-        return new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace, log: env.log }).run("session-close", { scope: scopeJson(scope), ...facts }, {});
+        return new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: machine, user: scope.user, settings: hookSettings(settings), trace, log: env.log }).run("session-close", { scope: scopeJson(scope), ...facts }, {});
       },
     }),
 
@@ -372,7 +375,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         return facts;
       },
       switch: (scope, rule, on, level) => switchRule(env, scope, rule, on, level),
-      test: (scope, rule, turn) => testRule({ env, book, hub, models: options.models ?? layer, connections: layer.api, ids }, scope, rule, turn),
+      test: (scope, rule, turn) => testRule({ env, shell: machine, book, hub, models: options.models ?? layer, connections: layer.api, ids }, scope, rule, turn),
     },
 
     live: hub,

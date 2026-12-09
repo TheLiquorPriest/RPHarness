@@ -3,7 +3,11 @@
 // his MCP servers' tools; a rule's command asked yes or no; and the list of everything that runs a
 // command or calls out with where each stands (C3). All of it waits on the host's switches: without
 // them, nothing here runs. His MCP servers are kept running between runs, and stopped at `close`.
+// His commands run through the environment of this machine (Pi Durable's `NodeExecutionEnv`, made once
+// by the harness at its start), and whatever of them still runs is ended at `close`.
 
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Shell } from "@earendil-works/pi-durable/env";
 import type { ExternalApi, ExternalEntry, FilesPort, HostTool, Log, Scope, SwitchesPort } from "../contract";
 import { loadGuidance } from "../files";
 import type { Guidance, RuleRunOptions } from "../files/api";
@@ -20,6 +24,8 @@ export interface ExternalDeps {
   /** A secret's value for the user's tools and servers, by its name (the model layer's `toolSecret`, C4). */
   secret(user: string, name: string): Promise<string | undefined>;
   log: Log;
+  /** The environment of this machine, which runs his commands, hooks and rules' commands. */
+  shell: Shell;
 }
 
 /** The settings his tools, servers and rule commands run under. */
@@ -28,9 +34,12 @@ export type ExternalSettings = Pick<Settings, "commandTimeout" | "httpTimeout" |
 export class External implements ExternalApi {
   readonly #d: ExternalDeps;
   readonly #servers: McpServers;
+  /** The environment of this machine his commands run through: for the hooks of a run, which run them too. */
+  readonly shell: Shell;
 
   constructor(deps: ExternalDeps) {
     this.#d = deps;
+    this.shell = deps.shell;
     this.#servers = new McpServers({ switches: deps.switches, secret: deps.secret, log: deps.log });
   }
 
@@ -42,17 +51,17 @@ export class External implements ExternalApi {
   async tools(guidance: Guidance, settings: ExternalSettings, words: Words): Promise<HostTool[]> {
     const terms = { commandTimeout: settings.commandTimeout, httpTimeout: settings.httpTimeout, answerMax: settings.answerMax, secrets: { wordsMost: settings.model.wordsMost, secretFloor: settings.model.secretFloor } };
     const servers = (await guidance.mcpServers()).flatMap((read) => (read.server !== undefined ? [read.server] : []));
-    const [own, mcp] = await Promise.all([ownerTools({ guidance, switches: this.#d.switches, words, terms, secret: this.#d.secret }), this.#servers.tools(guidance.scope.user, servers, guidance, { ...terms, startMs: settings.mcpStartTimeout, callMs: settings.mcpCallTimeout }, words)]);
+    const [own, mcp] = await Promise.all([ownerTools({ guidance, switches: this.#d.switches, shell: this.#d.shell, words, terms, secret: this.#d.secret }), this.#servers.tools(guidance.scope.user, servers, guidance, { ...terms, startMs: settings.mcpStartTimeout, callMs: settings.mcpCallTimeout }, words)]);
     return [...own, ...mcp];
   }
 
   /** How a run's rules ask a rule's command (`RuleRunOptions.command`), under the user's `rules.commandTimeoutSeconds`. */
   ruleCommands(user: string, settings: ExternalSettings): NonNullable<RuleRunOptions["command"]> {
-    return (_agent, rule, input) => askRuleCommand({ rule: rule.rule, command: rule.command, user, input, timeoutMs: settings.ruleCommandTimeout, readMost: settings.answerMax, switches: this.#d.switches });
+    return (_agent, rule, input) => askRuleCommand({ rule: rule.rule, command: rule.command, user, input, timeoutMs: settings.ruleCommandTimeout, readMost: settings.answerMax, switches: this.#d.switches, shell: this.#d.shell });
   }
 
-  /** Stops every MCP server: the harness is closing. */
-  close(): Promise<void> {
-    return this.#servers.close();
+  /** Stops every MCP server, and ends every command still running: the harness is closing. */
+  async close(): Promise<void> {
+    await Promise.all([this.#servers.close(), this.#d.shell.cleanup(BACKGROUND_CONTEXT)]);
   }
 }

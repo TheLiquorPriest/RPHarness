@@ -4,6 +4,7 @@
 // address the thing the host's switches must have on: found by `tool_search` and run only then,
 // pinned or found (the gate and the search ask). Its arguments are data: JSON on stdin, or the body.
 
+import type { Shell } from "@earendil-works/pi-durable/env";
 import type { HostTool, JsonObject, JsonValue, SwitchesPort } from "../contract";
 import type { Guidance, ToolManifest } from "../files/api";
 import type { SecretTerms } from "../model/words";
@@ -22,6 +23,8 @@ export interface ExternalTerms {
 export interface OwnerToolsDeps {
   guidance: Guidance;
   switches: SwitchesPort | undefined;
+  /** The environment of this machine, which runs his command tools. */
+  shell: Shell;
   words: Words;
   terms: ExternalTerms;
   /** A secret's value for the user's tools, by its name. */
@@ -46,7 +49,7 @@ function ownerTool(d: OwnerToolsDeps, m: ToolManifest, text: ToolText | undefine
   const tool = { name: m.name, family: m.family, tier: "external" as const, description: text?.description ?? "", parameters: described(m.parameters, text), ...(m.reading === true ? { reading: true as const } : {}) };
   if ("command" in runs) {
     const timeoutMs = m.timeout !== undefined ? m.timeout * 1000 : d.terms.commandTimeout;
-    return { ...tool, switchable: { kind: "command-tool", name: m.name, target: runs.command }, run: (args, ctx) => callCommandTool({ tool: m.name, command: runs.command, args, ctx, timeoutMs, readMost: d.terms.answerMax, switches: d.switches, words: d.words }) };
+    return { ...tool, switchable: { kind: "command-tool", name: m.name, target: runs.command }, run: (args, ctx) => callCommandTool({ tool: m.name, command: runs.command, args, ctx, timeoutMs, readMost: d.terms.answerMax, switches: d.switches, shell: d.shell, words: d.words }) };
   }
   const timeoutMs = m.timeout !== undefined ? m.timeout * 1000 : d.terms.httpTimeout;
   return {

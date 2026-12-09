@@ -7,6 +7,7 @@
 // of that turn, the turn's count in its session, and, for a question, the judging model asked about
 // each recorded message in a run of its own that the live view shows.
 
+import type { Shell } from "@earendil-works/pi-durable/env";
 import type { AgentRef, Environment, FactValue, JsonObject, JsonValue, Layer, ModelsApi, RuleAction, RuleFiring, RuleMoment, RuleTest, RuleView, Scope, ToolResult } from "../contract";
 import { checkRule, createFacts, loadGuidance, type Looked } from "../files";
 import { createRuleRun } from "../files/engine";
@@ -99,6 +100,8 @@ export async function switchRule(env: Environment, scope: Scope, name: string, o
 
 export interface RuleTestDeps {
   env: Environment;
+  /** The environment of this machine, which runs a rule's command. */
+  shell: Shell;
   book: SessionBook;
   hub: LiveHub;
   models: ModelSource;
@@ -212,7 +215,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
     let said: string | undefined;
     if (due && "holds" in checked && checked.holds && command !== undefined && when.trigger === "moment") {
       const input = { moment: when.at, agent: { id: leadRef.id, definition: leadRef.definition }, place: { chat: at.chat, session: at.session, turn }, facts } as unknown as JsonValue;
-      const answer = await askRuleCommand({ rule: rule.name, command, user: at.user, input, timeoutMs: settings.ruleCommandTimeout, readMost: settings.answerMax, switches: env.switches });
+      const answer = await askRuleCommand({ rule: rule.name, command, user: at.user, input, timeoutMs: settings.ruleCommandTimeout, readMost: settings.answerMax, switches: env.switches, shell: d.shell });
       // A command that waits, is off or could not answer did not fire it; the last is said as unable to work, never as a no.
       if (typeof answer === "object") throw new Error(`The rule's command could not answer (${answer.failed}).`);
       said = answer;

@@ -292,7 +292,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell) : undefined;
   const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), track: tell, log: env.log, ...(shared !== undefined ? { shared } : {}) });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.
-  const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
+  const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: core.external.shell, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
   const runs = new AgentRuns({
     env,
     scope,

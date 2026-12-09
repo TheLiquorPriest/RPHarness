@@ -7,7 +7,7 @@
 
 import type { JsonObject, JsonValue } from "../../contract";
 import type { McpServer } from "../../files/mcp";
-import { readUpTo } from "../run";
+import { readUpTo } from "../http";
 
 /** The protocol's version RPH speaks. */
 const PROTOCOL = "2025-06-18";

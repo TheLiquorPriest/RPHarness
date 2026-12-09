@@ -547,7 +547,8 @@ test("agent_drop puts back what a helper wrote in its own folder, and leaves the
 });
 
 test("an answer of text and pictures past the door by the one count is laid as its door's line, its pictures kept before it, though its text alone is within the door; the line names the size the door weighed and its pictures", async () => {
-  const PICTURE = { type: "image" as const, data: "aGFyYm91cg==", mimeType: "image/png" };
+  // A picture of one pixel: within what the model takes, so the fit leaves it as it came.
+  const PICTURE = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", mimeType: "image/png" };
   const CAPTION = "Fixture chart: the tide at the bar, hour by hour. ".repeat(8);
   const s = (open = await stage({
     config: "results:\n  doorTokens: 200\n",

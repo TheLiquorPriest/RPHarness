@@ -94,6 +94,8 @@ export const MODELS = worded(
     // §13.2 "moved as it is": Build 1's 60 minutes, then native tools are tried again.
     toolRefusalMinutes: { key: "calls.toolRefusalMinutes", takes: { type: "whole", least: 0 }, default: 60, perConnection: false, levels: SHARED, at: "model.toolRefusalMinutes" },
     // As native tools are: a thinking level a connection's model refused is passed over for this long, then tried again.
+    // One picture's fit to what a model takes is bounded, so a decode that never ends leaves the picture out rather than holding the work: a large photograph fits in well under a second.
+    pictureFit: { key: "calls.pictureFitSeconds", takes: { type: "whole", least: 1 }, default: 20, perConnection: false, levels: SHARED, at: "model.pictureFit", ms: true },
     effortRefusalMinutes: { key: "calls.effortRefusalMinutes", takes: { type: "whole", least: 0 }, default: 60, perConnection: false, levels: SHARED, at: "model.effortRefusalMinutes" },
     // Today's `connections.throttles` and `connections.atOnce` (LumiAH provider.ts:606-660, 718-735), each none: a connection is held to nothing until he sets it.
     // By the connection's name or id, under `connections.<connection>.throttles`; `throttles.atOnce` holds for each connection that sets no number of its own.

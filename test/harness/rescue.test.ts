@@ -8,6 +8,8 @@
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { RunScope } from "../../src/contract";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { KeptWindow } from "../../src/loop/window";
@@ -15,7 +17,7 @@ import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
 import type { Answer, Reply } from "../../src/testing/rig";
 import { all, answered, call, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, shelf, TOO_LONG, TOO_LONG_BARE } from "./door-support";
-import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
+import { CHARACTER, CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -519,23 +521,25 @@ for (const [shape, content, door] of [
 }
 
 test("an answer whose pictures cannot be kept in files of their own is not let go by the rescue, which lets the next answer go in its place", async () => {
-  const BITMAP = { type: "image" as const, data: "Yml0bWFw", mimeType: "image/bmp" };
+  // Each picture is one the model takes, so it reaches the rescue as it came; a folder stands where the first would be kept, so it cannot be written there.
+  const PICTURES = [HARBOUR, TIDE];
   // Some 2,860 tokens of text: under the door, past it by the refusal's count, and smaller than the chart.
   const NOTES = "Fixture tide notes: the bar is dry at the ebb. ".repeat(196);
   const s = (open = await stage({
     config: "results:\n  doorTokens: 3000\n",
     tools: {
-      chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [{ type: "text", text: CAPTION }, BITMAP, BITMAP] }) },
+      chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [{ type: "text", text: CAPTION }, ...PICTURES] }) },
       notes: { tier: "read", description: "Fixture: gives the tide notes.", run: async () => ({ content: [{ type: "text", text: NOTES }] }) },
     },
     files: { ".agents/chief.md": lead(["chart", "notes"]) },
     answers: [call("chart", {}, "c-1"), call("notes", {}, "n-1"), refusedBy(1.05), REPLY],
   }));
+  await mkdir(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "turns", "t1", "queries", "chief-id-2.c-1.chart.picture-1.png"), { recursive: true });
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
   const sent = s.model.requests[3]!.messages;
   // The chart stays whole, its pictures with it; the notes are turned into their line.
   const chart = sent.find((message) => message.role === "toolResult" && message.toolCallId === "c-1");
-  expect(chart?.role === "toolResult" ? chart.content : undefined).toEqual([{ type: "text", text: CAPTION }, BITMAP, BITMAP]);
+  expect(chart?.role === "toolResult" ? chart.content : undefined).toEqual([{ type: "text", text: CAPTION }, ...PICTURES]);
   expect(answered(sent, "n-1")).toStartWith("[notes answered ");
   expect(s.logged.some((line) => line.message === "An answer's picture could not be kept beside its whole; the answer is not let go.")).toBe(true);
 });

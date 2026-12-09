@@ -17,7 +17,7 @@
 // briefing, laid out by the given part.
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
@@ -63,7 +63,7 @@ import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
 import { type Connection, lines, refusalFallback, type RunMeans, runMeans, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
-import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
+import { assistantMessage, fitPrompt, type PictureFits, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
@@ -655,6 +655,8 @@ export class Turn {
     }
     // Every sub-agent ends with the turn's work, once what of it is still going has ended: its session closes.
     await this.#team?.over();
+    // Nothing of the prompt's pictures is kept past the turn.
+    this.#fits.clear();
     // The pieces of work its words woke are runs of their own and go on: the turn ends without them. The writer that stands, kept warm between its stretches, has its session ended with the turn, or with its piece still at work.
     this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
@@ -1141,7 +1143,8 @@ export class Turn {
     if (opening.given.some((ref) => ref.startsWith("prompt:*")) && req.prompt.length > 0) {
       const framing = joined([template(frame)?.render().text ?? ""]);
       if (framing !== "") messages.push(placed(systemMessage(framing, at), "frame"));
-      const prompt = promptMessages(req.prompt, model.model, at, this.#roleMark);
+      const converted = promptMessages(req.prompt, model.model, at, this.#roleMark);
+      const prompt = { ...converted, messages: await this.#fitPictures(converted.messages, model.model) };
       this.#picturesLeft(this.#lead, undefined, prompt.pictures);
       prompt.messages.forEach((message, index) => promptAt.set(message, index));
       messages.push(...prompt.messages.map((message) => placed(message, "prompt")));
@@ -2122,6 +2125,15 @@ export class Turn {
    * text alone (§10.2). Which message held them and how many are the host's to hear, by the trace
    * alone, and to word for the agent if it will; RPH says nothing of them to any agent.
    */
+  /** The prompt's messages with their pictures fitted to what `model` takes (`fitPrompt`), one that cannot be made ready standing as its line of `.prompts/notices.md`. */
+  async #fitPictures(messages: readonly AgentMessage[], model: Model<Api>): Promise<AgentMessage[]> {
+    const words = lines(await this.#guidance?.part("notices"));
+    return fitPrompt(messages, model, this.#c.pictures.images.fitting(this.#c.env.clock, () => this.#settings.model.pictureFit), (type) => words?.line("notice_picture_left_out", { type }), this.#fits);
+  }
+
+  /** The fits of the prompt's pictures, kept for the turn's life: each agent handed the prompt gets the same bytes from one fit (`fitPrompt`). Let go as the turn ends. */
+  readonly #fits: PictureFits = new Map();
+
   #picturesLeft(agent: AgentRef, parent: ParentCall | undefined, pictures: readonly { message: number; count: number }[]): void {
     if (pictures.length > 0) this.#trace.event(agent, parent, { kind: "prompt_notices", notices: [], pictures: [...pictures] });
   }
@@ -2437,7 +2449,7 @@ export class Turn {
     const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
     const last = req.prompt.at(-1);
     const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
-    const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
+    const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), fit: (laid: readonly AgentMessage[], model: Model<Api>) => this.#fitPictures(laid, model), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
     const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
     writer.session = input.session;
     this.#lentChannels.add(writing.channel);
@@ -2511,7 +2523,8 @@ export class Turn {
       // A prefilled start is the prompt's last message; it is kept for the very end, where the writer goes on from it.
       const last = req.prompt.at(-1);
       const prompt = req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
-      const converted = promptMessages(prompt, model.model, at, this.#roleMark);
+      const made = promptMessages(prompt, model.model, at, this.#roleMark);
+      const converted = { ...made, messages: await this.#fitPictures(made.messages, model.model) };
       this.#picturesLeft(ref, parent, converted.pictures);
       converted.messages.forEach((message, index) => promptAt.set(message, index));
       messages.push(...converted.messages.map((message) => placed(message, "prompt")));

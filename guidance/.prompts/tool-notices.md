@@ -11,7 +11,7 @@ past_answer_count: {{tool}} was not run: the count of tool calls in one answer i
 past_message_count: {{agent}} was not run: the count of messages it is sent after its first answer is {{max}}, and this one is past it.
 said: The player said to you while you were at work: {{words}}
 not_held: You hold no tool named {{tool}}.
-not_held_reachable: {{tool}} is not in your own list of tools, but it is within your reach: call it through tool_use by that name, and tool_search tells you what it takes.
+not_held_reachable: {{tool}} is not in your own list of tools, but it is within your reach: {{#loads}}tool_search with its name loads it, and you then call it by that name{{/loads}}{{^loads}}call it through tool_use by that name, and tool_search tells you what it takes{{/loads}}.
 withdrawn: {{tool}} was not run: it is not offered any more. It was among your tools when this session began.
 invalid: {{tool}} was not run: {{#unparsed}}the arguments you sent are not JSON, so none could be read.{{#parameters}} It takes {{parameters}}.{{/parameters}} What was sent: {{arguments}}{{/unparsed}}{{^unparsed}}the arguments you sent do not fit what it takes.{{#misfits}} {{argument}} {{#missing}}is missing{{/missing}}{{^missing}}does not fit{{/missing}}{{#choices}}; it takes one of {{choices}}{{/choices}}.{{/misfits}}{{#parameters}} It takes {{parameters}}.{{/parameters}}{{/unparsed}}
 left_out: {{tool}} ran without {{arguments}}: it takes no such argument from you, so what you sent there was left out.
@@ -76,6 +76,7 @@ not_written: {{writer}} gave no reply{{#failed}}: a call to its model failed{{/f
 not_written_floor: {{writer}} gave no reply: of its limit of {{hit.max}} on {{hit.limit}} per {{hit.per}}, {{hit.left}} was left{{#hit.is.tokens}} once its next call's prompt was counted{{/hit.is.tokens}}, less than the least room an answer is given ({{hit.floor}} tokens), so its call was not made.
 empty_answer: {{tool}} answered with nothing.
 pictures_answer: {{tool}} answered with these pictures alone.
+pictures_fitted: [The pictures in {{tool}}'s answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready.{{#fitted}} Pictures it holds now: {{fitted}}.{{/fitted}}{{#left}} Pictures left out: {{left}}.{{/left}}]
 timed_out: {{tool}} did not answer within {{seconds}} seconds, so it was stopped. It may have done its work, or not.
 answer_cut: {{tool}} answered with more than {{bytes}} bytes, the most that is read, so its answer was not read.
 not_json: {{tool}} answered with something that is not JSON{{#said}}: {{said}}{{/said}}

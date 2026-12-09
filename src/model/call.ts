@@ -92,6 +92,7 @@ import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
 import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPlace } from "./transcript";
+import { declaredFor } from "./tool-changes";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
 import type { Warmer } from "./warm";
 import { type Unmade, UnmadeCall } from "./unmade";
@@ -875,7 +876,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       delete taken.top_p;
     }
     const { temperature, ...rest } = taken;
-    const given = answered(context.messages, texts.emptyAnswer, texts.picturesAnswer);
+    // The tools loaded by search as this call's own model takes them (tool-changes.ts), whichever model its agent loaded them on.
+    const given = answered(declaredFor(context.messages, model), texts.emptyAnswer, texts.picturesAnswer);
     /** The transcript as sent, its tools native or as text. */
     const sent = (toolsText: boolean): Message[] => inPlace(toolsText ? asText(given, texts.toolsText) : given, keepsSystemInPlace(model), texts.markNote);
     // Tools go as text where the agent's definition says so, or where its model's connection refused native tools within the set time.

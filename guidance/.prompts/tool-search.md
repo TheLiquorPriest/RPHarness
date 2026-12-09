@@ -11,6 +11,7 @@ guide_whole: The whole guide to {{name}}: {{guide}}
 guide_argument: - {{name}}{{#optional}} (optional){{/optional}}, {{takes}}{{#words}}: {{words}}{{/words}}
 guide_none: There is no guide to {{name}}: it is no tool or family of tools that you can use.
 waiting: {{name}} waits for the player to switch it on, so {{tools}} cannot be used yet.
+loaded: {{#names}}Loaded for you: {{names}}. From your next call, call a loaded tool by its own name, as one of your own.{{/names}}{{#again}}{{#names}} {{/names}}Loaded earlier and still yours: {{again}}.{{/again}}
 none_found: No tool was found for {{words}}.
 no_words: Give the words to look for.
 no_tool: There is no tool named {{tool}} that you can use.

@@ -143,6 +143,8 @@ export interface ScriptedOptions {
   cost?: Model<Api>["cost"];
   /** How long `received` waits for a call that has not come, in milliseconds of real time, before it rejects: `RECEIVED_WITHIN_MS` when not given. */
   receivedWithinMs?: number;
+  /** The API its model says it speaks, with that API's compat: what the harness reads of a model's API (how it takes a tool added mid-conversation); its own (`scripted`, none) when not given. */
+  speaks?: { api: Api; compat: Model<Api>["compat"] };
 }
 
 export interface ScriptedModel {
@@ -226,7 +228,8 @@ export function scriptedModel(answers: readonly Answer[], options: ScriptedOptio
   const model: Model<Api> = {
     id: options.id ?? "scripted",
     name: options.name ?? "Scripted model",
-    api: "scripted",
+    api: options.speaks?.api ?? "scripted",
+    ...(options.speaks?.compat !== undefined ? { compat: options.speaks.compat } : {}),
     provider: options.provider ?? "rig",
     baseUrl: "",
     reasoning: options.reasoning ?? true,

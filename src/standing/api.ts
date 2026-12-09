@@ -9,7 +9,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
-import type { RoleMark } from "../harness/prompt";
+import type { PictureFit, RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
 import type { PlaceLine } from "../loop/line";
@@ -191,7 +191,7 @@ export interface StretchInput {
    * reply's longest answer and the prefilled start, which is laid after the work while the stretch
    * has written nothing yet. The definition's `prompt:*` items are not handed besides.
    */
-  fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
+  fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; fit?: PictureFit; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
   /** Where its text goes as it streams, where it writes the turn's reply (a writer's stretch). */
   channel?: TextChannel;
   /** Whether a warm read of its agent's request is still made once the stretch has ended (the turn's writer between its `write_reply` calls), asked when the read falls due. Absent: only while the stretch is under way. */

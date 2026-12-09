@@ -1134,10 +1134,16 @@ export class Turn {
     this.#hooked = joined(started.added);
     // A request that carries no prompt (a run asked for to settle a turn's records, say) leaves the prompt's record as it was: nothing of it is compared, kept or saved, no view of it is written over the turn's, and its prompt tools find none.
     if (req.prompt.length > 0) {
-      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, by: this.#lead, sceneMap: this.#sceneMap() });
+      // The turn it follows may have been played in the chat this one was branched from: its prompt is compared with that turn's there.
+      const parentChat = req.parent === undefined || req.parent === null ? undefined : file.log.turn(req.parent)?.played?.chat;
+      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, ...(parentChat !== undefined && parentChat !== scope.chat ? { parentChat } : {}), by: this.#lead, sceneMap: this.#sceneMap() });
       this.#prompt = prompt;
       this.#notices = located.notices.length;
-      this.#front = frontTexts(prompt, located.front);
+      // Where nothing of it is shared with a turn before (a session's first turn, a prompt changed from its start), the mark at the front goes at the end of its own prompt, so that the turn after it reads all of it from the cache.
+      // A prefilled start the prompt ends with is no history: the next turn's prompt has the reply in its place.
+      const front = frontTexts(prompt, located.front);
+      const own = req.prefill !== undefined && req.prompt.at(-1)?.role === "assistant" ? prompt.texts.slice(0, -1) : prompt.texts;
+      this.#front = front.length > 0 ? front : frontTexts(prompt, { length: own.reduce((chars, text) => chars + text.length, 0) });
       if (located.notices.length > 0) this.#trace.event(this.#lead, undefined, { kind: "prompt_notices", notices: located.notices });
       // The views are written alongside the lead's run, not before its first call; a read of one waits for its write, and the turn's end for them all.
       if (places.turn !== undefined) {
@@ -2618,6 +2624,8 @@ export class Turn {
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
+      // The prompt's front, which its request holds where it is given the prompt: marked there as the lead's is. Whether the chat is in play it is not told, as before.
+      cache: () => (this.#front.length > 0 ? { front: this.#front } : {}),
       // Its conversation is read again at its next part, whether or not it holds a tool; kept warm between its stretches while the reply is not released.
       readAgain: true,
       warmBetween: () => this.#warmBetween() && this.#team?.gone(ref.id) !== true,

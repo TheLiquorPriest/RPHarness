@@ -1,0 +1,38 @@
+{
+  "run": "id-7",
+  "total": {
+    "calls": 3,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  },
+  "agents": [
+    {
+      "agent": {
+        "id": "gm",
+        "definition": "gm",
+        "key": "gm"
+      },
+      "usage": {
+        "calls": 3,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ],
+  "operations": [
+    {
+      "operation": "stretch",
+      "usage": {
+        "calls": 3,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ]
+}

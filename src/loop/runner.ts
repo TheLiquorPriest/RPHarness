@@ -1547,7 +1547,7 @@ export class AgentRunner {
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
-        cache: { ...this.#o.cache?.(), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
+        cache: { ...this.#o.cache?.(), ...(this.#o.instructions !== undefined && this.#o.instructions !== "" ? { opening: this.#o.instructions } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
         // The call is fitted at this agent's ratio, as every count of its own is: read once the layer has said which connection carries it, so a stand-in's call is fitted at the stand-in's.
         ratio: () => this.#ratio(),
       };

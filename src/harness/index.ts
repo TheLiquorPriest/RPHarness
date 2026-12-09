@@ -16,6 +16,7 @@ import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
+import type { Provider } from "@earendil-works/pi-ai";
 import type { ModelSource } from "../model/source";
 import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
@@ -97,7 +98,24 @@ function sameSession(a: Scope, b: Scope): boolean {
   return a.user === b.user && a.chat === b.chat && a.session === b.session;
 }
 
+/** What the testing entry's `createTestHarness` takes beyond `CreateHarnessOptions`: nothing a host needs. */
+export interface TestHarnessOptions extends CreateHarnessOptions {
+  /** pi-ai providers that stand in for the built-in ones of the same id (`ModelLayerDeps.providers`): a test's own server for a provider whose client takes no fetch (Bedrock's, whose AWS SDK sends over its own HTTP/2 handler). */
+  providers?: readonly Provider[];
+}
+
 export function createHarness(env: Environment, options: CreateHarnessOptions = {}): Harness {
+  // A host's options carry no stand-ins by their type; any that reach here all the same (from JavaScript, or by a cast) are not used: a host's calls go to its connections' own providers.
+  const { providers: _standIns, ...given } = options as TestHarnessOptions;
+  return harnessOf(env, given);
+}
+
+/** A harness as `createHarness` makes it, its model layer's providers stood in for by a test's: the testing entry's (`rp-harness/testing/rig`), never a host's. */
+export function createTestHarness(env: Environment, options: TestHarnessOptions = {}): Harness {
+  return harnessOf(env, options);
+}
+
+function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();
@@ -112,6 +130,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     log: (text, fields) => env.log.info(text, fields),
     warn: (text, fields) => env.log.warn(text, fields),
     fetch: options.fetch ?? globalThis.fetch,
+    ...(options.providers !== undefined ? { providers: options.providers } : {}),
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
     // What a search by meaning spent, in the user's day (the book is made below, before any call).

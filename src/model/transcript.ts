@@ -100,3 +100,45 @@ export function addressed(value: unknown): unknown {
   for (const [key, item] of Object.entries(value)) value[key] = addressed(item);
   return value;
 }
+
+/**
+ * A Bedrock Converse request laid as Converse takes a conversation, changed in place, the model
+ * reading the same words in the same order: neighbours of one role are joined into one message, their
+ * blocks in order (pi-ai lays each message as it stands, the prompt's user's messages and its notes
+ * back to back). Where it would begin with the assistant's words (a prompt that opens on the
+ * character's), `first` (`notices.md` `notice_first_message`) stands before them as the user's first
+ * message. Where that line is deleted, the prompt's own leading system text goes there instead, the
+ * system keeping the agent's `opening` alone; where the system holds nothing but the opening, or the
+ * opening is not known, the system's text goes there whole. pi-ai has no means for either: its
+ * Converse request neither joins neighbours nor lays a first message.
+ */
+export function inTurns(payload: Record<string, unknown>, first: string | undefined, opening: string | undefined): void {
+  const messages = Array.isArray(payload["messages"]) ? payload["messages"].filter(isRecord) : [];
+  if (messages[0] !== undefined && messages[0]["role"] !== "user") {
+    if (first !== undefined) messages.unshift({ role: "user", content: [{ text: first }] });
+    else {
+      const system = Array.isArray(payload["system"]) ? payload["system"] : [];
+      const texts = system.filter((block): block is Record<string, unknown> => isRecord(block) && typeof block["text"] === "string");
+      const head = texts[0];
+      const text = head === undefined ? "" : String(head["text"]);
+      // The prompt's text as it stood after the opening, the line breaks pi-ai put between them kept at its head, as the opening's own block leaves them on Anthropic's Messages.
+      const own = opening !== undefined && opening !== "" && text.startsWith(opening) && text.length > opening.length ? text.slice(opening.length) : undefined;
+      if (head !== undefined && own !== undefined) {
+        head["text"] = opening;
+        messages.unshift({ role: "user", content: [{ text: own }] });
+      } else if (texts.length > 0) {
+        // The system's point, where pi-ai set one, closes the same text where it now stands.
+        const point = system.find((block) => isRecord(block) && isRecord(block["cachePoint"]));
+        messages.unshift({ role: "user", content: [...texts.map((block) => ({ text: block["text"] })), ...(point !== undefined ? [point] : [])] });
+        delete payload["system"];
+      }
+    }
+  }
+  const joined: Record<string, unknown>[] = [];
+  for (const message of messages) {
+    const before = joined.at(-1);
+    if (before !== undefined && before["role"] === message["role"] && Array.isArray(before["content"]) && Array.isArray(message["content"])) before["content"] = [...before["content"], ...message["content"]];
+    else joined.push({ ...message });
+  }
+  payload["messages"] = joined;
+}

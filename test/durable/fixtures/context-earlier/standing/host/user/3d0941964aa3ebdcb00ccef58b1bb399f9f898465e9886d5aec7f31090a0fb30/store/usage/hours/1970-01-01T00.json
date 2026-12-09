@@ -1,0 +1,76 @@
+{
+  "spends": [
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "turn",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    }
+  ]
+}

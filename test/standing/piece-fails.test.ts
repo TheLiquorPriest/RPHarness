@@ -57,15 +57,20 @@ function brokenTools(broken: { on: boolean }): (env: Environment) => Environment
   });
 }
 
-/** Waits until the turn's stretches of the keeper are `n`, each ended; gives each one's status and error. */
+/** How long, in real time, the keeper's pieces are given to end: a piece's end writes its records, which takes time no turn of the event loop counts. */
+const ENDED_MS = 5_000;
+
+/** Waits until the turn's stretches of the keeper are `n`, each ended; gives each one's status and error. Fails, naming what it read, when they are not so within `ENDED_MS`. */
 async function stretches(s: Stage, n: number): Promise<[string, string | undefined][]> {
-  const read = async () => (await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one): [string, string | undefined] => [one.status, one.error]);
-  for (let tries = 0; tries < 100; tries += 1) {
-    const now = await read();
-    if (now.length >= n && now.every(([status]) => status !== "working")) return now;
+  const until = performance.now() + ENDED_MS;
+  for (;;) {
     await s.clock.idle();
+    const now = (await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one): [string, string | undefined] => [one.status, one.error]);
+    if (now.length >= n && now.every(([status]) => status !== "working")) return now;
+    if (performance.now() > until) throw new Error(`The keeper's pieces under t1 were not ${n}, each ended, within ${ENDED_MS} ms: they read ${JSON.stringify(now)}.`);
+    // A real millisecond, not the rig's clock: what is left is the store's own writing, which no fake time moves on.
+    await Bun.sleep(1);
   }
-  return read();
 }
 
 for (const wait of [true, false]) {

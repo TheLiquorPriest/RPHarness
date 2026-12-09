@@ -2,7 +2,8 @@
 // with nothing twice and a progress line that says the call is tried again; the trace shows each
 // failed try; with its tries used up, the failure says how many tries were made and the last cause.
 import { expect, test } from "bun:test";
-import { gate, request, stage, WatchedSink } from "./support";
+import { eventStream, scriptedFetch } from "../model/support";
+import { gate, request, stage, USER, WatchedSink } from "./support";
 
 /** No wait between tries, so the turn needs no clock moved. */
 const NO_WAIT = "calls:\n  retryWaitSeconds: 0\n";
@@ -66,4 +67,25 @@ test("while a call has been sent and nothing of its answer has come, the chat is
   expect(sink.lines.map((line) => line.line).filter((line) => line.startsWith("Still working"))).toEqual(["Still working (1:00).", "Still working (2:00)."]);
   held.open();
   expect((await turn).outcome).toMatchObject({ status: "released", reply: "The hall is dark." });
+});
+
+test("an answer OpenRouter stopped empty for its upstream's failure is a failed call made again, its record carrying the provider's own reason", async () => {
+  // Loaded before the turn: pi-ai loads its API at the first call.
+  await import("@earendil-works/pi-ai/api/openai-completions");
+  const chunk = (delta: Record<string, unknown>, finish: string | null = null, native?: string): string =>
+    `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "served-model", choices: [{ index: 0, delta, finish_reason: finish, ...(native !== undefined ? { native_finish_reason: native } : {}) }] })}\n\n`;
+  const streams = [
+    `${chunk({ role: "assistant", reasoning: "Weighing the dark hall." })}${chunk({}, "stop", "insufficient_system_resource")}data: [DONE]\n\n`,
+    `${chunk({ role: "assistant", content: "<intent>Calm.</intent><reply>The hall is dark.</reply>" })}${chunk({}, "stop")}data: [DONE]\n\n`,
+  ];
+  let n = 0;
+  const { fetch } = scriptedFetch(() => eventStream(streams[Math.min(n++, streams.length - 1)]!));
+  const s = await stage({ config: NO_WAIT, fetch, answers: [] });
+  const saved = await s.harness.models.save(USER, { name: "Router", provider: "openrouter", auth: "key", model: "deepseek/deepseek-v4-flash" }, "sk-or-v1-0123456789abcdefghijklmn");
+  await s.harness.models.setDefault(USER, saved.id);
+
+  const { outcome } = await s.turn(request("t1", { lead: "lead" }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "The hall is dark." });
+  expect(s.trace.of("call_failed").map((record) => [record.event.failure, record.event.retried, record.event.stop])).toEqual([["other", true, "stop.insufficient_system_resource"]]);
 });

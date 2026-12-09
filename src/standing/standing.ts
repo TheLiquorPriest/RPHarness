@@ -31,10 +31,12 @@
 // stretches, each stretch's run to its end, an answer given back, words kept): nothing of it
 // writes after the close.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
+import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
+import { failedOpen } from "../durable/seats";
+import { unkeptOf } from "../durable/unkept";
 import type { Guidance } from "../files/api";
 import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
@@ -816,15 +818,23 @@ export class Standing implements StandingApi {
 
   /** The session's stretches, one after another, while waking words wait for it. */
   async #stretches(chat: ChatState, session: Session): Promise<void> {
+    /** What the stretch under way was picked for: a run's words that woke it (`cause`), or the owner's. */
+    let picked: { turn: string; session: string; cause?: CauseState } | undefined;
     try {
       for (;;) {
         if (this.#closed) return;
-        const pick = this.#pick(session);
-        if (pick === undefined) return;
-        await this.#stretch(chat, session, pick);
+        picked = this.#pick(session);
+        if (picked === undefined) return;
+        await this.#stretch(chat, session, picked);
       }
     } catch (error) {
       this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+      // Its database could not be opened: told, not hidden, on the trace of the run whose words woke it, as the session's own record. A cause whose run has ended keeps no trace: what woke it is over, and the log alone tells it, as for the owner's words.
+      const run = picked?.cause?.run;
+      if (run?.trace !== undefined && failedOpen(error) !== undefined) {
+        const as: AgentRef = { id: session.key, definition: session.definition, ...(session.plays !== undefined ? { plays: session.plays.id } : {}) };
+        run.trace.event(as, undefined, { kind: "session", session: session.session, change: "unkept", key: session.key, ...(run.ids.turn !== undefined ? { turn: run.ids.turn } : {}), ...unkeptOf(error) });
+      }
     } finally {
       session.pumping = false;
       this.#rest(chat, session);
@@ -1313,11 +1323,22 @@ export class Standing implements StandingApi {
     const out: StandingView[] = [];
     for (const [key, about] of Object.entries(known)) {
       state.known.add(key);
-      const { session, stretches, waiting, line } = await this.#read(state, key, async (record) => {
-        const line = this.#lineOf(state, at !== "" ? at : record.session, undefined);
-        const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
-        return { session: record.session, stretches, waiting, line };
-      });
+      // A session whose database cannot be opened is listed from what this process knows of it, with why; it never fails the list.
+      let read: { session: string; stretches: StretchRecord[]; waiting: InboxItem[]; line: LineOf };
+      let unkept: SeatUnkept | undefined;
+      try {
+        read = await this.#read(state, key, async (record) => {
+          const line = this.#lineOf(state, at !== "" ? at : record.session, undefined);
+          const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
+          return { session: record.session, stretches, waiting, line };
+        });
+      } catch (error) {
+        if (failedOpen(error) === undefined) throw error;
+        unkept = unkeptOf(error);
+        const session = this.#d.records.sessionOf(key);
+        read = { session, stretches: [], waiting: [], line: this.#lineOf(state, at !== "" ? at : session, undefined) };
+      }
+      const { session, stretches, waiting, line } = read;
       const places = await line(stretches.map((stretch) => stretch.turn));
       let last: { stretch: StretchRecord; place: number } | undefined;
       stretches.forEach((stretch, at) => {
@@ -1342,6 +1363,7 @@ export class Standing implements StandingApi {
         ...(newest?.window !== undefined ? { window: newest.window } : {}),
         waiting: { words, payloads: waiting.length - words },
         ...(held !== undefined && this.#busy(state, held) ? { live: true as const } : {}),
+        ...(unkept !== undefined ? { unkept } : {}),
       });
     }
     return out;

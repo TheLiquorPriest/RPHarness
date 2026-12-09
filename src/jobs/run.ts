@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunScope, Scope, ToolCtx, Usage } from "../contract";
+import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { Fields, RuleMemory } from "../files/api";
 import type { OpenTurn } from "../harness/turn";
@@ -46,6 +46,7 @@ import { JOB_SEARCHED, jobTools } from "./tools";
 import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptSlices, promptTool, type TurnPrompt } from "../prompt";
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
+import { unkeptOf } from "../durable/unkept";
 import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch, TalkOpened } from "../agents/team";
 
@@ -310,6 +311,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   for (const problem of rules.problems) env.log.warn("A rule cannot be used.", { path: problem.path, problem: problem.message });
   /** Its run on its root session's seat (build 2), once it has one. */
   let seated: SeatedJob | undefined;
+  /** Why its session's database could not be opened for this run, told once the run has begun. */
+  let unkept: SeatUnkept | undefined;
   /** RPH stopped and left its run for its next start (`leave`): what the run does after is none of the job's. */
   let left = false;
   // The settings' limits on a job's run, each given by the start standing in place of the setting where the owner started the job (his word for it, looser or tighter, §12), and made tighter, never looser, where an agent did. The day's limits hold either way.
@@ -701,6 +704,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     seated = await seatJob(core.seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined }).catch((error: unknown) => {
       env.log.error("The job's database could not be opened; its agents run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
+      unkept = unkeptOf(error);
       return undefined;
     });
   }
@@ -777,6 +781,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         if (record.agent?.id === ref.id && event.stop !== "error" && event.text.trim() !== "") hearing.text(event.text);
       });
       trace.event(ref, ask.parent, { kind: "run_started", run: ask.talk !== undefined ? "talk" : "job", lead: ref.definition });
+      // A session's database that could not be opened is told, not hidden: the job runs with nothing of it kept there.
+      if (unkept !== undefined) trace.event(ref, ask.parent, { kind: "session", session: scope.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...unkept });
       // The run's time is the time it runs: while the owner holds it (his pause, all jobs held, or the point it asks him at), and while it waits in the chat's line for a place, the clock waits.
       let left = time;
       let armedAt = startedAt;

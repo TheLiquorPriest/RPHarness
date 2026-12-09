@@ -134,8 +134,12 @@ describe("a call's room", () => {
 });
 
 describe("limits, each found on its own", () => {
-  test("the user's entry first, then pi's, then the server's report; a number of 0 is none", () => {
-    expect(limitsOf({ contextWindow: 200_000, maxTokens: 0, input: ["text", "image"] }, { contextWindow: 100_000, maxTokens: 8_192 }, { maxTokens: 4_096, pictures: false })).toEqual({ contextWindow: { tokens: 200_000, from: "pi" }, maxTokens: { tokens: 4_096, from: "user" }, pictures: { takes: false, from: "user" }, audio: null, video: null, asked: [] });
-    expect(limitsOf(undefined, { maxTokens: 8_192 }, undefined)).toEqual({ contextWindow: null, maxTokens: { tokens: 8_192, from: "connection" }, pictures: null, audio: null, video: null, asked: ["contextWindow", "pictures"] });
+  test("the user's entry first, then pi's as pinned, then an earlier catalogue's, then the server's report; a number of 0 is none", () => {
+    const earlier = { contextWindow: 150_000, maxTokens: 32_000, input: ["text"] as ("text" | "image")[] };
+    expect(limitsOf({ contextWindow: 200_000, maxTokens: 0, input: ["text", "image"] }, { contextWindow: 100_000, maxTokens: 8_192 }, { maxTokens: 4_096, pictures: false }, undefined)).toEqual({ contextWindow: { tokens: 200_000, from: "pi" }, maxTokens: { tokens: 4_096, from: "user" }, pictures: { takes: false, from: "user" }, audio: null, video: null, asked: [] });
+    expect(limitsOf(undefined, { maxTokens: 8_192 }, undefined, undefined)).toEqual({ contextWindow: null, maxTokens: { tokens: 8_192, from: "connection" }, pictures: null, audio: null, video: null, asked: ["contextWindow", "pictures"] });
+    // pi's as pinned is read before the earlier one, and the earlier one before the server's report.
+    expect(limitsOf({ contextWindow: 200_000, maxTokens: 64_000, input: ["text", "image"] }, { contextWindow: 100_000, maxTokens: 8_192 }, undefined, earlier)).toEqual({ contextWindow: { tokens: 200_000, from: "pi" }, maxTokens: { tokens: 64_000, from: "pi" }, pictures: { takes: true, from: "pi" }, audio: null, video: null, asked: [] });
+    expect(limitsOf(undefined, { contextWindow: 100_000, maxTokens: 8_192, pictures: true }, { maxTokens: 4_096 }, earlier)).toEqual({ contextWindow: { tokens: 150_000, from: "earlier" }, maxTokens: { tokens: 4_096, from: "user" }, pictures: { takes: false, from: "earlier" }, audio: null, video: null, asked: [] });
   });
 });

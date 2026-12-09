@@ -686,7 +686,7 @@ export class AgentRunner {
           if (failure === undefined && stint.halt === undefined) {
             // What broke the call, judged once: a request too long for its model (refused, or cut to fit) is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind.
             const broke = this.#broke(stint);
-            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries)));
+            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure, broke.stop) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop)));
           }
         } catch (error) {
           failure = error instanceof Error ? error.message : String(error);
@@ -915,20 +915,22 @@ export class AgentRunner {
   }
 
   /**
-   * What broke the stint's last call, judged once for its resend or its retry, and its connection's
-   * own count of retries: a failure, by `failureOf` with what the model layer knew of it and Pi's
-   * verdict on the answer (`Stint.overflow`); an answer its provider cut to fit and stopped at length
-   * with nothing written, a request too long whose refusal names no number. Undefined for any other
-   * answer.
+   * What broke the stint's last call, judged once for its resend or its retry, its connection's own
+   * count of retries, and its provider's own reason for the stop, where it gave one (the answer's, else
+   * the model layer's): a failure, by `failureOf` with what the model layer knew of it and Pi's verdict
+   * on the answer (`Stint.overflow`); an answer its provider cut to fit and stopped at length with
+   * nothing written, a request too long whose refusal names no number. Undefined for any other answer.
    */
-  #broke(stint: Stint): { failure: CallFailure; retries: number | undefined } | undefined {
+  #broke(stint: Stint): { failure: CallFailure; retries: number | undefined; stop?: string } | undefined {
     const last = stint.last;
     const facts = stint.facts ?? {};
     stint.facts = undefined;
-    if (last?.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined };
-    if (last?.stopReason !== "error") return undefined;
+    if (last === undefined) return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
-    return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(last.rawStopReason !== undefined ? { stop: last.rawStopReason } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }), retries: facts.retries };
+    const stop = last.rawStopReason ?? facts.stop;
+    if (last.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined, ...(stop !== undefined ? { stop } : {}) };
+    if (last.stopReason !== "error") return undefined;
+    return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
 
   /**
@@ -941,7 +943,7 @@ export class AgentRunner {
    * policy is kept whole where the settings ask it, and once its own tries are spent goes on the
    * connection for refusals where one is named (`#fallBack`). Gives the work that sends it again.
    */
-  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined): Promise<(() => Promise<void>) | undefined> {
+  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
     const terms = this.#o.terms.retry;
     const last = stint.last;
     if (terms === undefined || last === undefined) return undefined;
@@ -965,6 +967,7 @@ export class AgentRunner {
       ...(failure.asked !== undefined ? { asked: failure.asked } : {}),
       ...(failure.category !== undefined ? { category: failure.category } : {}),
       ...(kept !== undefined ? { kept } : {}),
+      ...(stop !== undefined ? { stop } : {}),
     });
     if (wait === undefined) {
       if (refused !== undefined && (await this.#fallBack(stint, failure))) {
@@ -1050,7 +1053,7 @@ export class AgentRunner {
    * room included; then room is made. Where none was asked, room is made first and the run is told
    * once it is. Gives the work that sends it again.
    */
-  async #resend(stint: Stint, failure: CallFailure): Promise<(() => Promise<void>) | undefined> {
+  async #resend(stint: Stint, failure: CallFailure, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
     const point = this.#o.point;
     const last = stint.last;
     if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
@@ -1058,7 +1061,7 @@ export class AgentRunner {
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
     const terms = this.#o.terms.retry;
     const wait = terms !== undefined ? askedWaitOf(terms, failure.asked) : undefined;
-    const tell = () => this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}) });
+    const tell = () => this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}), ...(stop !== undefined ? { stop } : {}) });
     // A wait asked for is told and made first: nothing goes to the provider inside it. Where room then cannot be made, the work ends as the provider answered, the line said all the same.
     if (wait !== undefined) {
       tell();

@@ -482,7 +482,7 @@ test("a thing whose kept text cannot be read back from a damaged store stays lis
   await s.restart(true);
   // The store loses the texts its windows keep.
   const db = new Database(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions", "st-warden", "rph.sqlite"));
-  db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = '"rph.window-text"')`);
+  db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = 'rph.window-text')`);
   db.close();
   await play("t2", "t1");
   const row = `${NAME}: an item given by name, `;
@@ -516,7 +516,7 @@ test("a kept text the store cannot give for one stretch is not lost: read again 
     ...back("3"),
   ]);
   const store = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions", "st-warden", "rph.sqlite");
-  const TEXTS = `SELECT id FROM documents WHERE kind = '"rph.window-text"'`;
+  const TEXTS = `SELECT id FROM documents WHERE kind = 'rph.window-text'`;
   await play("t1", null);
   await s.restart(true);
   // The store cannot give the texts for a while: their rows are set aside.

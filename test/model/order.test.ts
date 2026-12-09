@@ -146,7 +146,8 @@ describe("pi-ai on its own, with the same prompt", () => {
   }
 
   test("moves every later system message to the top where the model takes none mid-conversation", async () => {
-    const body = await plain("claude-sonnet-4-5");
+    // A model pi-ai's catalogue as pinned lists: this is pi-ai on its own, which knows no carried model.
+    const body = await plain("claude-opus-4-5");
     expect(textOf(body.system)).toBe([OPENING, PRESET, CARD, NOTE, AFTER].join("\n\n"));
     expect(spoken(body.messages)).toEqual([
       ["user", "Where is Ilse?"],

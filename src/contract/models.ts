@@ -212,16 +212,23 @@ export type Embedded =
   | { status: "none"; words: string }
   | { status: "failed"; words: string };
 
+/**
+ * Where a figure of a model came from: the user's entry; pi's catalogue as pinned; `earlier`, what an
+ * earlier catalogue of pi's said of a model the pinned one no longer lists (its last known figures:
+ * the model is no longer among those pi lists); the connection's server.
+ */
+export type ModelFigureSource = "user" | "pi" | "earlier" | "connection";
+
 /** One limit of a model, in tokens, and where it came from. */
 export interface ModelLimit {
   tokens: number;
-  from: "user" | "pi" | "connection";
+  from: ModelFigureSource;
 }
 
 /** Whether a model takes pictures, and where that came from. */
 export interface ModelPictures {
   takes: boolean;
-  from: "user" | "pi" | "connection";
+  from: ModelFigureSource;
 }
 
 /** Whether a model takes audio, or video, and where that came from: pi's catalogue says neither, so the user's entry or the connection's server. */
@@ -235,7 +242,8 @@ export type ModelFigure = "contextWindow" | "maxTokens" | "pictures";
 
 /**
  * A model's limits as RPH uses them (§13.3, Y33), each found on its own: the user's entry, else
- * pi's catalog, else what the connection's server reported. Null: nobody knows it, so the page asks
+ * pi's catalog as pinned, else an earlier catalog of pi's for a model the pinned one no longer lists
+ * (`earlier`), else what the connection's server reported. Null: nobody knows it, so the page asks
  * (§18.1 row 0.10); none is assumed. A model nobody has said takes pictures is not known to (C26):
  * RPH leaves no picture out by itself, and the host leaves them out of what it gives that agent.
  * Whether it takes audio and video is the user's entry, else the server's report, and is not asked

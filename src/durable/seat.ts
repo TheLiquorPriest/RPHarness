@@ -1097,7 +1097,9 @@ export class Seat {
     await this.#ready.get(loop);
     let added = false;
     for (const tool of tools) {
-      if (this.#tools.has(tool.name)) continue;
+      // As a loop's own: a declaration that changed since (its host changed the tool) replaces the one before.
+      const registered = this.#tools.get(tool.name);
+      if (registered !== undefined && registered.description === tool.general.description && JSON.stringify(registered.parameters) === JSON.stringify(tool.general.parameters)) continue;
       this.#tools.set(tool.name, this.#tool(tool));
       added = true;
     }

@@ -950,13 +950,13 @@ export class AgentRunner {
     return [...this.#loaded.keys()].filter((name) => !this.#letGo.has(name));
   }
 
-  /** The tools later system messages of its work declare now (each one's last word, added or taken away), by name. */
-  #declaredInWork(): Set<string> {
-    const declared = new Set<string>();
+  /** The tools later system messages of its work declare now (each one's last word, taken away or added), by name, each as last declared. */
+  #declaredInWork(): Map<string, Tool> {
+    const declared = new Map<string, Tool>();
     for (const message of this.#pi.state.messages) {
       if (message.role !== "system") continue;
-      for (const tool of message.toolsAdded ?? []) declared.add(tool.name);
       for (const tool of message.toolsRemoved ?? []) declared.delete(tool.name);
+      for (const tool of message.toolsAdded ?? []) declared.set(tool.name, tool);
     }
     return declared;
   }
@@ -1019,12 +1019,16 @@ export class AgentRunner {
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // The rules on what it writes, as the files stand at the start of this call.
       await this.#o.stream?.fresh?.();
-      // The tools loaded by search that its model is offered now are what its work declares: one loaded or brought back since its last request, or one a handoff or a summary left out, is declared after its work so far; one let go is taken away there.
+      // The tools loaded by search that its model is offered now are what its work declares: one loaded or brought back since its last request, or one a handoff or a summary left out, is declared after its work so far; one let go is taken away there; one whose declaration is no longer what the work declares (its host changed it) is taken away and declared again as it stands now.
       if (this.#loads) {
         const declared = this.#declaredInWork();
         const offered = this.#offered();
-        const added = offered.filter((name) => !declared.has(name)).flatMap((name) => this.#loaded.get(name)?.declared ?? []);
-        const removed = [...declared].filter((name) => !offered.includes(name));
+        const stale = offered.filter((name) => {
+          const was = declared.get(name);
+          return was !== undefined && JSON.stringify(was) !== JSON.stringify(this.#loaded.get(name)?.declared);
+        });
+        const added = offered.filter((name) => !declared.has(name) || stale.includes(name)).flatMap((name) => this.#loaded.get(name)?.declared ?? []);
+        const removed = [...declared.keys()].filter((name) => !offered.includes(name) || stale.includes(name));
         // The agent's note on a tool it let go stands where the tool is taken away.
         const notes = removed.flatMap((name) => this.#letGo.get(name)?.line ?? []).join("\n");
         if (added.length > 0 || removed.length > 0) this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: notes, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed.map((name) => ({ name })) } : {}), timestamp: this.#clock.now() }];

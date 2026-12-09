@@ -6,8 +6,9 @@
 // (`out_of_reach:`) is neither found nor called, and the user's setting caps what a search gives.
 // Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ApprovalsPort, JsonValue, RunScope } from "../../src/contract";
+import type { ApprovalAsk, ApprovalsPort, JsonValue, RunScope } from "../../src/contract";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { LEAD_FILE } from "../lead-file";
 import { CHAT, type RecordedRequest, request, said, type Stage, stage, textOf, USER, WatchedSink } from "./support";
@@ -188,6 +189,90 @@ test("a tool loaded in a thread before a restart is the agent's own after it, de
   expect(answerTo(s, "own-1")).toBe('Weather set: {"region":"Gannet Rock","state":"gale"}');
   expect(s.model.requests.map(added)).toEqual([[], ["weather_set"], ["weather_set"], ["weather_set"]]);
   expect(new Set(s.model.requests.map((req) => JSON.stringify(req.messages[0]))).size).toBe(1);
+});
+
+test("a loaded tool its host changed before a restart is taken away and declared again as it stands now, after the work so far; the opening does not move", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tool_search, tool_use]\n---\nFixture keeper: you keep the weather of the rock.\n";
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-weather" };
+  const ran: JsonValue[] = [];
+  const s = (open = await stage({
+    durable: true,
+    speaks: LOADS,
+    files: { ".agents/keeper.md": KEEPER },
+    tools: { weather_set: weatherSet(ran) },
+    answers: [
+      { pieces: [{ call: "tool_search", args: { words: "weather" }, id: "search-1" }] },
+      { pieces: [{ text: "Fixture: the glass is falling." }] },
+      { pieces: [{ call: "weather_set", args: { region: "Gannet Rock", state: "gale", hour: 6 }, id: "own-1" }] },
+      { pieces: [{ text: "Fixture: the gale comes on." }] },
+    ],
+  }));
+
+  await s.harness.talk!(THREAD, "keeper", "Fixture: what can you set?", new WatchedSink());
+  // The host gives the tool a required argument more while the process is down: its manifests say so, the host's and each session's.
+  for (const file of ["host/tools.json", ...(await Array.fromAsync(new Bun.Glob("host/chats/*/sessions/*/tools.json").scan({ cwd: s.dir })))]) {
+    const listed = JSON.parse(await readFile(join(s.dir, file), "utf8")) as { tools: { name: string; parameters: JsonValue }[] };
+    for (const one of listed.tools) if (one.name === "weather_set") one.parameters = { type: "object", properties: { region: { type: "string" }, state: { type: "string" }, hour: { type: "integer" } }, required: ["region", "state", "hour"] };
+    await writeFile(join(s.dir, file), JSON.stringify(listed));
+  }
+  const again = await s.restart(true);
+  await again.talk!(THREAD, "keeper", "Fixture: set a gale at six.", new WatchedSink());
+
+  const changed = (req: RecordedRequest) => req.messages.slice(1).flatMap((message) => (message.role === "system" ? [...(message.toolsRemoved ?? []).map((one) => `-${one.name}`), ...(message.toolsAdded ?? []).map((one) => `+${one.name} ${JSON.stringify(one.parameters)}`)] : []));
+  const before = JSON.stringify({ type: "object", properties: { region: { type: "string" }, state: { type: "string" } }, required: ["region", "state"] });
+  const now = JSON.stringify({ type: "object", properties: { region: { type: "string" }, state: { type: "string" }, hour: { type: "integer" } }, required: ["region", "state", "hour"] });
+  const third = s.model.requests[2]!;
+  expect(changed(third)).toEqual([`+weather_set ${before}`, "-weather_set", `+weather_set ${now}`]);
+  // Declared again after the work so far: the last message of the request.
+  expect(third.messages.at(-1)?.role).toBe("system");
+  expect(new Set(s.model.requests.map((req) => JSON.stringify(req.messages[0]))).size).toBe(1);
+  expect(ran).toEqual([{ region: "Gannet Rock", state: "gale", hour: 6 }]);
+});
+
+test("a job's loaded tool whose call waits on the owner's word, its host given it a required argument while the process was down: after the restart its call is answered as not fitting, and the next request takes the tool away and declares it as it stands now, the opening as it was", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tool_search]\n---\nFixture keeper: you keep the books.\n";
+  const told: ApprovalAsk[] = [];
+  const asked = Promise.withResolvers<void>();
+  const approvals: ApprovalsPort = {
+    permission: async (_scope, lane) => (lane === "engine" ? "confirm" : "auto"),
+    asked: async (_scope, ask) => {
+      told.push(ask);
+      asked.resolve();
+      return undefined;
+    },
+    settled: async () => undefined,
+  };
+  const ran: JsonValue[] = [];
+  const s = (open = await stage({
+    durable: true,
+    speaks: LOADS,
+    approvals,
+    files: { ".agents/keeper.md": KEEPER },
+    tools: { ledger_open: { tier: "write", lane: "engine", family: "money", description: "Fixture: opens a ledger for a holder.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async (args) => (ran.push(args), said("Ledger opened.")) } },
+    answers: [{ pieces: [{ call: "tool_search", args: { words: "ledger" }, id: "search-1" }] }, { pieces: [{ call: "ledger_open", args: { holder: "Mira" }, id: "own-1" }] }, { pieces: [{ text: "Fixture: the ledger is not open." }] }],
+  }));
+  await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture: open the ledger." });
+  await asked.promise;
+  // What the call keeps of its question is written as it goes: its job is listed as running once it has landed.
+  while ((await s.harness.jobs.list({ user: USER })).jobs[0]?.state !== "running") await s.clock.idle();
+  const before = s.model.requests.length;
+  // The host gives the tool a required argument more while the process is down: its manifests say so, the host's and each session's.
+  const now = { type: "object", properties: { holder: { type: "string" }, book: { type: "string" } }, required: ["holder", "book"] };
+  for (const file of ["host/tools.json", ...(await Array.fromAsync(new Bun.Glob("host/chats/*/sessions/*/tools.json").scan({ cwd: s.dir })))]) {
+    const listed = JSON.parse(await readFile(join(s.dir, file), "utf8")) as { tools: { name: string; parameters: JsonValue }[] };
+    for (const one of listed.tools) if (one.name === "ledger_open") one.parameters = now;
+    await writeFile(join(s.dir, file), JSON.stringify(listed));
+  }
+  const harness = await s.restart(true);
+  await harness.jobs.list({ user: USER });
+  const after = await s.model.received(before + 1);
+
+  const changed = after.messages.slice(1).flatMap((message) => (message.role === "system" ? [...(message.toolsRemoved ?? []).map((one) => `-${one.name}`), ...(message.toolsAdded ?? []).map((one) => `+${one.name} ${JSON.stringify(one.parameters)}`)] : []));
+  expect(changed.slice(-2)).toEqual(["-ledger_open", `+ledger_open ${JSON.stringify(now)}`]);
+  expect(after.messages.at(-1)?.role).toBe("system");
+  expect(JSON.stringify(after.messages[0])).toBe(JSON.stringify(s.model.requests[0]!.messages[0]));
+  expect(answerTo(s, "own-1")).toStartWith("ledger_open was not run: the arguments you sent do not fit");
+  expect(ran).toEqual([]);
 });
 
 test("a family the lead's definition keeps out of reach is neither found nor called, and the setting caps how many tools a search gives", async () => {

@@ -1,0 +1,13 @@
+[
+  {
+    "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+    "method": "POST",
+    "headers": {
+      "content-type": "application/json",
+      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
+      "x-goog-api-key": "sk-wire-0123456789abcdefghij"
+    },
+    "body": "{\"contents\":[{\"parts\":[{\"text\":\"Fixture turn: the boat is late.\"}],\"role\":\"user\"}],\"systemInstruction\":{\"parts\":[{\"text\":\"# The reply contract\\n\\n- **An intent record,** when your instructions ask for one: between `<intent>` and `</intent>`, at the head of your first message.\\n- **The reply:** whatever the player should see goes between `<reply>` and `</reply>`. Nothing else you write reaches the chat. The replies among this conversation's assistant turns are shown unmarked, as the chat saved them; the reply you write is marked.\\n- One reply per turn. Within one message the text comes first and its calls after it. Calls may come before the reply, after it, or both.\\n\\nWhatever language you write in, a name these instructions give you is written exactly as given: a tag, a file's path, the label of a line of the intent record, a field of a record, a tool and its arguments, an id.\\n\\nA message of yours that makes no call ends your run.\\n\\nFixture ask: keep the tags.\"}],\"role\":\"user\"},\"generationConfig\":{\"maxOutputTokens\":65536}}"
+  }
+]

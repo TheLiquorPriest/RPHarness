@@ -1,0 +1,23 @@
+[
+  {
+    "url": "https://api.anthropic.com/v1/messages?beta=true",
+    "method": "POST",
+    "headers": {
+      "accept": "application/json",
+      "anthropic-dangerous-direct-browser-access": "true",
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json",
+      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "x-api-key": "sk-ant-api03-wire-0123456789abcdefghij",
+      "x-stainless-arch": "<arch>",
+      "x-stainless-lang": "js",
+      "x-stainless-os": "<os>",
+      "x-stainless-package-version": "0.129.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "<node-version>",
+      "x-stainless-timeout": "2147483"
+    },
+    "body": "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"Fixture turn: the boat is late.\"}],\"max_tokens\":128000,\"stream\":true,\"system\":[{\"type\":\"text\",\"text\":\"# The reply contract\\n\\n- **An intent record,** when your instructions ask for one: between `<intent>` and `</intent>`, at the head of your first message.\\n- **The reply:** whatever the player should see goes between `<reply>` and `</reply>`. Nothing else you write reaches the chat. The replies among this conversation's assistant turns are shown unmarked, as the chat saved them; the reply you write is marked.\\n- One reply per turn. Within one message the text comes first and its calls after it. Calls may come before the reply, after it, or both.\\n\\nWhatever language you write in, a name these instructions give you is written exactly as given: a tag, a file's path, the label of a line of the intent record, a field of a record, a tool and its arguments, an id.\\n\\nA message of yours that makes no call ends your run.\\n\\nFixture ask: keep the tags.\"}]}"
+  }
+]

@@ -49,7 +49,7 @@ test("a seat whose storage pi durable reports failed is let go and closed: the n
 
 test("a session whose database cannot be opened plays its turn, its reply standing, holds its lines, says so once, and writes them in order with the next turn that opens it", async () => {
   const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ text: "<reply>The tide is out.</reply>" }] }, { pieces: [{ text: "<reply>The tide turns.</reply>" }] }] });
-  const file = await s.env.durable!.earlier({ user: USER, chat: CHAT, session: "s1" });
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT });
   // A folder where the database would be: SQLite cannot open it.
   await mkdir(file, { recursive: true });
   const first = await s.turn(request("t1", { lead: "keeper" }));

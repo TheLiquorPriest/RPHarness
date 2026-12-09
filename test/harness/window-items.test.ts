@@ -454,11 +454,11 @@ test("a text a session's window keeps is stored once: an item at hand over five 
     await play(`t${n}`, parent);
     parent = `t${n}`;
   }
-  // The store as written: every file of the session's records, read as bytes.
+  // The store as written: every file of the chat's records, its sessions' and its database, read as bytes.
   await s.restart(true);
   let stored = 0;
-  const sessions = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions");
-  for await (const path of new Bun.Glob("**/*").scan({ cwd: sessions, onlyFiles: true, dot: true })) stored += Buffer.from(await Bun.file(join(sessions, path)).arrayBuffer()).toString("latin1").split(MARK).length - 1;
+  const chat = join(s.dir, "files", "chats", "wren-hale", "lighthouse");
+  for (const pattern of ["sessions/**/*", "rph.sqlite*"]) for await (const path of new Bun.Glob(pattern).scan({ cwd: chat, onlyFiles: true, dot: true })) stored += Buffer.from(await Bun.file(join(chat, path)).arrayBuffer()).toString("latin1").split(MARK).length - 1;
   expect(stored).toBe(1);
   await play("t6", "t5");
   expect(times(s.model.requests[16]!, LEDGER)).toBe(0);
@@ -481,7 +481,7 @@ test("a thing whose kept text cannot be read back from a damaged store stays lis
   await play("t1", null);
   await s.restart(true);
   // The store loses the texts its windows keep.
-  const db = new Database(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions", "st-warden", "rph.sqlite"));
+  const db = new Database(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite"));
   db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = 'rph.window-text')`);
   db.close();
   await play("t2", "t1");
@@ -515,7 +515,7 @@ test("a kept text the store cannot give for one stretch is not lost: read again 
     ...back("2"),
     ...back("3"),
   ]);
-  const store = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions", "st-warden", "rph.sqlite");
+  const store = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite");
   const TEXTS = `SELECT id FROM documents WHERE kind = 'rph.window-text'`;
   await play("t1", null);
   await s.restart(true);

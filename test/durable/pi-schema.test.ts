@@ -58,7 +58,8 @@ function open(file: string, readOnly = false): Promise<Seat> {
 test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then opened on this pi durable, and its session goes on", async () => {
   const before = contents(await laid(join(dir, "before")));
   expect(before.version).toBe(2);
-  const folder = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1");
+  // At the chat's place: a chat's database an earlier pi durable wrote.
+  const folder = join(dir, "files", "chats", CHARACTER, CHAT);
   const file = await laid(folder);
   const s = await stageAt(dir, { durable: true, files: FIXTURE_FILES, answers: [{ pieces: [{ text: "<reply>She climbs back to the near ledge.</reply>" }] }] });
   try {

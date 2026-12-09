@@ -240,7 +240,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     const branch = scopeOf("c-2");
     expect(await records.exists(branch, KEY)).toBe(false);
     const record = await records.open(branch, KEY, async () => ["c-1"]);
-    expect(existsSync(await port.earlier({ user: branch.user, chat: "c-2", session: records.sessionOf(KEY) }))).toBe(true);
+    expect(existsSync(await port.file({ user: branch.user, chat: "c-2" }))).toBe(true);
     expect((await record.stretches()).length).toBe(2);
 
     const begun = await stretch(record, "t5", line("t1", "t5"), "Is it lit?", "Yes.");

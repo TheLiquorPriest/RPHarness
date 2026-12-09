@@ -1,6 +1,5 @@
 // A session of an earlier build on the seat (build 2's design, §4): a chat whose scene's session an
-// earlier build kept in its file plays its next turn on a host that gives each root session a
-// database. The file is only read: byte for byte it stays as it was, through that turn and every
+// earlier build kept in its file plays its next turn on a host that gives each chat a database. The file is only read: byte for byte it stays as it was, through that turn and every
 // later one; the session's first new line carries it into the database whole, once, with its path,
 // size and hash; the session goes on there, its earlier turns among its own, and a harness started
 // again finds it there. Every text is invented.
@@ -50,7 +49,7 @@ test("an earlier build's open session plays its next turns on the seat, its file
   expect(Buffer.compare(await readFile(file), before)).toBe(0);
 
   // The database holds the file whole as the session's first piece, named with its path, size and hash, and the later lines after it.
-  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
   try {
     const conversation = (await seat.harness.conversation(await seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
     const pieces = (await entriesOf(conversation, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === SESSION_LINES).map((entry) => entry.data as { lines: string; carried?: { path: string; bytes: number; hash: string } });
@@ -64,7 +63,7 @@ test("an earlier build's open session plays its next turns on the seat, its file
   }
 });
 
-test("a session begun on the seat lives in its database alone, live while its database is open, a turn working on it or not, and not once it has closed; the chat's next session lists it and finds its words with archive_search", async () => {
+test("a session begun on the seat lives in its chat's database alone, live while a turn works on it and not once it is done; the chat's next session lists it and finds its words with archive_search", async () => {
   // What the Sessions page would show of the first session while its turn's model is asked.
   let during: unknown;
   const s: Stage = (open = await stage({
@@ -88,17 +87,17 @@ test("a session begun on the seat lives in its database alone, live while its da
   const listed = (await s.harness.sessions.list(USER, CHAT)).sessions;
   expect(listed.map((one) => one.id).sort()).toEqual(["s1", "s2"]);
   expect(during).toBe(true);
-  // Their databases are open still, waiting out durable.idleSeconds: a prune must leave their folders.
-  expect(listed.map((one) => one.live)).toEqual([true, true]);
+  // Nothing works on them now: their chat's database is open still, waiting out durable.idleSeconds, and that holds neither's folder.
+  expect(listed.map((one) => one.live)).toEqual([undefined, undefined]);
   const answered = JSON.stringify(s.model.requests[2]!.messages);
   expect(answered).toContain("sessions/s1/s1.jsonl#");
   expect(answered).toContain("The causeway floods at dusk.");
-  // Once the harness has closed them, they are live no more.
+  // Nor once the harness has closed it.
   await s.restart(true);
   expect((await s.harness.sessions.list(USER, CHAT)).sessions.map((one) => one.live)).toEqual([undefined, undefined]);
 });
 
-test("a look at a session never played makes nothing: get, list and live ask the host only where its own database would be, and no file or folder is there after", async () => {
+test("a look at a session never played makes nothing: get, list and live ask the host only where its chat's database would be, and no file or folder is there after", async () => {
   const s = (open = await stage({ durable: true, answers: [] }));
   const port = s.env.durable!;
   const asked: unknown[] = [];
@@ -107,9 +106,9 @@ test("a look at a session never played makes nothing: get, list and live ask the
     const none = { user: USER, chat: CHAT, session: "none" };
     expect(await harness.sessions.get(none)).toBeUndefined();
     expect((await harness.sessions.list(USER, CHAT)).sessions.map((one) => one.id)).not.toContain("none");
-    // A session whose root the store does not hold is looked for in its own database, which is only asked where it would be.
-    expect(asked.every((owner) => JSON.stringify(owner) === JSON.stringify(none))).toBe(true);
-    expect(await Bun.file(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none", "rph.sqlite")).exists()).toBe(false);
+    // A session whose root the store does not hold is looked for in its chat's database, which is only asked where it would be.
+    expect(asked.every((owner) => JSON.stringify(owner) === JSON.stringify({ user: USER, chat: CHAT }))).toBe(true);
+    expect(await Bun.file(join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite")).exists()).toBe(false);
     expect(await stat(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none")).then(() => true, () => false)).toBe(false);
   } finally {
     await harness.close();

@@ -1,5 +1,5 @@
-// Where sessions keep their lines on a seat (build 2's design, §2: the session file): in their root
-// session's database, beside the work of its agents. Each session's lines are a conversation of
+// Where sessions keep their lines on a seat (build 2's design, §2: the session file): in their chat's
+// database (a root session's of no chat), beside the work of its agents. Each session's lines are a conversation of
 // their own there, `session:<id>`, of data entries alone (`rph.session`), each a piece of lines in
 // the order written, so the session's lines read back exactly as its file would hold them. The first
 // piece of a session an earlier build began is that build's file whole, as it was read, with the
@@ -7,15 +7,15 @@
 // added to the file since names the file as it then stood. The file is never written. A session's
 // root is kept in the host's store when its first piece is, so a session read later (a page, a
 // search) is found in its root's database without a turn to say where; with that key lost, a
-// session's own database is looked for. A read makes nothing: a root whose database is gone (a
-// prune removed its folder) is passed over by every read and listing, and the host may drop its key
+// session's own database is looked for. A read makes nothing: a root whose database is gone is passed
+// over by every read and listing, and the host may drop its key
 // from its store (`durable/roots/<chat or _>/<session>`, each id a key segment as `keySegment` writes it).
 // Reads and writes run under the seat's own context (`Seat.own`): a session's lines are written
 // whole, and no reader of them has a stop to bound its wait with.
 import type { Context } from "@earendil-works/chord/context";
 import type { DurablePort, RunScope, StorePort } from "../contract";
 import type { CarriedFile, SessionDatabase, SessionPiece } from "../sessions/book";
-import { rootPlace, type SeatOwner, type SeatSettings, type Seats } from "./seats";
+import { placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Conversation } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 import { entriesOf } from "./view";
@@ -31,7 +31,7 @@ function rootKey(chat: string | undefined, session: string): string {
   return `${ROOTS}/${chatSegment(chat)}/${keySegment(session)}`;
 }
 
-/** The root session `root` of a session of `user`'s chat, as the port and the seats name it. */
+/** The root session `root` of a session of `user`'s chat, as the seats name it. */
 function ownerOf(user: string, chat: string | undefined, root: string): SeatOwner {
   return { user, ...(chat !== undefined ? { chat } : {}), session: root };
 }
@@ -44,12 +44,12 @@ function carriedOf(data: { [key: string]: unknown }): CarriedFile | undefined {
   return typeof path === "string" && typeof bytes === "number" && typeof hash === "string" ? { path, bytes, hash } : undefined;
 }
 
-/** The sessions' lines in their root sessions' databases, over the harness's seats and the host's port; `settings`, as the latest run read them. */
+/** The sessions' lines in their chats' databases, over the harness's seats and the host's port; `settings`, as the latest run read them. */
 export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePort, settings: () => SeatSettings): SessionDatabase {
   const known = new Set<string>();
-  /** Whether the root's database is there: none is made by asking. */
+  /** Whether the database of the root's seat is there: none is made by asking. */
   async function there(owner: SeatOwner): Promise<boolean> {
-    return Bun.file(await rootPlace(port, owner)).exists();
+    return Bun.file(await placeOf(port, owner)).exists();
   }
   async function onSeat<T>(scope: RunScope, root: string, make: boolean, work: (conversation: Conversation | undefined, context: Context) => Promise<T>): Promise<T> {
     const held = await seats.hold(ownerOf(scope.user, scope.chat, root), settings());

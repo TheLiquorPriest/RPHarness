@@ -3,10 +3,11 @@
 // every time it is asked; a root session of no chat has its own, apart from it; an earlier build's
 // database of each root session of a chat has the place it had then, one for each root session and
 // apart from the chat's own; a seat opened at the chat's place keeps what it was given across a
-// close; and a store a seat holds is copied, for a backup, to a path the host names, the copy holding
-// what was given. Resumable: what going on with a turn reads from there (its lead's work, its ended
-// batches) is found again after a close. A host that gives no such place runs every agent in memory,
-// and these cases ask nothing of it.
+// close; two root sessions of the chat held at once share the chat's one seat; and the chat's store
+// and a root session's of no chat, held by a seat, are each copied, for a backup, to a path the host
+// names, the copy holding what was given. Resumable: what going on with a turn reads from there (its
+// lead's work, its ended batches) is found again after a close. A host that gives no such place runs
+// every agent in memory, and these cases ask nothing of it.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -92,35 +93,58 @@ export function durableCases(ctx: KitContext<"durable">): void {
     }
   });
 
-  test("where the host gives that place, a store a seat holds is copied to a path the host names, and the copy, a store with nothing beside it, holds what was given", async () => {
+  test("where the host gives that place, the chat's store and a root session's of no chat, each held by a seat, are copied to a path the host names, and each copy, a store with nothing beside it, holds what was given; a root session of no chat with no store has none to copy", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
-    const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-copy" };
     const settings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" as const };
     const quiet = (): void => undefined;
     const seats = new Seats(port, { debug: quiet, info: quiet, warn: quiet, error: quiet }, settings);
     const folder = await mkdtemp(join(tmpdir(), "rph-kit-copy-"));
     try {
-      expect(await seats.copy(owner, join(folder, "none.sqlite"))).toEqual({ copied: false, reason: "none" });
-      const held = await seats.hold(owner, settings);
-      const handle = (await held.seat.harness.conversation(await held.seat.conversation("kit-lead", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
-      await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "The tide turned at noon." } } }, BACKGROUND_CONTEXT);
-      const to = join(folder, "copy.sqlite");
-      expect(await seats.copy(owner, to)).toMatchObject({ copied: true });
-      held.release();
-      expect(existsSync(`${to}-wal`)).toBe(false);
-      const copy = await seatAt(to);
-      try {
-        const made = await copy.find("kit-lead", BACKGROUND_CONTEXT);
-        expect(made).toBeDefined();
-        const entries = await (await copy.harness.conversation(made!, BACKGROUND_CONTEXT))!.entries({}, 10, undefined, BACKGROUND_CONTEXT);
-        expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The tide turned at noon." });
-      } finally {
-        await copy.close();
+      const alone = { user: ctx.scope.user, session: "kit-session-copy" };
+      expect(await seats.copy(alone, join(folder, "none.sqlite"))).toEqual({ copied: false, reason: "none" });
+      for (const [holder, store, key] of [
+        [alone, alone, "kit-alone"],
+        [{ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-copy" }, { user: ctx.scope.user, chat: ctx.scope.chat }, "kit-lead-copy"],
+      ] as const) {
+        const held = await seats.hold(holder, settings);
+        const handle = (await held.seat.harness.conversation(await held.seat.conversation(key, BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
+        await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "The tide turned at noon." } } }, BACKGROUND_CONTEXT);
+        const to = join(folder, `${key}.sqlite`);
+        expect(await seats.copy(store, to)).toMatchObject({ copied: true });
+        held.release();
+        expect(existsSync(`${to}-wal`)).toBe(false);
+        const copy = await seatAt(to);
+        try {
+          const made = await copy.find(key, BACKGROUND_CONTEXT);
+          expect(made).toBeDefined();
+          const entries = await (await copy.harness.conversation(made!, BACKGROUND_CONTEXT))!.entries({}, 10, undefined, BACKGROUND_CONTEXT);
+          expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The tide turned at noon." });
+        } finally {
+          await copy.close();
+        }
       }
     } finally {
       await seats.close();
       await rm(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("where the host gives that place, two root sessions of the chat held at once share one seat, over the chat's database", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const settings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" as const };
+    const quiet = (): void => undefined;
+    const seats = new Seats(port, { debug: quiet, info: quiet, warn: quiet, error: quiet }, settings);
+    try {
+      const one = await seats.hold({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-one" }, settings);
+      const two = await seats.hold({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-two" }, settings);
+      expect(two.seat).toBe(one.seat);
+      expect(seats.size).toBe(1);
+      one.release();
+      two.release();
+    } finally {
+      await seats.close();
     }
   });
 

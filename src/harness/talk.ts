@@ -248,7 +248,7 @@ export class Talks {
       // The talk's own steps on its seat run under the seat's own context: each is owed whole (its message stored before anything runs, what it owes read), and a stop of the thread stops its run, which the runner's signal ends.
       const context = seat.own;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
-      const conversation = await seat.conversation(talkKey(agent), context);
+      const conversation = await seat.conversation(talkKey(scope, agent), context);
       thread.stored = () => seat.queued(conversation, context);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       await seat.give(conversation, userMessage(message, env.clock.now()), context);
@@ -393,7 +393,7 @@ export class Talks {
       let entries: TalkEntry[] = [];
       try {
         for (const agent of record.agents) {
-          const id = await held.seat.find(talkKey(agent), held.seat.own);
+          const id = await held.seat.find(talkKey(scope, agent), held.seat.own);
           if (id === undefined) continue;
           const conversation = await held.seat.harness.conversation(id, held.seat.own);
           if (conversation === undefined) continue;
@@ -425,7 +425,7 @@ export class Talks {
       try {
         let stopped = false;
         for (const agent of record.agents) {
-          const id = await held.seat.find(talkKey(agent), held.seat.own);
+          const id = await held.seat.find(talkKey(scope, agent), held.seat.own);
           if (id !== undefined && (await held.seat.stop(id, held.seat.own))) stopped = true;
         }
         return stopped;
@@ -464,9 +464,13 @@ export class Talks {
   }
 }
 
-/** The key of an agent's conversation in a thread's database. */
-function talkKey(agent: string): string {
-  return `talk:${agent}`;
+/**
+ * The key of an agent's conversation in a thread: in its chat's database, by the thread and the
+ * agent, since a chat's talks share it; in the thread's own database, for a talk of no chat, by the
+ * agent alone, as it has been kept there since build 2.
+ */
+function talkKey(scope: { chat?: string; session: string }, agent: string): string {
+  return scope.chat !== undefined ? `talk:${scope.session}:${agent}` : `talk:${agent}`;
 }
 
 /** A message's text: its text parts, joined. */

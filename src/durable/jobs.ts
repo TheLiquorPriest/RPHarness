@@ -1,5 +1,5 @@
 // A job on a seat (build 2's design, §2 "Jobs and batches", §5 "Restart"): a job's run is a durable
-// task `rph.job` in its root session's database, and its first agent's conversation is owned by that
+// task `rph.job` in its chat's database (its root session's, for a job of no chat), and its first agent's conversation is owned by that
 // task, so a stop of the task reaches the agent and everything beneath it. Each batch of a job over a
 // list (a piece of a `task` call its agent makes) is checkpointed in the task as it ends, so a job
 // that a crash cut off in the middle of a list goes on with the batches that had not finished: the
@@ -24,7 +24,7 @@ import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { Seat } from "./seat";
-import { type HeldSeat, rootPlace, type SeatOwner, type Seats, type SeatSettings } from "./seats";
+import { type HeldSeat, placeOf, type SeatOwner, type Seats, type SeatSettings } from "./seats";
 
 /** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
 export interface StoredBatch extends KeptBatch {
@@ -272,7 +272,7 @@ export interface FoundJob {
  */
 export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
-  if (!(await Bun.file(await rootPlace(port, owner)).exists())) return undefined;
+  if (!(await Bun.file(await placeOf(port, owner)).exists())) return undefined;
   const held = await seats.hold(owner, settings);
   try {
     const context = held.seat.own;

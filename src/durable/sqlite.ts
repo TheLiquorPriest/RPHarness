@@ -274,7 +274,8 @@ export function copyDatabase(path: string, to: string): void {
 
 /**
  * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
- * made now has pages of `pageBytes`, where given. It is held alone for as long as it is open
+ * made now has pages of `pageBytes`, where given, and gives back the room of what is taken out of it
+ * (`auto_vacuum = INCREMENTAL`). It is held alone for as long as it is open
  * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
  * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
  * another process holds is refused the same. Its opener makes it `queryOnly` once pi durable's
@@ -288,6 +289,8 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   const made = !existsSync(path);
   const db = new Database(path, { readwrite: true, create: !readOnly });
   if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
+  // Set before its first page, as its page size is: the room of what a forget takes out of it is given back as it goes (`PRAGMA incremental_vacuum`).
+  if (made && !readOnly) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
   // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
   db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
   // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now.

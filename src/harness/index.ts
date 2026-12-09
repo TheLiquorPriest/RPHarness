@@ -380,7 +380,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       listing,
       closed: sessionClosed,
-      ...(env.durable !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
+      ...(env.durable !== undefined ? { copyStore: (owner, to) => seats.copy(owner, to) } : {}),
       standing,
       log: env.log,
       told,

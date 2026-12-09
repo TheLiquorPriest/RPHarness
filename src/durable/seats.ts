@@ -1,10 +1,14 @@
-// The seats RPH holds open (build 2's design, §3): one for each root session something is working
-// on. Where the host gives a `DurablePort`, a seat is over the root session's database the port
-// places: a turn, a job or a talk holds it while it works; once nothing holds it, it stays open for
-// `durable.idleSeconds`, so the next turn of a scene opens nothing again, and is then closed. Where
-// the host gives none, and for a turn or a job whose database could not be opened (`memory`), a
-// seat is in memory: pi durable's memory storage, which keeps nothing, so it is closed as soon as
-// nothing holds it.
+// The seats RPH holds open (build 2's design, §3; task 4.112): one for each chat something of it is
+// working on, and one for each root session of no chat (a job or a talk of no chat). Where the host
+// gives a `DurablePort`, a seat is over the database the port places for the chat, or for the root
+// session of no chat: every conversation of the chat's agents is in the chat's, its scenes'
+// sessions, its standing sessions, its talks and its jobs with everything beneath them, so that a
+// wait, a signal or a fork between two of them stays inside one pi durable. A turn, a job or a talk
+// holds its chat's seat while it works; once nothing holds it, it stays open for
+// `durable.idleSeconds`, so the next turn opens nothing again, and is then closed. Where the host
+// gives none, and for a turn or a job whose database could not be opened (`memory`), a seat is in
+// memory, by the chat as over a database: pi durable's memory storage, which keeps nothing, so it is
+// closed as soon as nothing holds it.
 //
 // One process opens a database once, whatever harness of the process asks for it and however its
 // path is written: seats over a database are kept for the whole process by the file's real path,
@@ -13,7 +17,8 @@
 // once, so the next hold opens the database again and what was held meanwhile is written then. At a
 // harness's close the seats it opened that nothing holds are closed. A host's backup copies a
 // database through its seat where one is open, and by opening the file for the copy alone where none
-// is, a seat asked for meanwhile waiting for that copy as for a close.
+// is, a seat asked for meanwhile waiting for that copy as for a close; an earlier build's database
+// of a root session is copied by its earlier place alone, never opened by a seat.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { DurablePort, Log, StoreCopy } from "../contract";
@@ -40,22 +45,20 @@ export interface SeatSettings {
   checkpointPages?: number;
 }
 
-/** A root session: whose, in which chat, and which. */
+/** A root session that works: whose, in which chat, and which. Its seat is its chat's; a root session of no chat has one of its own. */
 export interface SeatOwner {
   user: string;
   chat?: string;
   session: string;
 }
 
-/**
- * Where a root session's database is opened: a root session of no chat at the port's own place for it;
- * a root session of a chat, until each chat has its one database (task 4.112, the move of the seats to
- * the chat), still at the place it has had since build 2, which the port now names as an earlier
- * build's (`DurablePort.earlier`).
- */
-export function rootPlace(port: DurablePort, owner: SeatOwner): Promise<string> {
-  return owner.chat !== undefined ? port.earlier({ user: owner.user, chat: owner.chat, session: owner.session }) : port.file({ user: owner.user, session: owner.session });
+/** Where the database of `owner`'s seat is: its chat's, or the root session's of no chat. */
+export function placeOf(port: DurablePort, owner: SeatOwner): Promise<string> {
+  return port.file(owner.chat !== undefined ? { user: owner.user, chat: owner.chat } : { user: owner.user, session: owner.session });
 }
+
+/** What `Seats.copy` copies: a chat's database, a root session's of no chat, or an earlier build's of a root session by its earlier place. */
+export type CopyOwner = { user: string; chat: string } | { user: string; session: string } | { user: string; chat?: string; session: string; earlier: true };
 
 /** A seat held: let it go once the work is done. */
 export interface HeldSeat {
@@ -103,8 +106,10 @@ function realFile(file: string, make: boolean): string {
 export class Seats {
   readonly #port: DurablePort | undefined;
   readonly #log: Log;
-  /** Each root session held at least once, by its owner, and its database's real path: what `live` asks without asking the port, so a look at a session makes nothing. */
+  /** Each seat held at least once, by its key (`seatKey`), and its database's real path: what `letGo` asks without asking the port. */
   readonly #files = new Map<string, string>();
+  /** How many holds each root session has now, by its key (`sessionKey`): what `live` answers. */
+  readonly #working = new Map<string, number>();
   /** The real paths of the seats this harness opened or held, which its close closes where nothing holds them. */
   readonly #mine = new Set<string>();
   /** Its seats in memory, by their owners: none is any other harness's. */
@@ -115,7 +120,7 @@ export class Seats {
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
 
-  /** `port`: the host's place for each root session's database; none, and every seat is in memory. */
+  /** `port`: the host's place for each chat's database and each root session's of no chat; none, and every seat is in memory. */
   constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options)) {
     this.#port = port;
     this.#log = log;
@@ -123,44 +128,85 @@ export class Seats {
     this.#open = open;
   }
 
-  /** Whether the host keeps each root session's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
+  /** Whether the host keeps each chat's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
   get kept(): boolean {
     return this.#port !== undefined;
   }
 
   /**
-   * Whether the root session's database is open in this process (something works on it, or it waits
-   * out `durable.idleSeconds`): its folder must be left where it is until the seat has closed. Asks
-   * the host nothing.
+   * Whether something of the root session works now in this process (a run of it, or a read of it,
+   * holds its seat): its folder must be left where it is until it is done. Asks the host nothing.
    */
   live(owner: SeatOwner): boolean {
-    const file = this.#files.get(ownerKey(owner));
-    return file !== undefined && (OPEN.has(file) || CLOSING.has(file));
+    return (this.#working.get(sessionKey(owner)) ?? 0) > 0;
+  }
+
+  /** The root sessions of the chat that something works on now in this process, as `live` answers for each. */
+  working(user: string, chat: string): string[] {
+    const out: string[] = [];
+    for (const [key, holds] of this.#working) {
+      const [who, of, session] = JSON.parse(key) as [string, string | null, string];
+      if (holds > 0 && who === user && of === chat) out.push(session);
+    }
+    return out;
   }
 
   /**
-   * The root session's seat, opened where it is not open, held until the answer's `release`: over
-   * its database where the host gives a port, else in memory. A hold that fails is known for one
-   * (`failedOpen`), with the database's path where it was found.
+   * The seat of the root session's chat (of the root session, where it has no chat), opened where it
+   * is not open, held until the answer's `release`: over its database where the host gives a port,
+   * else in memory. A hold that fails is known for one (`failedOpen`), with the database's path where
+   * it was found.
    */
   async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     if (this.#port === undefined) return this.memory(owner, settings);
+    let held: HeldSeat;
     try {
-      return await this.#holding(this.#port, owner, settings);
+      held = await this.#holding(this.#port, owner, settings);
     } catch (error) {
-      if (typeof error === "object" && error !== null) FAILED_OPENS.set(error, this.#files.get(ownerKey(owner)));
+      if (typeof error === "object" && error !== null) FAILED_OPENS.set(error, this.#files.get(seatKey(owner)));
       throw error;
     }
+    return this.#counted(owner, held);
   }
 
   /**
-   * The root session's seat in memory, held until the answer's `release`: a turn's or a job's whose
-   * database could not be opened, and every seat where the host gives no port. It keeps nothing: it
-   * is closed as soon as nothing holds it, and the next hold begins another, empty.
+   * The seat in memory of the root session's chat (of the root session, where it has no chat), held
+   * until the answer's `release`: a turn's or a job's whose database could not be opened, and every
+   * seat where the host gives no port. It keeps nothing: it is closed as soon as nothing holds it,
+   * and the next hold begins another, empty.
    */
   async memory(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+    return this.#counted(owner, await this.#inMemory(owner, settings));
+  }
+
+  /** `held`, counted for its root session's `live` until it is let go. */
+  #counted(owner: SeatOwner, held: HeldSeat): HeldSeat {
+    const key = sessionKey(owner);
+    this.#working.set(key, (this.#working.get(key) ?? 0) + 1);
+    let counted = true;
+    const uncount = (): void => {
+      if (!counted) return;
+      counted = false;
+      const holds = (this.#working.get(key) ?? 1) - 1;
+      if (holds > 0) this.#working.set(key, holds);
+      else this.#working.delete(key);
+    };
+    return {
+      seat: held.seat,
+      release: () => {
+        uncount();
+        held.release();
+      },
+      close: async () => {
+        uncount();
+        await held.close();
+      },
+    };
+  }
+
+  async #inMemory(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
-    const key = ownerKey(owner);
+    const key = seatKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
@@ -212,8 +258,8 @@ export class Seats {
   async #holding(port: DurablePort, owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
     const readOnly = port.readOnly === true;
-    const file = realFile(await rootPlace(port, owner), !readOnly);
-    this.#files.set(ownerKey(owner), file);
+    const file = realFile(await placeOf(port, owner), !readOnly);
+    this.#files.set(seatKey(owner), file);
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
@@ -282,9 +328,9 @@ export class Seats {
     };
   }
 
-  /** Closes the root session's seat where it is open and nothing holds it (a look that opened it is done): the next hold opens the database again. Resolves once it is closed. */
+  /** Closes the seat of the root session's chat where it is open and nothing holds it (a look that opened it is done): the next hold opens the database again. Resolves once it is closed. */
   async letGo(owner: SeatOwner): Promise<void> {
-    const file = this.#files.get(ownerKey(owner));
+    const file = this.#files.get(seatKey(owner));
     if (file === undefined) return;
     const open = OPEN.get(file);
     if (open !== undefined && open.holds === 0) this.#drop(file, open);
@@ -318,17 +364,19 @@ export class Seats {
   }
 
   /**
-   * A consistent copy of the root session's database, written whole to `to` (`SessionsApi.copyStore`):
-   * through its seat where one is open in this process, between two of its commits; by opening the
-   * file for the copy alone where none is; none where the session has no database, and none is made,
-   * and none where the host gives no port.
+   * A consistent copy of a database, written whole to `to` (`SessionsApi.copyStore`): a chat's, or a
+   * root session's of no chat, through its seat where one is open in this process, between two of
+   * its commits, else by opening the file for the copy alone; an earlier build's of a root session by
+   * its earlier place, opened for the copy alone and never by a seat. None where there is no
+   * database, and none is made, and none where the host gives no port.
    */
-  async copy(owner: SeatOwner, to: string): Promise<StoreCopy> {
+  async copy(owner: CopyOwner, to: string): Promise<StoreCopy> {
     if (this.#port === undefined) return { copied: false, reason: "none" };
-    const file = realFile(await rootPlace(this.#port, owner), false);
+    const seated: SeatOwner | undefined = "earlier" in owner ? undefined : "chat" in owner ? { user: owner.user, chat: owner.chat, session: "" } : { user: owner.user, session: owner.session };
+    const file = realFile(seated !== undefined ? await placeOf(this.#port, seated) : await this.#port.earlier(owner as { user: string; chat?: string; session: string }), false);
     for (;;) {
-      if (OPEN.has(file)) {
-        const held = await this.hold(owner, this.latest);
+      if (seated !== undefined && OPEN.has(file)) {
+        const held = await this.#holding(this.#port, seated, this.latest);
         try {
           await held.seat.copyInto(to);
         } finally {
@@ -369,7 +417,12 @@ export class Seats {
   }
 }
 
-/** A root session's key among those held. */
-function ownerKey(owner: SeatOwner): string {
+/** A seat's key among those held: its chat's, or its root session's where it has no chat. */
+function seatKey(owner: SeatOwner): string {
+  return JSON.stringify(owner.chat !== undefined ? [owner.user, owner.chat] : [owner.user, null, owner.session]);
+}
+
+/** A root session's key among those that work (`live`). */
+function sessionKey(owner: SeatOwner): string {
   return JSON.stringify([owner.user, owner.chat ?? null, owner.session]);
 }

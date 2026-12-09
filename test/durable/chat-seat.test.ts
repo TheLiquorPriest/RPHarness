@@ -50,7 +50,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
 
   const at = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
 
-  test.failing("two scenes' sessions, a standing session and a talk of one chat keep their work in the chat's one database, and no root session of the chat has one of its own (fails until the chat's seat, 4.112)", async () => {
+  test("two scenes' sessions, a standing session and a talk of one chat keep their work in the chat's one database, and no root session of the chat has one of its own", async () => {
     const s = (open = await stage({
       durable: true,
       files: FILES,
@@ -72,7 +72,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
     expect(own).toEqual([]);
   });
 
-  test.failing("while another process holds the chat's database, a turn in any session of that chat is refused at once with seat_held, played nowhere (fails until the chat's seat, 4.112)", async () => {
+  test("while another process holds the chat's database, a turn in any session of that chat is refused at once with seat_held, played nowhere", async () => {
     const s = (open = await stage({ durable: true, files: FILES, answers: [{ pieces: [{ text: "<reply>Fixture: never played.</reply>" }] }] }));
     const child = await holder(join(s.dir, CHAT_FOLDER, "rph.sqlite"));
     try {

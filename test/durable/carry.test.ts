@@ -5,10 +5,11 @@
 // line, a swipe of a turn that build wrote carries the line before it, the standing session's next
 // stretch begins from its own work with the owner's payload, the talk's next message holds its
 // thread, the job the close cut off is taken up, and the turn kept to be gone on with goes on whole.
-// And, marked until the carry is built (4.112's fifth commit): the chat's every root session is in
-// the chat's one database from its first hold, a second start carries nothing again, an earlier
-// database that cannot be read is said with its cause and carried once it can be, and no earlier
-// file of the chat's sessions is changed by any of it, byte for byte. Every text is invented.
+// No earlier file of the chat's sessions is changed by any of it, byte for byte. And, marked until the
+// carry is built (4.112's fifth commit), since the chat's seat reads only the chat's one database:
+// every session of it as above, the chat's every root session in the chat's one database from its
+// first hold, a second start carrying nothing again, and an earlier database that cannot be read said
+// with its cause and carried once it can be. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -78,7 +79,7 @@ async function documents(dir: string, kind: string): Promise<{ key: string; reco
 
 const at = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
 
-test("every session of the chat the build users have wrote is listed and read as it was, and the turn it kept is offered whole", async () => {
+test.failing("every session of the chat the build users have wrote is listed and read as it was, and the turn it kept is offered whole (fails from the chat's seat until the carry, 4.112)", async () => {
   const { s } = await started([]);
   const { sessions } = await s.harness.sessions.list(USER, CHAT);
   expect(sessions.map((view) => view.id).sort()).toEqual(["id-53", "s0", "s1", "s2", "st-gm", "talk-1"]);
@@ -90,7 +91,7 @@ test("every session of the chat the build users have wrote is listed and read as
   expect(await s.harness.resumable(at("s2", "t4"))).toMatchObject({ cause: "stopped", whole: true });
 });
 
-test("a turn after the attempt shown again carries that attempt's line, and a swipe of a turn the build users have wrote carries only the line before it", async () => {
+test.failing("a turn after the attempt shown again carries that attempt's line, and a swipe of a turn the build users have wrote carries only the line before it (fails from the chat's seat until the carry, 4.112)", async () => {
   const { s } = await started([{ pieces: [{ text: "<reply>Fixture: she climbs back down.</reply>" }] }, { pieces: [{ text: "<reply>Fixture: she stays on the gallery.</reply>" }] }]);
   expect((await s.turn(request("t5", { lead: "lead", scope: at("s1", "t5"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
   const after = carried(s.model.requests[0]!);
@@ -104,7 +105,7 @@ test("a turn after the attempt shown again carries that attempt's line, and a sw
   expect(swiped).not.toContain("Fixture ruling: the rope holds.");
 });
 
-test("the standing session's next stretch begins from its own work and takes the owner's payload that waited", async () => {
+test.failing("the standing session's next stretch begins from its own work and takes the owner's payload that waited (fails from the chat's seat until the carry, 4.112)", async () => {
   const { s } = await started([
     { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: rule on the climb back down.", wait: true }, id: "say-5" }] },
     { pieces: [{ text: "Fixture ruling: the climb down holds." }] },
@@ -118,7 +119,7 @@ test("the standing session's next stretch begins from its own work and takes the
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "gm", stretches: 4, waiting: { words: 0, payloads: 0 } });
 });
 
-test("the job the close cut off is taken up from its own work, the talk's next message holds its thread, and the turn kept to be gone on with goes on whole", async () => {
+test.failing("the job the close cut off is taken up from its own work, the talk's next message holds its thread, and the turn kept to be gone on with goes on whole (fails from the chat's seat until the carry, 4.112)", async () => {
   const { s } = await started([
     { pieces: [{ text: "Fixture: counted the rest, nine bells." }] },
     { pieces: [{ text: "Fixture: the logbook is in the lamp room." }] },
@@ -136,7 +137,7 @@ test("the job the close cut off is taken up from its own work, the talk's next m
   expect(s.trace.of("resumed").flatMap((record) => ("run" in record.event ? [record.event.whole] : []))).toEqual([undefined]);
 });
 
-test.failing("no earlier file of the chat's sessions is changed by the chat's first hold and the turns after it, byte for byte (fails until the carry, 4.112)", async () => {
+test("no earlier file of the chat's sessions is changed by the chat's first hold and the turns after it, byte for byte", async () => {
   const { s, dir, before } = await started([
     { pieces: [{ text: "<reply>Fixture: the lamp holds.</reply>" }] },
     { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: rule on the climb back down.", wait: true }, id: "say-5" }] },

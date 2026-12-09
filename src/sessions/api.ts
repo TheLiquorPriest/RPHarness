@@ -88,7 +88,7 @@ export interface SessionsDeps {
   /** His session-close hooks, with what the closing gives them (§5.4 "Hooks"). None: none runs. */
   closing?(scope: Scope, facts: JsonObject): Promise<HookAnswer>;
   /** A copy of a root session's database, through the harness's seats (build 2). None: the host gives no place for databases, and no session has one. */
-  copyStore?(owner: { user: string; chat?: string; session: string }, to: string): Promise<StoreCopy>;
+  copyStore?(owner: Parameters<SessionsApi["copyStore"]>[0], to: string): Promise<StoreCopy>;
   /** The chat's standing sessions, from their records, and the stretches a turn holds. None: a chat has none. */
   standing?: { views(user: string, chat: string): Promise<StandingView[]>; stretches(user: string, chat: string, turn: string): Promise<StretchView[]> };
 }

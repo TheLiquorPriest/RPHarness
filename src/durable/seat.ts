@@ -54,7 +54,7 @@ import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, 
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
-import { type DataMisfit, dataMisfit, handedOnly } from "../loop/check";
+import { type DataMisfit, dataMisfit, handedOnly, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
@@ -1113,6 +1113,9 @@ export class Seat {
   #misfitOf(tool: string, result: ToolExecutionResult, code: string | undefined): DataMisfit | undefined {
     const schema = this.#dataSchemas.get(tool);
     if (schema === undefined || code !== undefined) return undefined;
+    // A schema no data can be checked by: any data its answer gives is left out, and none to leave out is no misfit.
+    const unread = unreadSchema(schema);
+    if (unread !== undefined) return result.structuredOutput === undefined ? undefined : unread;
     if (result.structuredOutput === undefined) return result.isError === true ? undefined : { at: "", kind: "required" };
     return dataMisfit(schema, result.structuredOutput);
   }
@@ -1314,9 +1317,14 @@ export class Seat {
               await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
               if (loop === undefined) return undefined;
               if (call.parent !== undefined) {
-                // A found tool's call, carried for the model's: data that does not fit fails the nested call in Pi, which its carrier reads past (`FOUND_FAILED`); it is told as a model's call's is.
-                const misfit = call.id.endsWith(`/${FOUND}`) ? this.#misfitOf(call.name, result, code) : undefined;
-                if (misfit !== undefined) this.#misfit?.(call.name, misfit);
+                // A found tool's call, carried for the model's, is a model's call: data that does not fit is left out and told as a held call's is, and its carrier reads past Pi's failure of the nested call (`FOUND_FAILED`). A program's own call keeps its data for Pi to judge, unless its schema is none, which Pi is not given.
+                const misfit = this.#misfitOf(call.name, result, code);
+                const carried = call.id.endsWith(`/${FOUND}`);
+                if (misfit !== undefined && (carried || misfit.kind === "schema")) {
+                  this.#misfit?.(call.name, misfit);
+                  const { structuredOutput: _dropped, ...rest } = result;
+                  return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
+                }
                 return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
               }
               return loop.after(call.id, call.name, argumentsOf(call.arguments), this.#fitted(api.taskId, call.name, result, code), code, hookContext.abortSignal);
@@ -1346,7 +1354,8 @@ export class Seat {
       parameters: held.general.parameters,
       deferred: true,
       replay: held.replay ?? "unsafe",
-      ...(held.dataSchema !== undefined ? { structuredOutputSchema: held.dataSchema } : {}),
+      // A schema no data can be checked by is not given Pi, whose own check of it would fault the call: its data is left out of every answer (`#misfitOf`).
+      ...(held.dataSchema !== undefined && unreadSchema(held.dataSchema) === undefined ? { structuredOutputSchema: held.dataSchema } : {}),
       ...(held.sequential === true ? { executionMode: "sequential" as const } : {}),
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (args, api, callContext): Promise<ToolExecutionResult | ToolPark> => {

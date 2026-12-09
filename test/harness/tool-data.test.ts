@@ -4,7 +4,7 @@
 // log saying so once for the tool; RPH's own tools that list or find things give, on real answers, data
 // that fits their own schemas. Everything here is invented.
 import { afterEach, expect, spyOn, test } from "bun:test";
-import type { JsonValue, SearchHit, StoresPort, ToolResult, WebSearchPort } from "../../src/contract";
+import type { JsonObject, JsonValue, SearchHit, StoresPort, ToolResult, WebSearchPort } from "../../src/contract";
 import { DurableLoop } from "../../src/durable/loop";
 import { LEAD_FILE } from "../lead-file";
 import { type ChatFixture, type HostToolFixture, request, type Stage, stage, textOf } from "./support";
@@ -41,13 +41,13 @@ function answerTo(s: Stage, callId: string): string {
 
 const TIDES = { type: "object", properties: { high: { type: "array", items: { type: "string" } } }, required: ["high"] };
 
-/** A host's tool giving the tides as words and as data; `data` is what it gives a program. */
-function tideTable(data: JsonValue | undefined): HostToolFixture {
+/** A host's tool giving the tides as words and as data; `data` is what it gives a program, under `schema`. */
+function tideTable(data: JsonValue | undefined, schema: JsonObject = TIDES): HostToolFixture {
   return {
     tier: "read",
     family: "tides",
     description: "Fixture: gives the day's high waters.",
-    dataSchema: TIDES,
+    dataSchema: schema,
     run: async (): Promise<ToolResult> => ({ content: [{ type: "text", text: "High water at six and at half past six." }], ...(data !== undefined ? { data } : {}) }),
   };
 }
@@ -104,6 +104,73 @@ test("a host's tool whose data does not fit, found and carried through tool_use:
   const read = s.model.requests.at(-1)!.messages.find((message) => message.role === "toolResult" && message.toolCallId === "u-1");
   expect(read?.role === "toolResult" ? [textOf(read), read.isError] : undefined).toEqual(["High water at six and at half past six.", false]);
   expect(s.logged.filter((line) => line.level === "warn").map((line) => line.message)).toEqual([MISFIT]);
+});
+
+/** Schemas no data can be checked by, each with data of the shape it means and where in it the check finds it no schema. */
+const UNREAD: [string, JsonObject, JsonValue, string][] = [
+  ["a pattern that is no expression", { type: "string", pattern: "(" }, "six", ""],
+  ["items that are no schema", { type: "array", items: 5 }, ["six"], "/items"],
+  ["a pattern of properties that is no expression", { type: "object", patternProperties: { "(": { type: "string" } } }, { high: "six" }, ""],
+  ["properties that are no schemas", { type: "object", properties: 5 }, { high: 6 }, "/properties"],
+  ["required that is no list", { type: "object", required: "high" }, {}, "/required"],
+];
+
+for (const [label, schema, data, at] of UNREAD) {
+  for (const carried of [false, true]) {
+    test(`a host's tool whose data schema is ${label}, called twice ${carried ? "through tool_use" : "as the model's own"}: the model reads its words as they are, the data is left out, and the log says once that the schema could not be read`, async () => {
+      const handed = dataHanded();
+      const call = (id: string): { call: string; args: Record<string, JsonValue>; id: string } => (carried ? { call: "tool_use", args: { name: "tide_table", args: {} }, id } : { call: "tide_table", args: {}, id });
+      const s = (open = await stage({
+        durable: true,
+        files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, tide_table]") },
+        tools: { tide_table: tideTable(data, schema) },
+        answers: [{ pieces: [call("t-1")] }, { pieces: [call("t-2")] }, { pieces: [{ text: "<reply>Six, and half past six.</reply>" }] }],
+      }));
+      expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+      const results = s.model.requests.at(-1)!.messages.filter((message) => message.role === "toolResult");
+      expect(results.map((message) => (message.role === "toolResult" ? [message.toolCallId, textOf(message), message.isError] : []))).toEqual([
+        ["t-1", "High water at six and at half past six.", false],
+        ["t-2", "High water at six and at half past six.", false],
+      ]);
+      if (!carried) expect([handed.get("t-1"), handed.get("t-2")]).toEqual([undefined, undefined]);
+      expect(s.logged.filter((line) => line.level === "warn").map((line) => [line.message, line.fields])).toEqual([[MISFIT, { tool: "tide_table", at, kind: "schema" }]]);
+    });
+  }
+}
+
+test("the trace keeps none of a tool's data: it went to Pi, and no record of the run holds it", async () => {
+  const handed = dataHanded();
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, tide_table]") },
+    tools: { tide_table: tideTable({ high: ["fixture-marker-only-in-the-data"] }) },
+    answers: [{ pieces: [{ call: "tide_table", args: {}, id: "t-1" }] }, { pieces: [{ text: "<reply>Six.</reply>" }] }],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(handed.get("t-1")).toEqual({ high: ["fixture-marker-only-in-the-data"] });
+  expect(JSON.stringify(s.trace.records)).not.toContain("fixture-marker-only-in-the-data");
+  expect(JSON.stringify(s.told)).not.toContain("fixture-marker-only-in-the-data");
+});
+
+test("the window gives its list as data on an answer whose words give the list, and on any other answer the lines it said", async () => {
+  const handed = dataHanded();
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, window]") },
+    answers: [
+      { pieces: [{ call: "window", args: {}, id: "w-1" }] },
+      { pieces: [{ call: "window", args: { handoff: { note: "Fixture note: the lamp is lit." } }, id: "w-2" }] },
+      { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  const list = handed.get("w-1");
+  expect(typeof list === "object" && list !== null && !Array.isArray(list) ? Object.keys(list).sort() : []).toEqual(["items", "tokens"]);
+  const other = handed.get("w-2");
+  expect(typeof other === "object" && other !== null && !Array.isArray(other) ? Object.keys(other) : []).toEqual(["lines"]);
+  const said = typeof other === "object" && other !== null && !Array.isArray(other) && Array.isArray(other["lines"]) ? other["lines"] : [];
+  expect(said.length).toBeGreaterThan(0);
+  expect(s.logged.filter((line) => line.level === "warn")).toEqual([]);
 });
 
 const CHAT_PATH: ChatFixture[] = [

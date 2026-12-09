@@ -2632,7 +2632,8 @@ function isClean(result: ToolResult): boolean {
 
 /** A call's answer as the trace keeps it: what only RPH's own tools add to an answer (a question, why it never ran, what it spent in pi's report, which its own records carry) stays out. */
 function ownPart(result: LoopToolResult): ToolResult {
-  const { ask: _ask, refused: _refused, usage: _usage, ...rest } = result;
+  // A program's data is no part of the record: it goes to Pi beside the words, and no page shows it.
+  const { ask: _ask, refused: _refused, usage: _usage, data: _data, ...rest } = result;
   return rest;
 }
 

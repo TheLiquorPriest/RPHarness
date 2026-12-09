@@ -226,15 +226,17 @@ export interface WindowItem {
  * `seat_unopened`: any other failure of its open (`cause`, the failure's own words).
  * `seat_uncarried`: an earlier build's database of one of the chat's root sessions could not be
  * carried into the chat's database (`cause`, the failure's own words, whole: its copy could not be
- * made, another process holds it, pi durable refused to move the copy on, a record in it could not be
- * read); the chat plays on, and the carry is tried again the next time the chat's database is
- * opened. `seat_carry_pending`: an earlier build's database of one of the chat's root sessions is not
+ * made, it changed while it was copied, pi durable refused to move the copy on, a record in it could
+ * not be read, the chat's own database could not be written, as on a full disk); the chat plays on,
+ * and the carry is tried again once each time RPH starts, and whenever the earlier file or its
+ * `-wal` changes. `seat_carry_pending`: an earlier build's database of one of the chat's root sessions is not
  * carried into the chat's database yet, and the host opens databases to read alone, which carries
- * nothing: what it held is read once a host that writes has opened the chat. `path`: the database,
- * where it was found.
+ * nothing: what it held is read once a host that writes has opened the chat. `seat_held`: another
+ * process holds the database (for a host that opens databases to read alone, the host that writes),
+ * so what it holds cannot be read here now. `path`: the database, where it was found.
  */
 export interface SeatUnkept {
-  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried" | "seat_carry_pending";
+  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried" | "seat_carry_pending" | "seat_held";
   path?: string;
   to?: string;
   version?: number;

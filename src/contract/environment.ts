@@ -89,6 +89,13 @@ export interface DurablePort {
    * chat's database and never writes it; nothing need be there.
    */
   earlier(owner: { user: string; chat?: string; session: string }): Promise<string>;
+  /**
+   * The root sessions of chat `chat` of `user` that an earlier build kept a database of, found where
+   * they lie (each the session of a database at the place `earlier` names), whatever the host's store
+   * says of them: RPH carries every one into the chat's database, and reads a session whose root the
+   * store does not name under the root its database names. None where there are none.
+   */
+  earlierSessions(owner: { user: string; chat: string }): Promise<string[]>;
   /** Every database is opened to read alone (a host that only looks, such as a command line beside a running app): nothing is made or written, and one another process has open is refused with `seat_held`. A database an earlier build wrote is read only after a writer has opened it once: until then it is refused with `seat_behind`. */
   readOnly?: true;
 }

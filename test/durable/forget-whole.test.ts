@@ -122,7 +122,7 @@ const OWNERS: Owners = { roots: new Map([["s1", "s1"], ["s1-sub", "s1"], ["s2", 
 
 /** The chat's database under `at`, and the host's place of it. */
 const fileOf = (at: string): string => join(at, "chats", CHAT, "rph.sqlite");
-const portOf = (at: string): DurablePort => ({ file: async () => fileOf(at), earlier: async (owner) => join(at, "earlier", owner.session, "rph.sqlite") });
+const portOf = (at: string): DurablePort => ({ file: async () => fileOf(at), earlierSessions: async () => [], earlier: async (owner) => join(at, "earlier", owner.session, "rph.sqlite") });
 
 async function rig(): Promise<{ seats: Seats; file: string; owners: Owners }> {
   dir = await mkdtemp(join(process.env.TMPDIR!, "rph-forget-whole-"));

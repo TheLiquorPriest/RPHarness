@@ -15,7 +15,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Seat } from "../../durable/seat";
@@ -55,6 +55,23 @@ export function durableCases(ctx: KitContext<"durable">): void {
     expect(other).not.toBe(path);
     expect(other).toContain("kit-session-other");
     expect(await port.file({ user: ctx.scope.user, chat: ctx.scope.chat })).not.toBe(path);
+  });
+
+  test("where the host gives that place, the root sessions of a chat an earlier build kept a database of are found where they lie: one laid at the place an earlier build kept it is named, and none is named that is not there", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const chat = { user: ctx.scope.user, chat: ctx.scope.chat };
+    const session = "kit-earlier-laid";
+    expect(await port.earlierSessions(chat)).not.toContain(session);
+    const path = await port.earlier({ ...chat, session });
+    const seat = await seatAt(path);
+    await seat.close();
+    try {
+      expect(await port.earlierSessions(chat)).toContain(session);
+    } finally {
+      await rm(dirname(path), { recursive: true, force: true });
+    }
+    expect(await port.earlierSessions(chat)).not.toContain(session);
   });
 
   test("where the host gives that place, a talk thread of no chat (the user's own, as a job of no chat is) has an absolute path of its own, apart from the chat's database and from any earlier place, and a seat opened there keeps what it was given", async () => {

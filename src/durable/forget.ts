@@ -1,5 +1,4 @@
-// Forgetting a session in its chat's database, and the press that compacts it (task 4.112; RPH's
-// `.scratch/lead/4p-90/design.md`, section 5.4). A forget leaves nothing of the session behind: every
+// Forgetting a session in its chat's database, and the press that compacts it (task 4.112). A forget leaves nothing of the session behind: every
 // conversation the harness made for its work and every record it kept for it or for a turn of it.
 // The session is a root session, and with it go the sessions whose root it is (the host's store names
 // each session's root): their lines and what was carried of them (`session:<id>`,

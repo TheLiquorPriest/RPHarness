@@ -101,7 +101,7 @@ test("a look at a session never played makes nothing: get, list and live ask the
   const s = (open = await stage({ durable: true, answers: [] }));
   const port = s.env.durable!;
   const asked: unknown[] = [];
-  const harness = createHarness({ ...s.env, durable: { file: (owner) => (asked.push(owner), port.file(owner)), earlier: (owner) => (asked.push(owner), port.earlier(owner)) } }, {});
+  const harness = createHarness({ ...s.env, durable: { file: (owner) => (asked.push(owner), port.file(owner)), earlierSessions: async () => [], earlier: (owner) => (asked.push(owner), port.earlier(owner)) } }, {});
   try {
     const none = { user: USER, chat: CHAT, session: "none" };
     expect(await harness.sessions.get(none)).toBeUndefined();

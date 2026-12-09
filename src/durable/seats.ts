@@ -26,7 +26,8 @@ import type { CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView,
 import { compactChat, finishForgets, forgetSession, type Owners } from "./forget";
 import { Seat, type SeatOptions } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
-import { copyDatabase } from "./sqlite";
+import { copyDatabase, copyEarlier, SeatHeld } from "./sqlite";
+import { errorWords } from "../model/words";
 
 /** What the seats are opened and kept by, as the latest holder read the settings (`durable.*`). */
 export interface SeatSettings {
@@ -93,6 +94,8 @@ interface Open {
   chat: boolean;
   /** What its open could not carry of the chat's earlier databases (`carry.ts`), until a run told it. */
   uncarried?: Uncarried[];
+  /** What its storage failed on, where pi durable reported it failed: the cause a failure after it is told with. */
+  storageCause?: string;
 }
 
 /** A chat's carry under way, by its user and chat: how far it is, and who watches it, told each step. */
@@ -155,8 +158,12 @@ export class Seats {
   carrying: ((chat: { user: string; chat: string }, progress: CarryProgress) => void) | undefined;
   /** The host's clock, in milliseconds: what a carry stamps. */
   now: () => number = () => Date.now();
+  /** The earlier databases these seats tried to carry and could not, since the harness started: each is tried again only where its file or its log changed. */
+  readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
   readonly #carries = new Map<string, Carrying>();
+  /** What the last open of each chat's database in this process could not carry, by its user and chat, then its root. */
+  readonly #uncarried = new Map<string, Map<string, SeatUnkept>>();
 
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
@@ -238,6 +245,18 @@ export class Seats {
     };
   }
 
+  #uncarriedOf(user: string, chat: string): Map<string, SeatUnkept> {
+    const key = JSON.stringify([user, chat]);
+    let told = this.#uncarried.get(key);
+    if (told === undefined) this.#uncarried.set(key, (told = new Map()));
+    return told;
+  }
+
+  /** Why the root's earlier database is not carried, as the last open of its chat's database in this process found: what a read says where the chat's database could not record it. */
+  uncarriedNow(user: string, chat: string, root: string): SeatUnkept | undefined {
+    return this.#uncarried.get(JSON.stringify([user, chat]))?.get(root);
+  }
+
   #carryingOf(user: string, chat: string): Carrying {
     const key = JSON.stringify([user, chat]);
     let carrying = this.#carries.get(key);
@@ -280,6 +299,11 @@ export class Seats {
     }
   }
 
+  /** Why a host that reads alone cannot know the state of the chat's sessions: another process holds the chat's database (`seat_held`, its path); none where it can. */
+  heldElsewhere(error: unknown): SeatUnkept | undefined {
+    return error instanceof SeatHeld && this.#port?.readOnly === true ? { code: "seat_held", path: error.path } : undefined;
+  }
+
   /**
    * The chat's earlier databases and what became of each, as its database records them
    * (`SessionsApi.earlier`); where the host opens databases to read alone, each that is not carried
@@ -287,11 +311,28 @@ export class Seats {
    */
   async earlier(user: string, chat: string, settings: SeatSettings): Promise<EarlierStore[]> {
     const out: EarlierStore[] = [];
-    const records = await this.carried(user, chat, settings);
+    let records: Map<string, CarriedRecord>;
+    try {
+      records = await this.carried(user, chat, settings);
+    } catch (error) {
+      // A host that reads alone, while a writer holds the chat's database: each earlier database stands, its state not known here.
+      const held = this.heldElsewhere(error);
+      if (held === undefined) throw error;
+      for (const session of (await this.roots?.(user, chat)) ?? []) {
+        const path = await this.#port!.earlier({ user, chat, session });
+        if (isFile(path)) out.push({ session, sessions: [], keys: [], path, bytes: statSync(path).size, state: { uncarried: held } });
+      }
+      return out;
+    }
     for (const [session, record] of records) {
       const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
       if (state === undefined) continue;
       out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
+    }
+    // Those the chat's database could not record as uncarried, as this process found them.
+    for (const [session, unkept] of this.#uncarried.get(JSON.stringify([user, chat])) ?? []) {
+      if (records.has(session) || unkept.path === undefined || !isFile(unkept.path)) continue;
+      out.push({ session, sessions: [], keys: [], path: unkept.path, bytes: statSync(unkept.path).size, state: { uncarried: unkept } });
     }
     if (this.#port?.readOnly === true) {
       for (const session of (await this.roots?.(user, chat)) ?? []) {
@@ -315,7 +356,15 @@ export class Seats {
     const path = await port.earlier({ user: owner.user, chat: owner.chat, session: owner.session });
     if (!isFile(path)) return undefined;
     if (isFile(await placeOf(port, owner))) {
-      const held = await this.hold(owner, settings);
+      let held: HeldSeat;
+      try {
+        held = await this.hold(owner, settings);
+      } catch (error) {
+        // A writer holds the chat's database: whether this one is carried is not known here.
+        const elsewhere = this.heldElsewhere(error);
+        if (elsewhere !== undefined) return elsewhere;
+        throw error;
+      }
       try {
         const record = (await carriedRecords(held.seat, [owner.session])).get(owner.session);
         if (record?.carried !== undefined || record?.forgotten !== undefined) return undefined;
@@ -489,8 +538,11 @@ export class Seats {
             else this.#log.info("A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its session's database holds.", { file, error });
           }
           else this.#log.warn(owner.chat !== undefined ? "pi durable reported a failure in a chat's database." : "pi durable reported a failure in a session's database.", { file, kind: report.kind, error });
-          // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again.
-          if (report.kind === "storage_failed") this.#drop(file, opening);
+          // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again; what fails after it is told with this cause.
+          if (report.kind === "storage_failed") {
+            opening.storageCause ??= error;
+            this.#drop(file, opening);
+          }
         },
       })).then(async (seat) => {
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
@@ -506,9 +558,27 @@ export class Seats {
             this.carrying?.({ user: owner.user, chat }, step);
             for (const watcher of carrying.watchers) watcher(step);
           };
-          opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: await roots(owner.user, chat), folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, progress });
+          const causeOf = (error: unknown): string => opening.storageCause ?? errorWords(error);
+          const all = await roots(owner.user, chat);
+          try {
+            opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: all, folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, progress, tried: this.#tried, causeOf });
+          } catch (error) {
+            // The carry itself broke: each earlier root not carried is told as uncarried, with the cause whole.
+            const cause = causeOf(error);
+            const records = await carriedRecords(seat, all).catch(() => new Map<string, CarriedRecord>());
+            opening.uncarried = [];
+            for (const root of all) {
+              const path = await port.earlier({ user: owner.user, chat, session: root });
+              if (isFile(path) && records.get(root)?.carried === undefined && records.get(root)?.forgotten === undefined) opening.uncarried.push({ session: root, unkept: { code: "seat_uncarried", path, cause } });
+            }
+            this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause });
+          }
+          // What this open could not carry, as the session's reads tell it where the chat's database could not record it.
+          const told = this.#uncarriedOf(owner.user, chat);
+          told.clear();
+          for (const one of opening.uncarried ?? []) told.set(one.session, one.unkept);
         } catch (error) {
-          this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) });
+          this.#log.warn("The earlier databases of a chat could not be carried into its database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: errorWords(error) });
         }
         return seat;
       });
@@ -568,6 +638,11 @@ export class Seats {
     const { user, chat } = owner;
     if (this.ancestors === undefined || ((await this.roots?.(user, chat)) ?? []).length > 0) return;
     for (const from of await this.ancestors(owner)) {
+      // An ancestor this build never opened: opened first, which carries its earlier databases, so the branch begins from it as carried.
+      if (!isFile(await placeOf(port, { user, chat: from, session: "" })) && ((await this.roots?.(user, from)) ?? []).length > 0) {
+        const ancestor = await this.hold({ user, chat: from, session: owner.session }, this.latest);
+        ancestor.release();
+      }
       if (!isFile(await placeOf(port, { user, chat: from, session: "" }))) continue;
       const making = `${file}.copying`;
       rmSync(making, { force: true });
@@ -640,8 +715,8 @@ export class Seats {
       await closing;
     }
     if (!existsSync(file)) return { copied: false, reason: "none" };
-    // Nothing holds it: opened for the copy alone, a seat asked for meanwhile waiting for it. SQLite's work is the process's own, so the copy is made after this turn of the event loop and everything waits for it, as for any read of the store.
-    const copying = Promise.resolve().then(() => copyDatabase(file, to));
+    // Nothing holds it: opened for the copy alone, a seat asked for meanwhile waiting for it; an earlier build's never opened, its files copied as they stand and the copy alone folded. SQLite's work is the process's own, so the copy is made after this turn of the event loop and everything waits for it, as for any read of the store.
+    const copying = Promise.resolve().then(() => (seated === undefined ? void copyEarlier(file, to) : copyDatabase(file, to)));
     const done = copying.then(
       () => undefined,
       () => undefined,

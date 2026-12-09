@@ -15,7 +15,18 @@ import { CHAT, request, stage, USER } from "../harness/support";
 
 const OPTIONS = { restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined };
 
-if (process.env.LOCK_CHILD !== undefined) {
+if (process.env.LOCK_RACE !== undefined) {
+  // A process of a race: at the moment it is given it opens a database no process has made yet, says what came of it, holds it a moment and goes.
+  await Bun.sleep(Math.max(0, Number(process.env.LOCK_RACE_AT) - Date.now()));
+  try {
+    const seat = await Seat.open({ file: process.env.LOCK_RACE, ...OPTIONS });
+    process.stdout.write("opened\n");
+    await Bun.sleep(300);
+    await seat.close();
+  } catch (error) {
+    process.stdout.write(`${(error as { code?: string }).code ?? String(error)}\n`);
+  }
+} else if (process.env.LOCK_CHILD !== undefined) {
   // The other process: it opens the database, says so, and keeps it open until it is killed (held by the global object: a seat nothing holds is collected, and its database closed with it).
   (globalThis as { kept?: Seat }).kept = await Seat.open({ file: process.env.LOCK_CHILD, ...OPTIONS });
   process.stdout.write("open\n");
@@ -26,6 +37,20 @@ if (process.env.LOCK_CHILD !== undefined) {
     if (dir !== undefined) await rm(dir, { recursive: true, force: true });
     dir = undefined;
   });
+
+  test("two processes opening at once a database neither has made are each opened or refused with seat_held, never with SQLite's busy, and the database opens soundly after", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-lock-"));
+    for (let round = 0; round < 6; round += 1) {
+      const file = join(dir, `race-${round}`, "rph.sqlite");
+      const at = String(Date.now() + 700);
+      const children = [0, 1].map(() => Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, LOCK_RACE: file, LOCK_RACE_AT: at }, stdout: "pipe", stderr: "inherit" }));
+      const said = await Promise.all(children.map(async (child) => (await new Response(child.stdout).text()).trim()));
+      // Both may be refused, where each found the other at it; never both opened.
+      expect(said.filter((one) => one !== "opened" && one !== "seat_held")).toEqual([]);
+      expect(said.filter((one) => one === "opened").length).toBeLessThanOrEqual(1);
+      await (await Seat.open({ file, ...OPTIONS })).close();
+    }
+  }, 30_000);
 
   /** This file run again, holding `file` open until it is killed. */
   async function holder(file: string): Promise<Bun.Subprocess<"ignore", "pipe", "inherit">> {
@@ -78,7 +103,7 @@ if (process.env.LOCK_CHILD !== undefined) {
     }
   });
 
-  test("a host that only looks reads a played session from its database and changes nothing of it; beside a process that holds it, it is refused with seat_held", async () => {
+  test("a host that only looks reads a played session from its database and changes nothing of it; beside a process that holds it, it still lists the chat's sessions, and answers one it cannot read now as the index saw it, saying seat_held", async () => {
     const s = await stage({ durable: true, files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
     expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
     const file = await s.env.durable!.file({ user: USER, chat: CHAT });
@@ -90,11 +115,10 @@ if (process.env.LOCK_CHILD !== undefined) {
     expect(await Bun.file(file).bytes()).toEqual(before);
     const child = await holder(file);
     try {
-      const refused = await s.harness.sessions.get(scope).then(
-        () => undefined,
-        (error: unknown) => error,
-      );
-      expect((refused as SeatHeld | undefined)?.code).toBe("seat_held");
+      const held = { code: "seat_held", path: expect.any(String) };
+      expect(await s.harness.sessions.get(scope)).toMatchObject({ id: "s1", turns: 1, unkept: held });
+      // The list is the chat's index: what it says needs nothing of the database, which no earlier build's stands beside.
+      expect((await s.harness.sessions.list(USER, CHAT)).sessions).toEqual([expect.objectContaining({ id: "s1", turns: 1 })]);
     } finally {
       child.kill(9);
       await child.exited;
@@ -108,7 +132,7 @@ if (process.env.LOCK_CHILD !== undefined) {
     await symlink(real, join(dir, "linked"));
     const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
     const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
-    const port = (folder: string): DurablePort => ({ file: async (owner) => ("chat" in owner ? join(dir!, folder, "rph.sqlite") : join(dir!, folder, "jobs", owner.session, "rph.sqlite")), earlier: async (owner) => join(dir!, folder, "sessions", owner.session, "rph.sqlite") });
+    const port = (folder: string): DurablePort => ({ file: async (owner) => ("chat" in owner ? join(dir!, folder, "rph.sqlite") : join(dir!, folder, "jobs", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir!, folder, "sessions", owner.session, "rph.sqlite") });
     const one = new Seats(port("chats/lighthouse"), log, settings);
     const two = new Seats(port("linked"), log, settings);
     const owner = { user: "reader", chat: "lighthouse", session: "s1" };

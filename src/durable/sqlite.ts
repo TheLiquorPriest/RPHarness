@@ -9,7 +9,7 @@
 // ships keeps them by default (persistent WAL), so that is turned off on every connection, and a
 // clean close leaves the database file alone.
 import { constants, Database, type Statement } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
 
@@ -249,6 +249,59 @@ export class BunSqliteDatabase extends Executor implements SqliteDatabase {
 }
 
 /**
+ * A copy of an earlier build's database at `path`, written whole to `to` without ever opening the
+ * earlier file: the file, and its `-wal` and `-shm` where they stand (as a killed process leaves
+ * them), are copied byte for byte beside `to`, checked unchanged by their size and time from before
+ * the copy to after it, and only the copy is opened, its log folded into it and emptied, so what the
+ * log held is in it. The earlier files and their folder are left as they were, byte for byte and
+ * name for name, and need not be writable. Refused where they changed during the copy (a process of
+ * an earlier build writing them): carried at the next open. Answers the SHA-256 of what was copied,
+ * the file and its log.
+ */
+export function copyEarlier(path: string, to: string): string {
+  const parts = ["", "-wal", "-shm"];
+  const state = (): string => JSON.stringify(parts.map((suffix) => {
+    const one = statSync(`${path}${suffix}`, { throwIfNoEntry: false });
+    return one === undefined ? null : [one.size, one.mtimeMs, one.ino];
+  }));
+  const before = state();
+  for (const suffix of parts) {
+    rmSync(`${to}${suffix}`, { force: true });
+    if (!existsSync(`${path}${suffix}`)) continue;
+    copyFileSync(`${path}${suffix}`, `${to}${suffix}`);
+    // The copy is the chat's to write, whatever the earlier file's mode (a copy keeps it: one read-only is common).
+    chmodSync(`${to}${suffix}`, 0o600);
+  }
+  if (state() !== before) {
+    for (const suffix of parts) rmSync(`${to}${suffix}`, { force: true });
+    throw new Error(`The earlier database ${path} changed while it was copied; it is carried the next time its chat's database is opened.`);
+  }
+  // What was copied, its file and its log: the same bytes are the same database.
+  const hash = new Bun.CryptoHasher("sha256");
+  // Read a piece at a time: the file may be larger than the memory the process may take.
+  const piece = Buffer.allocUnsafe(1 << 20);
+  for (const suffix of ["", "-wal"]) {
+    if (!existsSync(`${to}${suffix}`)) continue;
+    const fd = openSync(`${to}${suffix}`, "r");
+    try {
+      for (let read = readSync(fd, piece); read > 0; read = readSync(fd, piece)) hash.update(piece.subarray(0, read));
+    } finally {
+      closeSync(fd);
+    }
+  }
+  // The copy's own: its log folded in, and the copy made a file of one piece (no log of its own), which a read alone can open as `copyInto`'s copies are.
+  const db = new Database(to, { readwrite: true, create: false });
+  try {
+    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.exec("PRAGMA journal_mode = DELETE");
+  } finally {
+    db.close();
+  }
+  return hash.digest("hex");
+}
+
+/**
  * A copy of the database at `path`, which nothing of this process holds, written whole to `to` as
  * `copyInto` writes one: the file is opened for the copy alone, held alone while it is read (one
  * another process holds is refused with `SeatHeld`), and closed. Nothing of it is made or changed,
@@ -289,14 +342,14 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   if (!readOnly) mkdirSync(dirname(path), { recursive: true });
   const made = !existsSync(path);
   const db = new Database(path, { readwrite: true, create: !readOnly });
-  if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
-  // Set before its first page, as its page size is: the room of what a forget takes out of it is given back as it goes (`PRAGMA incremental_vacuum`).
-  if (made && !readOnly) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
   // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
   db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now.
+  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now, whichever statement meets its lock first.
   db.exec("PRAGMA busy_timeout = 0");
   try {
+    if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
+    // Set before its first page, as its page size is: the room of what a forget takes out of it is given back as it goes (`PRAGMA incremental_vacuum`).
+    if (made && !readOnly) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     db.exec("PRAGMA locking_mode = EXCLUSIVE");
     if (!readOnly) db.exec("PRAGMA journal_mode = WAL");
     db.exec("BEGIN EXCLUSIVE");

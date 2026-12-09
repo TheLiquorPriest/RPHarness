@@ -24,7 +24,7 @@ test("a seat whose storage pi durable reports failed is let go and closed: the n
     const warned: string[] = [];
     const log: Log = { debug: () => undefined, info: () => undefined, warn: (message) => void warned.push(message), error: () => undefined };
     const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
-    const seats = new Seats({ file: async (owner) => ("chat" in owner ? join(dir, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlier: async (owner) => join(dir, "sessions", owner.session, "rph.sqlite") }, log, settings, (options) => {
+    const seats = new Seats({ file: async (owner) => ("chat" in owner ? join(dir, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir, "sessions", owner.session, "rph.sqlite") }, log, settings, (options) => {
       reports.push(options.report);
       return Seat.open(options);
     });

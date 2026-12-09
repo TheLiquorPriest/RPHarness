@@ -1,6 +1,6 @@
 // A chat as the build users have wrote it (RPH 1.2.2.4.03: the fixture `build-4-chat`, made by that
 // build's own code, `fixtures/make-build-4-chat.ts`), started over by this build (task 4.112, "A
-// chat's database"; RPH's `.scratch/lead/4p-90/design.md`, sections 5.1 and 5.3). Every session of
+// chat's database"). Every session of
 // it is listed, read and gone on from: a turn after the attempt shown again carries that attempt's
 // line, a swipe of a turn that build wrote carries the line before it, the standing session's next
 // stretch begins from its own work with the owner's payload, the talk's next message holds its
@@ -13,7 +13,7 @@
 // byte for byte. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -21,6 +21,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { carriedLinesKey } from "../../src/durable/carry";
 import { Seat } from "../../src/durable/seat";
 import { Seats, type SeatSettings } from "../../src/durable/seats";
+import { BunSqliteDatabase } from "../../src/durable/sqlite";
 import type { DurablePort, Log } from "../../src/contract";
 import { entriesOf } from "../../src/durable/view";
 import type { Answer } from "../../src/testing/rig";
@@ -238,7 +239,7 @@ test("a carry cut off in the middle of a root's commit leaves none of that root 
   try {
     await cp(FIXTURE, dir, { recursive: true });
     const chat = join(dir, "files", "chats", CHARACTER, CHAT);
-    const port: DurablePort = { file: async (owner) => ("chat" in owner ? join(chat, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlier: async (owner) => join(chat, "sessions", owner.session, "rph.sqlite") };
+    const port: DurablePort = { file: async (owner) => ("chat" in owner ? join(chat, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(chat, "sessions", owner.session, "rph.sqlite") };
     const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
     const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
     const owner = { user: USER, chat: CHAT, session: "s1" };
@@ -335,4 +336,267 @@ test("a host that reads alone, over a chat whose earlier databases are not carri
   expect(await Bun.file(join(dir, CHAT_DATABASE)).exists()).toBe(false);
   const after = await hashes(dir, SESSIONS);
   expect([...before].filter(([path, hash]) => after.get(path) !== hash).map(([path]) => path)).toEqual([]);
+});
+
+test("a host that reads alone, beside a process that holds the chat's database, lists the chat's sessions and answers each as the chat's index saw it, saying it cannot be read now; the earlier databases say the same", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  await cp(FIXTURE, dir, { recursive: true });
+  const s = await stageAt(dir, { durable: true, answers: [] });
+  open = { stage: s, dir };
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
+  await s.restart("read");
+  const file = join(dir, CHAT_DATABASE);
+  // Another process holds the chat's database, as a host that writes does.
+  const child = Bun.spawn([process.execPath, "-e", `const { Database } = require("bun:sqlite"); const db = new Database(${JSON.stringify(file)}, { readwrite: true }); db.exec("PRAGMA locking_mode = EXCLUSIVE"); db.exec("BEGIN EXCLUSIVE"); db.exec("COMMIT"); console.log("held"); setInterval(() => undefined, 60000);`], { stdout: "pipe", stderr: "inherit" });
+  try {
+    const reader = child.stdout.getReader();
+    let heard = "";
+    while (!heard.includes("held")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      heard += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    const held = { code: "seat_held", path: file };
+    const { sessions } = await s.harness.sessions.list(USER, CHAT);
+    expect(sessions.map((view) => [view.id, view.unkept?.code])).toEqual([...sessions].map((view) => [view.id, ROOTS.includes(view.id) ? "seat_held" : undefined]));
+    expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ id: "s1", turns: 2, unkept: held });
+    expect((await s.harness.sessions.earlier(USER, CHAT)).map((one): unknown => [one.session, one.state])).toEqual(ROOTS.map((root) => [root, { uncarried: held }]));
+  } finally {
+    child.kill(9);
+    await child.exited;
+  }
+});
+
+test("a session whose earlier database cannot be read is answered as the chat's index saw it, saying why; a turn played on it meanwhile reads after its earlier turns, under one header, once that database is carried", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  await cp(FIXTURE, dir, { recursive: true });
+  const earlier = join(dir, SESSIONS, "s1", "rph.sqlite");
+  const whole = await Bun.file(earlier).bytes();
+  await writeFile(earlier, "Fixture: not a database.");
+  const s = await stageAt(dir, { durable: true, answers: [{ pieces: [{ call: "fixture_lamp", args: { while: "the old lines wait" }, id: "f-1" }] }, { pieces: [{ text: "<reply>Fixture: she climbs on.</reply>" }] }, { pieces: [{ text: "<reply>Fixture: the gallery holds.</reply>" }] }] });
+  open = { stage: s, dir };
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ id: "s1", kind: "scene", turns: 2, unkept: { code: "seat_uncarried", path: earlier } });
+  expect((await s.turn(request("t5", { lead: "lead", scope: at("s1", "t5"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
+  await s.harness.close();
+  await writeFile(earlier, whole);
+  await s.restart(true);
+  const got = await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" });
+  expect(got).toMatchObject({ id: "s1", turns: 3 });
+  expect(got?.unkept).toBeUndefined();
+  expect((await s.turn(request("t6", { lead: "lead", scope: at("s1", "t6"), parent: "t5", carry: "continuing" }))).outcome.status).toBe("released");
+  // The turn after it carries the earlier turns' work, then the work of the turn played while they could not be read.
+  const after = carried(s.model.requests[2]!);
+  const order = ["Fixture ruling: the climb holds.", "Fixture ruling: the jump fails.", "the old lines wait"].map((line) => after.indexOf(line));
+  expect(order.every((place) => place >= 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+});
+
+test("an earlier database whose root session the host's store does not name is found where it lies, carried, and its session read", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  await cp(FIXTURE, dir, { recursive: true });
+  for (const key of new Bun.Glob("host/user/*/store/durable/roots/lighthouse/s2.json").scanSync({ cwd: dir, absolute: true })) await rm(key);
+  const s = await stageAt(dir, { durable: true, answers: [] });
+  open = { stage: s, dir };
+  expect(await s.harness.resumable(at("s2", "t4"))).toMatchObject({ cause: "stopped", whole: true });
+  const got = await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s2" });
+  expect(got?.unkept).toBeUndefined();
+  expect(got?.turns).toBeGreaterThan(0);
+  await s.harness.close();
+  expect((await documents(dir, "rph.carried")).map((doc) => doc.key)).toEqual(ROOTS);
+});
+
+/** Seats over a laid fixture, as a harness's are, with the log they write to. */
+function seatsOver(dir: string, log: Log, settings: SeatSettings = SEAT_SETTINGS): Seats {
+  const chats = join(dir, "files", "chats", CHARACTER);
+  const port: DurablePort = { file: async (owner) => ("chat" in owner ? join(chats, owner.chat, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(chats, owner.chat!, "sessions", owner.session, "rph.sqlite") };
+  const seats = new Seats(port, log, settings);
+  seats.roots = async (_user, chat) => (chat === CHAT ? ROOTS : []);
+  return seats;
+}
+
+const SEAT_SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
+const OWNER = { user: USER, chat: CHAT, session: "s1" };
+
+/** A log that counts the carry's tries of each root that failed, and its carries. */
+function counting(): { log: Log; failed: string[]; carried: string[] } {
+  const failed: string[] = [];
+  const carried: string[] = [];
+  const log: Log = {
+    debug: () => undefined,
+    info: (message, fields) => {
+      if (message.startsWith("An earlier build's database of a session was carried")) carried.push(String((fields as { session?: string } | undefined)?.session));
+    },
+    warn: (message, fields) => {
+      if (message.startsWith("An earlier build's database of a session could not be carried")) failed.push(String((fields as { session?: string } | undefined)?.session));
+    },
+    error: () => undefined,
+  };
+  return { log, failed, carried };
+}
+
+/** Everything the chat's database carried of a session's lines, read from a copy of it. */
+async function carriedText(dir: string, session: string): Promise<string> {
+  const copy = join(dir, "read-copy.sqlite");
+  await cp(join(dir, CHAT_DATABASE), copy);
+  const seat = await Seat.open({ file: copy, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const id = await seat.find(carriedLinesKey(session), BACKGROUND_CONTEXT);
+    const handle = id !== undefined ? await seat.harness.conversation(id, BACKGROUND_CONTEXT) : undefined;
+    return handle !== undefined ? (await entriesOf(handle, BACKGROUND_CONTEXT)).map((entry) => String((entry.data as { lines?: string } | undefined)?.lines ?? "")).join("") : "";
+  } finally {
+    await seat.close();
+    await rm(copy, { force: true });
+  }
+}
+
+/** Each name in a folder, with the SHA-256 of its bytes where it is a file. */
+async function listing(folder: string): Promise<[string, string][]> {
+  const entries = (await readdir(folder, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+  return Promise.all(entries.map(async (entry) => [entry.name, entry.isFile() ? createHash("sha256").update(await Bun.file(join(folder, entry.name)).bytes()).digest("hex") : "folder"] as [string, string]));
+}
+
+test("an earlier database that could not be carried is tried again only once its file changes, or once the harness starts again", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  try {
+    await cp(FIXTURE, dir, { recursive: true });
+    const earlier = join(dir, SESSIONS, "s1", "rph.sqlite");
+    await writeFile(earlier, "Fixture: not a database.");
+    const told = counting();
+    const seats = seatsOver(dir, told.log);
+    const open = async (): Promise<void> => {
+      (await seats.hold(OWNER, SEAT_SETTINGS)).release();
+      await seats.letGo(OWNER);
+    };
+    await open();
+    expect(told.failed).toEqual(["s1"]);
+    // Opened again, its file as it was: not tried.
+    await open();
+    expect(told.failed).toEqual(["s1"]);
+    expect((await seats.earlier(USER, CHAT, SEAT_SETTINGS)).find((one) => one.session === "s1")?.state).toMatchObject({ uncarried: { code: "seat_uncarried", path: earlier } });
+    await seats.letGo(OWNER);
+    // Its file changed: tried again.
+    await writeFile(earlier, "Fixture: not a database either.");
+    await open();
+    expect(told.failed).toEqual(["s1", "s1"]);
+    await seats.close();
+    // The harness started again: tried again, once.
+    const again = seatsOver(dir, told.log);
+    for (let n = 0; n < 2; n += 1) {
+      (await again.hold(OWNER, SEAT_SETTINGS)).release();
+      await again.letGo(OWNER);
+    }
+    expect(told.failed).toEqual(["s1", "s1", "s1"]);
+    await again.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a branched chat opened before the chat it was branched from begins as that chat carried, and the earlier databases are as they were", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  try {
+    await cp(FIXTURE, dir, { recursive: true });
+    const before = await hashes(dir, SESSIONS);
+    const seats = seatsOver(dir, counting().log);
+    seats.ancestors = async ({ chat }) => (chat === "c-2" ? [CHAT] : []);
+    const branch = { user: USER, chat: "c-2", session: "s1" };
+    const held = await seats.hold(branch, SEAT_SETTINGS);
+    try {
+      expect(await held.seat.find(carriedLinesKey("s1"), held.seat.own)).toBeDefined();
+      expect(await held.seat.find("standing:gm", held.seat.own)).toBeDefined();
+    } finally {
+      held.release();
+    }
+    await seats.close();
+    const after = await hashes(dir, SESSIONS);
+    expect([...before].filter(([path, hash]) => after.get(path) !== hash).map(([path]) => path)).toEqual([]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a carry the disk refuses mid-way says each root it could not carry with the disk's own words, where the chat's database cannot hold them too, and carries them once it can", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  const transaction = BunSqliteDatabase.prototype.transaction;
+  try {
+    await cp(FIXTURE, dir, { recursive: true });
+    const file = join(dir, CHAT_DATABASE);
+    // From the chat's database's third commit on, the disk is full: each commit writes and is refused.
+    let commits = 0;
+    BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+      if ((this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+      commits += 1;
+      if (commits < 3) return transaction.call(this, callback as never) as Promise<T>;
+      return transaction.call(this, (async (inside: never) => {
+        await callback(inside);
+        throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+      }) as never) as Promise<T>;
+    } as typeof transaction;
+    const seats = seatsOver(dir, counting().log);
+    const held = await seats.hold(OWNER, SEAT_SETTINGS);
+    const untold = held.untold?.() ?? [];
+    held.release();
+    expect(untold.length).toBeGreaterThan(0);
+    for (const one of untold) {
+      expect(one.unkept).toMatchObject({ code: "seat_uncarried", cause: "database or disk is full" });
+      expect(seats.uncarriedNow(USER, CHAT, one.session)).toMatchObject({ code: "seat_uncarried", cause: "database or disk is full" });
+    }
+    await seats.close();
+    BunSqliteDatabase.prototype.transaction = transaction;
+    const again = seatsOver(dir, counting().log);
+    const whole = await again.hold(OWNER, SEAT_SETTINGS);
+    try {
+      expect((await again.earlier(USER, CHAT, SEAT_SETTINGS)).map((one) => [one.session, "carried" in one.state])).toEqual(ROOTS.map((root) => [root, true]));
+    } finally {
+      whole.release();
+      await again.close();
+    }
+  } finally {
+    BunSqliteDatabase.prototype.transaction = transaction;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an earlier database a killed process left with its log is carried with what its log held, from a copy; its folder, read-only, keeps every file as it was, byte for byte and name for name; and it is carried and told once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  const folder = join(dir, SESSIONS, "s1");
+  try {
+    await cp(FIXTURE, dir, { recursive: true });
+    // A process writes a piece of the session's lines into its earlier database and is killed before it folds its log in.
+    const file = join(folder, "rph.sqlite");
+    const script = `const { Seat } = await import(${JSON.stringify(join(import.meta.dir, "..", "..", "src", "durable", "seat.ts"))}); const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context"); const seat = await Seat.open({ file: ${JSON.stringify(file)}, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined }); const handle = await seat.harness.conversation(await seat.find("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT); await handle.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "Fixture: a line only the log holds.\\n" } } }, BACKGROUND_CONTEXT); globalThis.kept = seat; console.log("written"); setInterval(() => undefined, 60000);`;
+    const child = Bun.spawn([process.execPath, "-e", script], { cwd: join(import.meta.dir, "..", ".."), stdout: "pipe", stderr: "inherit" });
+    const reader = child.stdout.getReader();
+    let heard = "";
+    while (!heard.includes("written")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      heard += new TextDecoder().decode(value);
+    }
+    reader.releaseLock();
+    child.kill(9);
+    await child.exited;
+    expect(heard).toContain("written");
+    expect((await Bun.file(`${file}-wal`).exists()) && (await Bun.file(`${file}-wal`).size) > 0).toBe(true);
+    const before = await listing(folder);
+    // Read-only: the folder and every file in it.
+    for (const [name, hash] of before) if (hash !== "folder") await chmod(join(folder, name), 0o444);
+    await chmod(folder, 0o555);
+    const told = counting();
+    const seats = seatsOver(dir, told.log);
+    const held = await seats.hold(OWNER, SEAT_SETTINGS);
+    expect(held.untold?.()).toEqual([]);
+    held.release();
+    await seats.letGo(OWNER);
+    (await seats.hold(OWNER, SEAT_SETTINGS)).release();
+    await seats.close();
+    expect(told.carried).toEqual(ROOTS);
+    expect(told.failed).toEqual([]);
+    expect(await carriedText(dir, "s1")).toContain("Fixture: a line only the log holds.");
+    expect(await listing(folder)).toEqual(before);
+  } finally {
+    await chmod(folder, 0o755).catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
+  }
 });

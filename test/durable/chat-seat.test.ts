@@ -1,4 +1,4 @@
-// One database for a chat (task 4.112; RPH's `.scratch/lead/4p-90/design.md`, sections 4.7 and 5.1):
+// One database for a chat (task 4.112):
 // every conversation of a chat's agents is in the chat's one database, beside its `sessions/`, its
 // scenes' sessions, its standing sessions and its talks with all beneath them, and no root session of
 // the chat has one of its own; while another process holds the chat's database, a turn in any session
@@ -120,7 +120,7 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
     const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "rph-branch-"));
     const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
     const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
-    const port: DurablePort = { file: async (owner) => join(dir, "chat" in owner ? owner.chat : `_${owner.session}`, "rph.sqlite"), earlier: async (owner) => join(dir, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };
+    const port: DurablePort = { file: async (owner) => join(dir, "chat" in owner ? owner.chat : `_${owner.session}`, "rph.sqlite"), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };
     const seats = new Seats(port, quiet, settings);
     seats.roots = async (_user, chat) => (chat === "c-own" ? ["s-old"] : []);
     seats.ancestors = async ({ chat }) => (chat === "c-1" ? [] : ["c-1"]);

@@ -1,13 +1,15 @@
-// The carry of an earlier build's databases into a chat's one database (task 4.112; RPH's
-// `.scratch/lead/4p-90/design.md`, section 5.3). Until this build, each root session of a chat (a
-// scene's session, a standing session `st-<key>`, a talk thread, a job of the chat) had a database of
-// its own, at the place `DurablePort.earlier` names. Each time a chat's database is opened, before
-// anything runs on it, every earlier root of the chat the host's store names is looked at, and one
-// not carried yet is carried: what the chat goes on from, and nothing more.
+// The carry of an earlier build's databases into a chat's one database (task 4.112). Until this
+// build, each root session of a chat (a scene's session, a standing session `st-<key>`, a talk
+// thread, a job of the chat) had a database of its own, at the place `DurablePort.earlier` names.
+// Each time a chat's database is opened, before anything runs on it, every earlier root of the chat
+// is looked at (those the host's port finds where they lie, and those its store names), and one not
+// carried yet is carried: what the chat goes on from, and nothing more.
 //
-// An earlier database is never opened to write. It is copied (`VACUUM INTO`, held alone for the copy,
-// a second process refused) to a file of the harness's own beside the chat's database, which pi
-// durable opens and moves to its schema where it is behind; the copy is read, and removed. From it:
+// An earlier database is never opened. It is copied byte for byte, with its `-wal` and `-shm` where a
+// killed process left them, to a file of the harness's own beside the chat's database (`copyEarlier`),
+// which alone is opened: its log folded into it, then pi durable moves it to its schema where it is
+// behind; the copy is read, and removed. The earlier files and their folder stay as they were, and
+// need not be writable. From the copy:
 //
 // - each session's lines (`session:<id>`, its `rph.session` pieces) as they stand, into the
 //   conversation `carried:session:<id>`, which the session's reader reads before the session's own;
@@ -24,27 +26,32 @@
 // A sub-agent's work, a kept agent's, and the conversations of a run apart from any call are not
 // carried: nothing goes on from them after a restart.
 //
-// All of one earlier root is written in one commit of the chat's database, with its record
-// (`rph.carried`, by the root): the earlier database's path, its size and time, its SHA-256, the
-// schema it stood at, the sessions whose lines it held (with how many pieces) and the standing keys,
-// and when. A kill in the middle leaves none of it, and the next open carries it again; what a kill
-// left of a copy is removed at the next open, never read. A root whose database could not be read is
-// recorded `uncarried` with its cause, whole, in a commit of its own, and tried again the next time
-// the chat's database is opened; the chat plays on. A carried root's database that changed after it
-// was carried (an earlier build ran on it since) has the lines it gained carried, once. A host that
-// opens databases to read alone carries nothing: what is not carried yet is said so where it is read
+// A root is written in commits of about `durable.carryCommitBytes`, read a page of about as much at a
+// time, each commit with a note of what it made (`rph.carrying`); its record (`rph.carried`, by the
+// root: the earlier database's path, the size and time of its file and of its `-wal`, the SHA-256 of
+// both, the schema it stood at, the sessions whose lines it held with how many pieces, the standing
+// keys, and when) comes in the last, and so does anything of it that can run, a job left live: until
+// that record stands, nothing of the root runs. A kill before it leaves a half carry, which the next
+// open takes out (stopping first anything in it that runs, so the removal is never refused) and
+// carries again; what a kill left of a copy is removed at the next open, never read. A root whose
+// database could not be read is recorded `uncarried` with its cause, whole (where the chat's own
+// database cannot be written, as on a full disk, it is told all the same, and held in this process),
+// and tried again once each time the process starts, and whenever its file or its `-wal` changes
+// size or time; the chat plays on. A carried root's database that changed after it was carried (an
+// earlier build ran on it since) has the lines it gained carried, once. A host that opens databases
+// to read alone carries nothing: what is not carried yet is said so where it is read
 // (`seat_carry_pending`), never read as empty.
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { defineDocFamily, type Conversation, type ConversationId, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { defineDocFamily, type Conversation, type ConversationId, type Cursor, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import type { CarryProgress, DurablePort, JsonValue, Log, SeatUnkept } from "../contract";
 import { errorWords } from "../model/words";
 import { JOBS, jobTask } from "./jobs";
 import { schemaVersion } from "./schema";
 import { KEYS, Seat } from "./seat";
-import { copyDatabase, BunSqliteDatabase } from "./sqlite";
+import { copyEarlier, BunSqliteDatabase } from "./sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "./standing";
 import { PICTURES, TURNS, turnKey } from "./turns";
 import { entriesOf, INPUT, QUEUED, rebuilt, unplaced, VIEW, type Item } from "./view";
@@ -61,10 +68,11 @@ export const CARRIED = defineDocFamily<JsonObject, null>({
 
 /** An earlier root's record in the chat's database (`rph.carried`). */
 export interface CarriedRecord {
-  /** The earlier database, its size and modification time in milliseconds when it was read. */
+  /** The earlier database, its size and modification time in milliseconds when it was read, and its `-wal`'s where one stood. */
   path: string;
   bytes: number;
   mtime: number;
+  wal?: { bytes: number; mtime: number };
   /** When it was carried, or last tried. */
   at: number;
   /** Carried: its SHA-256, the schema it stood at, the sessions whose lines it held with how many pieces, and its standing keys. */
@@ -108,6 +116,27 @@ export interface CarryOptions {
   commitBytes: number;
   /** Told at each root carried, from the carry's start to its end. */
   progress?: (progress: CarryProgress) => void;
+  /** The earlier files this process has tried and could not carry: one is tried again here only where it changed since. */
+  tried: Set<string>;
+  /** The cause of a failure, whole: where the chat's own storage failed, what it failed on. */
+  causeOf: (error: unknown) => string;
+}
+
+/** The size and time of an earlier database's file and of its `-wal`: what marks it changed. */
+interface Mark {
+  bytes: number;
+  mtime: number;
+  wal?: { bytes: number; mtime: number };
+}
+
+function markOf(path: string): Mark {
+  const { size, mtimeMs } = statSync(path);
+  const wal = statSync(`${path}-wal`, { throwIfNoEntry: false });
+  return { bytes: size, mtime: mtimeMs, ...(wal !== undefined ? { wal: { bytes: wal.size, mtime: wal.mtimeMs } } : {}) };
+}
+
+function sameMark(record: CarriedRecord, mark: Mark): boolean {
+  return record.bytes === mark.bytes && record.mtime === mark.mtime && record.wal?.bytes === mark.wal?.bytes && record.wal?.mtime === mark.wal?.mtime;
 }
 
 
@@ -122,33 +151,34 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
   const out: Uncarried[] = [];
   // What a carry a kill cut off left of its copies is removed, never read: the chat's database is held alone, so no other carry of it is under way.
   for (const name of readdirSync(options.folder)) if (name.startsWith("rph.carry-")) rmSync(join(options.folder, name), { force: true, recursive: true });
-  // The roots to look at: each whose earlier database stands, was not forgotten, and is not carried as it stands now.
-  const roots: { root: string; path: string; size: number; mtime: number; known: CarriedRecord | undefined }[] = [];
+  // The roots to look at: each whose earlier database stands, was not forgotten, and is not carried as it stands now; one that could not be carried, only where it changed or this process has not tried it.
+  const roots: { root: string; path: string; mark: Mark; known: CarriedRecord | undefined }[] = [];
   for (const root of options.roots) {
     const path = await options.port.earlier({ user: options.user, chat: options.chat, session: root });
     if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) continue;
-    const { size, mtimeMs } = statSync(path);
+    const mark = markOf(path);
     const known = recordOf(await seat.harness.snapshot(CARRIED, root, seat.own));
     // A session forgotten is never carried back.
     if (known?.forgotten !== undefined) continue;
-    if (known?.carried !== undefined && known.bytes === size && known.mtime === mtimeMs) continue;
-    roots.push({ root, path, size, mtime: mtimeMs, known });
+    if (known?.carried !== undefined && sameMark(known, mark)) continue;
+    if (known?.uncarried !== undefined && sameMark(known, mark) && options.tried.has(path)) continue;
+    roots.push({ root, path, mark, known });
   }
   let done = 0;
-  for (const { root, path, size, mtime, known } of roots) {
-    options.progress?.({ root, of: roots.length, done, bytes: size });
+  for (const { root, path, mark, known } of roots) {
+    options.progress?.({ root, of: roots.length, done, bytes: mark.bytes });
+    options.tried.add(path);
     try {
       // What a carry of it a kill cut left is taken out first; the lines it appended to carried lines that stood stay, and are not carried again.
       const appended = await cleaned(seat, root);
-      const hash = await hashOf(path);
-      if (known?.carried !== undefined && known.carried.hash === hash) await write(seat, root, { ...known, bytes: size, mtime });
-      else await carryRoot(seat, options, root, path, size, mtime, hash, known?.carried, appended);
+      await carryRoot(seat, options, root, path, mark, known?.carried, appended);
     } catch (error) {
-      const cause = errorWords(error);
+      const cause = options.causeOf(error);
       const unkept: SeatUnkept = { code: "seat_uncarried", path, cause };
       // A root carried once whose later lines could not be read keeps its record as it stood: what was carried stands.
       if (known?.carried === undefined) {
-        await write(seat, root, { path, bytes: size, mtime, at: options.now(), uncarried: unkept });
+        // Recorded where the chat's database can be written; told all the same where it cannot.
+        await write(seat, root, { path, ...mark, at: options.now(), uncarried: unkept }).catch(() => undefined);
         out.push({ session: root, unkept });
       }
       options.log.warn("An earlier build's database of a session could not be carried into its chat's database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: options.user, chat: options.chat, session: root, path, cause });
@@ -156,7 +186,7 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
     done += 1;
   }
   const last = roots.at(-1);
-  if (last !== undefined) options.progress?.({ root: last.root, of: roots.length, done, bytes: last.size });
+  if (last !== undefined) options.progress?.({ root: last.root, of: roots.length, done, bytes: last.mark.bytes });
   return out;
 }
 
@@ -177,13 +207,6 @@ function recordOf(value: Readonly<JsonObject> | undefined): CarriedRecord | unde
 
 async function write(seat: Seat, root: string, record: CarriedRecord): Promise<void> {
   await seat.harness.commit(async (tx) => put(await tx.doc(CARRIED, root, null), plain(record)), seat.own);
-}
-
-/** The SHA-256 of a file, read as it stands. */
-async function hashOf(path: string): Promise<string> {
-  const hasher = new Bun.CryptoHasher("sha256");
-  for await (const chunk of Bun.file(path).stream()) hasher.update(chunk);
-  return hasher.digest("hex");
 }
 
 function plain<T>(value: T): JsonObject {
@@ -325,12 +348,18 @@ async function copyWork(tx: Tx, to: ConversationId, entries: readonly EntryRecor
   }
 }
 
-/** One earlier root carried, in one commit: as the header says; `before`, what an earlier carry of it took, where its database changed since. */
-async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: string, bytes: number, mtime: number, hash: string, before: CarriedRecord["carried"] | undefined, appended: Record<string, number>): Promise<void> {
+/** One earlier root carried: as the header says; `before`, what an earlier carry of it took, where its database changed since. */
+async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: string, mark: Mark, before: CarriedRecord["carried"] | undefined, appended: Record<string, number>): Promise<void> {
   const copy = join(options.folder, `rph.carry-${root.replace(/[^A-Za-z0-9_-]/g, "-")}.sqlite`);
   removeCopy(copy);
   try {
-    copyDatabase(path, copy);
+    const hash = copyEarlier(path, copy);
+    // The same bytes as were carried: only its mark is new.
+    if (before !== undefined && before.hash === hash) {
+      const known = recordOf(await seat.harness.snapshot(CARRIED, root, seat.own))!;
+      await write(seat, root, { ...known, bytes: mark.bytes, mtime: mark.mtime, ...(mark.wal !== undefined ? { wal: mark.wal } : {}) });
+      return;
+    }
     const keys = documentKeys(copy);
     const db = new Database(copy, { readonly: true });
     let version: number | undefined;
@@ -341,7 +370,7 @@ async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: 
     }
     const earlier = await Seat.open({ file: copy, ownCopy: true, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, takenUp: () => true, report: () => undefined });
     try {
-      await carryFrom(seat, earlier, options, root, keys, { path, bytes, mtime, hash, ...(version !== undefined ? { version } : {}) }, before, appended);
+      await carryFrom(seat, earlier, options, root, keys, { path, ...mark, hash, ...(version !== undefined ? { version } : {}) }, before, appended);
     } finally {
       await earlier.close();
     }
@@ -388,9 +417,34 @@ async function cleaned(seat: Seat, root: string): Promise<Record<string, number>
   if (note === undefined) return {};
   const made: ConversationId[] = [];
   for (const id of note.made) if ((await seat.harness.conversation(id as ConversationId, seat.own)) !== undefined) made.push(id as ConversationId);
-  const taken = await seat.harness.forget(made, { documents: [...note.documents, { kind: CARRYING.definition.kind, key: root }] }, seat.own);
+  const documents = [...note.documents, { kind: CARRYING.definition.kind, key: root }];
+  let taken = await seat.harness.forget(made, { documents }, seat.own);
+  if (taken.status === "busy") {
+    // Nothing of a half carry may run: what does in what it made, or beneath it, is stopped and waited for, and the removal asked again.
+    for (const id of await liveUnder(seat, made)) {
+      await seat.harness.abortTask(id, seat.own);
+      await seat.harness.waitForTask(id, seat.own).catch(() => undefined);
+    }
+    taken = await seat.harness.forget(made, { documents }, seat.own);
+  }
   if (taken.status !== "forgotten") throw new Error(`What a cut-off carry of ${root} left could not be taken out: ${taken.status}.`);
   return { ...note.appended };
+}
+
+/** The tasks not ended in `conversations`, or in any conversation owned beneath one of them. */
+async function liveUnder(seat: Seat, conversations: readonly ConversationId[]): Promise<TaskId[]> {
+  const under = new Set<ConversationId>(conversations);
+  let cursor: Cursor | undefined;
+  const owners = new Map<ConversationId, ConversationId>();
+  for (;;) {
+    const page = await seat.harness.commit((tx) => tx.scanConversations({}, 500, cursor), seat.own);
+    for (const record of page.items) if (record.owner !== undefined) owners.set(record.id, record.owner.conversationId);
+    if (page.next === undefined) break;
+    cursor = page.next;
+  }
+  // Ownership points from a newer conversation to an older one: a pass in id order closes it.
+  for (const [id, owner] of [...owners].sort((a, b) => a[0] - b[0])) if (under.has(owner)) under.add(id);
+  return (await seat.harness.inspect(seat.own)).tasks.filter((task) => task.record.state.status !== "terminal" && under.has(task.record.conversationId)).map((task) => task.record.id as TaskId);
 }
 
 /**
@@ -423,7 +477,7 @@ class Commits {
   }
 
   /** Commits what is gathered, with the note; `last`, with the root's record written and the note retired. */
-  async flush(last?: (tx: Tx) => Promise<void>): Promise<void> {
+  async flush(last?: (tx: Tx, note: CarryNote) => Promise<void>): Promise<void> {
     if (this.#writes.length === 0 && last === undefined) return;
     const writes = this.#writes;
     this.#writes = [];
@@ -434,7 +488,7 @@ class Commits {
       const now: CarryNote = { made: [...committed.made], documents: [...committed.documents], appended: { ...committed.appended } };
       for (const write of writes) await write(tx, now);
       if (last !== undefined) {
-        await last(tx);
+        await last(tx, now);
         await tx.retireDoc(CARRYING, this.#root);
       } else put(await tx.doc(CARRYING, this.#root, null), plain(now));
       return now;
@@ -473,12 +527,16 @@ function sizeOf(value: unknown): number {
 }
 
 /** Each entry of the conversation `id` of `seat`, oldest first, a page at a time. */
-async function* pagesOf(seat: Seat, id: ConversationId, context: Context): AsyncGenerator<EntryRecord> {
+async function* pagesOf(seat: Seat, id: ConversationId, context: Context, bound: number): AsyncGenerator<EntryRecord> {
   const handle = await seat.harness.conversation(id, context);
   if (handle === undefined) return;
   let cursor: Parameters<Conversation["entries"]>[2];
+  // A page of about `bound` bytes: as many entries as the last page's held, each at least one, and at most 200.
+  let limit = 1;
   for (;;) {
-    const page = await handle.entries({ order: "ascending" }, 200, cursor, context);
+    const page = await handle.entries({ order: "ascending" }, limit, cursor, context);
+    const bytes = page.items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
+    limit = page.items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((bound * page.items.length) / Math.max(1, bytes))));
     yield* page.items;
     if (page.next === undefined) return;
     cursor = page.next;
@@ -486,12 +544,14 @@ async function* pagesOf(seat: Seat, id: ConversationId, context: Context): Async
 }
 
 /** One earlier root's carry, in commits of a bounded size: as the header says; `before`, what an earlier carry of it took, where its database changed since; `appended`, the pieces of lines a carry a kill cut had appended, by session. */
-async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root: string, keys: Map<string, string[]>, file: { path: string; bytes: number; mtime: number; hash: string; version?: number }, before: CarriedRecord["carried"] | undefined, appended: Record<string, number>): Promise<void> {
+async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root: string, keys: Map<string, string[]>, file: Mark & { path: string; hash: string; version?: number }, before: CarriedRecord["carried"] | undefined, appended: Record<string, number>): Promise<void> {
   const from = earlier.own;
   const own = seat.own;
   const conversations = keys.get("rph.key") ?? [];
   const free = async (key: string): Promise<boolean> => (await seat.find(key, own)) === undefined;
   const commits = new Commits(seat, root, options.commitBytes, appended);
+  /** What enters only with the root's record: anything of it that can run. */
+  const last: ((tx: Tx, note: CarryNote) => Promise<void>)[] = [];
 
   // Each session's lines: the pieces an earlier carry, or one a kill cut, took are not taken again.
   const sessions: Record<string, number> = { ...(before?.sessions ?? {}) };
@@ -504,7 +564,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     const target = new Target(carriedLinesKey(session), await seat.find(carriedLinesKey(session), own));
     const stood = target.id !== undefined;
     let n = 0;
-    for await (const piece of pagesOf(earlier, id, from)) {
+    for await (const piece of pagesOf(earlier, id, from, options.commitBytes)) {
       if (piece.kind !== "rph.session") continue;
       n += 1;
       if (n <= skip) continue;
@@ -530,7 +590,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
       if (key.startsWith("standing:") || key.startsWith("talk:")) {
         const moved = new Places();
         places.set(key, moved);
-        for await (const entry of pagesOf(earlier, id, from)) {
+        for await (const entry of pagesOf(earlier, id, from, options.commitBytes)) {
           await commits.add(sizeOf(entry.model) + sizeOf(entry.data), async (tx, note) => {
             moved.set(entry.id, (await tx.appendEntry(await target.in(seat, tx, note), draftOf(entry, moved))).id);
           });
@@ -578,7 +638,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
         note.documents.push({ kind: INDEX.definition.kind, key });
       });
     }
-    // A job's run the earlier build left live: a new task of the job, holding the batches its task there had kept.
+    // A job's run the earlier build left live: a new task of the job, holding the batches its task there had kept, made in the last commit.
     for (const id of keys.get("rph.job") ?? []) {
       const kept = await earlier.harness.snapshot(JOBS, id, from);
       const task = kept !== undefined ? await earlier.harness.getTask(kept.task as TaskId, from) : undefined;
@@ -589,7 +649,8 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
       const batches = isObject(state.checkpoint) ? state.checkpoint["batches"] : [];
       const definition = jobTask(seat);
       const anchor = new Target(`job:${id}`);
-      await commits.add(entries.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), sizeOf(batches)), async (tx, note) => {
+      // A live job's task can run: it enters with the root's record, in the last commit, so no half carry holds it.
+      last.push(async (tx, note) => {
         const made = await tx.createTask(definition, { job: id, batches: (Array.isArray(batches) ? batches : []) as never }, { ownership: { kind: "conversation" }, conversationId: await anchor.in(seat, tx, note) });
         const owned = await tx.createConversation({ ownership: { kind: "task", taskId: made } });
         await copyWork(tx, owned.id, entries);
@@ -601,8 +662,11 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     }
   }
   // The root's record, last, the note retired with it: until it stands, the root is not carried.
-  const record: CarriedRecord = { path: file.path, bytes: file.bytes, mtime: file.mtime, at: options.now(), carried: { hash: file.hash, ...(file.version !== undefined ? { version: file.version } : {}), sessions, keys: [...new Set([...(before?.keys ?? []), ...standingKeys])] } };
-  await commits.flush(async (tx) => put(await tx.doc(CARRIED, root, null), plain(record)));
+  const record: CarriedRecord = { path: file.path, bytes: file.bytes, mtime: file.mtime, ...(file.wal !== undefined ? { wal: file.wal } : {}), at: options.now(), carried: { hash: file.hash, ...(file.version !== undefined ? { version: file.version } : {}), sessions, keys: [...new Set([...(before?.keys ?? []), ...standingKeys])] } };
+  await commits.flush(async (tx, note) => {
+    for (const write of last) await write(tx, note);
+    put(await tx.doc(CARRIED, root, null), plain(record));
+  });
   options.log.info("An earlier build's database of a session was carried into its chat's database.", { user: options.user, chat: options.chat, session: root, path: file.path, bytes: file.bytes, sessions: Object.keys(sessions), keys: standingKeys, commits: commits.made });
 }
 

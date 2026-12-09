@@ -39,6 +39,8 @@
 
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import type { Clock, Environment, Log, Scope } from "../../contract/index";
 import { folderApprovals } from "./approvals";
 import packageJson from "../../../package.json";
@@ -141,6 +143,11 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
               site.serves(owner);
               const base = owner.chat !== undefined ? await site.chatFolder({ user: owner.user, chat: owner.chat, session: owner.session }) : join(site.files, JOBS_FOLDER, sha256(owner.user));
               return join(base, SESSIONS_FOLDER, safeId("session", owner.session), "rph.sqlite");
+            },
+            async earlierSessions(owner: { user: string; chat: string }) {
+              const folder = join(await site.chatLevel(owner), SESSIONS_FOLDER);
+              const names = await readdir(folder).catch(() => [] as string[]);
+              return names.filter((name) => existsSync(join(folder, name, "rph.sqlite"))).sort();
             },
             ...(options.durable === "read" ? { readOnly: true as const } : {}),
           },

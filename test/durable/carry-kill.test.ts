@@ -30,7 +30,7 @@ const chatOf = (dir: string): string => join(dir, "files", "chats", CHARACTER, C
 
 function portOf(dir: string): DurablePort {
   const chat = chatOf(dir);
-  return { file: async (owner) => ("chat" in owner ? join(chat, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlier: async (owner) => join(chat, "sessions", owner.session, "rph.sqlite") };
+  return { file: async (owner) => ("chat" in owner ? join(chat, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(chat, "sessions", owner.session, "rph.sqlite") };
 }
 
 /** Seats over a laid fixture, with its roots. */
@@ -167,8 +167,9 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
 
   test("a process killed between two commits of one root's carry, or in one of them, leaves that root not carried; the next open takes out what it left, carries it whole, and holds what an uncut carry holds", async () => {
     const whole = await carried(await laid());
-    // In commits of one record each: the first root takes nine, the second twenty-six. The moment after the first root's third commit, after the second root's sixth (its fifteenth), and in the second root's tenth, written and not committed.
-    for (const at of ["between:3", "between:15", "commit:19"]) {
+    // In commits of one record each: the first root (the job's, whose record and live job are its last commit) takes eight, the second twenty-six. In each of the first root's commits, written and not committed, and the moment after each; in the second root's first commit; after the second root's sixth (the fourteenth) and in its tenth.
+    const first = Array.from({ length: 8 }, (_, n) => [`commit:${n + 1}`, `between:${n + 1}`]).flat();
+    for (const at of [...first, "commit:9", "between:14", "commit:18"]) {
       const dir = await laid();
       const before = await hashes(dir);
       await killed(dir, at, 0);
@@ -177,5 +178,5 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
       const now = await hashes(dir);
       expect([...before].filter(([path, hash]) => now.get(path) !== hash).map(([path]) => path)).toEqual([]);
     }
-  }, 60_000);
+  }, 180_000);
 }

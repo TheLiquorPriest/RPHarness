@@ -258,7 +258,7 @@ function words(r: Rig, to: string, text: string, more: Partial<Parameters<Standi
 
 /** The failure of a hold of the database at `file`, which does not open, as the seats meet one. */
 async function failedHold(file: string): Promise<unknown> {
-  const seats = new Seats({ file: async () => file, earlier: async () => file, readOnly: true }, { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" }, async () => {
+  const seats = new Seats({ file: async () => file, earlierSessions: async () => [], earlier: async () => file, readOnly: true }, { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" }, async () => {
     throw new Error("Fixture: the disk is gone.");
   });
   return seats.hold({ user: USER, chat: CHAT, session: "st-gm" }, seats.latest).then(

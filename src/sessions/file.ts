@@ -407,6 +407,70 @@ export function parseSession(text: string): ParsedSession {
 }
 
 /**
+ * The lines a session was given while the earlier build's lines of it could not be read (its root's
+ * earlier database not carried yet: the session began again, with a header of its own), joined onto
+ * those lines once they are carried, so the session reads whole under the earlier header: the later
+ * part's header is left out, each entry of it that began a tree hangs where it would have hung had
+ * the earlier lines been read (a turn under the turn its request followed, as `SessionLog.anchor`
+ * finds it; anything else at the earlier lines' leaf), and an id of it the earlier lines hold already
+ * is told apart (`<id>~2`), wherever the later part names it. The same lines are joined the same way
+ * at every read. Nothing stored is changed. Answers what each later piece of lines reads as.
+ */
+export function joinedOnto(earlier: string): (lines: string) => string {
+  const parsed = parseSession(earlier);
+  const log = new SessionLog(parsed.entries);
+  const taken = new Set(parsed.entries.map((entry) => entry.id));
+  const renamed = new Map<string, string>();
+  const named = (value: unknown): unknown => {
+    if (typeof value === "string") return renamed.get(value) ?? value;
+    if (Array.isArray(value)) return value.map(named);
+    if (isMapping(value)) return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, named(field)]));
+    return value;
+  };
+  let first = true;
+  return (lines) =>
+    lines
+      .split("\n")
+      .flatMap((line): string[] => {
+        if (line.trim() === "") return [line];
+        let value: unknown;
+        try {
+          value = JSON.parse(line);
+        } catch {
+          return [line];
+        }
+        const opening = first;
+        first = false;
+        if (!isMapping(value)) return [line];
+        if (opening && isHeader(value)) return [];
+        if (!isEntry(value)) return [line];
+        const id = value["id"] as string;
+        if (taken.has(id)) {
+          let n = 2;
+          while (taken.has(`${id}~${n}`)) n += 1;
+          renamed.set(id, `${id}~${n}`);
+        }
+        const entry = named(value) as Record<string, unknown>;
+        taken.add(entry["id"] as string);
+        if (entry["parent"] === null) entry["parent"] = entry["type"] === "turn" ? log.anchor(typeof entry["follows"] === "string" ? entry["follows"] : undefined) : log.leaf;
+        return [JSON.stringify(entry)];
+      })
+      .join("\n");
+}
+
+/** Whether a piece of a session's lines begins as a session does: with its header. */
+export function beginsSession(lines: string): boolean {
+  const line = lines.split("\n").find((one) => one.trim() !== "");
+  if (line === undefined) return false;
+  try {
+    const value: unknown = JSON.parse(line);
+    return isMapping(value) && isHeader(value);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A session's entries as a tree, with where it stands. The path is followed by parent from an
  * entry up to the first. What stands is worked out as each entry is added, in the order of the
  * file:

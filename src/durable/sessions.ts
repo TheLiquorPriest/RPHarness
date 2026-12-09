@@ -20,9 +20,10 @@ import type { DurablePort, RunScope, StorePort } from "../contract";
 import type { CarriedFile, SessionDatabase, SessionPiece } from "../sessions/book";
 import { carriedLinesKey } from "./carry";
 import type { SeatOwner, SeatSettings, Seats } from "./seats";
-import type { Conversation } from "@earendil-works/pi-durable";
+import type { Conversation, EntryRecord } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 import { entriesOf } from "./view";
+import { beginsSession, joinedOnto } from "../sessions/file";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
 
 /** A piece of a session's lines, as its database keeps it. */
@@ -95,13 +96,19 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
       if (!(await there(ownerOf(scope.user, scope.chat, root)))) return [];
       // A read finds the session's conversations and makes none: a database that never kept its lines gives no pieces. What was carried of an earlier build's goes first.
       return onSeat(scope, root, false, async (conversation, carried, context) => {
-        const entries = [...(carried !== undefined ? await entriesOf(carried, context) : []), ...(conversation !== undefined ? await entriesOf(conversation, context) : [])];
-        return entries.flatMap((entry): SessionPiece[] => {
-          const data = entry.data;
-          if (entry.kind !== SESSION_LINES || typeof data !== "object" || data === null || Array.isArray(data) || typeof data.lines !== "string") return [];
-          const carried = carriedOf(data);
-          return [{ lines: data.lines, ...(carried !== undefined ? { carried } : {}) }];
-        });
+        const piecesOf = (entries: readonly EntryRecord[]): SessionPiece[] =>
+          entries.flatMap((entry): SessionPiece[] => {
+            const data = entry.data;
+            if (entry.kind !== SESSION_LINES || typeof data !== "object" || data === null || Array.isArray(data) || typeof data.lines !== "string") return [];
+            const carried = carriedOf(data);
+            return [{ lines: data.lines, ...(carried !== undefined ? { carried } : {}) }];
+          });
+        const earlier = carried !== undefined ? piecesOf(await entriesOf(carried, context)) : [];
+        const own = conversation !== undefined ? piecesOf(await entriesOf(conversation, context)) : [];
+        // Lines given while the earlier ones could not be read began the session again: joined onto them, it reads whole under one header.
+        if (earlier.length === 0 || own.length === 0 || !beginsSession(own[0]!.lines)) return [...earlier, ...own];
+        const join = joinedOnto(earlier.map((piece) => piece.lines).join(""));
+        return [...earlier, ...own.map((piece) => ({ ...piece, lines: join(piece.lines) }))];
       });
     },
     async append(scope, root, lines, carried?: CarriedFile) {
@@ -116,21 +123,35 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
     },
     async sessions(user, chat) {
       const prefix = `${ROOTS}/${chatSegment(chat)}/`;
-      const out: string[] = [];
+      const out = new Set<string>();
       for (const key of await store.list({ user }, prefix)) {
         const root = await store.get({ user }, key);
-        if (typeof root === "string" && (await there(ownerOf(user, chat, root)))) out.push(idOfSegment(key.slice(prefix.length)));
+        if (typeof root === "string" && (await there(ownerOf(user, chat, root)))) out.add(idOfSegment(key.slice(prefix.length)));
       }
-      return out;
+      // And those whose lines an earlier database held that was carried, though the store names no root for them: each earlier database names its own sessions.
+      if (chat !== undefined) {
+        try {
+          for (const record of (await seats.carried(user, chat, settings())).values()) for (const session of Object.keys(record.carried?.sessions ?? {})) out.add(session);
+        } catch (error) {
+          if (seats.heldElsewhere(error) === undefined) throw error;
+        }
+      }
+      return [...out];
     },
     async unkept(scope) {
       if (scope.chat === undefined) return undefined;
       const root = (await store.get(scope, rootKey(scope.chat, scope.session))) ?? scope.session;
       if (typeof root !== "string" || statSync(await port.earlier({ user: scope.user, chat: scope.chat, session: root }), { throwIfNoEntry: false })?.isFile() !== true) return undefined;
-      // A host that reads alone carries nothing: an earlier database not carried yet is said so, and what is read is what the chat's database holds.
+      // A host that reads alone carries nothing: an earlier database not carried yet is said so, and what is read is what the chat's database holds; one beside a writer that holds the chat says it cannot know (`seat_held`).
       const pending = await seats.pendingCarry(ownerOf(scope.user, scope.chat, root), settings());
       if (pending !== undefined) return pending;
-      return (await seats.carried(scope.user, scope.chat, settings())).get(root)?.uncarried;
+      try {
+        return (await seats.carried(scope.user, scope.chat, settings())).get(root)?.uncarried ?? seats.uncarriedNow(scope.user, scope.chat, root);
+      } catch (error) {
+        const held = seats.heldElsewhere(error);
+        if (held !== undefined) return held;
+        throw error;
+      }
     },
     async live(scope) {
       const root = (await store.get(scope, rootKey(scope.chat, scope.session))) ?? scope.session;

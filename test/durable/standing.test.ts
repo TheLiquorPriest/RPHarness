@@ -30,7 +30,7 @@ const LOG: Log = { debug: () => undefined, info: () => undefined, warn: () => un
 const USAGE = { calls: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 5 };
 
 function portOver(dir: string): DurablePort {
-  return { file: async (owner) => ("chat" in owner ? join(dir, owner.user, owner.chat, "rph.sqlite") : join(dir, owner.user, "_", owner.session, "rph.sqlite")), earlier: async (owner) => join(dir, owner.user, owner.chat ?? "_", owner.session, "rph.sqlite") };
+  return { file: async (owner) => ("chat" in owner ? join(dir, owner.user, owner.chat, "rph.sqlite") : join(dir, owner.user, "_", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.user, owner.chat ?? "_", owner.session, "rph.sqlite") };
 }
 
 function scopeOf(chat: string): Scope {

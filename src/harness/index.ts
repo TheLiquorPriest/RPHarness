@@ -109,7 +109,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user));
-  seats.roots = (user, chat) => earlierRoots(env.store, user, chat);
+  // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
+  const durablePort = env.durable;
+  seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
   // The carry of a chat's earlier databases at its open is a run of its own, with no agent, told at each root from its start to its end to the host's trace and the chat's live view (`carry`).
   const carries = new Map<string, { run: string; seq: number }>();

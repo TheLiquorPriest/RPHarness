@@ -28,11 +28,11 @@ export const DURABLE = worded(
     progress: { key: "durable.progressMs", takes: { type: "whole", least: 0 }, default: 100, perConnection: false, levels: PROCESS, at: "durable.progressMs" },
     // pi durable's own: about this much of an answer is what a crash may lose.
     persistWithin: { key: "durable.persistWithinMs", takes: { type: "whole", least: 0 }, default: 1000, perConnection: false, levels: PROCESS, at: "durable.persistWithinMs" },
-    // A chat's database grows with its chat: at 16 KB a page a long chat's forget with its vacuum, the copy a branch begins as and each turn's commit are the fastest of 1, 4, 8 and 16 KB, for a file 7 to 10 % larger than at 1 KB. SQLite takes powers of two from 512 to 65536.
+    // A chat's database grows with its chat: measured on invented chats of two shapes (a long chat whose lead keeps its whole prompt each turn, and sixty-four agents' sessions of two hundred turns), at 16 KB a page a forget with its vacuum, the copy a branch begins as and each turn's commit were the fastest of 1, 4, 8 and 16 KB, for a file 7 to 10 % larger than at 1 KB. SQLite takes powers of two from 512 to 65536.
     pageBytes: { key: "durable.pageBytes", takes: { type: "whole", least: 512, most: 65536 }, default: 16384, perConnection: false, levels: PROCESS, at: "durable.pageBytes" },
-    // The carry of an earlier build's databases into a chat's holds about a commit's worth of records in memory at a time, and the process many times that: at 1 MiB, ten times the larger real chat's earlier databases (391 MB) peak at 219 MB, at 8 MiB at 440 MB, at 16 MiB or more at 610 to 675 MB, in the same time; below 1 MiB, 183 MB at the least (`.scratch/lead/4p-90/probe/carry-memory.md`).
+    // The carry of an earlier build's databases into a chat's holds about a commit's worth of records in memory at a time, and the process some times that, whatever the database's size: measured on invented earlier databases of one root whose records are large (answers of a quarter of a megabyte), at 1 MiB roots of 10 MB, 100 MB and 1 GB peaked at about 80, 130 and 210 MB; the 1 GB root at a quarter of a MiB at 160 MB and a third slower, at 4 MiB at 400 MB and at 16 MiB at 590 MB, barely faster.
     carryCommit: { key: "durable.carryCommitBytes", takes: { type: "whole", least: 0 }, default: 1048576, perConnection: false, levels: PROCESS, at: "durable.carryCommitBytes" },
-    // A database of no chat (a job's or a talk's own) mostly holds little: empty, it is about 35 KB at 1 KB a page and 464 KB at 16 KB.
+    // A database of no chat (a job's or a talk's own) mostly holds little: empty, it measured about 35 KB at 1 KB a page and 464 KB at 16 KB.
     ownPageBytes: { key: "durable.ownPageBytes", takes: { type: "whole", least: 512, most: 65536 }, default: 1024, perConnection: false, levels: PROCESS, at: "durable.ownPageBytes" },
   },
   DURABLE_WORDS,

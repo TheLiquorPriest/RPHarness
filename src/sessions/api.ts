@@ -4,7 +4,7 @@
 // compaction asked for, and each session as it stands now. Every change is told as it happens, to
 // the host's trace and the chat's live view (§13.1: RPH reports everything it does). Code never
 // closes a session for its size, and nothing here is a step of a turn.
-import type { CompactionView, CompactView, EarlierStore, ForgetView, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
+import type { CompactionView, CompactView, EarlierStore, ForgetView, FilesPort, JsonObject, Log, Scope, SeatUnkept, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
 import { joined } from "../agents/attachments";
 import type { HookAnswer } from "../external/hooks";
 import type { TemplatePart } from "../files/api";
@@ -240,11 +240,20 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
       }),
 
     get: async (scope) => {
-      const seen = await book.with(scope, (file) => (file.header === undefined && file.log.entries.length === 0 ? undefined : view(file, scope)));
+      let unkept: SeatUnkept | undefined;
+      let seen: SessionView | undefined;
+      try {
+        seen = await book.with(scope, (file) => (file.header === undefined && file.log.entries.length === 0 ? undefined : view(file, scope)));
+      } catch (error) {
+        // A host that reads alone, beside a writer that holds the chat's database: the session is as the chat's index last saw it, and says it cannot be read here now.
+        const held = error as { code?: unknown; path?: unknown };
+        if (held.code !== "seat_held" || typeof held.path !== "string") throw error;
+        unkept = { code: "seat_held", path: held.path };
+      }
       if (seen !== undefined) return lived(await placed(seen));
-      // Nothing of it can be read here, where an earlier build's database of it stands uncarried and the host reads alone: it is as the chat's index last saw it, said so, never answered as none.
-      const unkept = scope.chat !== undefined ? await book.unkept(scope) : undefined;
-      const indexed = unkept?.code === "seat_carry_pending" && scope.chat !== undefined ? (await d.listing.all(scope.user, scope.chat))?.find((one) => one.id === scope.session) : undefined;
+      // Nothing of it can be read here, where an earlier build's database of it stands uncarried (or the host reads alone and has not been given it yet): it is as the chat's index last saw it, said so, never answered as none.
+      unkept ??= scope.chat !== undefined ? await book.unkept(scope) : undefined;
+      const indexed = unkept !== undefined && scope.chat !== undefined ? (await d.listing.all(scope.user, scope.chat))?.find((one) => one.id === scope.session) : undefined;
       return indexed !== undefined ? { ...indexed, unkept: unkept! } : undefined;
     },
 

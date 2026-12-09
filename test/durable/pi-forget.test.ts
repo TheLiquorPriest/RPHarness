@@ -1,5 +1,5 @@
-// The removal of conversations the patch of pi durable proposes (P-forget, RPH's `.scratch/lead/4p-90/design.md`,
-// section 5.4), in the form of Pi's own tests: `Harness.forget()` over the harness's SQLite adapter, Pi's storage
+// The removal of conversations the patch of pi durable proposes (P-forget, task 4.112), in the form of
+// Pi's own tests: `Harness.forget()` over the harness's SQLite adapter, Pi's storage
 // suite with its new cases over that adapter and over Pi's memory storage. A removal takes a conversation and
 // everything owned beneath it; a fork of it that stays reads as before, after a reopen too; nothing of another
 // conversation goes; no id is minted again; work under way refuses it and removes nothing; a plan removes nothing; a

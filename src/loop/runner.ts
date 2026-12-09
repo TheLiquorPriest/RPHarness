@@ -907,25 +907,17 @@ export class AgentRunner {
   }
 
   /**
-   * The tools its work holds as loaded (each a later system message adds), found again by its
-   * searcher (`LoopTool.finds`) and made its own again, where this process has not: those its work
-   * last took away stay let go. A tool out of its reach now stays out, and its next request takes it
-   * away.
+   * The tools its work holds as loaded, found again by its searcher (`LoopTool.finds`) and made its
+   * own again, where this process has not: those its work declares now, as pi-ai reads its system
+   * messages (`getCurrentTools`), offered; those it declared once and declares no more, let go. A
+   * tool out of its reach now stays out, and its next request takes it away.
    */
   async #reload(): Promise<void> {
     if (this.#reloaded) return;
     this.#reloaded = true;
     if (!this.#loads) return;
-    const added = new Set<string>();
-    const removed = new Set<string>();
-    for (const message of this.#pi.state.messages) {
-      if (message.role !== "system") continue;
-      for (const tool of message.toolsAdded ?? []) {
-        added.add(tool.name);
-        removed.delete(tool.name);
-      }
-      for (const tool of message.toolsRemoved ?? []) removed.add(tool.name);
-    }
+    const standing = this.#declaredInWork();
+    const added = new Set(this.#pi.state.messages.flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []).map((tool) => tool.name) : [])));
     const finds = [...this.#own.values()].find((tool) => tool.finds !== undefined)?.finds;
     if (added.size === 0 || finds === undefined) return;
     const found = await Promise.all([...added].filter((name) => !this.#own.has(name)).map((name) => finds(name, this.agent, this.#o.trace.scope)));
@@ -933,7 +925,7 @@ export class AgentRunner {
     if (tools.length === 0) return;
     for (const declared of await this.#pi.load(this.#holdLoaded(tools))) {
       this.#loaded.set(declared.name, { declared, since: this.#calls });
-      if (removed.has(declared.name)) this.#letGo.set(declared.name, undefined);
+      if (!standing.has(declared.name)) this.#letGo.set(declared.name, undefined);
     }
     await this.#pi.offer(this.#offered());
   }
@@ -953,15 +945,9 @@ export class AgentRunner {
     return [...this.#loaded.keys()].filter((name) => !this.#letGo.has(name));
   }
 
-  /** The tools later system messages of its work declare now (each one's last word, taken away or added), by name, each as last declared. */
+  /** The tools later system messages of its work declare now, as pi-ai reads them (`getCurrentTools`), by name. */
   #declaredInWork(): Map<string, Tool> {
-    const declared = new Map<string, Tool>();
-    for (const message of this.#pi.state.messages) {
-      if (message.role !== "system") continue;
-      for (const tool of message.toolsRemoved ?? []) declared.delete(tool.name);
-      for (const tool of message.toolsAdded ?? []) declared.set(tool.name, tool);
-    }
-    return declared;
+    return new Map(getCurrentTools(this.#pi.state.messages).map((tool) => [tool.name, tool]));
   }
 
   /** Its tools loaded by search, as `tool_search` and `window` hold them (`LoopToolCtx.loads`). */

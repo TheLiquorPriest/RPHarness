@@ -164,6 +164,100 @@ test("on a model that loads them, a search's finds are loaded: declared once, af
   expect(declared.find((tool) => tool.name === "tool_search")?.description).toStartWith("Finds the tools you can use beyond your own, by words in their names, families and descriptions, and loads each one it shows: from your next call it is a tool of your own, called by its own name. Each tool found");
 });
 
+/** The ledger's parameters as its host gives them: as first loaded, and two changes of them. */
+const SHAPES: Record<"first" | "book" | "shelf", JsonValue> = {
+  first: { type: "object", properties: { holder: { type: "string" } }, required: ["holder"] },
+  book: { type: "object", properties: { holder: { type: "string" }, book: { type: "string" } }, required: ["holder", "book"] },
+  shelf: { type: "object", properties: { holder: { type: "string" }, shelf: { type: "string" } }, required: ["holder", "shelf"] },
+};
+
+for (const [label, second] of [
+  ["changed once, then left as it is", "book"],
+  ["changed twice", "shelf"],
+  ["changed, then changed back", "first"],
+] as const) {
+  test(`a job's loaded tool across two restarts, ${label}, a call waiting on the owner's word across each: it stays the keeper's own, declared as it stands, and runs on his yes`, async () => {
+    const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tool_search]\n---\nFixture keeper: you keep the books.\n";
+    const told: ApprovalAsk[] = [];
+    const waits: { count: number; resolve: () => void }[] = [];
+    const toldAt = (count: number): Promise<void> => {
+      if (told.length >= count) return Promise.resolve();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      waits.push({ count, resolve });
+      return promise;
+    };
+    const approvals: ApprovalsPort = {
+      permission: async (_scope, lane) => (lane === "engine" ? "confirm" : "auto"),
+      asked: async (_scope, ask) => {
+        told.push(ask);
+        for (const wait of waits) if (told.length >= wait.count) wait.resolve();
+        return undefined;
+      },
+      settled: async () => undefined,
+    };
+    const ran: JsonValue[] = [];
+    const s = (open = await stage({
+      durable: true,
+      speaks: LOADS,
+      approvals,
+      files: { ".agents/keeper.md": KEEPER },
+      tools: { ledger_open: { tier: "write", lane: "engine", family: "money", description: "Fixture: opens a ledger for a holder.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async (args) => (ran.push(args), said("Ledger opened.")) } },
+      answers: [
+        { pieces: [{ call: "tool_search", args: { words: "ledger" }, id: "search-1" }] },
+        { pieces: [{ call: "ledger_open", args: { holder: "Mira" }, id: "own-1" }] },
+        { pieces: [{ call: "ledger_open", args: { holder: "Mira", book: "blue" }, id: "own-2" }] },
+        // own-2 still fits a tool left as it is, or changed back (an argument more is taken): only where it does not is there an own-3.
+        ...(second === "shelf" ? [{ pieces: [{ call: "ledger_open", args: { holder: "Mira", shelf: "top" }, id: "own-3" }] }] : []),
+        { pieces: [{ text: "Fixture: the ledger is open." }] },
+      ],
+    }));
+    /** The host's manifests, its own and each session's, give the tool `shape`. */
+    const setTo = async (shape: keyof typeof SHAPES): Promise<void> => {
+      for (const file of ["host/tools.json", ...(await Array.fromAsync(new Bun.Glob("host/chats/*/sessions/*/tools.json").scan({ cwd: s.dir })))]) {
+        const listed = JSON.parse(await readFile(join(s.dir, file), "utf8")) as { tools: { name: string; parameters: JsonValue }[] };
+        for (const one of listed.tools) if (one.name === "ledger_open") one.parameters = SHAPES[shape];
+        await writeFile(join(s.dir, file), JSON.stringify(listed));
+      }
+    };
+    /** Restarts the process once what the call waiting keeps of its question has landed, and takes the job up. */
+    const restart = async () => {
+      while ((await s.harness.jobs.list({ user: USER })).jobs[0]?.state !== "running") await s.clock.idle();
+      await s.clock.idle();
+      const harness = await s.restart(true);
+      await harness.jobs.list({ user: USER });
+      return harness;
+    };
+    await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture: open the ledger." });
+    await toldAt(1);
+    await setTo("book");
+    await restart();
+    // own-1 does not fit the changed tool: its next call is own-2, which waits on the owner's word.
+    await toldAt(2);
+    await setTo(second);
+    const harness = await restart();
+    // own-2 fits the tool as it stands now, and waits again; or it does not, and own-3, which does, waits.
+    await toldAt(3);
+    await harness.approvals.answer(USER, told.at(-1)!.id, { go: true });
+    while (!["done", "failed", "cancelled"].includes((await harness.jobs.list({ user: USER })).jobs[0]?.state ?? "")) await s.clock.idle();
+
+    expect((await harness.jobs.list({ user: USER })).jobs[0]?.state).toBe("done");
+    expect(ran).toEqual([second === "shelf" ? { holder: "Mira", shelf: "top" } : { holder: "Mira", book: "blue" }]);
+    for (const id of ["own-1", "own-2", "own-3"]) expect(answerTo(s, id)).not.toContain("You hold no tool named");
+    // Each request declares the tool as it stood then; the last declares it as it stands now, and nothing takes it away for good.
+    const declared = (req: RecordedRequest) => {
+      const tools = new Map<string, JsonValue>();
+      for (const message of req.messages.slice(1)) {
+        if (message.role !== "system") continue;
+        for (const one of message.toolsRemoved ?? []) tools.delete(one.name);
+        for (const one of message.toolsAdded ?? []) tools.set(one.name, one.parameters as unknown as JsonValue);
+      }
+      return tools.get("ledger_open");
+    };
+    expect(declared(s.model.requests.at(-1)!)).toEqual(SHAPES[second]);
+    expect(new Set(s.model.requests.map((req) => JSON.stringify(req.messages[0]))).size).toBe(1);
+  });
+}
+
 test("two searches in one answer that show the same tool: the first loads it, the second says it is loaded already, and it is declared once", async () => {
   const ran: JsonValue[] = [];
   const s = (open = await stage({

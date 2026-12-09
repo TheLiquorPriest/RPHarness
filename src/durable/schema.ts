@@ -2,20 +2,25 @@
 // durable's `SqliteStorage.open` brings every database it opens to the schema of its own version,
 // in one transaction (`applySqliteMigrations`, keeping the version in its `durable_schema` table):
 // a forward change to a user's data, made by pi. Before it, a database below that schema is copied
-// beside itself as it stood, once: `rph.sqlite` at schema 2 is kept as `rph.schema-2.sqlite`.
+// beside itself as it stands: `rph.sqlite` at schema 2 is kept as `rph.schema-2.sqlite`. The copy is
+// made anew at every open that finds the database below the schema, so it is always the database as
+// it stood just before the migration that moves it: one a refused migration left, after which an
+// earlier build wrote on at the old schema, would be stale, and whatever else stood under the copy's
+// name (an empty file, another database) would not be the copy at all.
 //
 // pi durable gives its own schema's version (`CURRENT_SQLITE_SCHEMA_VERSION`) and no reader of a
 // database's: the version is read from the table its migrations keep, by the name pi durable keeps
 // for good (its `schema.ts`: an existing name is never changed). The copy is made by SQLite through
 // the database's own connection (`BunSqliteDatabase.copyInto`), which holds the file alone, and put
 // in place on pi durable's own file system (`NodeExecutionEnv`): written under another name, its
-// content and then its name flushed to disk, so a crash or a power loss never leaves a part of a
-// copy under the copy's name. One that stands is never made again: a migration that was refused or
-// cut off left the database as it was, so the copy is still true.
+// content flushed, put over whatever stood under the copy's name in one rename, and the folder
+// flushed, so a crash or a power loss never leaves a part of a copy under the copy's name. A copy
+// that could not be made leaves nothing of itself under the other name, as far as that can be done.
 //
 // A reader moves nothing on: a database below the schema, opened to read alone, is refused
-// (`SeatBehind`), and is read once a writer has opened it. A copy that cannot be made refuses the
-// open (`SeatCopyFailed`) before pi durable has touched the database.
+// (`SeatBehind`), and is read once a writer has opened it. A copy that cannot be made or put in
+// place (a folder stands under its name, the disk is full) refuses the open (`SeatCopyFailed`)
+// before pi durable has touched the database.
 import { basename, dirname, extname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
@@ -41,8 +46,9 @@ export function keptAs(file: string, version: number): string {
 
 /**
  * Before pi durable's storage opens the database at `file` (held alone through `db`): where it is
- * below pi durable's schema, a copy of it as it stands is kept beside it, once; a reader is refused.
- * Answers the schema it stands at where pi durable's open is to move it on; none where it is not.
+ * below pi durable's schema, a copy of it as it stands now is put beside it, over whatever stood
+ * under the copy's name; a reader is refused. Answers the schema it stands at where pi durable's
+ * open is to move it on; none where it is not.
  */
 export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, readOnly: boolean): Promise<number | undefined> {
   const version = await schemaVersion(db);
@@ -51,15 +57,20 @@ export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, r
   const to = keptAs(file, version);
   const files = new NodeExecutionEnv({ cwd: dirname(file) });
   const context = BACKGROUND_CONTEXT;
+  const making = `${to}.copying`;
+  /** Whether this open writes under the other name: what it writes there is its own to take away. */
+  let writing = false;
   try {
-    if (getOrThrow(await files.exists(to, context))) return version;
-    const making = `${to}.copying`;
     getOrThrow(await files.remove(making, { force: true }, context));
+    writing = true;
     await db.copyInto(making);
     getOrThrow(await files.flushFile(making, context));
     getOrThrow(await files.renameFile(making, to, context));
+    writing = false;
     getOrThrow(await files.flushDir(dirname(to), context));
   } catch (cause) {
+    // What it wrote under the other name goes with it; where even that cannot be done (a full disk may refuse it too), the next open removes it first.
+    if (writing) await files.remove(making, { force: true }, context);
     throw new SeatCopyFailed(file, to, cause);
   }
   return version;

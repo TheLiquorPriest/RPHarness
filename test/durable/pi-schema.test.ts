@@ -1,7 +1,8 @@
 // A root session's database as an earlier build wrote it, on pi durable 1.7.0 (`fixtures/pi-schema-2/`,
 // made by `fixtures/make-pi-schema.ts`), opened by this build: pi durable moves it to its own schema at
-// the open, and before that the harness keeps a copy of it as it stood, beside it, once. A copy that
-// cannot be made refuses the open and changes nothing; a reader never moves a database on. The fixture
+// the open, and before that the harness keeps a copy of it as it stood just then, beside it, made anew
+// at each such open over whatever stood under the copy's name. A copy that cannot be made or put in
+// place refuses the open, changes nothing and leaves nothing of itself; a reader never moves a database on. The fixture
 // is copied out before it is opened, so the committed file is never written. Every text is invented.
 import { constants, Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -11,7 +12,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { Seat } from "../../src/durable/seat";
-import { SeatBehind, SeatCopyFailed } from "../../src/durable/sqlite";
+import { SeatBehind, SeatCopyFailed, type SeatMigrationRefused } from "../../src/durable/sqlite";
 import { CHARACTER, CHAT, request, stageAt } from "../harness/support";
 import { FIXTURE_FILES, FIXTURE_REPLY } from "./fixtures/pi-schema-turn";
 
@@ -90,7 +91,7 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
   }
 });
 
-test("the copy is made once: opened again, the database is not copied again; a database this pi durable made is never copied", async () => {
+test("a database moved on is not copied again when opened again; a database this pi durable made is never copied", async () => {
   const file = await laid(join(dir, "old"));
   await (await open(file)).close();
   const kept = join(dir, "old", "rph.schema-2.sqlite");
@@ -152,4 +153,74 @@ test("a reader refuses a database below this pi durable's schema with seat_behin
   } finally {
     await reader.close();
   }
+});
+
+/** Writes to a database nothing holds, as an earlier build would. */
+function written(file: string, sql: string): void {
+  const db = new Database(file);
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  try {
+    db.run(sql);
+  } finally {
+    db.close();
+  }
+}
+
+test("after a refused migration and the earlier build writing on, the next open's copy is the database as it stood just before it, not the one the refusal left", async () => {
+  const file = await laid(join(dir, "s"));
+  const kept = join(dir, "s", "rph.schema-2.sqlite");
+  const first = (contents(file).rows["documents"] as { id: number; key_value: string }[])[0]!;
+  // A key with a lone surrogate: pi durable refuses to move it on, and the copy stands from that open.
+  written(file, `UPDATE documents SET key_value = '"\\ud800"' WHERE id = ${first.id}`);
+  expect(((await open(file).then(() => undefined, (error: unknown) => error)) as SeatMigrationRefused).code).toBe("seat_migration_refused");
+  const refused = contents(kept);
+  // The earlier build, gone back to, writes on at schema 2: the key mended, one document more.
+  written(file, `UPDATE documents SET key_value = '${first.key_value.replaceAll("'", "''")}' WHERE id = ${first.id}`);
+  written(file, "INSERT INTO record_ids (id, record_type) VALUES (900001, 'document')");
+  written(file, `INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) SELECT 900001, kind, family, '"fixture-later"', scope_kind, owner_id, created_at, retired_at, record FROM documents WHERE id = ${first.id}`);
+  const before = contents(file);
+  expect(before).not.toEqual(refused);
+
+  await (await open(file)).close();
+
+  expect(contents(kept)).toEqual(before);
+  expect(contents(file).version).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
+});
+
+for (const [what, lay] of [
+  ["an empty file", async (path: string) => writeFile(path, "")],
+  ["another database", async (path: string) => written(path, "CREATE TABLE fixture_other (n INTEGER)")],
+] as const) {
+  test(`${what} under the copy's name is not taken for the copy: the copy is put over it`, async () => {
+    const file = await laid(join(dir, "s"));
+    const kept = join(dir, "s", "rph.schema-2.sqlite");
+    await lay(kept);
+    const before = contents(file);
+
+    await (await open(file)).close();
+
+    expect(contents(kept)).toEqual(before);
+    expect((await readdir(join(dir, "s"))).sort()).toEqual(["rph.schema-2.sqlite", "rph.sqlite"]);
+  });
+}
+
+test("a folder under the copy's name: the open is refused with seat_copy_failed, the database is not touched, and nothing of the copy is left", async () => {
+  const folder = join(dir, "s");
+  const file = await laid(folder);
+  const kept = join(folder, "rph.schema-2.sqlite");
+  await mkdir(kept);
+  await writeFile(join(kept, "kept.txt"), "not the harness's");
+  const before = contents(file);
+
+  const refused = await open(file).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+
+  expect(refused).toBeInstanceOf(SeatCopyFailed);
+  expect(refused as SeatCopyFailed).toMatchObject({ code: "seat_copy_failed", path: file, to: kept });
+  expect(contents(file)).toEqual(before);
+  // What the copy wrote under the other name went with it.
+  expect((await readdir(folder)).sort()).toEqual(["rph.schema-2.sqlite", "rph.sqlite"]);
+  expect(await readdir(kept)).toEqual(["kept.txt"]);
 });

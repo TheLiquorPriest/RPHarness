@@ -17,8 +17,13 @@ import type { Batches } from "../agents/team";
 import { batchesOf, JobBatches, type StoredBatch } from "./jobs";
 import type { Seat } from "./seat";
 
-/** Each turn's batches, by its turn's id: `{ batches: StoredBatch[] }`, as JSON. */
-const TURNS = defineDocFamily<JsonObject, null>({
+/** The key of a turn's records (`rph.turn`, `rph.turn-pictures`): its root session (an id with no ":") and the turn's id, which a forget of that session finds them by. */
+export function turnKey(session: string, turn: string): string {
+  return `${session}:${turn}`;
+}
+
+/** Each turn's batches, by `turnKey`: `{ batches: StoredBatch[] }`, as JSON. */
+export const TURNS = defineDocFamily<JsonObject, null>({
   kind: "rph.turn",
   version: 1,
   scope: "session",
@@ -37,19 +42,24 @@ export interface TurnBatches {
  * The batches of a turn's run on its session's seat: those a run of the turn that ended unfinished
  * kept, where this run goes on with it (`goesOn`); else none, and the record is emptied first.
  */
-export async function turnBatches(seat: Seat, turn: string, goesOn: boolean, log: Log): Promise<TurnBatches> {
+export async function turnBatches(seat: Seat, session: string, turn: string, goesOn: boolean, log: Log): Promise<TurnBatches> {
   const context = seat.own;
-  const kept = goesOn ? batchesOf(await seat.harness.snapshot(TURNS, turn, context)) : [];
+  const key = turnKey(session, turn);
+  const kept = goesOn ? batchesOf(await seat.harness.snapshot(TURNS, key, context)) : [];
   let chain: Promise<void> = Promise.resolve();
   const write = (batches: StoredBatch[]): void => {
     chain = chain
       .then(() =>
         seat.harness.commit(async (tx) => {
-          const doc = await tx.doc(TURNS, turn, null);
+          const doc = await tx.doc(TURNS, key, null);
           doc.batches = JSON.parse(JSON.stringify(batches)) as JsonObject[];
         }, context),
       )
-      .catch((error: unknown) => log.warn("A turn's batches could not be kept in its session's database; going on with the turn may run them again.", { turn, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => {
+        const words = error instanceof Error ? error.message : String(error);
+        if (seat.chat !== undefined) log.warn("A turn's batches could not be kept in its chat's database; going on with the turn may run them again.", { turn, chat: seat.chat, error: words });
+        else log.warn("A turn's batches could not be kept in its session's database; going on with the turn may run them again.", { turn, error: words });
+      });
   };
   if (!goesOn) write([]);
   return { batches: new JobBatches(kept, { checkpoint: write }), settled: () => chain };
@@ -91,8 +101,8 @@ export async function folderBatches(files: Pick<FilesPort, "read" | "write">, sc
   return { batches: new JobBatches(goesOn ? found : [], { checkpoint: write }), settled: () => chain };
 }
 
-/** Each turn's pictures to go with its reply (4.106), by its turn's id: `{ pictures: { path, agent }[] }`, as JSON. */
-const PICTURES = defineDocFamily<JsonObject, null>({
+/** Each turn's pictures to go with its reply (4.106), by `turnKey`: `{ pictures: { path, agent }[] }`, as JSON. */
+export const PICTURES = defineDocFamily<JsonObject, null>({
   kind: "rph.turn-pictures",
   version: 1,
   scope: "session",
@@ -124,20 +134,25 @@ function picturesOf(kept: unknown): ReplyPicture[] {
  * kept, where this run goes on with it (`goesOn`); else none, and the record is emptied first. Like the
  * batches, a document of the database's own, which a stop and a restart leave as it was last written.
  */
-export async function turnPictures(seat: Seat, turn: string, goesOn: boolean, log: Log): Promise<TurnPictures> {
+export async function turnPictures(seat: Seat, session: string, turn: string, goesOn: boolean, log: Log): Promise<TurnPictures> {
   const context = seat.own;
-  const kept = goesOn ? picturesOf(await seat.harness.snapshot(PICTURES, turn, context)) : [];
+  const key = turnKey(session, turn);
+  const kept = goesOn ? picturesOf(await seat.harness.snapshot(PICTURES, key, context)) : [];
   let chain: Promise<void> = Promise.resolve();
   const keep = (pictures: readonly ReplyPicture[]): void => {
     const copy = pictures.map(({ path, agent }) => ({ path, agent }));
     chain = chain
       .then(() =>
         seat.harness.commit(async (tx) => {
-          const doc = await tx.doc(PICTURES, turn, null);
+          const doc = await tx.doc(PICTURES, key, null);
           doc.pictures = copy;
         }, context),
       )
-      .catch((error: unknown) => log.warn("A turn's pictures for its reply could not be kept in its session's database; going on with the turn may send its reply without them.", { turn, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => {
+        const words = error instanceof Error ? error.message : String(error);
+        if (seat.chat !== undefined) log.warn("A turn's pictures for its reply could not be kept in its chat's database; going on with the turn may send its reply without them.", { turn, chat: seat.chat, error: words });
+        else log.warn("A turn's pictures for its reply could not be kept in its session's database; going on with the turn may send its reply without them.", { turn, error: words });
+      });
   };
   if (!goesOn) keep([]);
   return { pictures: kept, keep, settled: () => chain };

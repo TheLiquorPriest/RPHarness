@@ -43,6 +43,24 @@ export class SessionListing {
       .catch((error: unknown) => this.#log.warn("A chat's index of its sessions could not be brought up to date; the next listing makes it again.", { session: scope.session, error: error instanceof Error ? error.message : String(error) }));
   }
 
+  /** Takes `sessions` out of the chat's index (a forget of them), after every index write under way. With `plan`, only counts them. Answers how many it takes or would take. */
+  async drop(user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+    await this.#writing;
+    const index = indexOf(await this.#store.get({ user }, indexKey(chat)));
+    const count = index === undefined ? 0 : Object.keys(index).filter((session) => sessions.has(session)).length;
+    if (plan || count === 0) return count;
+    const done = this.#writing.then(() =>
+      this.#store.update({ user }, indexKey(chat), (current) => {
+        const left = { ...(indexOf(current) ?? {}) };
+        for (const session of sessions) delete left[session];
+        return left as unknown as JsonValue;
+      }),
+    );
+    this.#writing = done.catch(() => undefined);
+    await done;
+    return count;
+  }
+
   /** Once every index write under way has ended. */
   settled(): Promise<void> {
     return this.#writing.then(() => undefined);

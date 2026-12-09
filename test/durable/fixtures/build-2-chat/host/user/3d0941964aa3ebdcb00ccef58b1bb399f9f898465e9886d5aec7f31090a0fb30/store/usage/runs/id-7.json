@@ -1,0 +1,37 @@
+{
+  "run": "id-7",
+  "total": {
+    "calls": 2,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  },
+  "agents": [
+    {
+      "agent": {
+        "id": "id-8",
+        "definition": "chief"
+      },
+      "usage": {
+        "calls": 2,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ],
+  "operations": [
+    {
+      "operation": "lead",
+      "usage": {
+        "calls": 2,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ]
+}

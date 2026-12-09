@@ -93,6 +93,7 @@ describe("the store by user", () => {
         set: (scope, job) => store(scope.user).jobs.set(scope, job),
         list: (scope, query) => store(scope.user).jobs.list(scope, query),
         prune: (scope, before) => store(scope.user).jobs.prune(scope, before),
+        delete: (scope, id) => store(scope.user).jobs.delete(scope, id),
       },
     };
     const held = gate();

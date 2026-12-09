@@ -1,11 +1,11 @@
 // A kept helper (`keep: true`) of a standing session's stretch lives under a task of its own on the
-// session's seat, held for the session's next stretch. When the harness closes before one comes, its
+// chat's seat, held for the session's next stretch. When the harness closes before one comes, its
 // hold ends at the seat's close, as a kept helper of the lead's ends with its turn: none is left
 // pending in the database for its next open to end. Every text is invented.
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import type { RecordedRequest } from "../../src/testing/rig";
-import { request, stage } from "../harness/support";
+import { CHAT, request, stage, USER } from "../harness/support";
 import { whose } from "../standing/support";
 
 const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
@@ -38,9 +38,7 @@ test("a stretch's kept helper's hold ends when the harness closes, as a lead's k
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
   // The harness made again over the same host: the first one's seats are closed, its databases let go.
   await s.restart(false);
-  const [file] = [...new Bun.Glob("**/st-gm/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
-  expect(file).toBeDefined();
-  const holds = keptHolds(file!);
+  const holds = keptHolds(await s.env.durable!.file({ user: USER, chat: CHAT }));
   expect(holds.length).toBeGreaterThan(0);
   expect(holds.filter((status) => status !== "terminal")).toEqual([]);
 });

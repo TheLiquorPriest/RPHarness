@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
+import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { Fields, RuleMemory } from "../files/api";
 import type { OpenTurn } from "../harness/turn";
@@ -49,6 +49,7 @@ import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptSlices, pr
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
 import { unkeptOf } from "../durable/unkept";
+import type { Uncarried } from "../durable/carry";
 import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch, TalkOpened, TeamLoops } from "../agents/team";
 
@@ -135,7 +136,8 @@ export interface JobAsk {
    * at the thread's last message, and where the one it is made from now is told (`Team.talker`). It
    * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened };
+  /** `untold`: what the open of the chat's database could not carry of its earlier databases, which this run of the talk tells on its trace (`HeldSeat.untold`). */
+  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -661,7 +663,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     agentDrop(team, own.get("agent_drop")),
     sayTool(team, own.get("say")),
     listenTool(team, own.get("listen")),
-    jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team),
+    jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team, (agent) => runs.rootOf(agent)),
     ...jobTools(core.jobs, own, settings.perCall),
     // A job's run follows no lead's window: every activated entry is read whole. A stretch's own run reads the lore as the lead of the turn it is tagged with keeps it, while that turn's run is open.
     promptTool({ prompt, guidance, texts: own, env, reading: { sizes, ...(piece !== undefined ? { kept: (id: string) => turn()?.loreKept(id) } : {}) } }),
@@ -799,9 +801,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     const seats = core.seats;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     const goesOn = ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined };
-    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob })).catch(async (error: unknown) => {
+    // While the open of the chat's database carries its earlier databases, the job says how far it is, on its trace.
+    const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress: CarryProgress) => trace.event(asJob, ask.parent, { kind: "carry", ...progress })) : () => undefined;
+    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob })).finally(unwatch).catch(async (error: unknown) => {
       if (env.durable === undefined) throw error;
-      env.log.error("The job's database could not be opened; its agents run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
+      const words = error instanceof Error ? error.message : String(error);
+      if (scope.chat !== undefined) env.log.error("The database of the job's chat could not be opened; the job's agents run on a seat in memory.", { job: ask.id, chat: scope.chat, error: words });
+      else env.log.error("The job's database could not be opened; the job's agents run on a seat in memory.", { job: ask.id, error: words });
       unkept = unkeptOf(error);
       return seatJob(seats, undefined, owner, settings.durable, ask.id, env.log, undefined, goesOn, await seats.memory(owner, settings.durable));
     });
@@ -885,6 +891,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       trace.event(ref, ask.parent, { kind: "run_started", run: ask.talk !== undefined ? "talk" : "job", lead: ref.definition });
       // A session's database that could not be opened is told, not hidden: the job runs with nothing of it kept there.
       if (unkept !== undefined) trace.event(ref, ask.parent, { kind: "session", session: scope.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...unkept });
+      // An earlier build's database of a session of the chat that the open of the chat's database could not carry is told by the first run after that open, on its trace.
+      for (const one of seated?.untold() ?? ask.talk?.untold ?? []) trace.event(ref, ask.parent, { kind: "session", session: one.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...one.unkept });
+      // How far the carry of the chat's earlier databases was while the talk's thread waited on it, as its first run after it tells it.
+      for (const one of ask.talk?.carried ?? []) trace.event(ref, ask.parent, { kind: "carry", ...one });
       // The run's time is the time it runs: while the owner holds it (his pause, all jobs held, or the point it asks him at), and while it waits in the chat's line for a place, the clock waits.
       let left = time;
       let armedAt = startedAt;

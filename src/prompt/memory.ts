@@ -38,6 +38,19 @@ function keptOf(value: JsonValue | undefined): KeptTurn[] {
   });
 }
 
+/** The chat's kept turns as the store holds them, each with the session it played in: what a forget reads a turn's session by where a record names only the turn. */
+export async function keptTurns(store: StorePort, user: string, chat: string): Promise<KeptTurn[]> {
+  return keptOf(await store.get({ user }, keyOf({ user, chat, session: "" })));
+}
+
+/** Lets go of the kept turns that `sessions` played (a forget of them); their files go with their folders, which are the host's. With `plan`, only counts them. Answers how many it lets go of or would. */
+export async function dropKeptTurns(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  const count = (await keptTurns(store, user, chat)).filter((k) => sessions.has(k.session)).length;
+  if (plan || count === 0) return count;
+  await store.update({ user }, keyOf({ user, chat, session: "" }), (current) => (current === undefined ? undefined : ({ turns: keptOf(current).filter((k) => !sessions.has(k.session)) } as unknown as JsonValue)));
+  return count;
+}
+
 /** What a turn's file keeps of its prompt: its messages as text, where its slices were found, and what it held for the comparison of the turn after. */
 interface Held {
   messages: PromptMessage[];

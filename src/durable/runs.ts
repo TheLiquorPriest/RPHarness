@@ -1,23 +1,30 @@
-// What each root session's database holds at work or waiting (task 4.89, its design's 10.2, the first
-// gap): the seat over it tells, each time that changes, the runs at work or waiting on it, each with
-// what it is (a turn's, a job's, a talk's, a piece's) and what it waits on; the harness keeps that
-// list in the host's store, beside the session's other records, so a host's read of what waits
-// (`LiveApi.waiting`) finds it with the database closed, after a restart too. A run listed at work
-// in a database no seat of this process has open was cut off by a restart: it waits to be taken up.
-// The list is set right at the database's next open, from what pi durable finds under way.
+// What each database holds at work or waiting (task 4.89, its design's 10.2, the first gap): the
+// seat over it tells, each time that changes, the runs at work or waiting on it, each with what it is
+// (a turn's, a job's, a talk's, a piece's) and what it waits on; the harness keeps that list in the
+// host's store, so a host's read of what waits (`LiveApi.waiting`) finds it with the database
+// closed, after a restart too. A database is a chat's (task 4.112), which every root session of the
+// chat is kept in, or a root session's of no chat: its list is the chat's, whichever of its sessions
+// opened it. A run listed at work in a database no seat of this process has open was cut off by a
+// restart: it waits to be taken up. The list is set right at the database's next open, from what pi
+// durable finds under way.
 import { existsSync } from "node:fs";
 import type { DurablePort, JsonValue, Log, StorePort, WaitOn, WaitView } from "../contract";
 import { chatSegment, idOfSegment, keySegment, NO_CHAT } from "../keys";
 import type { RunEntry } from "./seat";
-import type { SeatOwner } from "./seats";
+import { placeOf, type SeatOwner } from "./seats";
 
-/** Where the store keeps each root session's list, by its chat (`_` for none). */
+/** Where the store keeps each database's list: a chat's at `<chat>/_`, a root session's of no chat at `_/<session>`. */
 const RUNS = "durable/runs";
-/** Where the store keeps, for each root session, the runs the owner stopped while RPH's close left them, its database shut: the next open ends them. */
+/** Where the store keeps, for each database, the runs the owner stopped while RPH's close left them, its database shut: the next open ends them. */
 const STOPS = "durable/stops";
 
+/** The segment of a database's key past its chat's: `_` for a chat's own, else the root session of no chat. */
+function databaseOf(owner: SeatOwner): string {
+  return `${chatSegment(owner.chat)}/${owner.chat !== undefined ? NO_CHAT : keySegment(owner.session)}`;
+}
+
 function runsKey(owner: SeatOwner): string {
-  return `${RUNS}/${chatSegment(owner.chat)}/${keySegment(owner.session)}`;
+  return `${RUNS}/${databaseOf(owner)}`;
 }
 
 /** The stops a store's record holds: each names its conversation and its run. */
@@ -27,19 +34,19 @@ function stopsIn(value: JsonValue | undefined): { conversation: number; run: str
 }
 
 function stopsKey(owner: SeatOwner): string {
-  return `${STOPS}/${chatSegment(owner.chat)}/${keySegment(owner.session)}`;
+  return `${STOPS}/${databaseOf(owner)}`;
 }
 
 /** Whether the owner holds a run listed (his pause of it, or of its session), as the hub holds it now. */
 export type HeldBy = (user: string, entry: RunEntry) => Promise<boolean>;
 
-/** The root sessions' lists of what is at work or waits on their databases, in the host's store. */
+/** The databases' lists of what is at work or waits on them, in the host's store: each owner given is read as its database's (its chat's, or its own of no chat). */
 export class RunRecords {
   readonly #store: StorePort;
   readonly #log: Log;
-  /** Where each root session's database is, to know a list whose database the host has removed. */
+  /** Where each database is, to know a list whose database the host has removed. */
   readonly #port: DurablePort | undefined;
-  /** Each root session's writes, one after another, the latest list written last. */
+  /** Each database's list's writes, one after another, the latest list written last. */
   readonly #chains = new Map<string, Promise<void>>();
   /** The lists whose last write the store refused: logged once, until one is kept. */
   readonly #failing = new Set<string>();
@@ -106,19 +113,19 @@ export class RunRecords {
     }
   }
 
-  /** Keeps the root session's list as it stands now, after any write of it before: none at work or waiting removes it. Answers whether the store kept it; one it refused is logged, and is the seat's to write again. */
+  /** Keeps the list of the database of `owner`'s seat as it stands now, after any write of it before: none at work or waiting removes it. Answers whether the store kept it; one it refused is logged, and is the seat's to write again. */
   keep(owner: SeatOwner, entries: readonly RunEntry[]): Promise<boolean> {
     const key = runsKey(owner);
     return this.#chained(key, () => this.#write(owner, key, entries));
   }
 
-  /** Lets go of the root session's list, whose database the host has removed: nothing of it waits. */
+  /** Lets go of the list of the database of `owner`'s seat, which the host has removed: nothing of it waits. */
   forget(owner: SeatOwner): Promise<boolean> {
     const key = runsKey(owner);
     return this.#chained(key, () => this.#write(owner, key, []));
   }
 
-  /** The owner's holds changed on the root session `owner`'s database: its list is written again with them laid over it, settled once kept. */
+  /** The owner's holds changed on the database of `owner`'s seat: its list is written again with them laid over it, settled once kept. */
   async holdsChanged(owner: SeatOwner): Promise<void> {
     const key = runsKey(owner);
     await this.#chained(key, async () => {
@@ -152,7 +159,7 @@ export class RunRecords {
     });
   }
 
-  /** The runs the owner stopped while a close left them, of the root session's database, by their conversations: what its open ends first, each only while its conversation's run is that run. */
+  /** The runs the owner stopped while a close left them, of the database of `owner`'s seat, by their conversations: what its open ends first, each only while its conversation's run is that run. */
   async stopsOf(owner: SeatOwner): Promise<ReadonlyMap<number, ReadonlySet<string>>> {
     await this.#chains.get(runsKey(owner));
     const stops = new Map<number, Set<string>>();
@@ -160,7 +167,7 @@ export class RunRecords {
     return stops;
   }
 
-  /** The stops of the root session's database were ended at its open: let go. */
+  /** The stops of the database of `owner`'s seat were ended at its open: let go. */
   clearStops(owner: SeatOwner): Promise<void> {
     this.#stops.delete(runsKey(owner));
     return this.#chained(runsKey(owner), async () => {
@@ -197,7 +204,7 @@ export class RunRecords {
       const kept = await this.#store.get({ user }, key);
       if (!Array.isArray(kept)) continue;
       const here = open(owner);
-      if (!here && this.#port !== undefined && !existsSync(await this.#port.file(owner))) {
+      if (!here && this.#port !== undefined && !existsSync(await placeOf(this.#port, owner))) {
         await this.forget(owner);
         continue;
       }
@@ -212,11 +219,12 @@ export class RunRecords {
   }
 }
 
-/** The root session a list's key names, past its prefix (`<chat>/<session>`). */
+/** The database a list's key names, past its prefix: a chat's (`<chat>/_`), or a root session's of no chat (`_/<session>`). */
 function ownerOf(user: string, rest: string): SeatOwner | undefined {
   const [chatPart, sessionPart] = rest.split("/");
   if (chatPart === undefined || sessionPart === undefined) return undefined;
-  return { user, ...(chatPart !== NO_CHAT ? { chat: idOfSegment(chatPart) } : {}), session: idOfSegment(sessionPart) };
+  if (chatPart !== NO_CHAT) return sessionPart === NO_CHAT ? { user, chat: idOfSegment(chatPart), session: "" } : undefined;
+  return { user, session: idOfSegment(sessionPart) };
 }
 
 /** What a run listed waits on: what its list says, or, for one listed at work on a database no seat of this process has open, to be taken up. */

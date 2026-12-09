@@ -17,7 +17,7 @@
 // write still find the session whole. What is held is bounded by the user's `sessions.unwrittenMiB`:
 // past it, a run whose own file cannot be written ends failed (`over`), and what it held stays held.
 import { createHash } from "node:crypto";
-import type { FileRead, FilesPort, JsonValue, Log, RunScope, Scope } from "../contract";
+import type { FileRead, FilesPort, JsonValue, Log, RunScope, Scope, SeatUnkept } from "../contract";
 import { lineOf, parseSession, type SessionEntry, type SessionHeader, SessionLog } from "./file";
 
 /** A session's own scope within a run's: the user, the chat where there is one (none for a job of no chat, C-23), and the session. */
@@ -70,6 +70,8 @@ export interface SessionDatabase {
   sessions(user: string, chat: string | undefined): Promise<string[]>;
   /** Whether something works on the database the session's lines are kept in now, so its file must be left where it is. */
   live(scope: RunScope): Promise<boolean>;
+  /** Where an earlier build kept the session's root in a database of its own that its chat's could not carry yet: why (`seat_uncarried`); none where it was carried, or there was none. */
+  unkept?(scope: RunScope): Promise<SeatUnkept | undefined>;
 }
 
 /** Where one session's lines go: its file, or its root session's database. */
@@ -124,9 +126,11 @@ export interface BookDeps {
   database?: SessionDatabase;
 }
 
-/** What a file is made with: the book's, and where it tells the book of the bytes it holds and lets go. */
+/** What a file is made with: the book's, and where it tells the book of the bytes it holds and lets go, and that it was written. */
 interface FileDeps extends BookDeps {
   held(bytes: number): void;
+  /** A line was given to the file of `scope`: a session begun again under the id of one a forget took is a session again. */
+  wrote(scope: RunScope): void;
 }
 
 /** Mebibytes, as `sessions.unwrittenMiB` counts them, in bytes. */
@@ -204,7 +208,7 @@ export class SessionFile {
   }
 
   /** Begins the file of an agent's run that is a session of its own: its first line names what it is and what started it. A file begun already is left as it is. */
-  begin(run: Required<Pick<SessionHeader, "kind" | "parent" | "agent">> & Pick<SessionHeader, "key" | "laidAt">): void {
+  begin(run: Required<Pick<SessionHeader, "kind" | "parent" | "agent">> & Pick<SessionHeader, "key" | "laidAt" | "handle" | "ranIn">): void {
     if (this.#begun) return;
     this.#begun = true;
     this.header = { type: "session", version: 1, id: this.scope.session, user: this.scope.user, ...chatOf(this.scope), at: this.#d.now(), ...run };
@@ -252,6 +256,7 @@ export class SessionFile {
     this.chars += text.length;
     this.#queued += text;
     this.#d.held(Buffer.byteLength(text, "utf8"));
+    this.#d.wrote(this.scope);
     this.#writing ??= this.#drain();
   }
 
@@ -334,6 +339,8 @@ export class SessionBook {
   readonly #files = new Map<string, Kept>();
   /** The files nothing holds now that are kept read, by key, the one used least recently first. */
   readonly #idle = new Set<string>();
+  /** The sessions a forget in this process took, by user, chat and session. */
+  readonly #gone = new Set<string>();
   /** How many files nothing holds are kept read between their turns (`sessions.held`), as the latest turn read the setting. */
   held = 8;
   /** The bytes of lines given to every file and not on disk yet. */
@@ -347,6 +354,9 @@ export class SessionBook {
       ...d,
       held: (bytes) => {
         this.#heldBytes += bytes;
+      },
+      wrote: (scope) => {
+        if (this.#gone.size > 0) this.#gone.delete(JSON.stringify([scope.user, scope.chat ?? null, scope.session]));
       },
     };
   }
@@ -409,6 +419,21 @@ export class SessionBook {
     }
   }
 
+  /** Lets go of the files read of the chat's sessions a forget took: the next read reads what is left of them, which is nothing. A holder now keeps its own copy until it lets go, and it is not kept after. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    for (const session of sessions) {
+      const key = JSON.stringify([user, chat, session]);
+      this.#files.delete(key);
+      this.#idle.delete(key);
+      this.#gone.add(key);
+    }
+  }
+
+  /** Whether a forget in this process took the session: a read of it answers nothing, whether or not its chat's database could be written since. */
+  gone(scope: RunScope): boolean {
+    return this.#gone.has(JSON.stringify([scope.user, scope.chat ?? null, scope.session]));
+  }
+
   /** Every session of a user's chat whose lines a database keeps; none without a database. */
   databaseSessions(user: string, chat: string | undefined): Promise<string[]> {
     return this.#d.database?.sessions(user, chat) ?? Promise.resolve([]);
@@ -417,6 +442,11 @@ export class SessionBook {
   /** Whether something works on the database the session's lines are kept in now; never without a database. */
   live(scope: RunScope): Promise<boolean> {
     return this.#d.database?.live(scope) ?? Promise.resolve(false);
+  }
+
+  /** Why an earlier build's database of the session's root is not carried yet; none where it is, or without a database. */
+  unkept(scope: RunScope): Promise<SeatUnkept | undefined> {
+    return this.#d.database?.unkept?.(scope) ?? Promise.resolve(undefined);
   }
 
   /** The scope's chat's other sessions whose lines a database keeps, each with its lines as its file would hold them: what a search of earlier sessions reads there. */

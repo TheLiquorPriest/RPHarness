@@ -30,9 +30,11 @@ import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
 import { RunRecords } from "../durable/runs";
 import type { Seat } from "../durable/seat";
-import { Seats } from "../durable/seats";
+import { placeOf, type SeatSettings, Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
-import { sessionDatabase } from "../durable/sessions";
+import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
+import { type Owners, takenBy } from "../durable/forget";
+import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
@@ -42,7 +44,8 @@ import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { classifierCannotView, questionsCannot } from "./judge";
-import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings, type Settings } from "./settings";
+import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings, readSettingsOf, type Settings } from "./settings";
+import { DURABLE } from "./settings/durable";
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
@@ -52,8 +55,8 @@ import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
-import { StandingRecords } from "../durable/standing";
-import { Standing } from "../standing/standing";
+import { StandingRecords, standingSession } from "../durable/standing";
+import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
 import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
@@ -162,9 +165,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const listing = new SessionListing(env.store, env.log);
   // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
   const images = new Images(env.log, options.pictures);
-  // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
+  // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
-  // Each database is opened with its owner's settings, read at the open, whoever holds it first.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, {
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
@@ -173,11 +175,47 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     pictures: (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit),
     // Once the close has begun no seat is held for new work, and once it is done no database is opened: what asked is told the harness has closed.
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
-    settings: async (owner) => {
-      const scope: Scope | UserScope = owner.chat !== undefined ? { user: owner.user, chat: owner.chat, session: owner.session } : { user: owner.user };
-      return (await readSettings(loadGuidance(env.files, scope), env, scope)).durable;
-    },
   });
+  // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
+  const durablePort = env.durable;
+  seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
+  seats.now = () => env.clock.now();
+  seats.named = (user, chat) => sessionRoots(env.store, user, chat);
+  // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
+  seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;
+  // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.
+  const keeping = {
+    env,
+    listing,
+    inProcess: (user: string, chat: string, sessions: ReadonlySet<string>) => {
+      book.forgotten(user, chat, sessions);
+      core.sessions.forgotten(user, chat, sessions);
+      standing.forgotten(user, chat, sessions);
+    },
+  };
+  seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs), folders: taken.folders, files: taken.files, helpers: taken.helpers });
+  // The carry of a chat's earlier databases at its open is a run of its own, with no agent, told at each root from its start to its end to the host's trace and the chat's live view (`carry`).
+  const carries = new Map<string, { run: string; seq: number }>();
+  seats.carrying = ({ user, chat }, progress) => {
+    const key = JSON.stringify([user, chat]);
+    let carry = carries.get(key);
+    if (carry === undefined || progress.done === 0) carries.set(key, (carry = { run: ids(), seq: 0 }));
+    carry.seq += 1;
+    const scope: Scope = { user, chat, session: progress.root };
+    hub.tee(env.trace, scope).event({ seq: carry.seq, run: carry.run, scope, at: env.clock.now(), event: { kind: "carry", ...progress } });
+    if (progress.done >= progress.of) carries.delete(key);
+  };
+  seats.ancestors = async ({ user, chat, session }) => {
+    const out: string[] = [];
+    const source = env.chat.source;
+    if (source === undefined) return out;
+    for (let at = chat; ; ) {
+      const from = await source.call(env.chat, { user, chat: at, session });
+      if (from === undefined || from.chat === chat || out.includes(from.chat)) return out;
+      out.push(from.chat);
+      at = from.chat;
+    }
+  };
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -327,7 +365,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   });
   hub.connect({
     standing,
-    waiting: async (user, chat) => (await seats.records?.waiting(user, chat, (owner) => seats.live(owner))) ?? [],
+    // A run listed in a database no seat of this process has open waits to be taken up.
+    waiting: async (user, chat) => (await seats.records?.waiting(user, chat, (owner) => seats.opened(owner))) ?? [],
     holdsChanged: async (user, at) => seats.records?.holdsChanged({ user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: "standing" in at ? (records?.sessionOf(at.standing) ?? at.standing) : at.session }),
     windows: async (user, chat, at = {}) => {
       for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && (at.session === undefined || turn.scope.session === at.session) && turn.windows !== undefined) return turn.windows;
@@ -339,7 +378,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       return scope === undefined ? undefined : (await readWindow(scope, window))?.life;
     },
   });
-  /** The seat of a session's root, held for `work` alone, where the host keeps databases; none, and nothing opened, where it keeps none. */
+  /** The seat of a session's chat (its root's, of no chat), held for `work` alone, where the host keeps databases; none, and nothing opened, where it keeps none. */
   const onSessionSeat = async <T>(scope: Scope, work: (seat: Seat) => Promise<T>): Promise<T | undefined> => {
     if (!seats.kept) return undefined;
     const held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, seats.latest);
@@ -356,7 +395,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       return conversation !== undefined && (await seat.parked(conversation, seat.own));
     })) ?? false;
   /**
-   * Ends the lead's run of the turn that a restart left parked, by what the session's database holds
+   * Ends the lead's run of the turn that a restart left parked, by what the chat's database holds
    * (its run's record of what it is): opened where it is there, as a stop of a session opens one, and
    * none made by looking. The store's list of what waits is set right as the run ends.
    */
@@ -366,7 +405,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     if (turn === undefined || env.durable === undefined || !seats.kept || seats.ended) return;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     // A database the host has removed holds nothing: the list that names its runs is let go.
-    if (!existsSync(await env.durable.file(owner))) {
+    if (!existsSync(await placeOf(env.durable, owner))) {
       await seats.records?.forget(owner);
       return;
     }
@@ -561,7 +600,50 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       },
       listing,
       closed: sessionClosed,
-      ...(env.durable !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
+      ...(env.durable !== undefined
+        ? {
+            copyStore: (owner, to) => seats.copy(owner, to),
+            earlier: (user, chat) => seats.earlier(user, chat, seats.latest),
+            forget: async (scope, plan) => {
+              if (scope.chat === undefined) return { session: scope.session, refused: "none" as const, earlier: [] };
+              // Values of parts its turns rendered that are not written yet land first, so the forget finds and takes them.
+              await fields.settled();
+              const uncarried = await book.unkept(scope);
+              const owners = await ownersOf(env.store, scope.user, scope.chat);
+              const taken = takenBy(scope.session, owners);
+              // Every agent session of the chat, by what its start says: whose it is, its definition and handle, and the run it ran in, whose folder holds its files.
+              const agentSessions = ((await listing.all(scope.user, scope.chat)) ?? []).filter((view) => view.kind !== "scene" && view.kind !== "standing").map((view) => view.id);
+              const all = await Promise.all([...new Set([...taken.sessions, ...agentSessions])].map(async (session) => ({ session, ...(await book.with({ user: scope.user, chat: scope.chat!, session }, (file): AgentStart => file.header ?? {}).catch((): AgentStart => ({}))) })));
+              const starts = all.filter((one) => taken.sessions.has(one.session));
+              // The taken helpers that ran in a kept session's run: a helper is its starter's, whatever run it ran in.
+              const helpers = starts.flatMap((start) => (start.handle !== undefined && start.ranIn?.turn !== undefined && !taken.sessions.has(start.ranIn.session) ? [{ handle: start.handle, session: start.ranIn.session, turn: start.ranIn.turn }] : []));
+              const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, { ...taken, helpers });
+              const sessionFolders = await foldersOf(env.files, scope.user, scope.chat, taken.sessions);
+              // What is shared with a session that stays stays whole: a taken folder holding such a window is named file by file around it; a chat-level window only the taken standing sessions held goes whole.
+              const keys = await standingKeysOf(env.store, scope.user, scope.chat);
+              const takenKeys = new Set(keys.filter((key) => taken.sessions.has(standingSession(key))));
+              const tree = await windowsOf(env.files, scope.user, scope.chat, scope.session, sessionFolders, new Set(keys.filter((key) => !takenKeys.has(key))), takenKeys);
+              // What is a staying session's stays wherever it lies: a folder goes whole only where every file in it is what the forget takes (`stayingSplit`), once the calls of what stays are known.
+              // Each file of what it takes in a folder that stays, by who wrote it as the records say: every agent session's agent, and every standing session's stretch where its record says where it ran. A folder it cannot be sure of is given, its files not named.
+              const agents = await standingAgentsOf(env.store, scope.user, scope.chat);
+              const ran = (await records?.ranOf(scope.user, scope.chat, agents.map((one) => one.key))) ?? [];
+              const stretches = ran.flatMap((one) => {
+                const agent = agents.find((two) => two.key === one.key);
+                return agent !== undefined && one.ran !== undefined ? [{ session: agent.session, definition: agent.definition, ran: one.ran }] : [];
+              });
+              const legacy = agents.filter((agent) => taken.sessions.has(agent.session) && ran.some((one) => one.key === agent.key && one.ran === undefined));
+              const writers = await writersOf(env.files, scope.user, scope.chat, all, stretches);
+              const attributed = await attributedFiles(env.files, scope.user, scope.chat, writers, taken.sessions, sessionFolders, legacy);
+              const treeOf = async (calls: readonly string[], kept: ReadonlySet<string>) => {
+                const split = await stayingSplit(env.files, { user: scope.user, chat: scope.chat!, session: scope.session }, writers, taken.sessions, kept, tree);
+                const answers = await answersOfCalls(env.files, scope.user, scope.chat!, scope.session, calls, kept, sessionFolders);
+                return { folders: split.folders, files: [...split.files, ...answers.files], unattributed: [...split.unattributed, ...answers.unattributed] };
+              };
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders: tree.folders, files: attributed.files, unattributed: attributed.unattributed, treeOf, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });
+            },
+            compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
+          }
+        : {}),
       standing,
       log: env.log,
       told,
@@ -770,4 +852,33 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       await seats.records?.close();
     },
   };
+}
+
+/**
+ * Each session of the chat's root; each job of the chat by its id, with its own session and the
+ * session it was started in: what a forget finds a session's conversations, records and jobs by. A
+ * job an earlier build kept names no session it was started in: it is found only where its record
+ * names that session beyond doubt, as a job's job names the job that started it, whose own session
+ * it was started in; never by the turn its record names, since turn ids repeat across a chat's
+ * sessions. One that names none is taken by no forget but of its own session.
+ */
+async function ownersOf(store: Environment["store"], user: string, chat: string): Promise<Owners> {
+  const jobs = new Map<string, string>();
+  const started = new Map<string, string>();
+  const byJob = new Map<string, string>();
+  let cursor: string | undefined;
+  do {
+    const page = await store.jobs.list({ user }, { chat, ...(cursor !== undefined ? { cursor } : {}) });
+    for (const job of page.jobs) {
+      jobs.set(job.id, job.scope.session);
+      if (job.startedIn !== undefined) started.set(job.id, job.startedIn);
+      else if (job.startedBy !== "user" && typeof job.startedBy.job === "string") byJob.set(job.id, job.startedBy.job);
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
+  for (const [id, parent] of byJob) {
+    const session = jobs.get(parent);
+    if (session !== undefined) started.set(id, session);
+  }
+  return { roots: await sessionRoots(store, user, chat), jobs, started };
 }

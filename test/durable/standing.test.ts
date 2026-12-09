@@ -30,7 +30,7 @@ const LOG: Log = { debug: () => undefined, info: () => undefined, warn: () => un
 const USAGE = { calls: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 5 };
 
 function portOver(dir: string): DurablePort {
-  return { file: async (owner) => join(dir, owner.user, owner.chat ?? "_", owner.session, "rph.sqlite") };
+  return { file: async (owner) => ("chat" in owner ? join(dir, owner.user, owner.chat, "rph.sqlite") : join(dir, owner.user, "_", owner.session, "rph.sqlite")), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.user, owner.chat ?? "_", owner.session, "rph.sqlite") };
 }
 
 function scopeOf(chat: string): Scope {
@@ -59,7 +59,7 @@ if (process.env.STANDING_CHILD !== undefined) {
   if (process.env.STANDING_EARLIER !== undefined) asEarlierBuild();
   const port = portOver(process.env.STANDING_CHILD);
   const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG, machineClock);
-  const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+  const record = await records.open(scopeOf("c-1"), KEY);
   const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
   await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
   const begun = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: line("t1"), took: [first.id] });
@@ -97,7 +97,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     const { records } = await made();
     const scope = scopeOf("c-1");
     expect(await records.exists(scope, KEY)).toBe(false);
-    const record = await records.open(scope, KEY, async () => []);
+    const record = await records.open(scope, KEY);
     expect(await records.exists(scope, KEY)).toBe(true);
 
     const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
@@ -120,7 +120,7 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("a swiped turn's sibling starts from the first stretch alone, and the swiped attempt shown again from its own", async () => {
     const { records } = await made();
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
 
@@ -136,7 +136,7 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("a stretch recorded under an earlier turn that ran after a later one is laid after the later one's work, by its own, on the later turn's line", async () => {
     const { records } = await made();
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
     // A job of turn t1, which runs now: it starts from t1's line, without t2's stretch.
@@ -154,7 +154,7 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("after a flipped earlier swipe, the start is where the unbroken chain ends and the later turns' stretches are laid again on it by their own work", async () => {
     const { records } = await made();
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
     const flipped = await stretch(record, "t1b", line("t1b"), "Leave it dark.", "Dark.");
@@ -167,7 +167,7 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("urgent words a stretch heard at work are laid with its work where it heard them, once; urgent words it took that no request carried go straight after its input", async () => {
     const { records } = await made();
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
     // A job of t1, run now: urgent words reach it at its second request, and other urgent words it takes are carried by none.
@@ -221,7 +221,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     const before = earlier ? rowsOf(file) : undefined;
     if (earlier) expect(await modelsNamed(file)).toEqual(["rph/seat"]);
 
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     const [cut] = await record.settle();
     expect(cut).toMatchObject({ turn: "t1", status: "cut" });
     expect(cut!.took).toHaveLength(1);
@@ -261,14 +261,16 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("a branch's first open copies the source chat's database, and its stretch starts as the source stood at the branch point", async () => {
     const { records, port } = await made();
-    const source = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const source = await records.open(scopeOf("c-1"), KEY);
     const one = await stretch(source, "t1", line("t1"), "Light the lamp.", "Lit.");
     await stretch(source, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
 
     const branch = scopeOf("c-2");
     expect(await records.exists(branch, KEY)).toBe(false);
-    const record = await records.open(branch, KEY, async () => ["c-1"]);
-    expect(existsSync(await port.file({ user: branch.user, chat: "c-2", session: records.sessionOf(KEY) }))).toBe(true);
+    // The host's chat says c-2 was branched from c-1.
+    seats!.ancestors = async ({ chat }) => (chat === "c-2" ? ["c-1"] : []);
+    const record = await records.open(branch, KEY);
+    expect(existsSync(await port.file({ user: branch.user, chat: "c-2" }))).toBe(true);
     expect((await record.stretches()).length).toBe(2);
 
     const begun = await stretch(record, "t5", line("t1", "t5"), "Is it lit?", "Yes.");
@@ -280,7 +282,7 @@ if (process.env.STANDING_CHILD !== undefined) {
   test("what each stretch was handed is held by the work a later stretch is laid on its line, the later over the earlier; a swipe takes it back, the turn shown again and a reopened seat bring it back; a record kept before it opens holding none", async () => {
     const { records } = await made();
     const scope = scopeOf("c-1");
-    let record = await records.open(scope, KEY, async () => []);
+    let record = await records.open(scope, KEY);
     const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.", { "file:log.md": "h-log-1", "first:file:oath.md": "h-oath" });
     expect(one.begun.held).toEqual({});
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.", { "file:log.md": "h-log-2" });
@@ -297,7 +299,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     await record.end(fresh.record.id, "done", { usage: USAGE, words: "" });
     // Its seat closed and opened again: the second turn shown again holds both, the later over the earlier.
     await seats?.close();
-    record = await records.open(scope, KEY, async () => []);
+    record = await records.open(scope, KEY);
     const again = await record.begin({ turn: "t4", cause: { run: "run-t4", turn: "t4" }, line: line("t1", "t2", "t4"), took: [] });
     expect(again.held).toEqual({ "file:log.md": "h-log-2", "first:file:oath.md": "h-oath" });
     await record.end(again.record.id, "done", { usage: USAGE, words: "" });
@@ -305,7 +307,7 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("what a stretch was handed is held no more once a compaction has put a summary in place of the input that carried it, though its text is unchanged; what was handed in an input the summary left is held still", async () => {
     const { records } = await made();
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.", { "file:log.md": "h-log", "first:file:oath.md": "h-oath" });
     const given = await record.give({ to: KEY, from: { owner: true }, text: "Trim the wick.", attached: [], turn: "t2", wake: true, urgent: false });
     const two = await record.begin({ turn: "t2", cause: { run: "run-t2", turn: "t2" }, line: line("t1", "t2"), took: [given.id] });
@@ -326,7 +328,7 @@ if (process.env.STANDING_CHILD !== undefined) {
 
   test("a stretch stopped after it was handed its items and before its input was laid holds none of them, and gives the words it took back to the inbox, where the next stretch takes them", async () => {
     const { records } = await made();
-    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const record = await records.open(scopeOf("c-1"), KEY);
     await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.", { "file:log.md": "h-log-1" });
     const first = await record.give({ to: KEY, from: { owner: true }, text: "Trim the wick.", attached: [], turn: "t2", wake: true, urgent: false });
     const second = await record.give({ to: KEY, from: { owner: true }, text: "The gulls are back.", attached: [], turn: "t2", wake: false, urgent: false });

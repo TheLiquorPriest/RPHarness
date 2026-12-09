@@ -1,4 +1,4 @@
-// A session's database that cannot be opened for a run is told, not hidden: its trace holds a
+// A chat's database that cannot be opened for a run is told, not hidden: its trace holds a
 // `session` record (`change: "unkept"`) with the failure's code and its data, once. Nothing else of
 // the run changes: a turn reads the session's lines from the same database, so it fails as it did; a
 // job runs with nothing of it kept there. Each code on a turn: the copy of a database of an earlier
@@ -23,15 +23,15 @@ const FIXTURE = join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite");
 const ANSWER = [{ pieces: [{ text: "<reply>She climbs back to the near ledge.</reply>" }] }];
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper of the tower's records.\nmodel: default\ntools: [todo]\n---\nFixture keeper: you count what you are asked to count.\n";
 
-/** The folder of a session of the stage's chat. */
-function folderOf(s: Stage, session: string): string {
-  return join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", session);
+/** The folder of the stage's chat, where its database is kept. */
+function chatFolder(s: Stage): string {
+  return join(s.dir, "files", "chats", CHARACTER, CHAT);
 }
 
-/** The fixture, copied to the session's place: its database's path. */
-async function laid(s: Stage, session = "s1"): Promise<string> {
-  await mkdir(folderOf(s, session), { recursive: true });
-  const file = join(folderOf(s, session), "rph.sqlite");
+/** The fixture, copied to the chat's database's place: its path. */
+async function laid(s: Stage): Promise<string> {
+  await mkdir(chatFolder(s), { recursive: true });
+  const file = join(chatFolder(s), "rph.sqlite");
   await copyFile(FIXTURE, file);
   return file;
 }
@@ -79,14 +79,14 @@ function filled(line: string, fields: Record<string, string>): string {
 test("a database of an earlier build whose copy cannot be made: the turn's trace says seat_copy_failed with the copy and the cause", async () => {
   const s = await stage({ durable: true, files: FIXTURE_FILES, answers: ANSWER });
   const file = await laid(s);
-  await blocked(join(folderOf(s, "s1"), "rph.schema-2.sqlite.copying"));
+  await blocked(join(chatFolder(s), "rph.schema-2.sqlite.copying"));
 
   const { outcome } = await s.turn(request("t2", { lead: "chief" }));
 
   // The session's lines are in the same database: the turn fails, as it did before it said why.
   expect(outcome.status).toBe("failed");
   const told = unkept(s);
-  expect(told).toEqual([{ session: "s1", turn: "t2", code: "seat_copy_failed", path: file, to: join(folderOf(s, "s1"), "rph.schema-2.sqlite"), cause: expect.any(String) }]);
+  expect(told).toEqual([{ session: "s1", turn: "t2", code: "seat_copy_failed", path: file, to: join(chatFolder(s), "rph.schema-2.sqlite"), cause: expect.any(String) }]);
   // Why, in its shipped line.
   expect(outcome.error).toEqual({ code: "failed", detail: filled(await shipped("session_copy_failed"), { path: file, cause: told[0]!.cause! }) });
   expect(versionOf(file)).toBe(2);
@@ -122,12 +122,12 @@ test("a database pi durable refuses to move on: the turn's trace says seat_migra
   expect(told).toEqual([{ session: "s1", turn: "t2", code: "seat_migration_refused", path: file, version: 2, current: CURRENT_SQLITE_SCHEMA_VERSION, cause: expect.stringContaining("lone surrogate") }]);
   expect(outcome.error).toEqual({ code: "failed", detail: filled(await shipped("session_refused"), { path: file, cause: told[0]!.cause! }) });
   expect(versionOf(file)).toBe(2);
-  expect(versionOf(join(folderOf(s, "s1"), "rph.schema-2.sqlite"))).toBe(2);
+  expect(versionOf(join(chatFolder(s), "rph.schema-2.sqlite"))).toBe(2);
 });
 
 test("any other database that cannot be opened: the turn's trace says seat_unopened with the failure's own words", async () => {
   const s = await stage({ durable: true, files: FIXTURE_FILES, answers: ANSWER });
-  const file = join(folderOf(s, "s1"), "rph.sqlite");
+  const file = join(chatFolder(s), "rph.sqlite");
   await blocked(file);
 
   const { outcome } = await s.turn(request("t2", { lead: "chief" }));
@@ -140,20 +140,20 @@ test("any other database that cannot be opened: the turn's trace says seat_unope
 test("a job whose session's database cannot be opened runs unkept, and its trace says so", async () => {
   const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ text: "Counted three." }] }] });
   // The stage's first id is the job's session.
-  const file = await laid(s, "id-1");
-  await blocked(join(folderOf(s, "id-1"), "rph.schema-2.sqlite.copying"));
+  const file = await laid(s);
+  await blocked(join(chatFolder(s), "rph.schema-2.sqlite.copying"));
 
   await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: "Count the bells in the tower." });
   await s.trace.seen(() => s.trace.of("job").some((record) => (record.event.job as JobView).state === "done"));
 
-  expect(unkept(s)).toEqual([{ session: "id-1", code: "seat_copy_failed", path: file, to: join(folderOf(s, "id-1"), "rph.schema-2.sqlite"), cause: expect.any(String) }]);
+  expect(unkept(s)).toEqual([{ session: "id-1", code: "seat_copy_failed", path: file, to: join(chatFolder(s), "rph.schema-2.sqlite"), cause: expect.any(String) }]);
   expect(versionOf(file)).toBe(2);
 });
 
 test("a job a restart cut off that cannot be gone on with because its database cannot be opened is kept as interrupted, its view saying why", async () => {
   const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [] });
-  const file = await laid(s, "s9");
-  await blocked(join(folderOf(s, "s9"), "rph.schema-2.sqlite.copying"));
+  const file = await laid(s);
+  await blocked(join(chatFolder(s), "rph.schema-2.sqlite.copying"));
   // A process that ended without closing left the job kept as running.
   const cut: JobView = { id: "cut-1", agent: "keeper", brief: "Count the bells in the tower.", state: "running", scope: { user: USER, chat: CHAT, session: "s9" }, startedBy: "user", started: 0, usage: emptyUsage() };
   await s.env.store.jobs.set(cut.scope, cut);
@@ -162,7 +162,7 @@ test("a job a restart cut off that cannot be gone on with because its database c
     expect(await again.jobs!.get(USER, "cut-1")).toMatchObject({
       state: "interrupted",
       stoppedBy: { by: "engine", reason: "restart" },
-      unkept: { code: "seat_copy_failed", path: file, to: join(folderOf(s, "s9"), "rph.schema-2.sqlite"), cause: expect.any(String) },
+      unkept: { code: "seat_copy_failed", path: file, to: join(chatFolder(s), "rph.schema-2.sqlite"), cause: expect.any(String) },
     });
   } finally {
     await again.close();
@@ -172,7 +172,7 @@ test("a job a restart cut off that cannot be gone on with because its database c
 
 test("a talk whose session's database is behind on a host that reads alone fails in its line, and its own trace says why", async () => {
   const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [] });
-  const file = await laid(s, "talk-1");
+  const file = await laid(s);
   await s.restart("read");
   const sink = new WatchedSink(s.clock);
 

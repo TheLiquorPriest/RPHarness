@@ -77,7 +77,7 @@ interface Live {
 type Begun = { view: JobView } | { hit: LimitHit } | { refusal: JobRefusal } | JobHooked | LoopToolResult;
 
 /** What making a job is asked (`#begin`): a job's ask, the job it starts again and what becomes of it at a restart; and its id where it was made at the start's entry (the owner's own start). */
-type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; repeats?: string; afterRestart?: "interrupted" };
+type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; repeats?: string; afterRestart?: "interrupted"; startedIn?: string };
 
 /** A user and a chat (none: his jobs of no chat) as one key. */
 function chatKey(user: string, chat: string | undefined): string {
@@ -158,7 +158,7 @@ export class Jobs implements JobsApi, JobsWork {
    * agent, brief, attachments and limits where the call gives none of its own: through this same
    * path, so an agent's limits hold, and never the owner's start again, which only his presses call.
    */
-  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs): Promise<LoopToolResult> {
+  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
     const { scope } = ctx;
     // Its place among the run's jobs is taken before anything is awaited, so the calls of one step
     // cannot pass the limit together; a call that starts nothing gives it back.
@@ -192,6 +192,8 @@ export class Jobs implements JobsApi, JobsWork {
         scope: scope.chat === undefined ? { user: scope.user, session: this.#core.ids() } : { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
         call: asked,
         by: ctx.agent,
+        // The session its starter belongs to (a helper's is its starter's, a standing session's agent's its own): a forget of that session takes the job.
+        startedIn: startedIn ?? scope.session,
         parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
         ...(limits !== undefined ? { limits } : {}),
         ...(call.repeats !== undefined ? { repeats: call.repeats } : {}),
@@ -360,7 +362,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
       ...(start.plays !== undefined ? { plays: start.plays } : {}),
     };
-    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}) });
+    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) });
     return this.#started(begun, start.agent);
   }
 
@@ -428,7 +430,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
     // A tag check is started again as a check of the same connection, all its turns played afresh.
     if (old.check !== undefined) return this.tagCheck(user, old.check.connection);
-    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}) });
+    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}), ...(old.startedIn !== undefined ? { startedIn: old.startedIn } : {}) });
     return this.#started(begun, old.agent);
   }
 
@@ -727,6 +729,7 @@ export class Jobs implements JobsApi, JobsWork {
       state: "queued",
       scope,
       startedBy: by ?? "user",
+      ...(ask.startedIn !== undefined ? { startedIn: ask.startedIn } : {}),
       started: core.env.clock.now(),
       usage: emptyUsage(),
       // Its start is kept with it: a job that waits can wait again after a restart, and be started again with the same task, for the same purpose, playing the same character.

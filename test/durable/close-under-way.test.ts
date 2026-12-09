@@ -172,13 +172,14 @@ for (const delay of [0, 1, 3, 10]) {
       const base = await stage({ durable: true, files: FIXTURE_FILES, answers: [] });
       const dir = base.dir;
       await base.close();
-      const folder = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1");
+      // At the chat's place: a chat's database an earlier pi durable wrote.
+      const folder = join(dir, "files", "chats", CHARACTER, CHAT);
       await mkdir(folder, { recursive: true });
       await copyFile(join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite"), join(folder, "rph.sqlite"));
       return { s: await stageAt(dir, { durable: true, files: FIXTURE_FILES, answers: Array(4).fill(route) }), folder };
     })();
     try {
-      // The turn opens the session's database, which is copied and moved on as it opens; the close comes at once.
+      // The turn opens the chat's database, which is copied and moved on as it opens; the close comes at once.
       const going = s.turn(request("t2", { lead: "chief" }));
       await Bun.sleep(delay);
       await closedFree(s);

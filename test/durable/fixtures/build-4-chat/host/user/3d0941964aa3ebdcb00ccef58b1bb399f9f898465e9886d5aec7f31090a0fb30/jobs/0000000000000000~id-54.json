@@ -1,0 +1,21 @@
+{
+  "id": "id-54",
+  "agent": "keeper",
+  "brief": "Fixture brief: count the bells in the tower.",
+  "state": "running",
+  "scope": {
+    "user": "reader",
+    "chat": "lighthouse",
+    "session": "id-53"
+  },
+  "startedBy": "user",
+  "started": 0,
+  "usage": {
+    "calls": 2,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  },
+  "report": "Fixture: counted three bells so far."
+}

@@ -92,7 +92,8 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
   expect(named.length).toBeGreaterThan(1);
   expect(new Set(named)).toEqual(new Set(["rph/seat"]));
   expect(ledger(opened, SCENE_LEDGER)).toEqual(SPENT);
-  const folder = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1");
+  // At the chat's place: a chat's database an earlier pi durable wrote.
+  const folder = join(dir, "files", "chats", CHARACTER, CHAT);
   const file = await laid(folder);
   const s = await stageAt(dir, { durable: true, files: FIXTURE_FILES, answers: [{ pieces: [{ text: "<reply>She climbs back to the near ledge.</reply>" }], usage: CALL }] });
   try {

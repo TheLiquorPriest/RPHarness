@@ -20,10 +20,11 @@
 // opening any thread's database. A thread is read from the work its database keeps, not from its
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
-import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
+import type { CarryProgress, AgentRef, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import { type Seat, unclaimedAnswer } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
+import type { Uncarried } from "../durable/carry";
 import { errorWords } from "../model/words";
 import { emptyUsage, RunTrace } from "../loop";
 import { CUT_RESULTS, entriesOf, INPUT, passedOf, QUEUED, resultOf, VIEW } from "../durable/view";
@@ -94,6 +95,18 @@ const RECORDS = "talks";
 /** A thread's record's key: its chat (`_` for none) and its session, each a key segment (`keySegment`), so a host's ids of any shape make a key its store takes. */
 function recordKey(scope: RunScope): string {
   return `${RECORDS}/${chatSegment(scope.chat)}/${keySegment(scope.session)}`;
+}
+
+/** Takes the records of the chat's threads of `sessions` out of the host's store (a forget of them): their words go with them. With `plan`, only counts them. Answers how many it takes or would take. */
+export async function forgetTalks(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  let count = 0;
+  for (const session of sessions) {
+    const key = recordKey({ user, chat, session });
+    if ((await store.get({ user }, key)) === undefined) continue;
+    count += 1;
+    if (!plan) await store.delete({ user }, key);
+  }
+  return count;
 }
 
 /** Where a thread is: its user, its chat (none for a thread of no chat) and its session. */
@@ -235,8 +248,11 @@ export class Talks {
     const guidance = loadGuidance(env.files, scope);
     const settings = await readSettings(guidance, env, scope);
     let held: HeldSeat;
+    // How far the carry of the chat's earlier databases was while the thread waited on it: its run has no record before it begins, so its first run tells it.
+    const carried: CarryProgress[] = [];
     try {
-      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable, "work");
+      const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress) => void carried.push(progress)) : () => undefined;
+      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable, "work").finally(unwatch);
     } catch (error) {
       // A copy not made, a record behind or one pi durable would not move on: the talk fails in its line. Any other failure goes as it did.
       const notices = lines(await guidance.part("tool-notices").catch(() => undefined));
@@ -264,7 +280,7 @@ export class Talks {
       // The talk's own steps on its seat run under the seat's own context: each is owed whole (its message stored before anything runs, what it owes read), and a stop of the thread stops its run, which the runner's signal ends.
       const context = seat.own;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
-      const conversation = await seat.conversation(talkKey(agent), context);
+      const conversation = await seat.conversation(talkKey(scope, agent), context);
       thread.conversation = conversation;
       thread.stored = () => seat.queued(conversation, context);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
@@ -275,9 +291,11 @@ export class Talks {
       }
       // A run takes what the thread was given and no run took, this message first; then, for as long as one that got to work ends owing an answer (it ended, at its end or at a limit, before taking what was given to it meanwhile), another, answered where the newest of that was given. A run stopped, or failed, is not followed: what it left unanswered is read so, and the next message's run takes it.
       let answer: ReplySink | undefined = sink;
+      // What the open of the chat's database could not carry of its earlier databases, told by this talk's first run where it was the first to ask.
+      const untold = held.untold?.() ?? [];
       const goesOn = (): boolean => !thread.stop.signal.aborted && thread.left !== true;
       while (answer !== undefined && goesOn()) {
-        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made);
+        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0), carried.splice(0));
         answer = worked && goesOn() && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
@@ -288,7 +306,7 @@ export class Talks {
   }
 
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
-  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void): Promise<boolean> {
+  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[], carried: CarryProgress[]): Promise<boolean> {
     const { core } = this.#d;
     const id = core.ids();
     const loop = await seat.loop(conversation, { fresh: false }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
@@ -305,7 +323,7 @@ export class Talks {
         opening.now = now;
       },
     };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(), memory, opened } });
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(scope.session), memory, opened, ...(untold.length > 0 ? { untold } : {}), ...(carried.length > 0 ? { carried } : {}) } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });
@@ -418,7 +436,7 @@ export class Talks {
       let entries: TalkEntry[] = [];
       try {
         for (const agent of record.agents) {
-          const id = await held.seat.find(talkKey(agent), held.seat.own);
+          const id = await held.seat.find(talkKey(scope, agent), held.seat.own);
           if (id === undefined) continue;
           const conversation = await held.seat.harness.conversation(id, held.seat.own);
           if (conversation === undefined) continue;
@@ -456,7 +474,7 @@ export class Talks {
       try {
         let stopped = false;
         for (const agent of record.agents) {
-          const id = await held.seat.find(talkKey(agent), held.seat.own);
+          const id = await held.seat.find(talkKey(scope, agent), held.seat.own);
           if (id !== undefined && (await held.seat.stop(id, held.seat.own))) stopped = true;
         }
         return stopped;
@@ -500,9 +518,13 @@ export class Talks {
   }
 }
 
-/** The key of an agent's conversation in a thread's database. */
-function talkKey(agent: string): string {
-  return `talk:${agent}`;
+/**
+ * The key of an agent's conversation in a thread: in its chat's database, by the thread and the
+ * agent, since a chat's talks share it; in the thread's own database, for a talk of no chat, by the
+ * agent alone, as it has been kept there since build 2.
+ */
+function talkKey(scope: { chat?: string; session: string }, agent: string): string {
+  return scope.chat !== undefined ? `talk:${scope.session}:${agent}` : `talk:${agent}`;
 }
 
 /** A message's text: its text parts, joined. */

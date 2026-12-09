@@ -1,0 +1,62 @@
+{
+  "run": "id-12",
+  "total": {
+    "calls": 3,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  },
+  "agents": [
+    {
+      "agent": {
+        "id": "gm",
+        "definition": "gm",
+        "key": "gm"
+      },
+      "usage": {
+        "calls": 1,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    },
+    {
+      "agent": {
+        "id": "id-13",
+        "definition": "chief",
+        "key": "chief"
+      },
+      "usage": {
+        "calls": 2,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ],
+  "operations": [
+    {
+      "operation": "stretch",
+      "usage": {
+        "calls": 1,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    },
+    {
+      "operation": "lead",
+      "usage": {
+        "calls": 2,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ]
+}

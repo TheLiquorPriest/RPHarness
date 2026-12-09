@@ -6,9 +6,32 @@
 // will not keep stops the run in its database instead, and a turn is told stopped only once one of the
 // two is done. Every text is invented.
 import { expect, test } from "bun:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Environment, RunScope, StorePort, TurnOutcome } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
 import { CHAT, type HostToolFixture, request, stage, USER, WatchedSink } from "../harness/support";
 import { runsUnderWay } from "./earlier";
+
+/** The chat's database under `dir`, which every session of the chat is kept in. */
+function chatDatabase(dir: string): string | undefined {
+  return [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: dir, absolute: true })][0];
+}
+
+/** Of the conversations `keys` name, whether the chat's database holds a run under way of each, read alone once nothing holds it. */
+async function underWay(file: string, keys: readonly string[]): Promise<boolean[]> {
+  const seat = await Seat.open({ file, readOnly: true, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const tasks = (await seat.harness.inspect(BACKGROUND_CONTEXT)).tasks;
+    const out: boolean[] = [];
+    for (const key of keys) {
+      const conversation = await seat.find(key, BACKGROUND_CONTEXT);
+      out.push(conversation !== undefined && tasks.some((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation && task.record.state.status !== "terminal"));
+    }
+    return out;
+  } finally {
+    await seat.close();
+  }
+}
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
 const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [lamp_check]\n---\nFixture warden: you keep the gate.\n";
@@ -157,7 +180,7 @@ test("the owner's stop of a piece's run, asked 0 to 50 ms into RPH's close while
       const answered = await s.harness.live.stopSession(USER, CHAT, "warden");
       await closing;
       await s.restart(true);
-      const [file] = [...new Bun.Glob("files/**/sessions/st-warden/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+      const file = chatDatabase(s.dir);
       // Its database is opened, so a stop kept for its open has ended the run.
       await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: and now?");
       await s.harness.close();
@@ -218,12 +241,10 @@ for (const what of ["turn", "talk", "piece"] as const) {
         if (what === "turn") for (const stop of stops) stop.abort();
         else answered.push(...(await Promise.all(five.map((i) => (what === "talk" ? s.harness.talks!.stop({ ...THREAD, session: `talk-${i}` }) : s.harness.live.stopSession(USER, CHAT, `warden${i}`))))));
         await closing;
-        // Each database is read the moment the close has resolved, before anything waits on the turns' ends: a database the close left held is a failure, whatever a turn's end did after.
-        const left = five.map((i) => {
-          const session = what === "turn" ? `s${i}` : what === "talk" ? `talk-${i}` : `st-warden${i}`;
-          const [file] = [...new Bun.Glob(`files/**/sessions/${session}/rph.sqlite`).scanSync({ cwd: s.dir, absolute: true })];
-          return file !== undefined && runsUnderWay(file) > 0;
-        });
+        // Each run is read in the chat's database the moment the close has resolved, before anything waits on the turns' ends: a database the close left held is a failure, whatever a turn's end did after.
+        const file = chatDatabase(s.dir);
+        const keys = five.map((i) => (what === "turn" ? `s${i}` : what === "talk" ? `talk:talk-${i}:keeper` : `standing:warden${i}`));
+        const left = file !== undefined ? await underWay(file, keys) : five.map(() => false);
         const outcomes = await Promise.all(turns);
         for (const i of five) {
           const parked = left[i]!;

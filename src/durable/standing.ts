@@ -1,6 +1,6 @@
-// A standing session's record on its own seat (release 1.2.2's design, §6.1; build 3's tasks, 2.0):
-// each standing session is a root session of its own, `st-<key>`, whose database the host's
-// `DurablePort` places. On it, one conversation, `standing:<key>`, holds every stretch's entries in
+// A standing session's record on its chat's seat (release 1.2.2's design, §6.1; build 3's tasks, 2.0;
+// task 4.112): each standing session is a root session of its own, `st-<key>`, kept in its chat's
+// database, which the host's `DurablePort` places. In it, one conversation, `standing:<key>`, holds every stretch's entries in
 // the order they ran, and pi durable documents beside it hold the rest, so that a fresh loop's start
 // never touches them: the session's index (its stretches in the order they began, its inbox in the
 // order given, and the items no stretch took), each stretch's record (`rph.stretch`: the turn it is
@@ -42,21 +42,20 @@
 // callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
-import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
+import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
+import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
-import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
+import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type RunAbout, type Seat } from "./seat";
-import { type HeldSeat, type HoldFor, type SeatOwner, type SeatSettings, type Seats, telemetryFile } from "./seats";
+import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
 
 /** A session's index, by its key: its stretches as they began, its inbox as given, and the items of it no stretch took. */
-type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
+export type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
 
-const INDEX = defineDocFamily<IndexDoc, null>({
+export const INDEX = defineDocFamily<IndexDoc, null>({
   kind: "rph.standing",
   version: 1,
   scope: "session",
@@ -66,7 +65,7 @@ const INDEX = defineDocFamily<IndexDoc, null>({
 });
 
 /** A stretch's record, by its id (`StoredStretch`). */
-const STRETCH = defineDocFamily<JsonObject, JsonObject>({
+export const STRETCH = defineDocFamily<JsonObject, JsonObject>({
   kind: "rph.stretch",
   version: 1,
   scope: "session",
@@ -76,7 +75,7 @@ const STRETCH = defineDocFamily<JsonObject, JsonObject>({
 });
 
 /** An inbox item, by its id (`StoredItem`). */
-const ITEM = defineDocFamily<JsonObject, JsonObject>({
+export const ITEM = defineDocFamily<JsonObject, JsonObject>({
   kind: "rph.inbox",
   version: 1,
   scope: "session",
@@ -90,7 +89,7 @@ const ITEM = defineDocFamily<JsonObject, JsonObject>({
  * thing's text named by the hash it is kept under (`textHash`, a `TEXT` document). One a build before
  * this one wrote holds its texts inline (`text`), and is read as it is.
  */
-const WINDOW = defineDocFamily<JsonObject, null>({
+export const WINDOW = defineDocFamily<JsonObject, null>({
   kind: "rph.stretch-window",
   version: 1,
   scope: "session",
@@ -104,7 +103,7 @@ const WINDOW = defineDocFamily<JsonObject, null>({
  * Written once, in the commit that writes the first window naming it, before that window; never
  * removed while the seat stands, so every window that names it finds it.
  */
-const TEXT = defineDocFamily<JsonObject, null>({
+export const TEXT = defineDocFamily<JsonObject, null>({
   kind: "rph.window-text",
   version: 1,
   scope: "session",
@@ -187,6 +186,11 @@ function plain<T>(value: T): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
 
+/** The root session's id a standing session's key is kept under (`st-character-c-12`). */
+export function standingSession(key: SessionKey): string {
+  return `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+}
+
 /** Each process's state of a seat holding standing sessions: its stretches at work here, and its settle at its open. */
 interface SeatState {
   live: Set<string>;
@@ -206,15 +210,12 @@ function stateOf(seat: Seat): SeatState {
   return state;
 }
 
-/** The copies of an ancestor's database under way, by the file they make: a second open of the same key waits for the first. */
-const COPYING = new Map<string, Promise<void>>();
-
-/** The key of a standing session's conversation on its seat. */
+/** The key of a standing session's conversation on its chat's seat. */
 function conversationKey(key: SessionKey): string {
   return `standing:${key}`;
 }
 
-/** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
+/** The records of a process's standing sessions, each on its chat's seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
   readonly #port: DurablePort;
@@ -231,33 +232,32 @@ export class StandingRecords implements SessionRecords {
   }
 
   sessionOf(key: SessionKey): string {
-    return `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+    return standingSession(key);
   }
 
   async exists(scope: Scope, key: SessionKey): Promise<boolean> {
-    return existsSync(await this.#port.file(this.#owner(scope.user, scope.chat, key)));
+    const owner = this.#owner(scope.user, scope.chat, key);
+    // A look makes nothing: nothing kept of the chat's (its database, or an earlier build's of the session, which a hold carries), no record.
+    if (!(await this.#seats.stored(owner))) return false;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      return (await held.seat.harness.snapshot(INDEX, key, held.seat.own)) !== undefined;
+    } finally {
+      held.release();
+    }
   }
 
-  async open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord> {
+  async open(scope: Scope, key: SessionKey): Promise<SessionRecord> {
     const owner = this.#owner(scope.user, scope.chat, key);
-    const file = await this.#port.file(owner);
-    for (;;) {
-      const copying = COPYING.get(file);
-      if (copying === undefined) break;
-      await copying;
-    }
-    if (!existsSync(file) && this.#port.readOnly !== true) {
-      const copy = this.#copy(scope.user, key, file, ancestors);
-      COPYING.set(file, copy);
-      try {
-        await copy;
-      } finally {
-        if (COPYING.get(file) === copy) COPYING.delete(file);
-      }
+    const file = await placeOf(this.#port, owner);
+    // A host that reads alone carries nothing: where the chat has no database yet and an earlier build kept this session in one of its own, it is said so, never read as empty.
+    if (this.#port.readOnly === true && !existsSync(file)) {
+      const pending = await this.#seats.pendingCarry(owner, this.#settings());
+      if (pending !== undefined) throw new SeatCarryPending(pending.path!);
     }
     const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log, this.#clock);
-    // Its database made where there is none, and a stretch an earlier process left at work settled.
-    await record.ready();
+    // Its index made in its chat's database where there is none (the database too), and a stretch an earlier process left at work settled.
+    await record.ready(this.#port.readOnly !== true);
     return record;
   }
 
@@ -265,8 +265,8 @@ export class StandingRecords implements SessionRecords {
     // Once the harness has closed nothing is at work, and no database is opened to look.
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, key);
-    // A session with no database has nothing parked: none is made by looking.
-    if (!existsSync(await this.#port.file(owner))) return false;
+    // A chat with no database has nothing parked: none is made by looking.
+    if (!existsSync(await placeOf(this.#port, owner))) return false;
     const held = await this.#seats.hold(owner, this.#settings());
     try {
       const conversation = await held.seat.find(conversationKey(key), held.seat.own);
@@ -277,25 +277,29 @@ export class StandingRecords implements SessionRecords {
   }
 
   /**
-   * The nearest ancestor chat's database for the key, copied whole where the chat has none: written
-   * beside the file and moved into its place once whole, so a kill in the middle of it leaves no
-   * database the next open would take for one.
+   * Each stretch of the standing sessions `keys` with where its agent ran and as whom, as its record
+   * says (`StretchRecord.ran`; none on a stretch an earlier build recorded): read alone, settling
+   * nothing and making nothing, where the chat keeps a database.
    */
-  async #copy(user: string, key: SessionKey, file: string, ancestors: () => Promise<string[]>): Promise<void> {
-    for (const chat of await ancestors()) {
-      const source = this.#owner(user, chat, key);
-      if (!existsSync(await this.#port.file(source))) continue;
-      const making = `${file}.copying`;
-      await mkdir(dirname(file), { recursive: true });
-      await rm(making, { force: true });
-      await rm(telemetryFile(making), { force: true });
-      const copied = await this.#seats.copy(source, making);
-      if (!copied.copied) continue;
-      await rename(making, file);
-      // Its telemetry, where the chat it is copied from kept any, goes beside it.
-      if (existsSync(telemetryFile(making))) await rename(telemetryFile(making), telemetryFile(file));
-      this.#log.info("A standing session's database was copied from the chat its chat was branched from.", { user, key, from: chat });
-      return;
+  async ranOf(user: string, chat: string, keys: readonly SessionKey[]): Promise<{ key: SessionKey; ran?: StretchRan }[]> {
+    const [first] = keys;
+    if (first === undefined) return [];
+    const owner = this.#owner(user, chat, first);
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const out: { key: SessionKey; ran?: StretchRan }[] = [];
+      for (const key of keys) {
+        const index = await held.seat.harness.snapshot(INDEX, key, held.seat.own);
+        const ids = Array.isArray(index?.["stretches"]) ? (index["stretches"] as string[]) : [];
+        for (const id of ids) {
+          const ran = (await held.seat.harness.snapshot(STRETCH, id, held.seat.own))?.["ran"] as StretchRan | undefined;
+          out.push({ key, ...(ran !== undefined ? { ran } : {}) });
+        }
+      }
+      return out;
+    } finally {
+      held.release();
     }
   }
 
@@ -331,8 +335,11 @@ class StandingRecord implements SessionRecord {
   }
 
   /** Opens the seat (its database made where there is none), settled as its open settles it. */
-  async ready(): Promise<void> {
-    await this.#use(async () => undefined);
+  /** Its seat held once, which settles what an earlier process left at work; with `make`, its index made where there is none, so it `exists`. */
+  async ready(make: boolean): Promise<void> {
+    await this.#use(async (seat) => {
+      if (make) await seat.harness.commit(async (tx) => void (await tx.doc(INDEX, this.key, null)), seat.own);
+    });
   }
 
   async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
@@ -372,7 +379,7 @@ class StandingRecord implements SessionRecord {
     await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
-  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; about?: () => RunAbout | undefined }): Promise<BegunStretch> {
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined }): Promise<BegunStretch> {
     // Held by the stretch's work until it ends or is left.
     const held = await this.#hold("work");
     const id = crypto.randomUUID();
@@ -417,6 +424,7 @@ class StandingRecord implements SessionRecord {
         status: "working",
         began: this.#clock.now(),
         from: entries.at(-1)?.id ?? 0,
+        ...(start.ran !== undefined ? { ran: start.ran } : {}),
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
       };
@@ -436,7 +444,7 @@ class StandingRecord implements SessionRecord {
       return {
         record: stretchRecord(record),
         loop,
-        loops: seat.teamLoops(),
+        loops: seat.teamLoops(this.session),
         ...(window !== undefined ? { window } : {}),
         ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
         first: base === undefined && replayed.length === 0,
@@ -540,6 +548,13 @@ class StandingRecord implements SessionRecord {
 
   async stretches(): Promise<StretchRecord[]> {
     return this.#use(async (seat) => (await this.#stretches(seat)).map(stretchRecord));
+  }
+
+  async uncarried(): Promise<SeatUnkept | undefined> {
+    return (await this.#seats.pendingCarry(this.#owner, this.#settings())) ?? this.#use(async (seat) => {
+      const record = (await carriedRecords(seat, [this.session])).get(this.session);
+      return record?.uncarried ?? record?.inPart;
+    });
   }
 
   async settle(): Promise<StretchRecord[]> {

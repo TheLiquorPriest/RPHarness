@@ -193,7 +193,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     // Held as the harness holds a root session's seat.
     const logged: { message: string; fields: unknown }[] = [];
     const warn = (message: string, fields?: unknown): void => void logged.push({ message, fields });
-    const seats = new Seats({ file: async () => file }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" });
+    const seats = new Seats({ file: async () => file, earlierSessions: async () => [], earlier: async () => join(dir!, "earlier", "rph.sqlite") }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" });
     const held = await seats.hold({ user: "u-1", session: "s1" }, seats.latest);
     seat = held.seat;
     const conversation = await seat.conversation("lead-1", BACKGROUND_CONTEXT);

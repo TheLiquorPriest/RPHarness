@@ -123,9 +123,10 @@ if (process.env.RECORDS_CHILD !== undefined) {
     return dir;
   }
 
+  /** The chat's database the kill left under `dir`, which s1 is kept in. */
   function databaseOf(dir: string): string {
-    const [file] = [...new Bun.Glob("files/**/sessions/s1/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
-    if (file === undefined) throw new Error(`No database of s1 under ${dir}.`);
+    const [file] = [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
+    if (file === undefined) throw new Error(`No chat's database under ${dir}.`);
     return file;
   }
 

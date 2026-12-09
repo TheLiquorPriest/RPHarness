@@ -235,8 +235,8 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
     d.hub.started({ run, scope: at, what: "turn", agents: [], started: env.clock.now() });
     let held: HeldSeat | undefined;
     try {
-      // Its judges on a seat of its own in memory, let go whatever happens after it is taken.
-      held = await d.seats.memory({ user: at.user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: `rule-test-${run}` }, settings.durable);
+      // Its judges on a seat of its own in memory, of no chat, so none of the chat's work shares it; let go whatever happens after it is taken.
+      held = await d.seats.memory({ user: at.user, session: `rule-test-${run}` }, settings.durable);
       const { seat } = held;
       const judges = new Judges({
         env,
@@ -252,7 +252,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
         author: async (agent) => connectionOf({ connections: d.connections, scope: at, log: env.log, guidance, settings }, (await guidance.definition(leadRef.definition)) !== undefined ? leadRef.definition : agent.definition, {}),
         track: () => () => undefined,
         late: () => undefined,
-        loop: (agent) => seat.teamLoops().own(agent),
+        loop: (agent) => seat.teamLoops(at.session).own(agent),
       });
       const asked: Promise<{ agent: AgentRef; judged: Judged | undefined }>[] = [];
       for (const { agent, lines } of agents) {

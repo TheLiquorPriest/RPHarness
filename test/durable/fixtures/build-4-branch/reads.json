@@ -1,0 +1,45 @@
+{
+  "branch": {
+    "standing": [
+      {
+        "key": "gm",
+        "session": "st-gm",
+        "stretches": 2,
+        "last": {
+          "turn": "b1",
+          "status": "done",
+          "words": "Fixture ruling: the stair gives way."
+        }
+      }
+    ],
+    "stretches": {
+      "t1": [
+        {
+          "key": "gm",
+          "turn": "t1",
+          "status": "done"
+        }
+      ],
+      "b1": [
+        {
+          "key": "gm",
+          "turn": "b1",
+          "status": "done"
+        }
+      ]
+    }
+  },
+  "hand": {
+    "session": {
+      "id": "s1",
+      "user": "reader",
+      "chat": "lighthouse-copy",
+      "kind": "scene",
+      "state": "open",
+      "opened": 0,
+      "turns": 1,
+      "live": true
+    },
+    "carried": "# Carried from earlier in this scene\n\nWhat you did in this scene's earlier turns, oldest first. This is your own work, already done, and what it read and found still stands. It is not part of the chat.\n\n## Turn 1\n\nYou called `say` with {\"to\":\"@gm\",\"text\":\"Fixture words: rule on the climb to the gallery.\",\"wait\":true}.\nIt answered:\n\n@gm answered:\n\nFixture ruling: the climb holds."
+  }
+}

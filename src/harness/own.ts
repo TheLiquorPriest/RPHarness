@@ -71,6 +71,8 @@ export interface OwnToolsDeps {
   written: NonNullable<FileToolsDeps["written"]>;
   reply: ReplyWork;
   team: TeamWork;
+  /** The session an agent of the run belongs to (`AgentRuns.rootOf`): what a job it starts is recorded as started in. */
+  rootOf?: (agent: AgentRef) => string | undefined;
   jobs: JobsWork;
   ids(): string;
   /** The turn's prompt, when it carries one. */
@@ -123,7 +125,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     agentDrop(d.team, texts.get("agent_drop")),
     sayTool(d.team, texts.get("say")),
     listenTool(d.team, texts.get("listen")),
-    jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
+    jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team, d.rootOf),
     ...jobTools(d.jobs, texts, settings.perCall),
     ...baseTools({ env, guidance, texts, runOf: d.runOf, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),

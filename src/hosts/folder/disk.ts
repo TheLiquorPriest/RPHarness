@@ -95,7 +95,9 @@ export class Serial {
 
 /**
  * Lines appended to files, each file's in the order given, without the caller waiting. A line
- * that cannot be written is reported to `failed`, and the lines after it still go.
+ * that cannot be written is reported to `failed`, and the lines after it still go. A line whose
+ * caller waits for it (`append`) and a file written again without some of its lines (`rewrite`) go
+ * in the same order, so none is lost between them.
  */
 export class Appender {
   readonly #serial = new Serial();
@@ -106,14 +108,43 @@ export class Appender {
   }
 
   line(path: string, value: unknown): void {
+    void this.append(path, value).catch((error: unknown) => this.#failed(path, error));
+  }
+
+  /** Appends one line in the file's order; rejects where it cannot be written. */
+  append(path: string, value: unknown): Promise<void> {
     const text = `${JSON.stringify(value)}\n`;
-    void this.#serial.run(path, async () => {
-      try {
-        await mkdir(dirname(path), { recursive: true });
-        await appendFile(path, text, "utf8");
-      } catch (error) {
-        this.#failed(path, error);
+    return this.#serial.run(path, async () => {
+      await mkdir(dirname(path), { recursive: true });
+      await appendFile(path, text, "utf8");
+    });
+  }
+
+  /**
+   * Writes the file again whole, in its order, with only the lines `keep` keeps (each parsed), and
+   * answers those it left out; a file that is not there, or that loses none, is left as it is. A line
+   * that is not JSON is kept as it stands.
+   */
+  rewrite(path: string, keep: (value: unknown) => boolean): Promise<unknown[]> {
+    return this.#serial.run(path, async () => {
+      const text = await readText(path);
+      if (text === undefined) return [];
+      const kept: string[] = [];
+      const left: unknown[] = [];
+      for (const line of text.split("\n")) {
+        if (line.trim() === "") continue;
+        let value: unknown;
+        try {
+          value = JSON.parse(line) as unknown;
+        } catch {
+          kept.push(line);
+          continue;
+        }
+        if (keep(value)) kept.push(line);
+        else left.push(value);
       }
+      if (left.length > 0) await writeWhole(path, kept.map((line) => `${line}\n`).join(""));
+      return left;
     });
   }
 

@@ -7,12 +7,28 @@
 // database is closed under it, and the log says so once. And whatever the close ends, every database
 // is free to another process once it has resolved. Every name and text is invented.
 import { expect, test } from "bun:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Environment, ReplyError, RunScope, StorePort } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
 import { HarnessClosed } from "../../src/harness/closed";
 import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { runsUnderWay } from "./earlier";
 import { lockedToAnother } from "./locks";
+
+/** What of `keys` the chat's database under `dir` holds a conversation for, and `rph.job` where it holds a job's task: read alone once nothing holds it. */
+async function begunIn(dir: string, keys: readonly string[]): Promise<string[]> {
+  const [file] = [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
+  if (file === undefined) return [];
+  const seat = await Seat.open({ file, readOnly: true, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const out: string[] = [];
+    for (const key of keys) if ((await seat.find(key, BACKGROUND_CONTEXT)) !== undefined) out.push(key);
+    if ((await seat.harness.inspect(BACKGROUND_CONTEXT)).tasks.some((task) => task.record.kind === "rph.job")) out.push("rph.job");
+    return out;
+  } finally {
+    await seat.close();
+  }
+}
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: []\n---\nFixture keeper: you look after the lamp.\n";
 const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\n---\nFixture warden: you keep the gate.\n";
@@ -67,8 +83,8 @@ for (const delay of [0, 10, 30]) {
       expect(started).toMatchObject({ code: "harness_closed", entry: "jobs.start" });
       await closing;
       expect(lockedToAnother(s.dir)).toEqual([]);
-      // Nothing of the work refused was begun: no session of it has a database.
-      expect([...new Bun.Glob("**/sessions/{s7,s8,talk-7,st-warden}/rph.sqlite").scanSync({ cwd: s.dir })]).toEqual([]);
+      // Nothing of the work refused was begun: the chat's database holds no conversation of it, and no job.
+      expect(await begunIn(s.dir, ["s7", "talk:talk-7:keeper", "standing:warden"])).toEqual([]);
     } finally {
       await s.close();
     }
@@ -134,7 +150,7 @@ test("once the close has resolved nothing opens a database: a read of a talk is 
     expect((await s.harness.answer({ ...request("t9", { lead: "keeper" }), scope: { ...request("t9").scope, session: "s9" } }, new WatchedSink(), new AbortController().signal)).error).toMatchObject({ code: "closed" });
     expect(await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s8" }, { agent: "keeper", brief: "Fixture: count the lamps." }).catch((error: unknown) => error)).toMatchObject({ code: "harness_closed" });
     expect(lockedToAnother(s.dir)).toEqual([]);
-    expect([...new Bun.Glob("**/sessions/{s8,s9}/rph.sqlite").scanSync({ cwd: s.dir })]).toEqual([]);
+    expect(await begunIn(s.dir, ["s9"])).toEqual([]);
   } finally {
     await s.close();
   }

@@ -20,7 +20,7 @@ export const says = (args: Record<string, unknown>, id: string): Answer => calls
 export const words = (text: string): Answer => ({ pieces: [{ text }] });
 
 export function standingCases(make: KitFactory, gives: KitGives): void {
-  caseNeeding(gives, ["standing"], "a lead's words to a standing session wake its stretch under the turn, its last words answer the wait, and its database is the host's place for its session id", () =>
+  caseNeeding(gives, ["standing"], "a lead's words to a standing session wake its stretch under the turn, its last words answer the wait, and it is kept in the chat's database at the host's place for it", () =>
     played(make, { "kit-chief": [says({ to: "@kit-gm", text: "Kit words: rule on the jump to the far ledge.", wait: true }, "s-1"), reply("She falls short.")], "kit-gm": [words("Kit ruling: the jump fails.")] }, async (play) => {
       const outcome = await play.turn("kit-play-1", "kit-chief");
       expect(outcome).toMatchObject({ status: "released", reply: "She falls short." });
@@ -29,7 +29,8 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
       expect(play.of("stretch_began").map((r) => [r.agent?.key, r.event.stretch.key, r.event.stretch.turn])).toEqual([["kit-gm", "kit-gm", "kit-play-1"]]);
       const [gm] = await play.harness.sessions.standing(play.scope.user, play.scope.chat);
       expect(gm).toMatchObject({ key: "kit-gm", definition: "kit-gm", stretches: 1, state: "idle", last: { turn: "kit-play-1", status: "done", words: "Kit ruling: the jump fails." } });
-      expect(existsSync(await play.host.env.durable!.file({ user: play.scope.user, chat: play.scope.chat, session: gm!.session }))).toBe(true);
+      expect(existsSync(await play.host.env.durable!.file({ user: play.scope.user, chat: play.scope.chat }))).toBe(true);
+      expect(existsSync(await play.host.env.durable!.earlier({ user: play.scope.user, chat: play.scope.chat, session: gm!.session }))).toBe(false);
     }),
   );
 

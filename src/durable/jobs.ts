@@ -1,5 +1,5 @@
 // A job on a seat (build 2's design, §2 "Jobs and batches", §5 "Restart"): a job's run is a durable
-// task `rph.job` in its root session's database, and its first agent's conversation is owned by that
+// task `rph.job` in its chat's database (its root session's, for a job of no chat), and its first agent's conversation is owned by that
 // task, so a stop of the task reaches the agent and everything beneath it. Each batch of a job over a
 // list (a piece of a `task` call its agent makes) is checkpointed in the task as it ends, so a job
 // that a crash cut off in the middle of a list goes on with the batches that had not finished: the
@@ -23,8 +23,9 @@ import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
+import type { Uncarried } from "./carry";
 import type { RunAbout, Seat } from "./seat";
-import type { HeldSeat, HoldFor, SeatOwner, Seats, SeatSettings } from "./seats";
+import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type Seats, type SeatSettings } from "./seats";
 
 /** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
 export interface StoredBatch extends KeptBatch {
@@ -106,15 +107,16 @@ class Anchor {
 
 /** The anchors of one seat's jobs, by their tasks, and the task their phase runs in. */
 class Anchors {
-  readonly task: Task<{ job: string }, JobState, JobResult, object>;
+  readonly task: Task<{ job: string; batches?: StoredBatch[] }, JobState, JobResult, object>;
   readonly #anchors = new Map<number, Anchor>();
   readonly #waiting = new Map<number, (anchor: Anchor) => void>();
 
   constructor() {
-    this.task = defineTask<{ job: string }, JobState, JobResult>({
+    this.task = defineTask<{ job: string; batches?: StoredBatch[] }, JobState, JobResult>({
       name: "rph.job",
       version: 1,
-      initial: () => ({ phase: "run", batches: [] }),
+      // A job carried from an earlier build's database begins with the batches its task there had kept (`carry.ts`); every other, with none.
+      initial: (input) => ({ phase: "run", batches: input.batches ?? [] }),
       phases: {
         // Holds while the job's run goes on in this process, keeping what it is told of its batches, and ends with it, keeping the last of them.
         run: async (task, runtime, phaseContext) => {
@@ -168,6 +170,11 @@ function aborted(signal: AbortSignal): Promise<never> {
 }
 
 const ANCHORS = new WeakMap<Seat, Anchors>();
+
+/** The `rph.job` task of the seat, installed where it was not: what a carry makes a job's task of (`carry.ts`). */
+export function jobTask(seat: Seat): Anchors["task"] {
+  return anchorsOf(seat).task;
+}
 
 /** The seat's anchors, its `rph.job` task installed with the first. */
 function anchorsOf(seat: Seat): Anchors {
@@ -241,6 +248,8 @@ export interface SeatedJob {
    * fresh conversation starts from. None where no earlier conversation is kept, or it could not be read.
    */
   earlier?: AgentMessage[];
+  /** What the open of its chat's database could not carry of the chat's earlier databases, once: the run tells it on its trace (`HeldSeat.untold`). */
+  untold(): Uncarried[];
   /** The run begins: its task's phase holds from now. */
   begin(): void;
   /** The run ended, or ends without having begun (refused, cancelled while it waited): its task ends with it, and then the seat is let go. Once; a later call does nothing. */
@@ -272,7 +281,7 @@ export interface FoundJob {
  */
 export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, holdFor: HoldFor): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
-  if (!(await Bun.file(await port.file(owner)).exists())) return undefined;
+  if (!(await seats.stored(owner))) return undefined;
   // Held for the job's run that goes on with it (`work`), or for a step on its task (`step`: ending it).
   const held = await seats.hold(owner, settings, holdFor);
   try {
@@ -362,8 +371,9 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let done = false;
     return {
       kept: seat.kept,
+      untold: () => held.untold?.() ?? [],
       loop,
-      loops: { ...seat.teamLoops(), kept: () => keptLoop(seat) },
+      loops: { ...seat.teamLoops(owner.session), kept: () => keptLoop(seat) },
       batches,
       resumed: found !== undefined,
       ...(priorWork !== undefined ? { earlier: priorWork } : {}),
@@ -394,7 +404,9 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
           await anchor.settled();
           await held.close();
         } catch (error) {
-          log.warn("A job's database could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, error: error instanceof Error ? error.message : String(error) });
+          const words = error instanceof Error ? error.message : String(error);
+          if (owner.chat !== undefined) log.warn("The database of a job's chat could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, chat: owner.chat, error: words });
+          else log.warn("A job's database could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, error: words });
         } finally {
           anchors.forget(task);
           working.delete(key);

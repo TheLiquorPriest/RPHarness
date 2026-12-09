@@ -7,7 +7,7 @@
 // here.
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
 import type { PictureFit, RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
@@ -85,6 +85,15 @@ export interface StretchRecord extends Partial<StretchEnd> {
   status: StretchStatus;
   began: number;
   ended?: number;
+  /** Where its agent ran, as the run that ran it keeps its files (that run's session and turn), and its handle there; absent on a stretch an earlier build recorded. */
+  ran?: StretchRan;
+}
+
+/** Where a stretch's agent ran and as whom: what its files in that run's folder are named by (`agentFileName`). */
+export interface StretchRan {
+  session: string;
+  turn?: string;
+  handle: string;
 }
 
 /** Each turn's place on a line (oldest first, from 0), or null where it is not on it. */
@@ -121,6 +130,8 @@ export interface SessionRecord {
   readonly key: SessionKey;
   /** Its root session's id. */
   readonly session: string;
+  /** Where an earlier build kept its record in a database of its own that its chat's could not carry yet: why (`seat_uncarried`); none where it was carried, or there was none. */
+  uncarried?(): Promise<SeatUnkept | undefined>;
   /** Stores words for it, settled before it answers. */
   give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem>;
   /** The items no stretch took whose turn stands on the line, oldest first. */
@@ -128,7 +139,7 @@ export interface SessionRecord {
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
   take(ids: readonly string[], stretch: string): Promise<void>;
   /** Begins a stretch on the line: its start by the line rule, recorded `working`. `about`: what its run is, kept on its seat while it works, for what a host is shown of it should a restart leave it to be taken up. */
-  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; about?: () => RunAbout | undefined }): Promise<BegunStretch>;
+  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined }): Promise<BegunStretch>;
   /** Keeps the stretch's window as it stands, for its successor and after a restart. */
   keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */
@@ -153,9 +164,9 @@ export interface SessionRecords {
   /** The root session's id a key is kept under (`st-character-c-12`). */
   sessionOf(key: SessionKey): string;
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
-  /** Opens a key's record, its database made at the first; where the chat has none and an ancestor chat (`ancestors`, nearest first) has one, that one is copied first. */
-  open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
-  /** Stops the key's piece that a restart or a close left parked in its database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
+  /** Opens a key's record, its index made at the first (its chat's database too, which a branched chat begins as a copy of its nearest ancestor's). */
+  open(scope: Scope, key: SessionKey): Promise<SessionRecord>;
+  /** Stops the key's piece that a restart or a close left parked in its chat's database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
   stopParked(user: string, chat: string, key: SessionKey): Promise<boolean>;
 }
 

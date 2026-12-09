@@ -172,16 +172,16 @@ if (process.env.CRASH_CHILD !== undefined) {
     }
   });
 
-  /** The one database of a root session the crash left under `dir`, by the session's name. */
-  function databaseOf(dir: string, session: string): string {
-    const [file] = [...new Bun.Glob(`files/**/sessions/${session}/rph.sqlite`).scanSync({ cwd: dir, absolute: true })];
-    if (file === undefined) throw new Error(`No database of ${session} under ${dir}.`);
+  /** The chat's database the crash left under `dir`, which its scene and its talk threads are kept in. */
+  function databaseOf(dir: string): string {
+    const [file] = [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
+    if (file === undefined) throw new Error(`No chat's database under ${dir}.`);
     return file;
   }
 
   test("a turn an earlier build left at work is ended when the scene's database is opened again, in its own words; the turn goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const dir = await crashed("turn", true);
-    const file = databaseOf(dir, "s1");
+    const file = databaseOf(dir);
     const before = rowsOf(file);
     expect(await modelsNamed(file)).toEqual(["rph/seat"]);
     const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
@@ -203,7 +203,7 @@ if (process.env.CRASH_CHILD !== undefined) {
 
   test("a turn an earlier build halted goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const dir = await crashed("halted", true);
-    const file = databaseOf(dir, "s1");
+    const file = databaseOf(dir);
     const before = rowsOf(file);
     expect(await modelsNamed(file)).toEqual(["rph/seat"]);
     const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }], config: ONCE });
@@ -223,7 +223,7 @@ if (process.env.CRASH_CHILD !== undefined) {
 
   test("a talk's run an earlier build left at work is ended when the thread's database is opened again, in its own words; the thread's next message is answered on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const dir = await crashed("talk", true);
-    const file = databaseOf(dir, "talk-1");
+    const file = databaseOf(dir);
     const before = rowsOf(file);
     expect(await modelsNamed(file)).toEqual(["rph/seat"]);
     const s = await after(dir, { answers: [{ pieces: [{ text: "Lit since dusk." }] }] });
@@ -245,7 +245,7 @@ if (process.env.CRASH_CHILD !== undefined) {
   test("a turn's run the build before this one left at work, with no record of what it is, is ended as the scene's database is opened, in the earlier build's words: nothing waits for it, and the turn goes on from its record", async () => {
     const dir = await crashed("turn");
     asLineBefore(dir);
-    const file = databaseOf(dir, "s1");
+    const file = databaseOf(dir);
     const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
     try {
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
@@ -265,7 +265,7 @@ if (process.env.CRASH_CHILD !== undefined) {
   test("a judge's run the build before this one left at work, apart from any call and with no record of what it is, is ended as the scene's database is opened, in the earlier build's words, and is under way no more: the scene's next turn is answered", async () => {
     const dir = await crashed("judge");
     asLineBefore(dir);
-    const file = databaseOf(dir, "s1");
+    const file = databaseOf(dir);
     const answered = (r: RecordedRequest) => (all(r).includes(QUESTION) ? { pieces: [{ text: "No." }] } : { pieces: [{ text: "<reply>Fixture: the lamp is lit.</reply>" }] });
     const s = await stageAt(dir, { durable: true, files: { ".agents/keeper.md": KEEPER, ".rules/fixture-reward.md": JUDGED }, answers: Array(10).fill(answered) });
     try {

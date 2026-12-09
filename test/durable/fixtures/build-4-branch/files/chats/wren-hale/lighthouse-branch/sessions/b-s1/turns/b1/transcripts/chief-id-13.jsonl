@@ -1,0 +1,4 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"say-2","name":"say","args":{"to":"@gm","text":"Fixture words: rule on the stair to the lamp.","wait":true}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"say-2","tool":"say","args":{"to":"@gm","text":"Fixture words: rule on the stair to the lamp.","wait":true}}
+{"at":0,"type":"result","callId":"say-2","tool":"say","result":{"content":[{"type":"text","text":"@gm answered:\n\nFixture ruling: the stair gives way."}]},"clean":true}
+{"at":0,"type":"message","call":2,"text":"<reply>Fixture: she catches the rail.</reply>","toolCalls":[],"stop":"stop"}

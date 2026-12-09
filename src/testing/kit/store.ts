@@ -130,6 +130,16 @@ export function storeCases(ctx: KitContext<"store">): void {
     expect(await ctx.env.store.jobs.get(ctx.scope, "kit-old-100")).toBeUndefined();
   });
 
+  test("a job record removed by its id is gone whole, and no other is touched; one never kept is passed over", async () => {
+    const chat = "kit-chat-removed";
+    for (const id of ["kit-removed-a", "kit-removed-b"]) await ctx.env.store.jobs.set(ctx.scope, job(chat, id, 400));
+    await ctx.env.store.jobs.delete(ctx.scope, "kit-removed-a");
+    expect(await ctx.env.store.jobs.get(ctx.scope, "kit-removed-a")).toBeUndefined();
+    expect(ids((await ctx.env.store.jobs.list(ctx.scope, { chat })).jobs)).toEqual(["kit-removed-b"]);
+    await ctx.env.store.jobs.delete(ctx.scope, "kit-removed-none");
+    expect(ids((await ctx.env.store.jobs.list(ctx.scope, { chat })).jobs)).toEqual(["kit-removed-b"]);
+  });
+
   test("a job record survives a new instance over the same place", async () => {
     const place = await mkdtemp(join(tmpdir(), "rph-kit-jobs-"));
     try {
@@ -152,6 +162,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
   const outcome = { status: "released" as const, released: true, usage: NO_USAGE };
   return {
     run_started: { kind: "run_started", run: "turn", turn: "new", lead: "author" },
+    carry: { kind: "carry", root: "kit-session", of: 3, done: 1, bytes: 45_056 },
     agent_started: { kind: "agent_started", definition: agent.definition, connection: "kit-connection", model: "kit-model", effort: "low", session: "kit-session", given: ["prompt:persona"], tools: { tokens: 1_200, most: 8_000 }, operation: "lead", sent: [{ name: "prompt:persona", tokens: 300, from: "definition" }], api: "kit-api" },
     intent_began: { kind: "intent_began" },
     intent: { kind: "intent", text: "Wants: a quiet answer." },

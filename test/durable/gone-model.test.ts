@@ -16,7 +16,7 @@ const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\
 const A = { name: "Harbour A", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" } as const;
 const B = { name: "Harbour B", provider: "anthropic", auth: "key", model: "claude-opus-4-6" } as const;
 const KEY = "sk-gone-0123456789abcdefghij";
-const CUT = "A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its session's database holds.";
+const CUT = "A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its chat's database holds.";
 
 type Phase = "tool" | "model";
 

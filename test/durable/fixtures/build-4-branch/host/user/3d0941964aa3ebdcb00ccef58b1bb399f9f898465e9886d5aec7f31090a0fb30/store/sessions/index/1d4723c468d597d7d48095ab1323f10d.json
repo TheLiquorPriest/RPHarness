@@ -1,0 +1,31 @@
+{
+  "st-gm": {
+    "view": {
+      "id": "st-gm",
+      "user": "reader",
+      "chat": "lighthouse-branch",
+      "kind": "standing",
+      "parent": {
+        "owner": true
+      },
+      "agent": "gm",
+      "key": "gm",
+      "state": "open",
+      "opened": 0,
+      "turns": 0
+    },
+    "left": []
+  },
+  "b-s1": {
+    "view": {
+      "id": "b-s1",
+      "user": "reader",
+      "chat": "lighthouse-branch",
+      "kind": "scene",
+      "state": "open",
+      "opened": 0,
+      "turns": 1
+    },
+    "left": []
+  }
+}

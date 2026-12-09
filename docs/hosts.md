@@ -53,12 +53,12 @@ the user and its session.
 | `web` (`WebSearchPort`, optional) | `enabled`, `search` | The web searcher; `web_search` says it is off until `enabled` is true. `search` may fail with a cause, which the harness passes on. Reject with an `Error` whose `cause` is one of: `{ kind: "status", status }` (the provider answered with that HTTP status), `{ kind: "page" }` (it answered with a web page where JSON was asked for), `{ kind: "late", seconds }` (no answer within that many seconds), `{ kind: "unreachable" }` (no server was reached), `{ kind: "moved" }` (it answered with a redirect), or `{ kind: "other", words }` (anything else, in the host's own words). The agent that searched is told the cause, and the harness logs it at warn. An error with no such cause is passed on as `other` with its message, so a host never puts a key or an address that holds one into an error it lets through. |
 | `facts` (`FactsPort`) | `defs`, `read` | Named facts of the moment the rules test and the briefing shows, read as of the scope's turn and for the agent they are read for (a rule due for it, the lead's briefing), so a fact of what an agent can put right counts that agent's own. |
 | `models` (`ModelsPort`) | `loadConnections`, `saveConnections`, `loadSecrets`, `saveSecrets` | Storage for each user's connections document and secrets document, whole, never another user's. Keys are never in the connections, never in the file tree, a transcript or a page. |
-| `store` (`StorePort`) | `get`, `set`, `update`, `delete`, `list`, `jobs` | Small durable JSON per user under keys, and the job records (`jobs`: `get`, `set`, `list` a page at a time, `prune`). Every key RPH gives you holds the contract's rule (segments of letters, digits, `.`, `_` and `-`) whatever your ids are: an id of yours that is such a segment (not `.`, `..`, or one that starts with `x--`) is written as itself, and any other as `x--` and the hex of its UTF-8, so your chats' and sessions' ids need follow no rule. |
+| `store` (`StorePort`) | `get`, `set`, `update`, `delete`, `list`, `jobs` | Small durable JSON per user under keys, and the job records (`jobs`: `get`, `set`, `list` a page at a time, `prune`, and `delete`, which takes out one job's record whole where a forget takes the job, and passes over one it does not have). Every key RPH gives you holds the contract's rule (segments of letters, digits, `.`, `_` and `-`) whatever your ids are: an id of yours that is such a segment (not `.`, `..`, or one that starts with `x--`) is written as itself, and any other as `x--` and the hex of its UTF-8, so your chats' and sessions' ids need follow no rule. |
 | `trace` (`TracePort`) | `event`, `delta`, `flush` | Everything RPH does, as records in order; streamed text as deltas; `flush` waits for them to be written. Each agent's start says what its calls are for (`operation`: a lead's turn, a sub-agent, a piece of a task, the writer, a job, a compaction and the save before it, a judge, a tag check, a reader, a warm read), the purpose it was started for (`for`), each item it was handed with its size and who chose it (`sent`), its model's API (`api`), and, where the host gives the `durable` port, whether its work went on after RPH started again (`resumed`); each call's start, its request by part (`parts`, which add up to the whole request: the opening block, the tools, the frame, the chat's prompt by the host's own kinds, what the session carries, the briefing by the host's blocks, each item given by name, the brief, and the agent's own work: what it said and thought, its calls and their results by tool, rules' texts, reminders, a compaction's summary) and how long since the agent's last request ended (`sinceLast`); each call's end, what it asked of the provider's cache and whether it read nothing of a front the agent had sent before, and why (`cache`); a `window` record, what an agent did to its own window; a `reply_part` record, each part of the turn's reply draft written, written again or mended, by whom, under which call and in which file of the turn's folder (a release of the draft names its parts, `Release.parts`); and a `workflow` record, each workflow an agent chose with the `workflow` tool and each phase of it the agent marked as it entered it (`by: "chosen"`, a phase with the skills it gave whole), and each workflow the lead's briefing was handed for the turn's situations (`by: "situation"`, with those that hold it). A run that went on after RPH started again has a `resumed` record (`after: "restart"`) naming the agents whose work went on. A warm read of an agent's request comes as work of its own under the handle `<agent>-warm`, its parent that agent: a start with the operation `warm`, one call with what the read used, and its end; `warm_unmade` says once a session that an agent's requests cannot be read so. A host keeps every member as it keeps the rest; one that reads none of them works as before. |
-| `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job` | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text; the moment names the purpose it was started for, marks a preview, whose list the host gives text for and keeps no record of, and, where the agent whose call named items plays a character, names that character in `handedBy`: the host then gives the call's names, those `from: "delegate"`, only where they are that character's own to hold), a consent grant, a gap check's results, an agent's writes to drop, a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change. |
+| `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job`, `forgotten` (optional) | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text; the moment names the purpose it was started for, marks a preview, whose list the host gives text for and keeps no record of, and, where the agent whose call named items plays a character, names that character in `handedBy`: the host then gives the call's names, those `from: "delegate"`, only where they are that character's own to hold), a consent grant, a gap check's results, an agent's writes to drop, a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change; and that a forget took sessions and jobs of a chat (`forgotten`, with their ids and the `folders` and `files` of the tree it names): the host takes out of its own keeping every record of them it was told or traced and the records of the turns they played (not a turn's records a session that stays wrote), and removes exactly those folders and files. It is told again where a forget a kill cut off is finished, so what is already gone is passed over. Without it the host keeps what it was told. |
 | `approvals` (`ApprovalsPort`, optional) | `permission`, `ask` | The user's Auto, Confirm or Never per lane, and his answer to a Confirm. Without it every lane is Auto. A Confirm holds every call of the same model message until it is answered. |
 | `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, a connection whose key was given for another place) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. |
-| `durable` (`DurablePort`, optional) | `file` | The absolute path of each root session's database (a scene's session, a talk thread, a job started outside a turn), inside that session's own folder: `file({user, chat, session})`, the same every time it is asked. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; the database holds the session's conversation and everything owned beneath it, its sessions' lines included, so a prune of the session's folder takes it whole. A session an earlier build kept in its `.jsonl` file is read from that file until its next line, which carries the file into the database whole; the file is never written again, and stays as it was. `harness.sessions` reads both, and marks a session `live` while something works on its database, which a prune must leave. Without it, every agent runs in memory and every session is its file, as before. |
+| `durable` (`DurablePort`, optional) | `file`, `earlier`, `earlierSessions`, `readOnly` (optional) | `file({user, chat})`: the absolute path of a chat's one database, in a folder of the chat's own, the same every time it is asked; `file({user, session})` that of a job or a talk of no chat. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; a chat's database holds every conversation of the chat (its scenes' sessions, its standing sessions, every agent's run, its talks and its jobs), its sessions' lines included. `earlier({user, chat?, session})`: where an earlier build kept the database of that root session (the path `file` answered for it then), and `earlierSessions({user, chat})`: the root sessions of the chat that have such a database where it lies. At the chat's first open RPH carries each earlier database into the chat's database through a copy it makes and removes; the earlier files are only read, never changed or removed, and `harness.sessions.earlier` says what became of each. A session an earlier build kept in its `.jsonl` file is read from that file; the file is never written again, and stays as it was. `readOnly: true`, for a host that only looks: every database is opened to read alone, nothing is made or written, and one not carried yet is said so (`seat_carry_pending`). `harness.sessions` marks a session `live` while something works on its chat's database, which a prune must leave. Without the port, every agent runs in memory and every session is its file, as before. |
 | `clock`, `log` | | Time and timers (a test gives the rig's clock), and the host's log. |
 
 ## What a host calls
@@ -169,19 +169,22 @@ the user and its session.
   was cancelled can be gone on with too (`harness.jobs.resume(user, id, options)`, its points from
   `harness.jobs.resumable(user, id)`), beside Again. Every other run a restart cut off (a turn's, a
   talk's) is ended when its database is next opened, and logged; a turn's is kept to go on with.
-- **One process to a folder.** A session's database is held by the process that opened it: a second
-  process's open is refused at once with an error whose `code` is `seat_held` (`SeatHeld`), whose
-  words say so, to show the user. A host that only looks gives a port with `readOnly: true`, which
+- **One process to a chat's database.** A chat's database is held by the process that writes it: a
+  second process that writes waits for it `durable.readerWaitMs`, then is refused with an error whose
+  `code` is `seat_held` (`SeatHeld`), whose words say so, to show the user; a process that only reads
+  holds it for the read alone. A host that only looks gives a port with `readOnly: true`, which
   makes and writes nothing. A session whose database is open in the process is `live` until it
   closes (after `durable.idleSeconds` with nothing at work, or at `harness.close()`); prune a
   session's folder only while it is not live.
-- **Backups: copy a store through RPH,** never the file itself. A session's database is held
+- **Backups: copy a store through RPH,** never the file itself. A chat's database is held
   exclusively while its seat is open, so a copy of the file, a `VACUUM INTO` of your own or any
   connection of yours fails with "database is locked", in your own process too.
-  `harness.sessions.copyStore({user, chat?, session}, to)` writes a consistent copy of the root
-  session's store to `to`, a path you name in a folder that already exists, where nothing is yet. It
-  answers `{copied: true, bytes}`, or `{copied: false, reason: "none"}` for a session that has no
-  store (none is made for it) and for every session when you give no `durable` port.
+  `harness.sessions.copyStore({user, chat}, to)` writes a consistent copy of the chat's database to
+  `to`, a path you name in a folder that already exists, where nothing is yet (`{user, session}`:
+  a job's or a talk's of no chat; `{user, chat?, session, earlier: true}`: an earlier build's
+  database of that root session, copied as it is and never written). It answers
+  `{copied: true, bytes}`, or `{copied: false, reason: "none"}` for a store that is not there (none is
+  made for it) and for every store when you give no `durable` port.
   - The copy is a plain SQLite database with no `-wal` beside it. It holds every commit made before
     the copy began, and a harness over it reads the session as it stood.
   - Where the process holds the store open, the copy goes through that connection, between two of
@@ -191,6 +194,29 @@ the user and its session.
     meanwhile waits for the copy to end.
   - A store another process holds cannot be copied from outside it: the call is refused with
     `seat_held`. Ask the process that holds it to make the copy.
+- **An earlier build's databases:** `harness.sessions.earlier(user, chat)` lists each root session an
+  earlier build kept a database of (`EarlierStore`: its path, its size, the sessions and standing keys
+  it held) and what became of it: carried (and when, carried in part where an earlier build wrote to
+  it again after, and the chat its lines name where that is another, `namedChat`, told and not acted
+  on), not yet and why (its code and data, tried again once it changes and at each start), a
+  duplicate of another database of the same session (`duplicate: {of, written}`: carried once, ever;
+  the other is left as it lies), or forgotten. It opens the chat's database, which carries what is not
+  carried yet. The earlier files are the host's to remove or keep: RPH never changes them.
+- **Forgetting a session** (the owner's press): `harness.sessions.forget(scope, {plan: true})` answers
+  what a forget would take, and `harness.sessions.forget(scope)` takes it (`ForgetView`): the session,
+  the sessions whose root it is and every job any of them started, however deep, out of the chat's
+  database, which is rewritten whole so no page keeps a word of it (`rewrite`, or `unfolded` where that
+  could not be made yet); what RPH kept of them in the host's store (spend stays); and `earlier`, the
+  paths of their earlier builds' databases, recorded as forgotten and never carried again. It names
+  the tree's `folders` to remove whole (only one every file of which is what it takes) and `files` to
+  remove one by one (what it takes in folders that stay, by who wrote it as RPH's records say), and
+  gives as `unattributed` the folders that may still hold some of it that it cannot be sure of; a
+  host removes exactly the folders and files named, and tells the user of the others. What a session
+  that stays wrote or shares stays. Refused while anything of the chat works (`working`, with the
+  sessions and jobs at work), where another process holds the chat's database (`held`), or where the
+  database could not take the removal (`unwritten`, with the failure's own words; `kept` where the
+  forget stands and is finished at the chat's next open). `harness.sessions.compactStore(user, chat)`
+  rewrites the chat's database whole, giving back the room forgets left.
 - **At shutdown,** `harness.close()`: a turn's, a talk's and a standing session's run that is at work
   on a database is left where it stands, as a restart leaves it, never stopped. Its model call is
   cut, its run is kept parked in the database, and the next start lists it (`live.waiting`,
@@ -227,8 +253,8 @@ it runs as before, with no standing session and shared windows kept in its sessi
 What a host gives for them:
 
 - **`durable`**, without which there are no standing sessions. Each is a root session of its own,
-  `st-<key>` (`st-gm`, `st-character-c-12`), and `durable.file({user, chat, session})` places its
-  database as any root session's. Hold a session id to your own length; a definition's name and a
+  `st-<key>` (`st-gm`, `st-character-c-12`), kept in its chat's database with the chat's other
+  sessions. Hold a session id to your own length; a definition's name and a
   character's id stay well inside one of 128.
 - **`ChatPort.line(scope, turns)`**: for each turn, its place on the line `scope.turn` stands on (the
   turns it was made after, oldest first, from 0, and itself), or on the chat's line at its head where

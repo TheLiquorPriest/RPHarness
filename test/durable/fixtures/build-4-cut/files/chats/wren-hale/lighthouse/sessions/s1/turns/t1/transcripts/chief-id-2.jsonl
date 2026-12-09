@@ -1,0 +1,2 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"bell-lead","name":"bell","args":{"times":1}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"bell-lead","tool":"bell","args":{"times":1}}

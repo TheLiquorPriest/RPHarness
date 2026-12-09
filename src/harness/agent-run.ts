@@ -88,6 +88,11 @@ export class AgentRuns {
     this.#sessions?.compacted(agent, summary, facts);
   }
 
+  /** The session one of the run's agents belongs to (`RunSessions.rootOf`); undefined for the run's own lead, and where the run keeps no sessions. */
+  rootOf(agent: AgentRef): string | undefined {
+    return this.#sessions?.rootOf(agent.id);
+  }
+
   /** One agent ended before the run did (a sub-agent at the turn's reply): its session is closed and written now. */
   end(agent: AgentRef): void {
     this.#sessions?.end(agent);

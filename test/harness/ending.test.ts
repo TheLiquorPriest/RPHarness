@@ -188,6 +188,7 @@ describe("stop", () => {
       // The file is held while it is read, until the turn has been stopped.
       filesPort: (inner) => ({
         layers: (scope) => inner.layers(scope),
+        readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
         places: (scope) => inner.places(scope),
         find: (scope, query) => inner.find(scope, query),
         write: (scope, path, op, by) => inner.write(scope, path, op, by),

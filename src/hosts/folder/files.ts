@@ -1,14 +1,16 @@
-// The folder host's file port (§5, §5.1): reads and finds over the agents' view, and writes held to
-// where each writer may write. An agent's write in a turn goes in the turn's journal, so the lead
-// can drop that agent's writes (§13.4), wherever it may write; save what RPH keeps in an agent's own
-// folder under its `cache/` (a whole its line points at), written as that agent, which is not the
-// turn's. A scope that names only the user sees the shipped and global levels alone, and writes
-// nowhere.
+// The folder host's file port (§5, §5.1): reads and finds over the agents' view, text and bytes, and
+// writes held to where each writer may write, of text or of bytes kept as given (a picture). An
+// agent's write in a turn goes in the turn's journal with the file's bytes before it (as text where
+// they are UTF-8, in base64 where they are not), so the lead can drop that agent's writes (§13.4) and
+// a turn that leaves the path puts its notes back as they were, wherever it may write; save what RPH
+// keeps in an agent's own folder under its `cache/` (a whole its line points at), written as that
+// agent, which is not the turn's. A scope that names only the user sees the shipped and global levels
+// alone, and writes nowhere.
 
 import { createHash, type Hash } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { AgentRef, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, Writer, Written } from "../../contract/index";
+import type { AgentRef, FileBytesRead, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, Writer, Written } from "../../contract/index";
 import { type Moves, movesOf } from "../../helpers";
 import type { Serial } from "./disk";
 import { codeOf, readJson, sha256, writeWhole } from "./disk";
@@ -34,6 +36,17 @@ function runOf(scope: RunScope | UserScope): RunScope | undefined {
 
 /** Where RPH keeps in an agent's own folder what its lines point at (the wholes of what it was handed past the door): not the turn's (`FilesPort.write`). */
 const OWN_KEPT = "cache/";
+
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+/** Bytes as the text they are, where they are UTF-8; undefined where they are not. */
+function utf8Of(bytes: Uint8Array): string | undefined {
+  try {
+    return STRICT_UTF8.decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
 
 /** The journal of agents' writes in a turn. */
 export function journalPath(site: Site, chat: string, turn: string): string {
@@ -154,28 +167,33 @@ async function appendRunning(at: Located, text: string, running: RunningHashes):
 }
 
 /**
- * Applies a change to a file the writer may write, and gives the result with the file's text before
+ * Applies a change to a file the writer may write, and gives the result with the file's bytes before
  * it (null: none). An append whose old text nobody keeps (`keepOld` false: no turn's journal takes
- * it) runs on the file's running hash instead of reading it, and gives no old text.
+ * it) runs on the file's running hash instead of reading it, and gives no old bytes. A text change
+ * reads the file as UTF-8; a write of bytes keeps them exactly as given.
  */
-async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: boolean): Promise<{ result: Written | Unapplied; old: string | null }> {
+async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: boolean): Promise<{ result: Written | Unapplied; old: Uint8Array | null }> {
   if (at.is === "folder") return { result: { status: "unapplied", path: at.path, reason: "folder" }, old: null };
   if (op.op === "append" && at.is === "file" && !keepOld) return { result: await appendRunning(at, op.text, running), old: null };
-  const old = at.is === "file" ? await readFile(at.disk, "utf8") : null;
-  let after: string | null;
+  const old = at.is === "file" ? await readFile(at.disk) : null;
+  let after: string | Uint8Array | null;
   switch (op.op) {
     case "write":
       after = op.text;
       break;
+    case "bytes":
+      after = op.data;
+      break;
     case "append":
-      after = (old ?? "") + op.text;
+      after = (old?.toString("utf8") ?? "") + op.text;
       break;
     case "edit": {
-      if (old === null) return { result: { status: "unapplied", path: at.path, reason: "missing" }, old };
-      const matches = op.old === "" ? 0 : occurrences(old, op.old);
+      const text = old?.toString("utf8") ?? null;
+      if (text === null) return { result: { status: "unapplied", path: at.path, reason: "missing" }, old };
+      const matches = op.old === "" ? 0 : occurrences(text, op.old);
       if (matches === 0) return { result: { status: "unapplied", path: at.path, reason: "no-match" }, old };
       if (matches > 1 && op.all !== true) return { result: { status: "unapplied", path: at.path, reason: "several", matches }, old };
-      after = op.all === true ? old.split(op.old).join(op.new) : old.replace(op.old, () => op.new);
+      after = op.all === true ? text.split(op.old).join(op.new) : text.replace(op.old, () => op.new);
       break;
     }
     case "delete":
@@ -186,7 +204,7 @@ async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: b
   if (after === null) await rm(at.disk);
   else if (op.op === "append" && old !== null) await appendFile(at.disk, op.text, "utf8");
   else await writeWhole(at.disk, after);
-  const hash = after === null ? undefined : createHash("sha256").update(after, "utf8");
+  const hash = after === null ? undefined : typeof after === "string" ? createHash("sha256").update(after, "utf8") : createHash("sha256").update(after);
   if (hash === undefined) running.delete(at.disk);
   else await keepRunning(running, at.disk, hash);
   const result: Written = {
@@ -194,7 +212,7 @@ async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: b
     path: at.path,
     kind: at.kind,
     op: op.op,
-    bytes: after === null ? 0 : Buffer.byteLength(after, "utf8"),
+    bytes: after === null ? 0 : typeof after === "string" ? Buffer.byteLength(after, "utf8") : after.byteLength,
     hash: hash === undefined ? null : hash.copy().digest("hex"),
     before: old === null ? null : sha256(old),
   };
@@ -412,6 +430,17 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
       return { status: "read", path: at.path, level: at.level, kind: at.kind, text: part.text, start: part.start, end: part.end, lines: part.lines, bytes: data.byteLength, hash: sha256(data), modified: info.mtimeMs };
     },
 
+    async readBytes(scope, path, span): Promise<FileBytesRead> {
+      const lookup = await locate(await locationOf(scope), path);
+      if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, undefined);
+      const at = lookup.at;
+      if (at.is === "none") return { status: "missing", path: at.path };
+      if (at.is === "folder") return { status: "missing", path: at.path, folder: true };
+      const [data, info] = await Promise.all([readFile(at.disk), stat(at.disk)]);
+      const part = span === undefined ? data : data.subarray(span.offset, span.offset + span.length);
+      return { status: "bytes", path: at.path, level: at.level, kind: at.kind, data: new Uint8Array(part), size: data.byteLength, hash: sha256(data), modified: info.mtimeMs };
+    },
+
     find,
 
     async write(scope, path, op, by) {
@@ -442,7 +471,9 @@ export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
         const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(`${places.own}${OWN_KEPT}`));
         const { result, old } = await apply(again.at, op, running, journaled);
         if (result.status === "written" && journaled && typeof by === "object" && run.turn !== undefined) {
-          const line: JournalLine = { agent: by, path: result.path, before: old, after: result.hash };
+          // The bytes before, as text where they are UTF-8 and in base64 where they are not, so that putting them back gives them as they were.
+          const text = old === null ? null : utf8Of(old);
+          const line: JournalLine = old === null || text !== undefined ? { agent: by, path: result.path, before: text ?? null, after: result.hash } : { agent: by, path: result.path, before: Buffer.from(old).toString("base64"), base64: true, after: result.hash };
           const journal = journalPath(site, run.chat, run.turn);
           await mkdir(dirname(journal), { recursive: true });
           await appendFile(journal, `${JSON.stringify(line)}\n`, "utf8");

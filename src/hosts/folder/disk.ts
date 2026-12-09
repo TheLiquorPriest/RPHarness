@@ -43,15 +43,15 @@ export async function readJson(path: string): Promise<unknown> {
 
 /**
  * Writes a file whole: to a new file beside it, flushed to the disk, then moved over the old one,
- * so a reader meets the old file or the new one and never half of either. `mode` is the new file's
- * (0o600 for a secret).
+ * so a reader meets the old file or the new one and never half of either. A text is written as
+ * UTF-8, bytes as they are. `mode` is the new file's (0o600 for a secret).
  */
-export async function writeWhole(path: string, text: string, mode = 0o644): Promise<void> {
+export async function writeWhole(path: string, data: string | Uint8Array, mode = 0o644): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   const temp = join(dirname(path), `.${randomUUID()}.tmp`);
   const handle = await open(temp, "wx", mode);
   try {
-    await handle.writeFile(text, "utf8");
+    await (typeof data === "string" ? handle.writeFile(data, "utf8") : handle.writeFile(data));
     await handle.sync();
   } finally {
     await handle.close();

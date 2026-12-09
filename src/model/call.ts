@@ -66,7 +66,7 @@ import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSim
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
+import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -90,7 +90,7 @@ import { levelBelow, refusesEffort } from "./effort";
 import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPlace } from "./transcript";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
 import type { Warmer } from "./warm";
-import { type Unmade, type UnmadeCode, UnmadeCall } from "./unmade";
+import { type Unmade, UnmadeCall } from "./unmade";
 
 
 export interface CallDeps {

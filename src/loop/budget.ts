@@ -8,6 +8,7 @@
 // turn's limits, made with the turn, as they are given their limits: `Budget.hold`).
 // Limits are the only thing code holds an agent to: a budget says which limits are reached and how
 // much room the next answer has left, and the runner holds the work to that.
+import type { Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { AgentRef, FactValue, LimitHit, Usage } from "../contract";
 
 /** What a budget may hold to a limit: calls, answers that call tools, tokens sent, tokens written, and tokens sent and written together. */
@@ -18,6 +19,14 @@ export type Left = Partial<Record<"calls" | "toolRounds" | "tokensIn" | "tokensO
 
 export function emptyUsage(): Usage {
   return { calls: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
+}
+
+/** A call's tokens as the contract counts them, from pi-ai's report, what was sent including what the cache read and wrote, its calls none; and where it is priced, or its provider billed it, what it cost as pi-ai reckoned it. */
+export function usageOf(usage: PiUsage, priced: boolean): Usage {
+  const { input, output, cacheRead, cacheWrite, reasoning, imageOutput, cost } = usage;
+  const billed = cost.totalFromProvider === true;
+  const costs = priced || billed ? { cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } } : {};
+  return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}), ...(imageOutput !== undefined ? { imageOutput } : {}), ...costs };
 }
 
 /**
@@ -49,6 +58,7 @@ export function addUsage(into: Usage, usage: Usage, ended = into.calls): void {
   into.cacheWrite += usage.cacheWrite;
   into.output += usage.output;
   if (usage.reasoning !== undefined) into.reasoning = (into.reasoning ?? 0) + usage.reasoning;
+  if (usage.imageOutput !== undefined) into.imageOutput = (into.imageOutput ?? 0) + usage.imageOutput;
 }
 
 /** A usage without its cost: what a count that holds limits alone is given (`BudgetCount.limits`). */
@@ -65,7 +75,7 @@ function costless(usage: Usage): Usage {
  * had no cost); a total billed by the providers stays billed.
  */
 export function usageSince(used: Usage, before: Usage): Usage {
-  const counts: Usage = { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}) };
+  const counts: Usage = { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}), ...(used.imageOutput !== undefined ? { imageOutput: used.imageOutput - (before.imageOutput ?? 0) } : {}) };
   const cost = used.cost;
   if (cost === undefined) return counts;
   const was = before.cost;

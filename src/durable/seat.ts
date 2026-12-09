@@ -679,7 +679,11 @@ export class Seat {
     );
   }
 
-  /** The tool of one name: its call runs in the loop of the conversation that made it. pi durable bounds no output of it: what the model reads of a result is RPH's to bound (`results.clipChars`). */
+  /**
+   * The tool of one name: its call runs in the loop of the conversation that made it. pi durable bounds no output of it: what the model reads of a
+   * result is RPH's to bound (`results.clipChars`). What the call itself spent (a picture drawn) is its result's `usage`, which pi durable keeps
+   * on the result and in the conversation's ledger (`pi.usage.tools`).
+   */
   #tool(name: string): ToolRegistration {
     return defineTool({
       name,
@@ -691,7 +695,7 @@ export class Seat {
         const loop = this.#loops.get(api.conversationId);
         if (loop === undefined) return { output: [], isError: true };
         const ended = await this.inCall(api, loop, () => loop.tool(api.callId, callContext.abortSignal));
-        return { output: ended.message.content, isError: ended.message.isError, ...(ended.terminate ? { control: { terminate: true } } : {}) };
+        return { output: ended.message.content, isError: ended.message.isError, ...(ended.message.usage !== undefined ? { usage: ended.message.usage } : {}), ...(ended.terminate ? { control: { terminate: true } } : {}) };
       },
     });
   }

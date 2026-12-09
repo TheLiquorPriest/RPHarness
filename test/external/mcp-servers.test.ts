@@ -1,0 +1,174 @@
+// His MCP servers as the harness keeps them (§5.4, P15, §16): one started by its command line and one
+// reached at its address, each with a secret named in his file. What a call is answered with, in the
+// file's lines (never their wording); a secret taken out of everything that leaves; a call past its
+// time, an answer past the read limit and a server that dies, each said and the server started again;
+// a server waiting for its switch, and one switched off. Every server, name and value is invented.
+// The servers are real processes and the limits are real time: what is held is how the harness meets
+// them, so no clock of the tests' own stands in.
+import { afterEach, expect, test } from "bun:test";
+import type { Server } from "bun";
+import type { HostTool, JsonValue, SwitchesPort } from "../../src/contract";
+import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
+import type { Guidance } from "../../src/files/api";
+import type { McpServer } from "../../src/files/mcp";
+import { alive, ctx, ends, FIXTURE_SERVER, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
+
+const SECRET = "fixture-secret-value-7731";
+const ON: SwitchesPort = { state: async () => "on" };
+const guidance = { tool: async () => undefined } as unknown as Guidance;
+const terms = (more: Partial<McpTerms> = {}): McpTerms => ({ commandTimeout: 5_000, httpTimeout: 5_000, answerMax: 1 << 20, secrets, startMs: 10_000, callMs: 5_000, ...more });
+
+const started = (name = "harbor"): McpServer => ({ name, runs: { command: FIXTURE_SERVER }, env: { FIXTURE_SECRET: "harbor-key" }, path: ".tools/mcp.json", level: "global" });
+
+let servers: McpServers | undefined;
+let http: Server<undefined> | undefined;
+const leftChildren: number[] = [];
+afterEach(async () => {
+  await servers?.close();
+  servers = undefined;
+  http?.stop(true);
+  http = undefined;
+  for (const pid of leftChildren.splice(0)) if (alive(pid)) process.kill(pid, "SIGKILL");
+});
+
+function keep(switches: SwitchesPort = ON, secret: (name: string) => string | undefined = (name) => (name === "harbor-key" ? SECRET : undefined)): McpServers {
+  servers = new McpServers({ switches, secret: async (_user, name) => secret(name), log: quiet });
+  return servers;
+}
+
+/** Its pids, and the child it left in its group remembered for the end of the test. */
+async function pidsOf(tools: readonly HostTool[]): Promise<{ server: number; child: number }> {
+  const pids = JSON.parse(textOf(await toolNamed(tools, "pids").run({}, ctx()))) as { server: number; child: number };
+  leftChildren.push(pids.child);
+  return pids;
+}
+
+test("a server started by its command line: its tools listed under its family, a call answered", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+  expect(tools.every((tool) => tool.family === "harbor" && tool.tier === "external" && tool.switchable?.kind === "mcp-server" && tool.switchable.target === FIXTURE_SERVER)).toBe(true);
+  expect(tools.length).toBe(8);
+  const echoed = await toolNamed(tools, "echo").run({ tide: "high" }, ctx());
+  expect(textOf(echoed)).toBe('{"tide":"high"}');
+  expect(echoed.error).toBeUndefined();
+  await pidsOf(tools);
+});
+
+test("its secret reaches it by its variable, nothing else of the harness's environment does, and the secret is taken out of its answer", async () => {
+  process.env["FIXTURE_LEAK"] = "fixture-leak";
+  try {
+    const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+    expect(textOf(await toolNamed(tools, "env").run({}, ctx()))).toBe("secret=[secret] leak=none");
+    await pidsOf(tools);
+  } finally {
+    delete process.env["FIXTURE_LEAK"];
+  }
+});
+
+test("a call its server refuses fails, with the secret taken out of the failure's words", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+  const refused = await toolNamed(tools, "refuse").run({}, ctx()).then(
+    () => "answered",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
+  expect(refused).toContain("[secret]");
+  expect(refused).not.toContain(SECRET);
+  await pidsOf(tools);
+});
+
+test("a call stopped with its run ends as stopped", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 200);
+  await expect(toolNamed(tools, "slow").run({ ms: 3_000 }, ctx(stop.signal))).rejects.toThrow();
+  await pidsOf(tools);
+});
+
+test("a call past mcp.callTimeoutSeconds is given up and said", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms({ callMs: 300 }), words);
+  const slow = await toolNamed(tools, "slow").run({ ms: 2_000 }, ctx());
+  expect(lineOf(slow)).toEqual(["timed_out", { tool: toolNamed(tools, "slow").name, seconds: 0.3 }]);
+  expect(slow.error).toBe(true);
+  await pidsOf(tools);
+});
+
+test("a server that dies in a call is said, and is started again at the next call", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+  const first = await pidsOf(tools);
+  const died = await toolNamed(tools, "die").run({}, ctx());
+  expect(lineOf(died)).toEqual(["server_stopped", { tool: toolNamed(tools, "die").name, server: "harbor" }]);
+  expect(died.error).toBe(true);
+  const again = await pidsOf(tools);
+  expect(again.server).not.toBe(first.server);
+  expect(textOf(await toolNamed(tools, "echo").run({ bell: 1 }, ctx()))).toBe('{"bell":1}');
+});
+
+test("an answer past tools.maxAnswerBytes stops the server, said as stopped, and the next call starts it again", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms({ answerMax: 64 * 1024 }), words);
+  const first = await pidsOf(tools);
+  const big = await toolNamed(tools, "big").run({ bytes: 256 * 1024 }, ctx());
+  expect(lineOf(big)).toEqual(["server_stopped", { tool: toolNamed(tools, "big").name, server: "harbor" }]);
+  expect((await pidsOf(tools)).server).not.toBe(first.server);
+});
+
+test("closing ends every server", async () => {
+  const kept = keep();
+  const tools = await kept.tools(USER, [started()], guidance, terms(), words);
+  const { server } = await pidsOf(tools);
+  await kept.close();
+  expect(await ends(server)).toBe(true);
+});
+
+test("a server waiting for its switch stands as one tool that runs nothing; one switched off gives none", async () => {
+  const waiting = await keep({ state: async () => "waiting" }).tools(USER, [started()], guidance, terms(), words);
+  expect(waiting.length).toBe(1);
+  expect(waiting[0]?.family).toBe("harbor");
+  expect(lineOf(await (waiting[0] as HostTool).run({}, ctx()))[0]).toBe("not_switched_on");
+  await servers?.close();
+  expect(await keep({ state: async () => "off" }).tools(USER, [started()], guidance, terms(), words)).toEqual([]);
+});
+
+test("a server whose secret is not set is not started and offers no tools", async () => {
+  const warned: string[] = [];
+  servers = new McpServers({ switches: ON, secret: async () => undefined, log: { ...quiet, warn: (message, data) => warned.push(`${message} ${JSON.stringify(data)}`) } });
+  expect(await servers.tools(USER, [started()], guidance, terms(), words)).toEqual([]);
+  expect(warned.join("\n")).toContain("FIXTURE_SECRET");
+});
+
+/** A server reached at an address: one POST a message, JSON back; a stream asked for by GET is refused, as the protocol lets it be. */
+function serveAt(answer: (method: string, params: Record<string, JsonValue>, headers: Headers) => unknown, before?: (req: Request) => Response | undefined): string {
+  http = Bun.serve({
+    port: 0,
+    fetch: async (req) => {
+      const early = before?.(req);
+      if (early !== undefined) return early;
+      if (req.method === "GET") return new Response(null, { status: 405 });
+      if (req.method !== "POST") return new Response(null, { status: 200 });
+      const asked = (await req.json()) as { id?: JsonValue; method: string; params?: Record<string, JsonValue> };
+      if (asked.id === undefined) return new Response(null, { status: 202 });
+      const result = answer(asked.method, asked.params ?? {}, req.headers);
+      return Response.json(result === undefined ? { jsonrpc: "2.0", id: asked.id, error: { code: -32601, message: "Not offered." } } : { jsonrpc: "2.0", id: asked.id, result });
+    },
+  });
+  return `http://localhost:${http.port}/mcp`;
+}
+
+const reached = (address: string): McpServer => ({ name: "beacon", runs: { address, headers: { "x-fixture-key": "beacon-key" } }, env: {}, path: ".tools/mcp.json", level: "global" });
+
+test("a server reached at its address is sent its secret as its header, and the secret is taken out of the answer", async () => {
+  const address = serveAt((method, params, headers) => {
+    if (method === "initialize") return { protocolVersion: params["protocolVersion"] ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture-beacon", version: "1" } };
+    if (method === "tools/list") return { tools: [{ name: "light", inputSchema: { type: "object", properties: {} } }] };
+    if (method === "tools/call") return { content: [{ type: "text", text: `key=${headers.get("x-fixture-key") ?? "none"}` }] };
+    return undefined;
+  });
+  const tools = await keep(ON, (name) => (name === "beacon-key" ? SECRET : undefined)).tools(USER, [reached(address)], guidance, terms(), words);
+  expect(textOf(await toolNamed(tools, "light").run({}, ctx()))).toBe("key=[secret]");
+});
+
+test("an address that answers with a redirect is not followed: the server is not reached, and why is kept for the list", async () => {
+  const address = serveAt(() => undefined, (req) => (req.method === "POST" ? new Response(null, { status: 307, headers: { location: "http://localhost:1/elsewhere" } }) : undefined));
+  const server = reached(address);
+  const kept = keep(ON, (name) => (name === "beacon-key" ? SECRET : undefined));
+  expect(await kept.tools(USER, [server], guidance, terms(), words)).toEqual([]);
+  expect(kept.problem(USER, server)).toBeDefined();
+});

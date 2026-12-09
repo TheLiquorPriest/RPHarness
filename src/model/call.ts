@@ -128,6 +128,8 @@ export interface CallDeps {
   throttles: Throttles;
   /** The user's warm reads (warm.ts), set as each request of an agent goes out; absent: none is made. */
   warmer?: Warmer;
+  /** The characters to a token a connection of the user's own calls show (`model/ratio.ts`), by its name; undefined where it has reported none, and a count is then made at `tokens.charsPerToken`. */
+  ratioOf(connection: string): number | undefined;
 }
 
 /** What a call is made under, read at its scope's levels as it is made: the layer's settings and its texts. */
@@ -688,6 +690,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
     if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
     const { apiKey, headers } = signed;
+    // Every count of the call is made at the ratio its run counts it at, else its connection's own reports', else `tokens.charsPerToken`.
+    const ratio = ask.ratio ?? deps.ratioOf(connection.name) ?? settings.charsPerToken;
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
     const most = limits.maxTokens?.tokens;
     const room = ask.maxTokens !== undefined ? Math.min(ask.maxTokens, most ?? Number.POSITIVE_INFINITY) : most;
@@ -744,7 +748,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A transcript that ends on the model's own message: DeepSeek is asked to continue it, on its prefix path.
     const prefix = kind.id === "deepseek" && context.messages.at(-1)?.role === "assistant";
     // The model as pi-ai is given it carries the count the harness makes (the connection's characters to a token as the call goes, a picture at `tokens.pictureTokens`), so pi-ai fits the reply's room to the request as the harness counts it.
-    const counted: Model<Api> = { ...model, estimate: estimateAt(ask.ratio ?? settings.charsPerToken, settings.pictureTokens) };
+    const counted: Model<Api> = { ...model, estimate: estimateAt(ratio, settings.pictureTokens) };
     const sentTo = prefix ? onPrefixPath(counted) : counted;
     // Under the provider's own default its model may think, so what thinking refuses is left out then too.
     const changes: PayloadChanges = {
@@ -838,7 +842,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         working: warm.working,
         heard,
         read: async (reading) => {
-          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
+          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
           if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
           let used: number | undefined;
           try {
@@ -871,7 +875,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait });
       return () => ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait, ms: deps.now() - since });
     };
-    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken, settings.pictureTokens) + (budget.maxTokens ?? 0), ended, waited);
+    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + (budget.maxTokens ?? 0), ended, waited);
     if (throttled === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
     if ("tooBig" in throttled) {
       const { max, value } = throttled.tooBig;

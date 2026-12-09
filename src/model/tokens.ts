@@ -6,25 +6,37 @@
 // nothing here prices them.
 //
 // The one count (4.86): every estimate the harness makes is pi-ai's (`utils/estimate`), at the
-// characters to a token the count is made at (a connection's ratio, else `tokens.charsPerToken`), a
-// picture at `tokens.pictureTokens` whatever those characters. The ratio is heard on the characters
-// pi-ai's estimate counts (`promptChars`), so the estimate at it comes out at the provider's count.
+// characters to a token the count is made at (a connection's ratio where a connection is at hand,
+// else `tokens.charsPerToken`), a picture at exactly `tokens.pictureTokens` whatever those characters.
+// The ratio is heard on the characters pi-ai's estimate counts (`promptChars`), so the estimate at it
+// comes out at the provider's count. Nothing outside this file divides characters by a ratio, or
+// multiplies tokens by one.
 //
 // pi-ai's `input` leaves out what was read from the cache and written to it, and its `output` holds
 // the reasoning; a call's tokens in here are the whole of what was sent.
 
 import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai";
-import { type EstimateOptions, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { type EstimateOptions, estimateCharsTokens, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 
-/** pi-ai's estimate at `charsPerToken`, a picture counted as `pictureTokens` tokens whatever the characters to a token: what a model given to pi-ai carries as its `estimate`, so that pi-ai and Pi Durable count as the harness does. */
+/** pi-ai's estimate at `charsPerToken`, a picture counted as exactly `pictureTokens` tokens whatever the characters to a token: what a model given to pi-ai carries as its `estimate`, so that pi-ai and Pi Durable count as the harness does. */
 export function estimateAt(charsPerToken: number, pictureTokens: number): EstimateOptions {
-  return { charsPerToken, imageChars: pictureTokens * charsPerToken };
+  return { charsPerToken, imageTokens: pictureTokens };
 }
 
 /** A text's tokens, by pi-ai's estimate at `charsPerToken`: whole tokens, rounded up. */
 export function tokensOf(text: string, charsPerToken: number): number {
   return estimateTextTokens(text, { charsPerToken });
+}
+
+/** The tokens of a text known by its length alone (a file's size, a sum of a request's parts), by pi-ai's estimate at `charsPerToken`. */
+export function charsTokens(chars: number, charsPerToken: number): number {
+  return estimateCharsTokens(chars, { charsPerToken });
+}
+
+/** The most characters of text that pi-ai's estimate at `charsPerToken` counts as `tokens` at most: what a room in tokens holds of a text. */
+export function charsFor(tokens: number, charsPerToken: number): number {
+  return Math.max(0, Math.floor(tokens * charsPerToken));
 }
 
 /** What a message says, as a window's thing or a summary's material holds it: its text, its thinking, each call as its name and arguments, and a system message's text and sections. */

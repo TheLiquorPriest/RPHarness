@@ -8,6 +8,7 @@
 // with the question, to a reader, whose answer the caller is given in place of the text.
 import type { AgentRef, JsonObject, JsonValue, ReaderSource, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
+import { charsFor, charsTokens } from "../model/tokens";
 import { answer, text, whole, type Words } from "./kit";
 
 /** How much is asked for. */
@@ -66,9 +67,9 @@ export function pullOf(given: Readonly<Record<string, JsonValue>>): Pull {
   return { ...(how === "gist" || how === "part" || how === "whole" ? { how } : {}), ...(start !== undefined ? { start } : {}), ...(end !== undefined ? { end } : {}) };
 }
 
-/** A size in tokens, as every estimate is made before a provider counts. */
+/** A size in tokens, by the one count at the calling agent's ratio. */
 export function tokensOf(chars: number, sizes: PullSizes): number {
-  return Math.ceil(chars / sizes.charsPerToken);
+  return charsTokens(chars, sizes.charsPerToken);
 }
 
 /** A text's lines: a final line break ends the last line and starts no other. */
@@ -98,7 +99,7 @@ export function partOf(text: string, pull: Pull, sizes: PullSizes, reserve = 0):
   if (pull.end !== undefined) to = Math.min(pull.end, lines.length);
   else {
     // Its size, less what is laid with it (`reserve`: the line under it, the head above it).
-    const room = sizes.partTokens * sizes.charsPerToken - reserve;
+    const room = charsFor(sizes.partTokens, sizes.charsPerToken) - reserve;
     let used = 0;
     while (to < lines.length) {
       const next = (lines[to] as string).length + 1;

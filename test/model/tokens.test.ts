@@ -9,6 +9,7 @@ import type { ConnectionInput, PromptMessage } from "../../src/contract";
 import { promptMessages } from "../../src/harness/prompt";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { callUsage, estimateOf, promptTokens, requestTokens, tokensOf } from "../../src/model";
+import { estimateAt } from "../../src/model/tokens";
 import type { Rig, Script } from "./support";
 import { anthropicStream, anthropicTurn, call, chatStream, chunk, eventStream, rig, USER } from "./support";
 
@@ -93,9 +94,15 @@ describe("a call's tokens its provider didn't report", () => {
     expect(estimateOf(sent, said, 4, PICTURE)).toEqual({ in: promptTokens(sent, 4, PICTURE), out: 3, reasoningOut: 5 });
   });
 
-  test("a picture counts as the tokens given, whatever the characters to a token", () => {
+  test("a picture counts exactly as the tokens given, whatever the characters to a token, at the ratios a connection's reports give too", () => {
     const chart: Message[] = [{ role: "user", content: [{ type: "text", text: "Look at this chart." }, { type: "image", data: "aGFyYm91cg==", mimeType: "image/png" }], timestamp: 1 }];
-    for (const ratio of [2, 3.2, 4]) expect(promptTokens(chart, ratio, 1000)).toBe(Math.ceil("Look at this chart.".length / ratio) + 1000);
+    const alone: Message[] = [{ role: "toolResult", toolCallId: "c-1", toolName: "chart", content: [{ type: "image", data: "aGFyYm91cg==", mimeType: "image/png" }], isError: false, timestamp: 1 }];
+    // Ratios heard from reports (characters over tokens) at which a picture's characters at that ratio came back a token over.
+    for (const ratio of [2, 3.2, 4, 1000 / 301, 3134 / 997, 7111 / 4093]) {
+      expect(promptTokens(chart, ratio, 1372)).toBe(Math.ceil("Look at this chart.".length / ratio) + 1372);
+      expect(promptTokens(alone, ratio, 1372)).toBe(1372);
+      expect(estimateAt(ratio, 1372)).toEqual({ charsPerToken: ratio, imageTokens: 1372 });
+    }
   });
 });
 

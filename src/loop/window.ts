@@ -895,8 +895,9 @@ export class Window {
   /**
    * The results in the agent's own work that are not yet things of the window, each from the call
    * before this request on; a result's text is its parts of text one under another (its answer, then
-   * each report), as its size is counted. What the agent started from is not its own: a fork's
-   * window holds none of its caller's results.
+   * each report), and its size is what the request counts for it (the one count: its pictures at
+   * `tokens.pictureTokens`). What the agent started from is not its own: a fork's window holds none
+   * of its caller's results.
    */
   #seen(request: PendingRequest): void {
     this.#last = request;
@@ -916,7 +917,7 @@ export class Window {
         continue;
       }
       // One let go by the rescue that the work holds whole again (a session's file keeps each answer as it was first read): the let-go asked again lays its door's line.
-      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio()), state: "carried", ...(saved?.door !== undefined ? { door: saved.door } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
+      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: this.#tokens([message]), state: "carried", ...(saved?.door !== undefined ? { door: saved.door } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }
 

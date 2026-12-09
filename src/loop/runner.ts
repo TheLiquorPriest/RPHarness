@@ -36,7 +36,7 @@ import { contentText, createAssistantMessageEventStream, createInitialSystemMess
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
-import { estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
+import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
 import { PlaceLine } from "./line";
@@ -1266,7 +1266,7 @@ export class AgentRunner {
     add({ part: "tools", chars: declared });
     for (const message of messages) if (message !== opening) for (const size of this.#sizes(message)) add(size);
     const ratio = this.#ratio();
-    return [...sums.values()].map((sum) => ({ ...sum, tokens: Math.ceil(sum.chars / ratio) }));
+    return [...sums.values()].map((sum) => ({ ...sum, tokens: charsTokens(sum.chars, ratio) }));
   }
 
   /** A message's characters by part (`sizesOf`), measured the first time a request carries it and kept for it. */
@@ -1680,7 +1680,7 @@ export class AgentRunner {
     const ratio = this.#ratio();
     let taken = requestTokens(this.#prefilled(stint, this.#request()), ratio, this.#o.terms.pictureTokens, this.#counted);
     for (const tokens of stint.reading.values()) taken += tokens;
-    return Math.max(0, Math.floor((most - taken) * ratio));
+    return charsFor(most - taken, ratio);
   }
 
   /**

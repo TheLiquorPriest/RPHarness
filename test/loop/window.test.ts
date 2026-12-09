@@ -12,6 +12,7 @@ import type { JsonObject } from "../../src/contract";
 import { type LoopTool, RunTrace } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
 import { type Asked, type KeptWindow, type LedgerRow, type PlacedThing, Window, type WindowAsk, type WindowWords } from "../../src/loop/window";
+import { promptTokens } from "../../src/model/tokens";
 import { type Answer, FakeClock, rigAgent, said, scope, terms, textOf, TraceRecorder, user } from "./support";
 
 const agent = { id: "scout-1", definition: "scout" };
@@ -57,9 +58,9 @@ interface Rig {
 /**
  * The agent over its brief, with `look` and `weather` (each a long result), and `window`, which asks
  * the window what the call's arguments say; `inner` stands for compaction, `kept` for what a window
- * made before kept, `words` for the words other than the fixture's.
+ * made before kept, `words` for the words other than the fixture's, `tools` for more of them.
  */
-async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: AgentMessage[]; things?: (brief: AgentMessage) => PlacedThing[]; words?: WindowWords } = {}): Promise<Rig> {
+async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: AgentMessage[]; things?: (brief: AgentMessage) => PlacedThing[]; words?: WindowWords; tools?: LoopTool[] } = {}): Promise<Rig> {
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, "run-1", clock);
@@ -89,7 +90,7 @@ async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; 
   const weather: LoopTool = { name: "weather", description: "Fixture weather.", parameters: { type: "object", properties: {} }, run: async () => said(WEATHER) };
   // An answer with a report after it: the model reads two parts of text.
   const sound: LoopTool = { name: "sound", description: "Fixture sounding.", parameters: { type: "object", properties: {} }, run: async () => ({ ...said(SOUNDING), reports: [FRAYED] }) };
-  const rigged = await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool], point: window.point(options.inner) });
+  const rigged = await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool, ...(options.tools ?? [])], point: window.point(options.inner) });
   const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done);
   return { run, requests: rigged.scripted.requests, recorder, window, brief, answers: asked, ledgers, kept };
 }
@@ -625,4 +626,20 @@ test("a thing whose kept text cannot be read back stays listed at its size, and 
   expect(after.ledgers[0]?.find((row) => row.name === "call:c1")).toMatchObject({ tokens, state: "let_go" });
   expect(after.answers[1]?.changes).toEqual([{ op: "bring_back", name: "call:c1", ok: false, why: "unreadable" }]);
   expect(textOf(result(after.requests[2]!, "c1")!)).toContain("[let go: call:c1, ");
+});
+
+test("an answer's size in the list is what the request counts for it, a picture at tokens.pictureTokens, and so the line it is let go as says", async () => {
+  const PICTURE = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+  const picture: LoopTool = { name: "picture", description: "Fixture picture.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [PICTURE] }) };
+  const chart: LoopTool = { name: "chart", description: "Fixture chart.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [{ type: "text", text: TIDES }, PICTURE, PICTURE] }) };
+  const r = await rig([call("picture", "p1"), call("chart", "c1"), call("window", "w1"), call("window", "w2", { letGo: [{ name: "call:p1" }, { name: "call:c1" }] }), done], { tools: [picture, chart] });
+  await r.run;
+  const counted = (id: string): number => promptTokens([result(r.requests[2]!, id)!], terms.charsPerToken, terms.pictureTokens);
+  expect(counted("p1")).toBe(terms.pictureTokens);
+  expect(counted("c1")).toBe(promptTokens([user(TIDES) as Message], terms.charsPerToken, terms.pictureTokens) + 2 * terms.pictureTokens);
+  const listed = Object.fromEntries(r.ledgers[0]!.filter((row) => row.name.startsWith("call:")).map((row) => [row.name, row.tokens]));
+  expect(listed).toEqual({ "call:p1": counted("p1"), "call:c1": counted("c1") });
+  const last = r.requests.at(-1)!;
+  expect(textOf(result(last, "p1")!)).toBe(`[let go: call:p1, ${counted("p1")} tokens]`);
+  expect(textOf(result(last, "c1")!)).toBe(`[let go: call:c1, ${counted("c1")} tokens]`);
 });

@@ -26,6 +26,7 @@ import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
+import { tokensOf } from "../model/tokens";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
@@ -269,7 +270,7 @@ export class TurnGate implements ToolGate {
     const fields = { tool: call.tool, window: into.name };
     const not = (cause: JsonObject): { not: string | undefined } => ({ not: d.words("into_not", { ...fields, ...cause }) });
     const written = (more: JsonObject): { line: string } | { not: string | undefined } => {
-      const line = d.words("into_written", { ...fields, tokens: Math.ceil(text.length / this.#ratio()), part, ...more });
+      const line = d.words("into_written", { ...fields, tokens: tokensOf(text, this.#ratio()), part, ...more });
       return line === undefined ? { not: undefined } : { line };
     };
     const refused = (answer: Exclude<WindowAnswer, { ok: unknown }>): { not: string | undefined } => {
@@ -324,7 +325,7 @@ export class TurnGate implements ToolGate {
     const ways = fileRead ? { file_read: true, ...(d.reader && (await d.takes("file_read", "question")) ? { read_question: true } : {}), ...((await d.takes("file_read", "into")) ? { read_into: true } : {}), ...(readWhole ? { read_whole: true } : {}) } : {};
     const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...((await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
     const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
-    const line = d.words("door", { tool: call.tool, tokens: Math.ceil(text.length / ratio), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
+    const line = d.words("door", { tool: call.tool, tokens: tokensOf(text, ratio), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
     if (line === undefined || line === "") return undefined;
     return { text: [line, ...outlineLines(d.words, text, terms)].join("\n"), path };
   }
@@ -392,7 +393,7 @@ export class TurnGate implements ToolGate {
     const folder = ownFolder ? `${places.own}${KEPT_GIVEN}` : shared;
     const path = keptName(folder, file);
     const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
-    const line = d.words("door_attached", { name, tokens: Math.ceil(text.length / ratio), door, ...(atHand && d.reaches("window") ? { window: true } : {}), ...(d.reaches("file_read") && keptReaches(places, path) ? { file_read: true } : {}), path });
+    const line = d.words("door_attached", { name, tokens: tokensOf(text, ratio), door, ...(atHand && d.reaches("window") ? { window: true } : {}), ...(d.reaches("file_read") && keptReaches(places, path) ? { file_read: true } : {}), path });
     if (line === undefined || line === "") return undefined;
     const laid = [line, ...outlineLines(d.words, text, terms)].join("\n");
     if (laid.length >= text.length) return undefined;

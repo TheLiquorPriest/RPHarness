@@ -29,7 +29,7 @@ import { factFields, factsNamed } from "../files/facts";
 import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
-import { promptTokens, tokensOf } from "../model/tokens";
+import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import { ratioOn, type Ratios } from "../model/ratio";
 import { leavesOf, ownOf, pullSizes, rescueOf } from "./door";
@@ -1132,7 +1132,7 @@ export class Turn {
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
-    const sent: SentItem[] = (opening.items ?? []).map(({ name, chars }) => ({ name, tokens: Math.ceil(chars / ratio), from: "opening" }));
+    const sent: SentItem[] = (opening.items ?? []).map(({ name, chars }) => ({ name, tokens: charsTokens(chars, ratio), from: "opening" }));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
     // A request that carries no prompt (a run that writes nothing into the chat) is given no frame introducing one.

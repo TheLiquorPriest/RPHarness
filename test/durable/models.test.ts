@@ -299,7 +299,7 @@ test("the model pi durable is given for a conversation carries its agent's count
   const { runner } = await rigAgent({ id: "keeper-1", definition: "keeper" }, [], { loop, model: scripted.model, streamFn: scripted.streamFn, terms: { ...terms, ratios: heard } });
   const models = seatModels(undefined, () => [made as DurableLoop], () => createAssistantMessageEventStream());
   const asked = (): unknown => models.getModel(scripted.model.provider, scripted.model.id)?.estimate;
-  const at = (ratio: number): unknown => ({ charsPerToken: ratio, imageChars: terms.pictureTokens * ratio });
+  const at = (ratio: number): unknown => ({ charsPerToken: ratio, imageTokens: terms.pictureTokens });
   expect(asked()).toEqual(at(terms.charsPerToken));
   expect(await runner.start({ messages: [user("Is the lamp lit?")] }).done).toMatchObject({ status: "done", text: "Lit." });
   const reported = heard.of("connection-a");

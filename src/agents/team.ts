@@ -44,7 +44,7 @@ import type { AgentSettings } from "../harness/settings";
 import { type AgentOutcome, AgentRunner, type Budget, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
-import { messageText, promptTokens, tokensOf } from "../model/tokens";
+import { charsFor, messageText, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { type GateOwn, leavesOf, ownOf, rescueOf } from "../harness/door";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
@@ -1501,7 +1501,7 @@ export class Team implements TeamWork {
       const where = named !== undefined && whole !== undefined ? { file: named, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {};
       // A session's piece: what the session said, as its receipt, with no account of its work, which is its own.
       if (whole !== undefined && handle !== undefined && one.session !== undefined) {
-        const shown = most === undefined ? whole.text : receiptOf(whole.text, most * ratio);
+        const shown = most === undefined ? whole.text : receiptOf(whole.text, charsFor(most, ratio));
         said.push(joined([words("piece_session", { agent: handle, ...name, ...where, ...(shown.length < whole.text.length ? { cut: true, shown: tokensOf(shown, ratio) } : {}) }) ?? "", shown]));
         return;
       }
@@ -1509,7 +1509,7 @@ export class Team implements TeamWork {
         said.push(one.why !== undefined ? (words("piece_not_started", { agent: one.agent, ...name, why: one.why }) ?? one.why) : (words("piece_stopped", { agent: one.agent, ...name }) ?? ""));
         return;
       }
-      const shown = most === undefined ? whole.text : receiptOf(whole.text, most * ratio);
+      const shown = most === undefined ? whole.text : receiptOf(whole.text, charsFor(most, ratio));
       const used = one.outcome.usage;
       const line = words("piece", {
         agent: handle,
@@ -1562,7 +1562,7 @@ export class Team implements TeamWork {
     if (outcome.status !== "done" || most === undefined) return result;
     const ratio = this.#ratioOf(caller.agent);
     const text = outcome.text;
-    const shown = receiptOf(text, most * ratio);
+    const shown = receiptOf(text, charsFor(most, ratio));
     if (shown.length >= text.length) return result;
     const places = await d.env.files.places(d.trace.scope);
     const path = `${places.turn ?? places.session}cache/answers/${fileName(caller.callId)}.md`;

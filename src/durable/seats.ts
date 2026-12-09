@@ -34,6 +34,7 @@ import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
+import type { DataMisfit } from "../loop/check";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
@@ -178,6 +179,8 @@ function realFile(file: string, make: boolean): string {
 export class Seats {
   readonly #port: DurablePort | undefined;
   readonly #log: Log;
+  /** The tools whose data did not fit their schema, said once each in this process. */
+  readonly #misfits = new Set<string>();
   /** Each seat held at least once, by its key (`seatKey`), and its database's real path: what `letGo` asks without asking the port. */
   readonly #files = new Map<string, string>();
   /** How many holds each root session has now, by its key (`sessionKey`): what `live` answers. */
@@ -330,6 +333,13 @@ export class Seats {
         return undefined;
       }
     };
+  }
+
+  /** A tool gave data that does not fit its schema to a model's call: the value was dropped, the model's answer stands; said once for the tool. */
+  #misfit(tool: string, misfit: DataMisfit): void {
+    if (this.#misfits.has(tool)) return;
+    this.#misfits.add(tool);
+    this.#log.warn("A tool's data did not fit the schema the tool declares for it and was left out; the words of its answer went to the model as they were.", { tool, at: misfit.at, kind: misfit.kind });
   }
 
   /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */
@@ -740,6 +750,7 @@ export class Seats {
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
+        misfit: (tool, misfit) => this.#misfit(tool, misfit),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           if (owner.chat !== undefined) this.#log.warn("pi durable reported a failure in a chat's seat in memory.", { chat: owner.chat, session: owner.session, kind: report.kind, error });
@@ -822,6 +833,7 @@ export class Seats {
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
+        misfit: (tool, misfit) => this.#misfit(tool, misfit),
         lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
         ended: (conversation, kind, earlier) =>
           this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),

@@ -2294,3 +2294,53 @@ index dabe6d953bd09a2920ac3dde819759c3250e9f1f..cca2d911dc7f8ddd15a723c7b0af394f
  };
  /** What preparing changed, for the model: the format, and the size with the factor that maps coordinates back. */
  export declare function preparedNotes(image: PreparedImage): string[];
+diff --git a/dist/tool-search/index.d.ts b/dist/tool-search/index.d.ts
+index ad6acf3e2c679863be80bd4059eaf6597c03fa06..ce89d08bdd4d3e3054c1231efc56771f7e7a4418 100644
+--- a/dist/tool-search/index.d.ts
++++ b/dist/tool-search/index.d.ts
+@@ -1,2 +1,2 @@
+-export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_TOOL_NAME, type ToolSearchToolDetails, } from "./tool-search.ts";
++export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, searchText, TOOL_SEARCH_TOOL_NAME, type ToolSearchToolDetails, } from "./tool-search.ts";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/tool-search/index.js b/dist/tool-search/index.js
+index 80307813567e13fa181161101ef693d1c2657c01..b88f64a71adda412ea77f4e2ddebd3db262e3d96 100644
+--- a/dist/tool-search/index.js
++++ b/dist/tool-search/index.js
+@@ -1,2 +1,2 @@
+-export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_TOOL_NAME, } from "./tool-search.js";
++export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, searchText, TOOL_SEARCH_TOOL_NAME, } from "./tool-search.js";
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/dist/tool-search/tool-search.d.ts b/dist/tool-search/tool-search.d.ts
+index c97e8a752e14e92907370db6e9de53b4fac6e730..69380ac895e354d79cc317502fc94b06d00c2016 100644
+--- a/dist/tool-search/tool-search.d.ts
++++ b/dist/tool-search/tool-search.d.ts
+@@ -5,6 +5,14 @@ export declare const DEFAULT_TOOL_SEARCH_LIMIT = 8;
+ export type ToolSearchToolDetails = {
+     loaded: string[];
+ };
++/**
++ * Search text of a tool, as `tool_search` gives the ranker it (`SearchDocument.text` of `@earendil-works/pi-durable/search`):
++ * its description and its parameters' names and descriptions, following local `$ref`s; the ranker reads the name.
++ */
++export declare function searchText(tool: {
++    readonly description: string;
++    readonly parameters: object;
++}): string;
+ export declare function createToolSearchTool(): ToolRegistration<import("@earendil-works/pi-schema").Schema<{
+     query: string;
+     limit?: number | undefined;
+diff --git a/dist/tool-search/tool-search.js b/dist/tool-search/tool-search.js
+index 117f75ef28403b6c78ee31dc87a0223746c70aa5..e56994afa005929017157e54f2735abc39dfa465 100644
+--- a/dist/tool-search/tool-search.js
++++ b/dist/tool-search/tool-search.js
+@@ -50,7 +50,7 @@ function schemaText(schema, root, parts, seen) {
+     }
+ }
+ /** Search text of a tool: its description and its parameters' names and descriptions; the ranker reads the name. */
+-function searchText(tool) {
++export function searchText(tool) {
+     const parts = [tool.description];
+     schemaText(tool.parameters, tool.parameters, parts, new Set([tool.parameters]));
+     return parts.filter((part) => part.trim() !== "").join(" ");

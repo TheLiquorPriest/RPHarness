@@ -11,18 +11,31 @@
 import type { JsonValue, SearchHit, StoreInfo, StoreItem, StoresPort, WebSearchCause, WebSearchPort } from "../../contract";
 import { isRecord } from "../../contract/json";
 import type { LoopToolResult } from "../../loop/types";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
+import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 import { SessionsStore } from "./sessions";
 
-/** Hits, one line each by `line`, or the line for none. */
+/** A hit of a store or of the web as its line names it: `meaning` where it was found by meaning rather than by its words. */
+const HIT = DATA.object({ ref: DATA.string, title: DATA.string, snippet: DATA.string, store: DATA.string, meaning: DATA.boolean }, ["ref", "title", "snippet"]);
+
+/** What `web_search` gives a program: its hits. */
+const WEB_DATA = DATA.object({ hits: DATA.list(HIT) }, ["hits"]);
+
+/** What `archive_search` gives a program: its hits, or the thing a ref read, as its answer lays it out (`text`). */
+const ARCHIVE_DATA = { oneOf: [DATA.object({ hits: DATA.list(HIT) }, ["hits"]), DATA.object({ item: DATA.object({ ref: DATA.string, store: DATA.string, title: DATA.string, text: DATA.string }, ["ref", "store", "title", "text"]) }, ["item"])] };
+
+/** Hits, one line each by `line`, or the line for none; the hits as a program reads them beside. */
 function hitsAnswer(words: Words, line: string, hits: readonly (SearchHit & { store?: string })[]): LoopToolResult {
-  if (hits.length === 0) return answer(words("none_found"));
-  return linesAnswer(
-    hits.map((hit) => words(line, { ref: hit.ref, title: hit.title, snippet: hit.snippet, ...(hit.store !== undefined ? { store: hit.store } : {}), ...(hit.how === "meaning" ? { meaning: true } : {}) })),
-    "\n",
-  );
+  const data: JsonValue = { hits: hits.map((hit) => ({ ref: hit.ref, title: hit.title, snippet: hit.snippet, ...(hit.store !== undefined ? { store: hit.store } : {}), ...(hit.how === "meaning" ? { meaning: true } : {}) })) };
+  if (hits.length === 0) return { ...answer(words("none_found")), data };
+  return {
+    ...linesAnswer(
+      hits.map((hit) => words(line, { ref: hit.ref, title: hit.title, snippet: hit.snippet, ...(hit.store !== undefined ? { store: hit.store } : {}), ...(hit.how === "meaning" ? { meaning: true } : {}) })),
+      "\n",
+    ),
+    data,
+  };
 }
 
 /** Lists taken in turn, one hit from each while any has one left, so no store's hits crowd out another's. */
@@ -61,6 +74,7 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, stores: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 }, ref: { type: "string" }, ...PULL_PROPERTIES }, [], own),
+    dataSchema: ARCHIVE_DATA,
     async run(args, ctx) {
       const at = await inChat(deps.guidance, ctx, "archive_search");
       if ("answer" in at) return at.answer;
@@ -72,7 +86,8 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
       if (ref !== undefined) {
         const item = (await sessions.read(scope, ref)) ?? (await stores?.read(scope, ref));
         if (item === undefined) return answer(words("no_item", { ref }), true);
-        return answer(laid(words, await noticesOf(deps.guidance), item, pullOf(given), deps.sizes(ctx.agent, "archive_search")));
+        const read = laid(words, await noticesOf(deps.guidance), item, pullOf(given), deps.sizes(ctx.agent, "archive_search"));
+        return { ...answer(read), data: { item: { ref: item.ref, store: item.store, title: item.title, text: read } } };
       }
       const query = text(given, "query")?.trim() || undefined;
       if (query === undefined) return answer(words("archive_needs"), true);
@@ -149,6 +164,7 @@ export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): 
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 } }, ["query"], own),
+    dataSchema: WEB_DATA,
     async run(args, ctx) {
       const given = fieldsOf(args);
       const words = await wordsOf(deps.guidance);

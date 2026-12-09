@@ -6,7 +6,7 @@ import { DRAW_TOOL, type Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
 import { PROMPT_TOOLS, promptMapWrite, promptTool, type SceneMap, type TurnPrompt } from "../prompt";
-import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyEdit, replyRelease, type ReplyWork, todo, type TodoDeps, TodoLists, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
+import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyEdit, replyRelease, type ReplyWork, todo, type TodoDeps, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
@@ -66,7 +66,6 @@ export interface OwnToolsDeps {
   ratioOf?(agent: AgentRef): number | undefined;
   /** The tool answers' lines. */
   words: Words;
-  todos: TodoLists;
   todoChanged: TodoDeps["changed"];
   /** A file tool's write went through. */
   written: NonNullable<FileToolsDeps["written"]>;
@@ -115,7 +114,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     fileRead(fileDeps),
     fileFind(fileDeps),
     fileWrite(fileDeps),
-    todo({ lists: d.todos, words: d.words, text: texts.get("todo"), changed: d.todoChanged }),
+    todo({ words: d.words, text: texts.get("todo"), changed: d.todoChanged }),
     writeReply(d.reply, texts.get("write_reply")),
     replyEdit(d.reply, texts.get("reply_edit")),
     replyRelease(d.reply, texts.get("reply_release")),
@@ -187,7 +186,6 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     texts,
     settings,
     words: () => undefined,
-    todos: new TodoLists(),
     todoChanged: () => undefined,
     written: async () => undefined,
     reply: { write: never, edit: never, release: never },

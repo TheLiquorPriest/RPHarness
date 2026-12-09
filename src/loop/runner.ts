@@ -35,7 +35,7 @@ import type { AgentEvent, AgentMessage, AgentRequestUpdate, AgentToolResult, Age
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -612,6 +612,11 @@ export class AgentRunner {
    * `window.resultTokens`): the whole, in tokens by the model layer's own estimate, the tools its
    * opening block declares included; and the results of its own tool calls in it.
    */
+  /** Its agent's `todo` list for its work (its turn, whatever run of it, or its run), as the document of its conversation holds it (`KeptDocs.todo`). */
+  todo(): readonly TodoItem[] {
+    return this.#pi.kept.todo.now({ scope: this.#o.trace.scope, run: this.#o.trace.run });
+  }
+
   windowSize(): { tokens: number; results: number } {
     const ratio = this.#ratio();
     const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
@@ -2439,6 +2444,7 @@ export class AgentRunner {
       record: (event) => this.#emit(stint, event),
       model: this.#settings.model ?? this.#on.model,
       ...(this.#loads ? { loads: this.#loadedTools() } : {}),
+      kept: this.#pi.kept,
     };
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);
@@ -2631,7 +2637,8 @@ function isClean(result: ToolResult): boolean {
 
 /** A call's answer as the trace keeps it: what only RPH's own tools add to an answer (a question, why it never ran, what it spent in pi's report, which its own records carry) stays out. */
 function ownPart(result: LoopToolResult): ToolResult {
-  const { ask: _ask, refused: _refused, usage: _usage, ...rest } = result;
+  // A program's data is no part of the record: it goes to Pi beside the words, and no page shows it.
+  const { ask: _ask, refused: _refused, usage: _usage, data: _data, ...rest } = result;
   return rest;
 }
 
@@ -2957,6 +2964,7 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
     general: tool.general ?? { description: tool.description, parameters: tool.parameters },
     ...(tool.sequential === true ? { sequential: true as const } : {}),
     ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+    ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}),
     ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
     ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),
   };

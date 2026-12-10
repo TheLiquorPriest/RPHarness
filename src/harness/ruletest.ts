@@ -229,7 +229,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
   } else if (when.trigger === "question") {
     // A run of its own, shown in the live view, in which the judging model is asked about each recorded message as the run asked it then.
     const run = d.ids();
-    const trace = new RunTrace(d.hub.tee(env.trace, at, () => settings.liveBacklog), at, run, env.clock, d.hub.hold(run));
+    const trace = new RunTrace(d.hub.tee(env.trace, at, () => settings.liveBacklog, false), at, run, env.clock, d.hub.hold(run));
     const rules = createRuleRun({ scope: at, rules: [rule], read: async () => [rule], facts: createFacts(env.facts, () => ({})), patternTime: settings.patternTime });
     d.hub.started({ run, scope: at, what: "turn", agents: [], started: env.clock.now() });
     let held: HeldSeat | undefined;

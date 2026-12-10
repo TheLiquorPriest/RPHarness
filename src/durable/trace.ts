@@ -1,0 +1,583 @@
+// Durable per-seat trace records and run->agent->conversation index (task 4.95): records every
+// `TraceRecord` emitted during runs in Pi Durable (`rph.trace-run` and `rph.trace-turn` session
+// documents) so `WatchesApi.runRecords`, `WatchesApi.turnRecords`, `WatchesApi.transcript`, and
+// `WatchesApi.watchTrace` work across restarts, in `readOnly` viewer processes, and on in-memory
+// seats without reading `trace.jsonl` or `transcripts/*.jsonl`.
+import { type Context } from "@earendil-works/chord/context";
+import { defineDocFamily, type ConversationId, type JsonObject } from "@earendil-works/pi-durable";
+import type { AgentRef, JsonValue, Log, RunScope, StorePort, TraceRecord, TraceWatchFilter } from "../contract";
+import { isRecord } from "../contract/json";
+import type { Seat } from "./seat";
+import type { SeatOwner, Seats } from "./seats";
+
+/** Stored trace document for a single run (`rph.trace-run`, keyed by `run`). */
+export interface StoredRunTrace {
+  v: 1;
+  run: string;
+  scope?: RunScope;
+  turn?: string;
+  lead?: string;
+  agents: Record<string, number>;
+  aliases?: Record<string, number>;
+  records: TraceRecord[];
+  /** Parallel `[epoch, order]` pairs recording global emission order within one `TraceRecorder`. */
+  orders?: [string, number][];
+}
+
+/** Stored index of runs belonging to or tagged with a turn (`rph.trace-turn`, keyed by `turn`). */
+export interface StoredTurnTrace {
+  v: 1;
+  runs: string[];
+}
+
+export const TRACE_RUN = defineDocFamily<JsonObject, null>({
+  kind: "rph.trace-run",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ v: 1, run: "", agents: {}, records: [] }),
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+});
+
+export const TRACE_TURN = defineDocFamily<JsonObject, null>({
+  kind: "rph.trace-turn",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ v: 1, runs: [] }),
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+});
+
+type PendingItem =
+  | { kind: "record"; record: TraceRecord; order: number }
+  | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number };
+
+interface SeatQueue {
+  owner: SeatOwner;
+  pending: PendingItem[];
+  scheduled: boolean;
+  chain: Promise<void>;
+  warned: boolean;
+}
+
+function plain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** Converts a `RunScope` into the `SeatOwner` holding its database (chat DB or no-chat root session DB). */
+export function seatOwnerOf(scope: Pick<RunScope, "user" | "chat" | "session">): SeatOwner {
+  return scope.chat !== undefined ? { user: scope.user, chat: scope.chat, session: scope.session } : { user: scope.user, session: scope.session };
+}
+
+function queueKey(owner: SeatOwner): string {
+  return JSON.stringify(owner.chat !== undefined ? [owner.user, owner.chat] : [owner.user, null, owner.session]);
+}
+
+function isTrafficRecord(record: TraceRecord): record is TraceRecord & { agent: AgentRef } {
+  return record.agent !== undefined && (record.event.kind === "call_ended" || record.event.kind === "tool_started" || record.event.kind === "tool_ended");
+}
+
+/** Strips model/tool traffic payloads while keeping empty placeholders matching RPE's `TurnTrace.kept`. */
+export function withoutTrafficRecord(record: TraceRecord): TraceRecord {
+  if (!isTrafficRecord(record)) return record;
+  const { event } = record;
+  switch (event.kind) {
+    case "call_ended": {
+      const { thinking: _thinking, ...rest } = event;
+      return {
+        ...record,
+        event: {
+          ...rest,
+          text: "",
+          toolCalls: event.toolCalls.map((call) => ({ ...call, args: null as JsonValue })),
+        },
+      };
+    }
+    case "tool_started":
+      return { ...record, event: { ...event, args: null as JsonValue } };
+    case "tool_ended": {
+      const { content: _content, reports: _reports, error: _error, ...restResult } = event.result;
+      return {
+        ...record,
+        event: {
+          ...event,
+          result: { ...restResult, content: [] },
+        },
+      };
+    }
+    default:
+      return record;
+  }
+}
+
+function asStoredRunTrace(raw: JsonObject | undefined): StoredRunTrace | undefined {
+  if (!isRecord(raw) || raw["v"] !== 1 || !Array.isArray(raw["records"])) return undefined;
+  return raw as unknown as StoredRunTrace;
+}
+
+function asStoredTurnTrace(raw: JsonObject | undefined): StoredTurnTrace | undefined {
+  if (!isRecord(raw) || raw["v"] !== 1 || !Array.isArray(raw["runs"])) return undefined;
+  return raw as unknown as StoredTurnTrace;
+}
+
+interface OrderedRecord {
+  record: TraceRecord;
+  runOrder: number;
+  epoch?: string;
+  order?: number;
+}
+
+function sortRecords(records: TraceRecord[]): TraceRecord[] {
+  return records.sort((a, b) => a.at - b.at || a.seq - b.seq);
+}
+
+function sortOrdered(items: OrderedRecord[]): TraceRecord[] {
+  return items
+    .sort((a, b) => {
+      if (a.record.at !== b.record.at) return a.record.at - b.record.at;
+      if (a.record.run === b.record.run) return a.record.seq - b.record.seq;
+      if (a.epoch !== undefined && a.epoch === b.epoch && a.order !== undefined && b.order !== undefined) {
+        return a.order - b.order;
+      }
+      if (a.runOrder !== b.runOrder) return a.runOrder - b.runOrder;
+      return a.record.seq - b.record.seq;
+    })
+    .map((item) => item.record);
+}
+
+function pushOrderedDoc(doc: StoredRunTrace, runOrder: number, into: OrderedRecord[], filter?: (record: TraceRecord) => boolean): void {
+  for (let i = 0; i < doc.records.length; i++) {
+    const record = doc.records[i]!;
+    if (filter !== undefined && !filter(record)) continue;
+    const tag = doc.orders?.[i];
+    into.push({
+      record,
+      runOrder,
+      ...(tag !== undefined ? { epoch: tag[0], order: tag[1] } : {}),
+    });
+  }
+}
+
+function applyTraffic(records: TraceRecord[], traffic: boolean): TraceRecord[] {
+  return traffic ? records.map((r) => plain(r)) : records.map((r) => withoutTrafficRecord(plain(r)));
+}
+
+function matchesFilter(record: TraceRecord, filter: TraceWatchFilter): boolean {
+  if (record.scope.user !== filter.user) return false;
+  if (filter.chat !== undefined && record.scope.chat !== filter.chat) return false;
+  if (filter.session !== undefined && record.scope.session !== filter.session) return false;
+  if (filter.turn !== undefined && record.scope.turn !== filter.turn) return false;
+  if (filter.run !== undefined && record.run !== filter.run) return false;
+  return true;
+}
+
+/**
+ * Buffers and durably commits every `TraceRecord` and `(run, agent) -> conversationId` mapping onto
+ * each `Seat`'s Pi Durable storage, and provides consistent read/replay queries across open, closed,
+ * and `readOnly` seats.
+ */
+export class TraceRecorder {
+  readonly #seats: Seats;
+  readonly #store: StorePort;
+  readonly #log: Log;
+  readonly #queues = new Map<string, SeatQueue>();
+  /** In-memory run -> SeatOwner lookup for queries that omit chat/session. */
+  readonly #runOwners = new Map<string, SeatOwner>();
+  /** Known SeatOwners per user in this process. */
+  readonly #userOwners = new Map<string, Map<string, SeatOwner>>();
+  /** In-memory `(user, run) -> { lead, agents, aliases }` cache for immediate mid-run resolution before flush. */
+  readonly #runAgents = new Map<string, { lead?: string; agents: Map<string, number>; aliases: Map<string, number> }>();
+  readonly #epoch = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  #nextOrder = 0;
+  #closed = false;
+
+  constructor(deps: { seats: Seats; store: StorePort; log: Log }) {
+    this.#seats = deps.seats;
+    this.#store = deps.store;
+    this.#log = deps.log;
+  }
+
+  /** Records one `TraceRecord` synchronously into the seat's queue and schedules a durable commit. */
+  record(record: TraceRecord): void {
+    const owner = seatOwnerOf(record.scope);
+    this.#rememberOwner(record.scope.user, record.run, owner);
+    if (this.#seats.readOnly || this.#closed) return;
+    const queue = this.#queue(owner);
+    queue.pending.push({ kind: "record", record, order: ++this.#nextOrder });
+    this.#schedule(queue);
+  }
+
+  /** Associates `(run, agent.id)` with its Pi `ConversationId`, both in memory and durably in `TRACE_RUN`. */
+  attachConversation(info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }): void {
+    const owner = seatOwnerOf(info.scope);
+    this.#rememberOwner(info.scope.user, info.run, owner);
+    const key = JSON.stringify([info.scope.user, info.run]);
+    let entry = this.#runAgents.get(key);
+    if (entry === undefined) {
+      entry = { agents: new Map(), aliases: new Map() };
+      this.#runAgents.set(key, entry);
+    }
+    const convNum = info.conversation as number;
+    entry.agents.set(info.agent.id, convNum);
+    if (info.agent.key !== undefined) entry.aliases.set(info.agent.key, convNum);
+    if (!entry.aliases.has(info.agent.definition)) entry.aliases.set(info.agent.definition, convNum);
+    if (info.agent.parent === undefined && entry.lead === undefined) {
+      entry.lead = info.agent.id;
+      if (!entry.aliases.has("lead")) entry.aliases.set("lead", convNum);
+    }
+    if (this.#seats.readOnly || this.#closed) return;
+    const queue = this.#queue(owner);
+    queue.pending.push({ kind: "agent", run: info.run, scope: info.scope, agent: info.agent, conversation: info.conversation as number });
+    this.#schedule(queue);
+  }
+
+  /** Flushes all pending trace writes for `owner`. */
+  async flush(owner: SeatOwner): Promise<void> {
+    const queue = this.#queues.get(queueKey(owner));
+    if (queue === undefined) return;
+    while (queue.pending.length > 0) {
+      const batch = queue.pending.splice(0);
+      queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
+      await queue.chain;
+    }
+    await queue.chain;
+  }
+
+  /** Flushes all seats' pending trace writes (called before `seats.close()` during harness shutdown). */
+  async settled(): Promise<void> {
+    for (const queue of [...this.#queues.values()]) {
+      while (queue.pending.length > 0) {
+        const batch = queue.pending.splice(0);
+        queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
+        await queue.chain;
+      }
+      await queue.chain;
+    }
+  }
+
+  /** Prevents new writes after `seats.close(true)`. */
+  close(): void {
+    this.#closed = true;
+  }
+
+  /** Resolves the `SeatOwner` and optional `ConversationId` for `(run, agent?)`. */
+  async resolveConversation(user: string, target: { chat?: string; session?: string; run: string; agent?: string }): Promise<{ owner?: SeatOwner; conversation?: ConversationId }> {
+    const owner = await this.#resolveOwner(user, target);
+    if (owner === undefined) return {};
+    const mem = this.#runAgents.get(JSON.stringify([user, target.run]));
+    if (mem !== undefined) {
+      const conv =
+        target.agent !== undefined
+          ? (mem.agents.get(target.agent) ?? mem.aliases.get(target.agent))
+          : (mem.lead !== undefined ? mem.agents.get(mem.lead) : mem.agents.values().next().value);
+      if (conv !== undefined) return { owner, conversation: conv as ConversationId };
+    }
+    await this.flush(owner);
+    if (!(await this.#seats.stored(owner))) return { owner };
+    const held = await this.#seats.hold(owner, this.#seats.latest, "step");
+    try {
+      const raw = await held.seat.harness.snapshot(TRACE_RUN, target.run, held.seat.own);
+      const doc = asStoredRunTrace(raw);
+      if (doc === undefined || doc.scope?.user !== user) return { owner };
+      let conv: number | undefined;
+      if (target.agent !== undefined) {
+        conv = doc.agents[target.agent] ?? doc.aliases?.[target.agent];
+        if (conv === undefined && target.agent === "lead" && doc.lead !== undefined) {
+          conv = doc.agents[doc.lead];
+        }
+      } else {
+        const handle = doc.lead ?? Object.keys(doc.agents)[0];
+        conv = handle !== undefined ? doc.agents[handle] : undefined;
+      }
+      return { owner, ...(conv !== undefined ? { conversation: conv as ConversationId } : {}) };
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Reads all committed `TraceRecord`s for `target.run`, ordered by `at` then `seq`. */
+  async readRun(user: string, target: { chat?: string; session?: string; run: string }, options?: { traffic?: boolean }): Promise<TraceRecord[]> {
+    const owner = await this.#resolveOwner(user, target);
+    if (owner === undefined) return [];
+    await this.flush(owner);
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#seats.latest, "step");
+    try {
+      const doc = asStoredRunTrace(await held.seat.harness.snapshot(TRACE_RUN, target.run, held.seat.own));
+      if (doc === undefined || doc.scope?.user !== user) return [];
+      return applyTraffic(sortRecords([...doc.records]), options?.traffic !== false);
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Reads all committed `TraceRecord`s for every run belonging to or tagged with `scope.turn`, ordered by `at` then `seq`. */
+  async readTurn(scope: { user: string; chat: string; session?: string; turn: string }, options?: { traffic?: boolean }): Promise<TraceRecord[]> {
+    const owner: SeatOwner = { user: scope.user, chat: scope.chat, session: scope.session ?? "" };
+    await this.flush(owner);
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#seats.latest, "step");
+    try {
+      const records = await this.#readTurnOnSeat(held.seat, scope);
+      return applyTraffic(records, options?.traffic !== false);
+    } finally {
+      held.release();
+    }
+  }
+
+  /**
+   * Synchronously snapshots the pre-subscribe buffer for `filter` so everything emitted before the
+   * caller subscribed to `LiveHub` is flushed and replayed, while anything emitted after is left to
+   * `LiveHub` (zero duplicates, zero gaps at the seam).
+   */
+  replayPoint(filter: TraceWatchFilter): { promise: Promise<TraceRecord[]> } {
+    if (filter.chat !== undefined || filter.session !== undefined) {
+      const owner: SeatOwner = filter.chat !== undefined ? { user: filter.user, chat: filter.chat, session: filter.session ?? "" } : { user: filter.user, session: filter.session! };
+      const pre = this.#stealPending(owner);
+      const queue = pre.length > 0 ? this.#queue(owner) : this.#queues.get(queueKey(owner));
+      const read = async (): Promise<TraceRecord[]> => {
+        if (!(await this.#seats.stored(owner))) return [];
+        const held = await this.#seats.hold(owner, this.#seats.latest, "step");
+        try {
+          return await this.#readMatchingOnSeat(held.seat, filter);
+        } finally {
+          held.release();
+        }
+      };
+      if (queue === undefined) return { promise: read() };
+      const result = queue.chain.then(async () => {
+        if (pre.length > 0) await this.#commitBatch(queue, pre);
+        return await read();
+      });
+      queue.chain = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return { promise: result };
+    }
+
+    // No chat or session given: snapshot pending queues for all known owners of `filter.user`.
+    const known = new Map<string, { owner: SeatOwner; pre: PendingItem[]; queue: SeatQueue | undefined }>();
+    for (const [k, owner] of this.#userOwners.get(filter.user) ?? []) {
+      const pre = this.#stealPending(owner);
+      known.set(k, { owner, pre, queue: pre.length > 0 ? this.#queue(owner) : this.#queues.get(queueKey(owner)) });
+    }
+    const promise = (async (): Promise<TraceRecord[]> => {
+      // Also resolve any run owners from store jobs if `filter.run` or `filter.after` names runs not yet in `userOwners`.
+      const candidates = new Set<string>();
+      if (filter.run !== undefined) candidates.add(filter.run);
+      if (filter.after !== undefined) for (const run of Object.keys(filter.after)) candidates.add(run);
+      for (const run of candidates) {
+        const resolved = await this.#resolveOwner(filter.user, { run });
+        if (resolved !== undefined) {
+          const k = queueKey(resolved);
+          if (!known.has(k)) {
+            const pre = this.#stealPending(resolved);
+            known.set(k, { owner: resolved, pre, queue: pre.length > 0 ? this.#queue(resolved) : this.#queues.get(queueKey(resolved)) });
+          }
+        }
+      }
+      const all: TraceRecord[] = [];
+      for (const item of known.values()) {
+        const readOne = async (): Promise<TraceRecord[]> => {
+          if (!(await this.#seats.stored(item.owner))) return [];
+          const held = await this.#seats.hold(item.owner, this.#seats.latest, "step");
+          try {
+            return await this.#readMatchingOnSeat(held.seat, filter);
+          } finally {
+            held.release();
+          }
+        };
+        if (item.queue === undefined) {
+          all.push(...(await readOne()));
+        } else {
+          const q = item.queue;
+          const res = q.chain.then(async () => {
+            if (item.pre.length > 0) await this.#commitBatch(q, item.pre);
+            return await readOne();
+          });
+          q.chain = res.then(
+            () => undefined,
+            () => undefined,
+          );
+          all.push(...(await res));
+        }
+      }
+      return sortRecords(all);
+    })();
+    return { promise };
+  }
+
+  #stealPending(owner: SeatOwner): PendingItem[] {
+    const queue = this.#queues.get(queueKey(owner));
+    if (queue === undefined || queue.pending.length === 0) return [];
+    return queue.pending.splice(0);
+  }
+
+  async #readTurnOnSeat(seat: Seat, scope: { user: string; chat: string; turn: string }): Promise<TraceRecord[]> {
+    const turnDoc = asStoredTurnTrace(await seat.harness.snapshot(TRACE_TURN, scope.turn, seat.own));
+    if (turnDoc === undefined || turnDoc.runs.length === 0) return [];
+    const items: OrderedRecord[] = [];
+    for (let i = 0; i < turnDoc.runs.length; i++) {
+      const runDoc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, turnDoc.runs[i]!, seat.own));
+      if (runDoc === undefined) continue;
+      pushOrderedDoc(runDoc, i, items, (record) => record.scope.user === scope.user && record.scope.chat === scope.chat && record.scope.turn === scope.turn);
+    }
+    return sortOrdered(items);
+  }
+
+  async #readMatchingOnSeat(seat: Seat, filter: TraceWatchFilter): Promise<TraceRecord[]> {
+    let runIds: string[];
+    if (filter.run !== undefined) {
+      runIds = [filter.run];
+    } else if (filter.turn !== undefined) {
+      const turnDoc = asStoredTurnTrace(await seat.harness.snapshot(TRACE_TURN, filter.turn, seat.own));
+      runIds = turnDoc?.runs ?? [];
+    } else {
+      runIds = await seat.scanDocKeys(TRACE_RUN.definition.kind, seat.own);
+    }
+    const items: OrderedRecord[] = [];
+    for (let i = 0; i < runIds.length; i++) {
+      const runId = runIds[i]!;
+      const doc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, runId, seat.own));
+      if (doc === undefined) continue;
+      const floor = filter.after?.[runId] ?? 0;
+      pushOrderedDoc(doc, i, items, (record) => record.seq > floor && matchesFilter(record, filter));
+    }
+    return sortOrdered(items).map((record) => plain(record));
+  }
+
+  async #resolveOwner(user: string, target: { chat?: string; session?: string; run?: string }): Promise<SeatOwner | undefined> {
+    if (target.chat !== undefined) return { user, chat: target.chat, session: target.session ?? "" };
+    if (target.session !== undefined) return { user, session: target.session };
+    if (target.run !== undefined) {
+      const known = this.#runOwners.get(JSON.stringify([user, target.run]));
+      if (known !== undefined) return known;
+      const job = await this.#store.jobs.get({ user }, target.run).catch(() => undefined);
+      if (job !== undefined) return seatOwnerOf(job.scope);
+    }
+    return undefined;
+  }
+
+  #rememberOwner(user: string, run: string, owner: SeatOwner): void {
+    this.#runOwners.set(JSON.stringify([user, run]), owner);
+    let set = this.#userOwners.get(user);
+    if (set === undefined) {
+      set = new Map();
+      this.#userOwners.set(user, set);
+    }
+    set.set(queueKey(owner), owner);
+  }
+
+  #queue(owner: SeatOwner): SeatQueue {
+    const key = queueKey(owner);
+    let queue = this.#queues.get(key);
+    if (queue === undefined) {
+      queue = { owner, pending: [], scheduled: false, chain: Promise.resolve(), warned: false };
+      this.#queues.set(key, queue);
+    }
+    return queue;
+  }
+
+  #schedule(queue: SeatQueue): void {
+    if (queue.scheduled) return;
+    queue.scheduled = true;
+    queueMicrotask(() => {
+      queue.scheduled = false;
+      const batch = queue.pending.splice(0);
+      if (batch.length === 0) return;
+      queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
+    });
+  }
+
+  async #commitBatch(queue: SeatQueue, batch: PendingItem[]): Promise<void> {
+    if (batch.length === 0 || this.#seats.readOnly || this.#seats.ended || this.#closed) return;
+    const byRun = new Map<string, { scope: RunScope; records: { record: TraceRecord; order: number }[]; agents: Map<string, number>; aliases: Map<string, number>; lead?: string }>();
+    const turns = new Map<string, Set<string>>();
+    const noteTurn = (turn: string | undefined, run: string): void => {
+      if (turn === undefined || turn === "") return;
+      let set = turns.get(turn);
+      if (set === undefined) {
+        set = new Set();
+        turns.set(turn, set);
+      }
+      set.add(run);
+    };
+    for (const item of batch) {
+      if (item.kind === "record") {
+        const { record, order } = item;
+        let group = byRun.get(record.run);
+        if (group === undefined) {
+          group = { scope: record.scope, records: [], agents: new Map(), aliases: new Map() };
+          byRun.set(record.run, group);
+        }
+        group.records.push({ record, order });
+        if (record.agent !== undefined && record.agent.parent === undefined && group.lead === undefined) {
+          group.lead = record.agent.id;
+        }
+        noteTurn(record.scope.turn, record.run);
+      } else {
+        let group = byRun.get(item.run);
+        if (group === undefined) {
+          group = { scope: item.scope, records: [], agents: new Map(), aliases: new Map() };
+          byRun.set(item.run, group);
+        }
+        group.agents.set(item.agent.id, item.conversation);
+        if (item.agent.key !== undefined) group.aliases.set(item.agent.key, item.conversation);
+        if (!group.aliases.has(item.agent.definition)) group.aliases.set(item.agent.definition, item.conversation);
+        if (item.agent.parent === undefined && group.lead === undefined) {
+          group.lead = item.agent.id;
+          if (!group.aliases.has("lead")) group.aliases.set("lead", item.conversation);
+        }
+        noteTurn(item.scope.turn, item.run);
+      }
+    }
+    try {
+      const held = await this.#seats.hold(queue.owner, this.#seats.latest, "step");
+      try {
+        await held.seat.harness.commit(async (tx) => {
+          for (const [run, group] of byRun) {
+            const doc = (await tx.doc(TRACE_RUN, run, null)) as unknown as StoredRunTrace;
+            doc.v = 1;
+            doc.run = run;
+            if (doc.scope === undefined) doc.scope = plain(group.scope);
+            if (doc.turn === undefined && group.scope.turn !== undefined) doc.turn = group.scope.turn;
+            if (doc.lead === undefined && group.lead !== undefined) doc.lead = group.lead;
+            if (doc.agents === undefined) doc.agents = {};
+            for (const [agentId, convId] of group.agents) doc.agents[agentId] = convId;
+            if (group.aliases.size > 0) {
+              if (doc.aliases === undefined) doc.aliases = {};
+              for (const [alias, convId] of group.aliases) {
+                if (doc.aliases[alias] === undefined || alias !== "lead") doc.aliases[alias] = convId;
+              }
+            }
+            if (doc.records === undefined) doc.records = [];
+            if (doc.orders === undefined) doc.orders = [];
+            for (const entry of group.records) {
+              doc.records.push(plain(entry.record));
+              doc.orders.push([this.#epoch, entry.order]);
+            }
+          }
+          for (const [turn, runs] of turns) {
+            const turnDoc = (await tx.doc(TRACE_TURN, turn, null)) as unknown as StoredTurnTrace;
+            turnDoc.v = 1;
+            if (turnDoc.runs === undefined) turnDoc.runs = [];
+            for (const run of runs) if (!turnDoc.runs.includes(run)) turnDoc.runs.push(run);
+          }
+        }, held.seat.own);
+      } finally {
+        held.release();
+      }
+    } catch (error) {
+      if (!queue.warned) {
+        queue.warned = true;
+        this.#log.warn("Trace records could not be written to the seat database.", {
+          user: queue.owner.user,
+          ...(queue.owner.chat !== undefined ? { chat: queue.owner.chat } : {}),
+          session: queue.owner.session,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+}

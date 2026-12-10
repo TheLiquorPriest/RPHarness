@@ -195,6 +195,8 @@ interface SeatRunOptions {
   misfit?(tool: string, misfit: DataMisfit): void;
   /** The harness's picture processor for fitting (`Images.fitting`), which fits the pictures of every call's answer to what its agent's model takes, through Pi's `fit-images`. None: pictures go as their tools gave them. */
   pictures?: ImageProcessor;
+  /** Notified when an agent's loop is bound to a Pi conversation on this seat (`run`, `scope`, `agent`, `conversation`). */
+  onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void;
 }
 
 /** A seat over the root session's database, which the host's `DurablePort` places: kept. */
@@ -648,9 +650,12 @@ export class Seat {
   readonly #settledRuns = new Set<string>();
   /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
   readonly #turnDead: DeadRun[] = [];
+  readonly #storage: Storage;
+  #onAgentConversation: SeatRunOptions["onAgentConversation"];
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
+  private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
+    this.#storage = storage;
     this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;
@@ -733,7 +738,7 @@ export class Seat {
       await telemetry?.close?.();
       throw error;
     });
-    const seat = new Seat(harness, registry, options.report, db, own, options.runs, options.chat, telemetry);
+    const seat = new Seat(harness, storage, registry, options.report, db, own, options.runs, options.chat, telemetry);
     seat.#restartLimit = options.restartLimit;
     seat.#misfit = options.misfit;
     holder.dropped = (task) => seat.#dropped.delete(task);
@@ -744,6 +749,7 @@ export class Seat {
     seat.#clock = options.clock;
     if (options.tokens !== undefined) seat.#tokens = options.tokens;
     seat.#dead = options.dead;
+    seat.#onAgentConversation = options.onAgentConversation;
     holder.loops = () => seat.#loops.values();
     holder.waiting = (provider, id) => seat.#waitingModels.has(`${provider}/${id}`);
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
@@ -1068,6 +1074,9 @@ export class Seat {
       }
       const loop = new SeatWork(this, conversation, options, tools, view, calls, kept, left, queued, span);
       if (initialCompactionHead !== undefined) loop.adoptedHead = initialCompactionHead;
+      if (options.stamp !== undefined) {
+        this.#onAgentConversation?.({ run: options.stamp.run, scope: options.stamp.scope, agent: options.stamp.agent, conversation });
+      }
       this.#loops.set(conversation, loop);
       this.#made.get(conversation)?.resolve(loop);
       this.#made.delete(conversation);
@@ -2214,6 +2223,19 @@ export class Seat {
     return rows.map((row) => row.key_value);
   }
 
+  /** Keys of live session-scoped documents of `kind` across both SQLite and in-memory storage. */
+  async scanDocKeys(kind: string, context: Context = this.own): Promise<string[]> {
+    if (this.#db !== undefined) return this.keysOf(kind);
+    const keys: string[] = [];
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await this.#storage.scanDocuments({ scope: { kind: "session" }, at: "current", kind }, 500, cursor, context);
+      for (const record of page.items) if (record.key !== undefined) keys.push(record.key);
+      if (page.next === undefined) return keys;
+      cursor = page.next;
+    }
+  }
+
   /**
    * The bytes of each entry a scan of a conversation's history gives, as its record is stored, oldest
    * first: the conversations `segments` name, each up to its `upper` entry where it is one a fork
@@ -2499,6 +2521,9 @@ export class Seat {
     let claimedRun: SubmissionId | undefined;
     try {
       const handle = await this.#conversation(conversation, context);
+      if (enrichedAbout !== undefined) {
+        this.#onAgentConversation?.({ run: enrichedAbout.run, scope: enrichedAbout.scope, agent: enrichedAbout.agent, conversation });
+      }
       if (enrichedAbout !== undefined && this.kept) await this.#began(conversation, enrichedAbout);
       else if (enrichedAbout === undefined && loop.stamp !== undefined && this.kept) await this.#beganMeta(conversation, { ...loop.stamp, started: this.#clock?.now() ?? Date.now() });
       const written = (messages ?? []).filter(isMessage);

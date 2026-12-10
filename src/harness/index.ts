@@ -28,6 +28,8 @@ import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../promp
 import { Jobs } from "../jobs";
 import { machineEnv } from "../hosts/disk";
 import { Watches } from "./watches";
+import { HostWatches } from "./host-watches";
+import { TraceRecorder } from "../durable/trace";
 import { External } from "../external";
 import { type SessionChange, sessionsApi } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -196,6 +198,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const images = new Images(env.log, options.pictures);
   // The one sandbox agents' scripts run in, made at the first script, where the owner has switched code mode on (4.96).
   const scripts = new Scripts(options.codemode);
+  let traceRecorder: TraceRecorder | undefined;
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, {
@@ -204,9 +207,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     pictures: (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit),
+    onAgentConversation: (info) => traceRecorder?.attachConversation(info),
     // Once the close has begun no seat is held for new work, and once it is done no database is opened: what asked is told the harness has closed.
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
   });
+  traceRecorder = new TraceRecorder({ seats, store: env.store, log: env.log });
+  hub.recordWith((record) => traceRecorder.record(record));
+  const hostWatches = new HostWatches({ seats, trace: traceRecorder, hub, log: env.log });
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
@@ -855,6 +862,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     // A message to a standing session starts its work: none once the close has begun.
     live: shut(hub, "live", ["tell"]),
+    watches: hostWatches,
     windows: {
       read: readWindow,
       carry: async (from, to, options) => {
@@ -1010,6 +1018,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       await external.close();
       await watches.close();
       await usage.settled();
+      await Promise.allSettled([...settling.values()]);
+      await hostWatches.close();
+      await traceRecorder.settled();
       // The owner's stops of the turns it left that the store would not keep are made in their databases before those close; one after is kept alone.
       leftStops.seats = false;
       await leftStops.settled();
@@ -1020,13 +1031,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // The owner's pauses and lettings go, kept as he pressed them.
       await hub.settled();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
-      await Promise.allSettled([...settling.values()]);
       await listing.settled();
       await env.trace.flush();
       await layer.close();
       // An owner's stop that landed while the close went on is kept before it is done, and a turn it won marked stopped in its session's record; one after it keeps nothing.
       leftStops.open = false;
       await leftStops.settled();
+      traceRecorder.close();
       // And every database a stop or a read opened while the close went on is closed: nothing of the harness holds one once it is done, and none is opened after.
       await seats.close(true);
       await seats.records?.close();

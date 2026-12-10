@@ -12,7 +12,7 @@
 // agent, and every runner of the run asks the run's hold before each request. And his hand on the
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run.
-import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, RunWait, StorePort, TracePort, WaitView } from "../contract";
+import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, RunWait, StorePort, TracePort, TraceRecord, WaitView } from "../contract";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
@@ -99,6 +99,7 @@ export class LiveHub implements LiveApi {
   /** Each pause's writes to the store, one after another, by its key. */
   readonly #writes = new Map<string, Promise<void>>();
   #live: LiveDeps | undefined;
+  #record: ((record: TraceRecord) => void) | undefined;
 
   constructor(options: LiveHubOptions = {}) {
     this.#log = options.log;
@@ -147,15 +148,21 @@ export class LiveHub implements LiveApi {
     this.#live = live;
   }
 
+  /** Connects a durable trace recorder called synchronously for every non-synthetic trace event. */
+  recordWith(record: (record: TraceRecord) => void): void {
+    this.#record = record;
+  }
+
   /**
    * A trace port that gives every record and piece to `port`, then to the subscribers whose filter
    * takes it. `backlog` is the run's own `live.backlog`, read where the run holds its settings;
    * absent, the setting's default.
    */
-  tee(port: TracePort, scope: RunScope, backlog: () => number = () => TRACE.liveBacklog.default): TracePort {
+  tee(port: TracePort, scope: RunScope, backlog: () => number = () => TRACE.liveBacklog.default, durable = true): TracePort {
     return {
       event: (record) => {
         port.event(record);
+        if (durable) this.#record?.(record);
         if (record.event.kind === "agent_started" && record.agent !== undefined) this.#joined(record.run, record.agent);
         this.#send({ type: "event", record }, record.scope, record.run, backlog);
       },

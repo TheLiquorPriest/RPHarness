@@ -15,6 +15,7 @@ import type { JsonObject, JsonSchema, JsonValue } from "./json";
 import type { PromptMapApi } from "./prompt";
 import type { ExternalApi, SwitchState } from "./switches";
 import type { ApprovalAnswer } from "./approvals";
+import type { WatchesApi } from "./watches";
 
 // ---------------------------------------------------------------- approvals
 
@@ -1672,6 +1673,7 @@ export interface Harness {
   approvals: ApprovalsApi;
   rules: RulesApi;
   live: LiveApi;
+  watches: WatchesApi;
   usage: UsageApi;
   definitions: DefinitionsApi;
   models: ModelsApi;

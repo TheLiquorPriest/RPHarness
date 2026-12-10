@@ -34,7 +34,8 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writ
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
-import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
+import type { AgentRef, ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { DataMisfit } from "../loop/check";
 import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
@@ -274,6 +275,8 @@ export class Seats {
   tokensOf?: ((user: string) => Promise<{ charsPerToken: number; pictureTokens: number }> | { charsPerToken: number; pictureTokens: number }) | undefined;
   /** Told whenever a dead run (or a dead job run ended rather than resumed) is made up from Pi's record (`SeatOptions.dead`). */
   dead?: ((dead: DeadRun, seat: Seat) => Promise<void> | void) | undefined;
+  /** Notified whenever an agent's loop binds to a Pi conversation on any seat (`SeatOptions.onAgentConversation`). */
+  onAgentConversation?: ((info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void) | undefined;
   /** The earlier databases these seats tried to carry and could not, since the harness started: each is tried again only where its file or its log changed. */
   readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
@@ -325,7 +328,7 @@ export class Seats {
    * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
    * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error> } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
     this.#pictures = means.pictures;
     this.#refused = means.refused;
     this.#port = port;
@@ -344,6 +347,7 @@ export class Seats {
     this.carrying = undefined;
     this.#models = means.models;
     this.#approvals = means.approvals;
+    this.onAgentConversation = means.onAgentConversation;
   }
   /** The host's questions' port: what a question taken down is told to. */
   readonly #approvals: ApprovalsPort | undefined;
@@ -443,6 +447,11 @@ export class Seats {
   /** Whether the host keeps each chat's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
   get kept(): boolean {
     return this.#port !== undefined;
+  }
+
+  /** Whether the host's `durable` port opens databases read-only. */
+  get readOnly(): boolean {
+    return this.#port?.readOnly === true;
   }
 
   /**
@@ -856,6 +865,7 @@ export class Seats {
         compaction: this.#compactionFor(owner.user),
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
+        ...(this.onAgentConversation !== undefined ? { onAgentConversation: (info) => this.onAgentConversation?.(info) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         misfit: (tool, misfit) => this.#misfit(tool, misfit),
         report: (report) => {
@@ -960,6 +970,7 @@ export class Seats {
         user: owner.user,
         ...(tokens !== undefined ? { tokens } : {}),
         ...(this.dead !== undefined ? { dead: this.dead } : {}),
+        ...(this.onAgentConversation !== undefined ? { onAgentConversation: (info) => this.onAgentConversation?.(info) } : {}),
         retry: this.#retryFor(owner.user),
         compaction: this.#compactionFor(owner.user),
         synchronous: settings.synchronous,
@@ -969,6 +980,7 @@ export class Seats {
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
+        ...(this.onAgentConversation !== undefined ? { onAgentConversation: (info) => this.onAgentConversation?.(info) } : {}),
         ended: (conversation, kind, earlier) => {
           const fields = { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) };
           if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);

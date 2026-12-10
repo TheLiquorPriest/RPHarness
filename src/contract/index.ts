@@ -23,3 +23,4 @@ export type * from "./switches";
 export type * from "./tools";
 export type * from "./trace";
 export type * from "./turn";
+export type * from "./watches";

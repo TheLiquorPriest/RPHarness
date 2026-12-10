@@ -10,8 +10,8 @@ limit_floor: {{agent}} stopped before it answered: of its limit of {{max}} on {{
 failed: {{agent}} could not go on: {{#model}}a call to its model failed{{/model}}{{^model}}the system that runs it failed{{/model}}.
 missing: {{agent}} was not given {{ref}}: it could not be found.
 missing_window: {{agent}} was not given {{ref}}: there is no shared window of that name, or {{agent}} is not a member who may read it.
-withheld: {{agent}} was not given {{ref}}: you play a character, and hand on only what you hold or could read yourself.
-no_purpose: {{agent}} has no purpose {{for}}{{#listed}}: its purposes are {{purposes}}{{/listed}}{{^listed}}: its definition names none{{/listed}}. It was handed what its definition gives a start that names no purpose.
+withheld: {{agent}} was not given {{ref}}: you play a person, and hand on only what you hold or could read yourself.
+no_purpose: {{agent}} has no purpose {{for}}{{#listed}}: its purposes are {{purposes}}{{/listed}}{{^listed}}: its own files name none{{/listed}}. It was handed what its files give a start that names no purpose.
 no_agent: There is no agent definition named {{agent}}.
 no_model: {{agent}} was not started: there is no model for it to run on.
 no_handle: No agent you started this turn goes by {{agent}}.
@@ -22,11 +22,10 @@ depth: {{agent}} was not started: it would stand {{value}} deep, and {{max}} is 
 agents: {{agent}} was not started: this turn has started {{value}} agents, and {{max}} is the most allowed.
 ended: {{agent}} ended when this turn's reply went out, so it cannot be messaged now.
 too_large: {{agent}} was not started: what it is given is {{size}} tokens, and its model has room for {{room}}.{{#attachments}} {{name}} is {{tokens}} tokens.{{/attachments}}
-nobody_to_ask: There is no one above you to ask.
 preview: Nobody was started. {{agent}}{{#for}}, started for {{for}},{{/for}} would be handed {{tokens}} tokens of what it is given by name.{{#unknown}} It has no purpose {{for}}{{#listed}} (its purposes are {{purposes}}){{/listed}}, so it would be handed what its definition gives a start that names no purpose.{{/unknown}}
 preview_item: {{ref}}: {{tokens}} tokens, {{#definition}}named by its definition{{/definition}}{{#caller}}added by you{{/caller}}{{#pin}}pinned for it by the player{{/pin}}.
 preview_missing: {{ref}}: it could not be found, so it would not be handed over.
-preview_withheld: {{ref}}: it would not be handed over, since you play a character and hand on only what you hold or could read yourself.
+preview_withheld: {{ref}}: it would not be handed over, since you play a person and hand on only what you hold or could read yourself.
 preview_left: {{ref}}: its definition names it, and you leave it out.
 chat_message: #{{index}} {{name}}{{#hidden}} (hidden){{/hidden}}{{#summarized}} (summarized){{/summarized}}{{#outside_story}} (outside the story){{/outside_story}}: {{text}}
 lore_entry: {{title}} ({{source}})
@@ -43,24 +42,31 @@ piece_heading: ## {{agent}}{{#name}} ({{name}}){{/name}}
 piece_not_started: {{#name}}{{name}}: {{/name}}{{why}}
 piece_stopped: {{#name}}{{name}}: {{/name}}{{agent}} was stopped before it started.
 piece_session: {{agent}}{{#name}} ({{name}}){{/name}} answered from its own continuing session.{{#file}} Its whole answer is lines {{from}} to {{to}} of {{file}}, {{tokens}} tokens{{#cut}}; its first {{shown}} follow{{/cut}}.{{/file}}
-not_allowed: {{agent}} was not started: you may start {{#listed}}{{starts}}{{/listed}}{{^listed}}no agent{{/listed}}.
+not_allowed: {{agent}} was not started: {{#closed}}the player has closed whom you may start, in {{file}}{{#level}} ({{level}}){{/level}}{{/closed}}{{^closed}}you may start {{#listed}}{{starts}}{{/listed}}{{^listed}}no agent{{/listed}}{{/closed}}.
 fork_other: {{agent}} was not started: a fork is of your own definition, {{definition}}.
 fork_none: {{agent}} was not started as a fork: there is no work of yours for it to start from.
 fork_plays: {{agent}} was not started as a fork: a fork is you at work on a piece, and you play nobody, so it cannot play {{asked}}. Leave fork out to start an agent that plays {{asked}}.
 plays_held: {{agent}} was not started: you play {{plays}}, so what you start plays {{plays}} too, not {{asked}}.
+started_as_own: You play {{plays}}, so {{agent}} was started as an instance of your own definition, playing {{plays}}, and not as {{asked}}.
+started: {{#one}}{{names}} has started{{/one}}{{^one}}{{count}} have started: {{names}}{{/one}}. You go on meanwhile: each answer comes back as words said to you, and listen with until waits for those you name.
+started_not: {{#name}}{{name}}: {{/name}}{{agent}} could not start: {{why}} The others started.
+helper_answer: {{agent}}{{#name}} ({{name}}){{/name}}, which you started, has ended, and answers:
+helper_failed: {{agent}}{{#name}} ({{name}}){{/name}}, which you started, did not finish: {{#stopped}}it was stopped{{/stopped}}{{#limit}}it reached one of its limits{{/limit}}{{#failed}}its work failed{{#why}}: {{why}}{{/why}}{{/failed}}{{#cut}}a restart cut it off{{/cut}}.{{#wrote}} What it last wrote: {{wrote}}{{/wrote}}
 fork_here: This is the call that started you, a fork of the agent that made it. What follows is your own task.
 fork_elsewhere: This call's answer went to the agent that made it, not to you.
 read: {{agent}} read what you asked about and answers:
 no_reader: Your question was handed to nobody: {{#agent}}there is no agent definition named {{agent}} to answer it{{/agent}}{{^agent}}no agent is set to answer questions here{{/agent}}. Call the tool again without the question and read it yourself.
-said_given: {{to}} has your words. {{#at_work}}It is at work, and they come before it at its next step.{{/at_work}}{{#inbox}}They wait for its next stretch of work.{{/inbox}}{{#woken}}It has begun a stretch of work on them.{{/woken}} What it says back comes as words said to you, which listen gives you.
+said_given: {{to}} has your words. {{#at_work}}It is at work, and they are laid before it at its next request.{{/at_work}}{{#inbox}}They wait for it to work next.{{/inbox}}{{#woken}}They woke it, and it has begun on them.{{/woken}} What it says back comes as words said to you, which listen gives you.
 said_off: Your words reached nobody: {{#no_session}}there is no session {{to}} to take them{{#near}}; the nearest there are: {{near}}{{/near}}{{/no_session}}{{#left}}the turn they were said in is no longer in the story{{/left}}{{#stopped}}{{to}} was stopped{{/stopped}}.
 said_window: {{#none}}Your words are in {{window}}; no member was woken by them.{{/none}}{{^none}}Your words are in {{window}}, and each member they woke answered.{{/none}}
 said_asked: {{agent}} asks you{{#window}} in {{window}}{{/window}} before it goes on:
-said_ended: {{agent}} ended its stretch of work without an answer: {{#stopped}}it was stopped{{/stopped}}{{#limit}}it reached one of its limits{{/limit}}{{#failed}}its work failed{{/failed}}{{#cut}}a restart cut it off{{/cut}}{{#asked}}it stopped to ask{{/asked}}{{#working}}it is still at work{{/working}}.{{#said}} What it last said:{{/said}}
-said_helper: Your words were not said to {{to}}: you were started for one task, and speak only into the shared windows you are a member of.
+said_ended: {{agent}} ended its work on your words without an answer: {{#stopped}}it was stopped{{/stopped}}{{#limit}}it reached one of its limits{{/limit}}{{#failed}}its work failed{{#why}}: {{why}}{{/why}}{{/failed}}{{#cut}}a restart cut it off{{/cut}}{{#reset}}it handed off to a fresh window before it answered{{/reset}}{{#nothing_to_answer}}its work ended with nothing to answer{{/nothing_to_answer}}{{#asked}}it stopped to ask{{/asked}}{{#working}}it is still at work{{/working}}.{{#back}} Your words are back in its inbox, and are taken up when it next works.{{/back}}{{#said}} What it last said:{{/said}}
+said_failed: The work your words to {{to}} began did not finish: {{#stopped}}it was stopped{{/stopped}}{{#limit}}it reached one of its limits{{/limit}}{{#failed}}it failed{{#why}}: {{why}}{{/why}}{{/failed}}{{#cut}}a restart cut it off{{/cut}}.{{#back}} Your words are back in its inbox, and are taken up when it next works.{{/back}}
+said_not_laid: {{to}} plays a person, and was not laid {{refs}}: a person is laid only what they could read themselves. It was given {{#one}}its name{{/one}}{{^one}}their names{{/one}} and nothing more.
+hear_nobody: {{who}} is no member of {{window}} that a line wakes{{#near}}; its members are {{near}}{{/near}}. Your words are in the window, and woke nobody by that name.
 said_self: {{to}} is you: say speaks to another session, or into a shared window.
 said_refused: Nothing was said into {{window}}: {{#no_window}}there is no shared window of that name{{/no_window}}{{#not_member}}you are not a member of it{{/not_member}}{{#not_writer}}you may not write in it{{/not_writer}}{{#locked}}it is locked{{/locked}}.
-speaks: You do not speak to {{to}}: your definition lets you speak to {{#listed}}{{speaks}}{{/listed}}{{^listed}}nobody{{/listed}}.
+speaks: You do not speak to {{to}}: {{#closed}}the player has closed whom you may speak to, in {{file}}{{#level}} ({{level}}){{/level}}{{/closed}}{{^closed}}your definition lets you speak to {{#listed}}{{speaks}}{{/listed}}{{^listed}}nobody{{/listed}}{{/closed}}.
 listen_none: Nothing was said to you that you have not heard, and nobody you woke is at work.
 listen_nobody: There is no session {{who}}, so nothing is heard from it{{#near}}; the nearest there are: {{near}}{{/near}}.
 heard: {{#owner}}The player{{/owner}}{{^owner}}{{from}}{{/owner}}{{#window}} in {{window}}{{/window}}{{#urgent}} (urgent){{/urgent}}: {{text}}

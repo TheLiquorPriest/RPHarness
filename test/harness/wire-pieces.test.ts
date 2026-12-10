@@ -17,6 +17,7 @@ import type { ConnectionInput } from "../../src/contract";
 import { gate } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
 import { CHAT, type Stage, stage, USER } from "./support";
+import { callsOf, expectCachedStart } from "./cached-start";
 import { heldToRecord, onRecord, type Wired, wired } from "./wire-record";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire-pieces");
@@ -85,6 +86,7 @@ async function played(c: Case): Promise<Wired[]> {
   first.open();
   await ended(2);
   expect(kept).toHaveLength(2);
+  expectCachedStart({ requests: kept, calls: callsOf(s.trace.records, []) });
   return kept.map(onRecord);
 }
 

@@ -19,6 +19,23 @@ const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfD
 const NOTES = "Fixture notes: the lamp was lit at dusk.\n";
 /** The same pixel as an animated PNG of one frame (`acTL` and `fcTL` before its data), which Pi's read takes for no picture. */
 const ANIMATED = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACGFjVEwAAAABAAAAALQt6aAAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEAAQAAVirfMQAAAA1JREFUeNpjZGD4Xw8AAocBgOtHupIAAAAASUVORK5CYII=";
+/** A one-pixel 24-bit BMP picture (58 bytes: 14-byte file header, 40-byte DIB header, 4-byte row). */
+const BMP = (() => {
+  const bytes = new Uint8Array(58);
+  const view = new DataView(bytes.buffer);
+  bytes[0] = 0x42;
+  bytes[1] = 0x4d;
+  view.setUint32(2, bytes.length, true);
+  view.setUint32(10, 54, true);
+  view.setUint32(14, 40, true);
+  view.setInt32(18, 1, true);
+  view.setInt32(22, 1, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  view.setUint32(34, 4, true);
+  bytes[54] = 0xff;
+  return Buffer.from(bytes).toString("base64");
+})();
 
 let b: Bench;
 let words: Words;
@@ -34,7 +51,7 @@ beforeAll(async () => {
   expect(await b.host.files.write(SCOPE, `${notes}harbour.png`, { op: "bytes", data: new Uint8Array(Buffer.from(PIXEL, "base64")) }, MARA)).toMatchObject({ status: "written" });
   // A PNG's first eight bytes, then notes: what its first bytes say, its whole is not.
   const forged = Buffer.concat([Buffer.from(PIXEL, "base64").subarray(0, 8), Buffer.from(NOTES)]);
-  for (const [name, data] of [["tide-chart.png", Buffer.from(PIXEL, "base64")], ["chart-copy.md", Buffer.from(PIXEL, "base64")], ["notes.png", Buffer.from(NOTES)], ["forged.png", forged], ["beacon.png", Buffer.from(ANIMATED, "base64")]] as const) {
+  for (const [name, data] of [["tide-chart.png", Buffer.from(PIXEL, "base64")], ["chart-copy.md", Buffer.from(PIXEL, "base64")], ["notes.png", Buffer.from(NOTES)], ["forged.png", forged], ["beacon.png", Buffer.from(ANIMATED, "base64")], ["chart.bmp", Buffer.from(BMP, "base64")]] as const) {
     expect(await b.host.files.write(SCOPE, `${own}${name}`, { op: "bytes", data: new Uint8Array(data) }, MARA)).toMatchObject({ status: "written" });
   }
 });
@@ -77,4 +94,10 @@ test("an animated PNG, which Pi's read takes for no picture, is still a picture:
   const answer = await read({ path: `${own}beacon.png` });
   expect(answer.content).toEqual([{ type: "image", data: ANIMATED, mimeType: "image/png" }]);
   expect((await read({ path: `${own}beacon.png`, start: 2 })).content).toEqual([{ type: "text", text: words("picture_range", { path: `${own}beacon.png` })! }]);
+});
+
+test("a valid BMP picture is read as a picture whole, its bytes as they are on disk", async () => {
+  const path = `${own}chart.bmp`;
+  expect((await read({ path })).content).toEqual([{ type: "image", data: BMP, mimeType: "image/bmp" }]);
+  expect((await read({ path, start: 2 })).content).toEqual([{ type: "text", text: words("picture_range", { path })! }]);
 });

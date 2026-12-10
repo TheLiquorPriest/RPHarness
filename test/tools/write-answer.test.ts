@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { AgentRef, JsonObject, ToolCtx } from "../../src/contract";
 import type { Fields } from "../../src/files/api";
-import { fileWrite } from "../../src/tools";
+import { fileWrite, toolTextOf } from "../../src/tools";
 import type { OwnTool, Words } from "../../src/tools/kit";
 import { type Bench, bench, LEAD, SCOPE, SIZES, textOf, turnGate } from "./base/support";
 
@@ -180,12 +180,29 @@ describe("file_write", () => {
     };
     await failed({ edits: [{ old: "Rope", new: "Twine" }, { old: "Pitch", new: "Tar" }] }, worded("no_match", { path, edit: 2 }));
     await failed({ edits: [{ old: "Salt", new: "Sugar" }, { old: ": ", new: " - " }] }, worded("several", { path, matches: 4, edit: 2 }));
+    await failed({ edits: [{ old: "Lamp oil: two", new: "Lamp oil: three" }, { old: "two barrels.", new: "three barrels." }] }, worded("overlap", { path, edits: [1, 2] }));
+    await failed({ old: "Rope", new: "Rope" }, worded("unchanged", { path }));
+    await failed({ edits: [{ old: "Rope", new: "Rope" }] }, worded("unchanged", { path }));
     await failed({ old: ": ", new: " - " }, worded("several", { path, matches: 4 }));
     await failed({ old: "Pitch", new: "Tar" }, worded("no_match", { path }));
     await failed({ edits: [{ old: "Rope", new: "Twine" }], old: "Salt" }, worded("needs", { op: "edit", fields: ["edits"] }));
     await failed({ edits: [] }, worded("needs", { op: "edit", fields: ["edits"] }));
     await failed({ edits: [{ old: "", new: "Twine" }] }, worded("needs", { op: "edit", fields: ["edits"] }));
     await failed({ old: "", new: "Twine" }, worded("needs", { op: "edit", fields: ["old"] }));
+  });
+
+  test("file_write's file describes edits and its old and new fields in the tool's schema", async () => {
+    const text = toolTextOf(await b.guidance.tool("file_write"));
+    expect(text).toBeDefined();
+    const described = fileWrite({ files: b.host.files, words, texts: new Map([["file_write", text!]]), sizes: () => SIZES });
+    const properties = described.parameters["properties"] as Record<string, JsonObject>;
+    const edits = properties["edits"] as { description?: string; items?: { properties?: Record<string, { description?: string }> } };
+    expect(edits.description).toBe(text!.arguments["edits"]);
+    expect(edits.items?.properties?.["old"]?.description).toBe(text!.arguments["edits.old"]);
+    expect(edits.items?.properties?.["new"]?.description).toBe(text!.arguments["edits.new"]);
+    expect((edits.description ?? "").length).toBeGreaterThan(0);
+    expect((edits.items?.properties?.["old"]?.description ?? "").length).toBeGreaterThan(0);
+    expect((edits.items?.properties?.["new"]?.description ?? "").length).toBeGreaterThan(0);
   });
 
   describe("an edit is exact: no byte outside the text asked changes, and an old text not in the file as it is changes nothing", () => {

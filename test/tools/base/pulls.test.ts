@@ -208,4 +208,11 @@ describe("file_read and file_find", () => {
     expect(asked).toEqual([]);
     expect(textOf(await read.run({ path: `${notes}tally.md` }, ctx()))).toBe(text);
   });
+
+  test("a leading UTF-8 byte-order mark is stripped from a text file", async () => {
+    const body = "Fixture note: after the byte-order mark.\n";
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from(body, "utf8")]);
+    expect(await b.host.files.write(SCOPE, `${notes}marked.md`, { op: "bytes", data: withBom }, LEAD)).toMatchObject({ status: "written" });
+    expect(textOf(await tools().read.run({ path: `${notes}marked.md` }, ctx()))).toBe(body);
+  });
 });

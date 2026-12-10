@@ -70,7 +70,7 @@ import { assistantMessage, fitPrompt, type PictureFits, promptMessages, promptTe
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
-import type { UsageBook } from "./usage";
+import { deadRunSummary, flushTurnDead, type UsageBook } from "./usage";
 import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
@@ -448,7 +448,7 @@ export class Turn {
   /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */
-  #earlier: { usage: Usage; ms: number } | undefined;
+  #earlier: { usage: Usage; ms: number; runs?: string[] } | undefined;
   #settings: Settings = DEFAULT_SETTINGS;
   #keep: KeepAlive | undefined;
   /** The agents' thinking on its way to the chat's thinking block, where the sink takes it (`progress.thinking`). */
@@ -715,7 +715,8 @@ export class Turn {
     this.#letGo();
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22). Its own agents' is what it reports; what its limits held counts the pieces tagged with it while its runs were open besides.
     const begun = this.#file?.log.turn(this.scope.turn);
-    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
+    const runs = [...new Set([...(this.#earlier?.runs ?? []), ...(!this.#refusedResume ? [this.run] : [])])];
+    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ...(runs.length > 0 ? { runs } : {}), ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
     const cause = this.#desk.released ? undefined : this.#left && !(await this.#stopWon()) ? "restart" : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
@@ -1005,6 +1006,7 @@ export class Turn {
     this.#file = file;
     // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the file is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
     // Its limits go on from what they held when the turn's earlier runs ended (a mark written before the two were kept apart held one), with what the pieces count into them since the turn was open besides; its own count, what it reports, from what its own agents had spent.
+    // If resuming a parked turn from a crash/close, check refusal first before settling parked spend so `haltedRun` still sees the crashed entry.
     const earlier = file.log.spent(scope.turn);
     this.#earlier = earlier;
     const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
@@ -1013,6 +1015,25 @@ export class Turn {
     this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
     const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(file, req.resume, settings);
+    if (refusal === undefined && this.#seat.seat.kept) {
+      if (req.resume !== undefined) {
+        const conv = await this.#seat.seat.find(scope.session, this.#waits(this.#seat.seat));
+        if (conv !== undefined) await this.#seat.seat.settleParked(conv, true, this.#waits(this.#seat.seat));
+      }
+      const ownDead = this.#seat.seat.takeTurnDead(scope.turn);
+      const runs = [...(this.#earlier?.runs ?? [])];
+      let addedMs = 0;
+      for (const dead of ownDead) {
+        if (runs.includes(dead.run)) continue;
+        const summary = deadRunSummary(dead);
+        this.#limits.carry({ used: summary.usage, rounds: summary.rounds });
+        this.#budget.carry({ used: summary.usage, rounds: summary.rounds });
+        addedMs += summary.ms;
+        if (!this.#seat.seat.hasParkedRun(dead.run)) runs.push(dead.run);
+      }
+      if (ownDead.length > 0) this.#earlier = { usage: { ...this.#budget.used }, ms: (this.#earlier?.ms ?? 0) + addedMs, ...(runs.length > 0 ? { runs } : {}) };
+      await flushTurnDead(this.#c.book, this.#seat.seat, this.#seat.seat.takeTurnDead());
+    }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
     const going = this.#resuming;
     this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
@@ -1593,6 +1614,7 @@ export class Turn {
     if (resuming === undefined || req.resume === undefined) {
       // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
       if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run left parked by a restart was ended: a new turn of its session began, and its work so far is kept.", { session: scope.session, turn: scope.turn });
+      await flushTurnDead(this.#c.book, seat, seat.takeTurnDead());
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));

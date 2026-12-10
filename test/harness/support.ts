@@ -183,6 +183,8 @@ export interface StageOptions {
   names?: NamesPort;
   /** The host gives each root session a database, so the turn's agents run on pi durable (build 2). Absent: so, unless `RPH_TEST_DURABLE=0` runs every stage in memory, each session its `.jsonl` file. */
   durable?: boolean;
+  /** Its price, in US dollars per million tokens (`ScriptedOptions.cost`). */
+  cost?: ScriptedOptions["cost"];
   /** The model's window in tokens; null: its model lists none. 64,000 when absent. */
   contextWindow?: number | null;
   /** The ratios every count is made at, kept by the test so that it hears each call. */
@@ -360,7 +362,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
-  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}), ...(options.speaks !== undefined ? { speaks: options.speaks } : {}) });
+  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), ...(options.cost !== undefined ? { cost: options.cost } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}), ...(options.speaks !== undefined ? { speaks: options.speaks } : {}) });
   const listed = rigModels([model]);
   let next = 0;
   let asked = 0;

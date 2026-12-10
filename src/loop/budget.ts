@@ -78,7 +78,7 @@ export function addUsage(into: Usage, usage: Usage, ended = into.calls): void {
 }
 
 /** A usage without its cost: what a count that holds limits alone is given (`BudgetCount.limits`). */
-function costless(usage: Usage): Usage {
+export function costless(usage: Usage): Usage {
   if (usage.cost === undefined) return usage;
   const { cost: _cost, ...counts } = usage;
   return counts;

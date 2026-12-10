@@ -990,7 +990,9 @@ export class Jobs implements JobsApi, JobsWork {
       }
       // Its task in its database is ended, so nothing of it runs: a later Resume starts it afresh.
       await this.#endTask(view);
-      const { asks: _asked, unkept: _was, ...cut } = view;
+      const afterSpent = view.state === "running" || view.state === "asking" ? await readJobSpent(store, user, view.id) : undefined;
+      const settledView: JobView = afterSpent !== undefined ? { ...view, usage: afterSpent.usage, counted: afterSpent.counted } : view;
+      const { asks: _asked, unkept: _was, ...cut } = settledView;
       const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" }, ...(unkept !== undefined ? { unkept } : {}) };
       done.push(this.#keep(interrupted), this.#tell(interrupted));
     }

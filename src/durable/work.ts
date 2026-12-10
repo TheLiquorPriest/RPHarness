@@ -139,6 +139,16 @@ export class SeatWork implements AgentWork {
     return this.#o.estimate?.();
   }
 
+  /** Run, scope, agent, operation, connection and opening size carried by this work's runner, where given. */
+  get stamp(): LoopOptions["stamp"] {
+    return this.#o.stamp;
+  }
+
+  /** Highest sequential call number stored in Pi's conversation record for `agent` under `run`. */
+  stampedCalls(run: string, agent: string): Promise<number> {
+    return this.#seat.stampedCalls(this.conversation, run, agent);
+  }
+
   get state(): AgentWork["state"] {
     const work = this;
     return {

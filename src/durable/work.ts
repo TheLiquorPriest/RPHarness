@@ -32,7 +32,7 @@
 // answer) are 4.89's; the run's point, which may make room in the request hook and after a request
 // refused as too long, is 4.86's.
 import type { AgentEvent, AgentToolResult, AgentTurnDecision } from "../loop/types";
-import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type DeferredFetchOptions, type DeferredHandle, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
@@ -614,7 +614,7 @@ export class SeatWork implements AgentWork {
     return this.#seat.telemetry !== undefined ? this.#seat.current()?.context.telemetry : undefined;
   }
 
-  stream(options: Pick<SimpleStreamOptions, "signal" | "telemetry"> | undefined): AssistantMessageEventStream {
+  stream(options: Pick<SimpleStreamOptions, "signal" | "telemetry" | "deferred"> | undefined): AssistantMessageEventStream {
     const out = createAssistantMessageEventStream();
     const prepared = this.#prepared;
     if (prepared === undefined) {
@@ -639,6 +639,7 @@ export class SeatWork implements AgentWork {
       ...(reasoning !== undefined ? { reasoning } : {}),
       ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
       ...(o.identity !== undefined ? { identity: o.identity } : {}),
+      ...(options?.deferred === false ? { deferred: false } : {}),
       // pi-ai's span of the call goes under the span Pi made the request in.
       ...(options?.telemetry !== undefined ? { telemetry: options.telemetry } : {}),
       signal: call.signal,
@@ -647,24 +648,100 @@ export class SeatWork implements AgentWork {
     return out;
   }
 
+  /** Deferred wait policy for Pi Durable's `poll` phase, read from the runner's current terms (`4.111`). */
+  deferredPolicy(): { maxWaitMs?: number; pollIntervalMs?: number } | undefined {
+    return this.#o.deferred?.policy?.();
+  }
+
+  /** Notifies the runner when a timed-out deferred wait falls back to an immediate request (`4.111 (c)`). */
+  async deferredFallback(info: { waitedMs: number; reason: "wait" | "expired" }): Promise<void> {
+    await this.#o.deferred?.onFallback?.(info);
+  }
+
+  /** Polls a deferred provider handle inside this work's lifecycle so terminal answers flow through the runner (`4.111`). */
+  fetchDeferred(_model: Model<Api>, _handle: DeferredHandle, options: DeferredFetchOptions | undefined, poll: (options: DeferredFetchOptions | undefined) => AssistantMessageEventStream): AssistantMessageEventStream {
+    const out = createAssistantMessageEventStream();
+    void (async () => {
+      try {
+        const cleaned = options?.sessionId !== undefined ? (({ sessionId: _ignored, ...rest }) => rest)(options) : options;
+        const response = poll(cleaned);
+        const buffered: AssistantMessageEvent[] = [];
+        for await (const event of response) buffered.push(event);
+        const ended = await response.result();
+        if (ended.stopReason === "deferred") {
+          for (const event of buffered) out.push(event);
+          out.end(ended);
+          return;
+        }
+        const message: AssistantMessage = { ...ended, thinkingLevel: this.#thinkingLevel };
+        await this.#o.deferred?.onResolved?.(message);
+        this.#emit({ type: "message_start", message: { ...message } });
+        this.#messages.push(message);
+        this.#added.push(message);
+        this.#emit({ type: "message_end", message });
+        if (message.stopReason === "error" || message.stopReason === "aborted") {
+          await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages }, newMessages: this.#added });
+          this.#emit({ type: "turn_end", message, toolResults: [] });
+        }
+        for (const event of buffered) out.push(event.type === "done" ? { ...event, message } : event.type === "error" ? { ...event, error: message } : event);
+        out.end(message);
+      } catch (error) {
+        const message: AssistantMessage = {
+          role: "assistant",
+          content: [],
+          api: this.#model.api,
+          provider: this.#model.provider,
+          model: this.#model.id,
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: "error",
+          errorMessage: error instanceof Error ? error.message : String(error),
+          timestamp: Date.now(),
+        };
+        await this.#o.deferred?.onResolved?.(message);
+        this.#emit({ type: "message_start", message: { ...message } });
+        this.#messages.push(message);
+        this.#added.push(message);
+        this.#emit({ type: "message_end", message });
+        await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages }, newMessages: this.#added });
+        this.#emit({ type: "turn_end", message, toolResults: [] });
+        out.push({ type: "error", reason: "error", error: message } as AssistantMessageEvent);
+        out.end(message);
+      }
+    })();
+    return out;
+  }
+
   async #pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, thinkingLevel: ModelThinkingLevel): Promise<void> {
     this.#streaming = true;
     let started = false;
+    let pendingStart: AssistantMessage | undefined;
+    const ensureStarted = (partial: Message): void => {
+      if (started) return;
+      started = true;
+      pendingStart = undefined;
+      this.#emit({ type: "message_start", message: { ...partial } });
+    };
     try {
       const response = await source;
       for await (const event of response) {
         if (event.type === "start") {
-          started = true;
-          this.#emit({ type: "message_start", message: { ...event.partial } });
+          pendingStart = event.partial;
         } else if (event.type !== "done" && event.type !== "error") {
+          ensureStarted(pendingStart ?? event.partial);
           this.#emit({ type: "message_update", message: event.partial, assistantMessageEvent: event });
         }
         out.push(event);
       }
       const ended: AssistantMessage = Object.assign(await response.result(), { thinkingLevel });
+      if (ended.stopReason === "deferred") {
+        this.#streaming = false;
+        await this.#o.deferred?.onDeferred?.(ended);
+        out.end(ended);
+        return;
+      }
       // A call a rule's cut ended is marked so on its answer, which Pi keeps among the run's tries: the tries counted from that record pass over it.
       const message: AssistantMessage = this.#cutting && ended.stopReason === "aborted" ? { ...ended, diagnostics: [...(ended.diagnostics ?? []), { type: CUT, timestamp: ended.timestamp }] } : ended;
-      if (!started) this.#emit({ type: "message_start", message: { ...message } });
+      ensureStarted(pendingStart ?? message);
       this.#streaming = false;
       this.#messages.push(message);
       this.#added.push(message);

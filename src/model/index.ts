@@ -43,7 +43,7 @@ import type { Connection } from "./book";
 import { Book, providerIdOf, withoutValues } from "./book";
 import type { CallDeps, CallShape } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
-import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } from "./provider";
+import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider, supportsDeferred } from "./provider";
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { type DrawCall, draw, kindDraws } from "./draw";
@@ -529,7 +529,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const listed = (made: CallShape): NextModel => {
         const id = providerIdOf(made.connection.id);
         (desk.calls.pi.getProvider(id) as ConnectionProvider | undefined)?.lists(made.model.id);
-        return { model: { ...made.model, provider: id }, thinkingLevel: made.reasoning ?? "off", ...(made.asked !== undefined ? { asked: made.asked } : {}) };
+        return { model: { ...made.model, provider: id }, thinkingLevel: made.reasoning ?? "off", ...(made.asked !== undefined ? { asked: made.asked } : {}), canDefer: supportsDeferred(desk.calls.pi, made.kind) };
       };
       // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands; `next` reads the same shape ahead of the call.
       return { ...listed(shape), streamFn: streamFunction(desk.calls, { ...choice }), next: async () => listed(await agentShapeOf(desk.calls, choice)), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };

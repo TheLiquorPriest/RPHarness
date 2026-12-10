@@ -55,6 +55,7 @@ export const AGENTS = worded(
     connection: { key: `connections.${CONNECTION}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: "as each agent's definition says", perConnection: true, at: `efforts.${CONNECTION}` },
     // Series 1.2 (its plan's section 5.1): the lifetime asked of the cache for this definition's agents, over its connection's and `calls.cacheRetention` (`models.ts`); none follows them.
     cacheRetention: { key: `${OWN}.cacheRetention`, takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: null, orNone: true, none: "as its connection's, else calls.cacheRetention", perConnection: false, at: `${OWN}.cacheRetention`, file: inConfig("cacheRetention") },
+    deferred: { key: `${OWN}.deferred`, takes: { type: "oneOf", values: ["on", "off"] }, default: null, orNone: true, none: "as its connection's, else calls.deferred", perConnection: false, at: `${OWN}.deferred`, file: inConfig("deferred") },
     // `~` at a level takes back what the farther levels set, every skill as its definition says.
     skills: { key: `${OWN}.skills`, takes: { type: "choices", values: SKILL_MODES }, default: null, orNone: true, none: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.skills`, file: { file: "skills.yml", key: "skills" } },
     // A job's first agent of this definition runs on this profile, its rows over the agent's own settings and the profile in force; a name no table has is no profile.

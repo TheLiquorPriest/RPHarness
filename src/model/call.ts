@@ -275,6 +275,21 @@ export function retentionOf(settings: ModelSettings, connection: Connection, own
   return settings.cacheRetention;
 }
 
+/**
+ * Whether an eligible background call asks for a deferred answer (`4.111`): its agent's own
+ * setting (`config.yml` `deferred`), else its connection's (`connections.<connection>.deferred`),
+ * else `calls.deferred`.
+ */
+export function deferredSettingOf(settings: ModelSettings, connection: Pick<Connection, "id" | "name">, own: "on" | "off" | undefined): boolean {
+  if (own !== undefined) return own === "on";
+  const set = settings.deferredConnections;
+  for (const key of [connection.id, connection.name]) {
+    const named = Object.hasOwn(set, key) ? set[key] : undefined;
+    if (named !== undefined && named !== null) return named === "on";
+  }
+  return settings.deferred;
+}
+
 /** What a keyless call carries as its key: pi-ai's OpenAI and Anthropic clients need one, and a server that asks for none ignores it. */
 export const NO_KEY = "none";
 
@@ -1320,7 +1335,11 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
-    ...(options.deferred !== undefined && options.deferred !== false ? { deferred: options.deferred } : {}),
+    ...(options.deferred !== undefined && options.deferred !== false
+      ? { deferred: options.deferred }
+      : options.deferred !== false && options.deferEligible === true && deferredSettingOf(settings, shape.connection, choice.deferred)
+        ? { deferred: settings.deferredWindow !== null && settings.deferredWindow !== undefined ? { window: settings.deferredWindow } : true }
+        : {}),
     ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
   };

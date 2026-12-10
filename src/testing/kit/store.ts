@@ -204,6 +204,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     reply_part: { kind: "reply_part", part: "arrival", order: 1, op: "written", by: agent, callId: "kit-call-2", length: 10, file: "output/draft/01-arrival.md" },
     progress_missing: { kind: "progress_missing", time: 540_000 },
     compacted: { kind: "compacted", session: "kit-session", reason: "fold", of: "turns", before: 90_000, after: 12_000, keptTurns: 3 },
+    compaction_unplaced: { kind: "compaction_unplaced", session: "kit-session", reason: "background", of: "run", before: 40_000 },
     window: { kind: "window", action: "let_go", items: [{ id: "call:kit-call-1", tokens: 1 }], sparedTokens: 1, costTokens: 0 },
     stretch_began: { kind: "stretch_began", stretch: { id: "kit-stretch-1", key: "character:kit-wren", turn: "kit-turn-1", cause: { run: "kit-run-1", turn: "kit-turn-1" }, took: { words: 1, payloads: 0 } } },
     spoke: { kind: "spoke", to: "character:kit-wren", text: "Light the lamp.", wait: true, wake: true, urgent: false, callId: "kit-call-2" },

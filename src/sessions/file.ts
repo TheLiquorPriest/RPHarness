@@ -203,7 +203,7 @@ export interface CompactedEntry extends EntryBase {
   kept: string;
   of?: "run";
   turns?: string[];
-  reason?: "would-not-fit" | "refused" | "asked" | "fold";
+  reason?: "would-not-fit" | "background" | "refused" | "asked" | "fold";
   before?: number;
   after?: number;
 }

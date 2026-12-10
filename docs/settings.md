@@ -353,8 +353,10 @@ Code mode: an agent that holds `codemode` writes a script that calls its tools, 
 | `compaction.keepTurns` | whole ≥ 0 | 3 | all | **Turns kept whole.** The newest of a session's earlier turns that a summary never stands for. |
 | `compaction.recordsTokens` | whole ≥ 1 | 6000 | all | **Records before folding.** Tokens of records the records mode carries before a compaction folds them into the summary. |
 | `compaction.saveCalls` | whole ≥ 1 | 1 | all | **Calls before a compaction.** Model calls the lead makes at the moment before a compaction; the tools of the last of them run, and nothing after them. |
-| `compaction.overflowTries` | whole ≥ 0 | 1 | all | **Tries after a too-long refusal.** Times in a row a call the provider refused as too long is compacted and sent again; past them the run ends as the provider answered. |
+| `compaction.overflowTries` | whole ≥ 0 | 1 | all | **Tries after a too-long refusal.** Times in a row a call the provider refused as too long is made smaller and sent again — by turning large answers into their lines without summarizing where that suffices, or by summarizing older work; past them the run ends as the provider answered. |
 | `compaction.keepRecentTokens` | whole ≥ 0 | 20000 | all | **Newest work kept whole.** Tokens of a run's newest calls and results kept as they are when its own older calls are summarized. |
+| `compaction.keepRecentShare` | number 0 to 1 | 0.5 | all | **Largest share of room kept whole.** Largest share of a model's room (its window less the reserve) that the newest work kept whole may take when older calls of a run are summarized, so a small-window model still leaves work to summarize. |
+| `compaction.backgroundTokens` | whole ≥ 0 | 0 | all | **Tokens ahead for background compaction.** Starts summarizing older calls of a run in the background once a request passes the model's window less the reserve and this many tokens, while the run goes on; 0 switches background compaction off. |
 
 ## `sessions`
 

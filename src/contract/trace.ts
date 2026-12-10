@@ -568,12 +568,18 @@ export type TraceEvent =
   /**
    * A run was compacted (§11, S-9): `session`, the session of the run compacted (a lead's scene, a
    * sub-agent's or a job's own); why (`would-not-fit`, a call would not fit its model's window less
-   * the reserve; `refused`, the provider refused one as too long; `asked`, the host asked; `fold`, the
-   * records mode's records passed their size); what it summarized (`turns`, the session's earlier
-   * turns, with how many of the newest it kept as they were; `run`, the run's own older calls); and
-   * the request's size as counted before and after, in tokens.
+   * the reserve; `background`, a summary started ahead of the threshold landed; `refused`, the
+   * provider refused one as too long; `asked`, the host asked; `fold`, the records mode's records
+   * passed their size); what it summarized (`turns`, the session's earlier turns, with how many of
+   * the newest it kept as they were; `run`, the run's own older calls); and the request's size as
+   * counted before and after, in tokens.
    */
-  | { kind: "compacted"; session: string; reason: "would-not-fit" | "refused" | "asked" | "fold"; of: "turns" | "run"; before: number; after: number; keptTurns?: number }
+  | { kind: "compacted"; session: string; reason: "would-not-fit" | "background" | "refused" | "asked" | "fold"; of: "turns" | "run"; before: number; after: number; keptTurns?: number }
+  /**
+   * A background compaction finished its summary, but the conversation moved on before the summary
+   * could be placed (a reset or a newer compaction passed its cut), so it was dropped stale.
+   */
+  | { kind: "compaction_unplaced"; session: string; reason: "background"; of: "turns" | "run"; before: number }
   /**
    * What an agent did to its own window: let things go (`let_go`), put its own note in their place
    * (`note`), brought them back whole (`restore`), or went on in a fresh window with what it kept

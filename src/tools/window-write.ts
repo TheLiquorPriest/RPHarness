@@ -55,7 +55,7 @@ export function windowWriteTool(deps: WindowWriteDeps): OwnTool {
       if (change === undefined) return answer(words("write_nothing", { window, part }), true);
       const reason = text(given, "reason")?.trim();
       const got = await deps.shared.write(ctx.agent, window, part, change, reason === "" ? undefined : reason);
-      if (!("ok" in got)) return answer(got.refused === "released" ? deps.notices("second_reply") : refusedLine(got, words), true);
+      if (!("ok" in got)) return answer(got.refused === "released" ? deps.notices("second_reply") : got.refused === "part_out" ? deps.notices("part_out", { part }) : refusedLine(got, words), true);
       const newest = got.ok.parts.find((one) => one.name === part)?.versions.at(-1);
       const line = newest?.reason !== undefined ? "amended" : "text" in change ? "wrote" : "edited";
       return answer(words(line, { window, part, version: newest?.version ?? 0, ...(newest?.reason !== undefined ? { reason: newest.reason } : {}), ...(newest !== undefined ? { length: newest.text.length } : {}) }));

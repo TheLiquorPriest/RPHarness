@@ -24,8 +24,8 @@ export interface WindowMember {
 
 export type SaidLine = SharedWindowView["conversation"][number];
 
-/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). `released`: a part of the window `reply` written or mended after the turn's reply went out, answered as `reply_edit` answers it. */
-export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member" | "released";
+/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). `released`: a part of the window `reply` written or mended after the turn's reply went out, answered as `reply_edit` answers it. `part_out`: a part of `reply` already released via `reply_release` with `through`. */
+export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member" | "released" | "part_out";
 
 export type WindowAnswer = { ok: SharedWindowView } | { refused: WindowRefusal; window: string; part?: string; owner?: string; times?: number; who?: string; near?: string[] };
 
@@ -67,6 +67,8 @@ export interface SharedWindows {
   role(agent: AgentRef, name: string): MemberRole | undefined;
   /** The names of the windows `agent` owns or writes, from each window's own record of its members as the line stands: those whose words reach it, which `listen` follows. */
   writes(agent: AgentRef): Promise<string[]>;
+  /** Whether `targetKey` is currently a member (`owner`, `writers`, or `readers`, excluding wildcard `*`) of at least one shared window owned by `owner` (`sessions.*.own-table`, 4.48 (d)). */
+  ownsMember?(owner: AgentRef, targetKey: SessionKey): Promise<boolean>;
   since(name: string, seen: number): Promise<WindowChange[]>;
   reply(): ReplyWindow;
   /** Settles once every change of the turn's reply draft under way, and of its window's record, has, whichever run made it. */

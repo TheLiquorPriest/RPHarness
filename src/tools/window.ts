@@ -355,7 +355,9 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       const tools = await toolsChanged(toolAsks, ctx.loads, words);
       // A handoff keeps the tools loaded and offered, and names them.
       const loaded = (ctx.loads?.list() ?? []).flatMap((tool) => (tool.offered ? [`${TOOL}${tool.name}`] : []));
-      return { ...answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made)), data: { lines: told } };
+      // A handoff asked is its engine's own: the message its agent's work goes on from, in place of its whole context from this round's end.
+      const handed = outcome?.handoff !== undefined ? window.handedText() : undefined;
+      return { ...answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made)), data: { lines: told }, ...(handed !== undefined ? { handoff: handed } : {}) };
     },
   };
 }

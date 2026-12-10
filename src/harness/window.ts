@@ -6,12 +6,16 @@
 // session carries (`carry`) and each item given by name (`given:<ref>`); a sub-agent's or a job's
 // agent's, each item given by name in its brief. The results of every agent's calls are its window's
 // own to find. What is let go, and what a window holds in a message of its own making, is kept whole
-// in the turn's `cache/window/` (the session's for a run with no turn), a file for each agent's
-// session, so a run that goes on after a restart, or with a turn's run that ended unfinished, puts the
-// same changes in place again; a turn's lead's also a copy at each point of its work, for a run that
-// goes back to one. A standing session's stretch keeps its window in its session's record instead, and
-// starts from what that kept. Every word is a file's: the lines of `.prompts/window.md`, the layout of
-// `.prompts/window-kept.md`, and what others changed in a shared window, `.prompts/window-changed.md`.
+// in the record of the agent's conversation (`rph.window`, with the change the gate writes before a
+// request), each kept at the point of its work it was made at, so a run that goes on after a restart,
+// or with a turn's run that ended unfinished, or back to a point of it, puts the same changes in
+// place again from what its conversation holds. A seat in memory keeps nothing past its close, so
+// there the window keeps them in the turn's `cache/window/` instead (the session's for a run with no
+// turn), a file for each agent's session, with a copy at each point of a turn's lead's work; an
+// earlier build kept them there too, and such a file is read where the record keeps none. A standing
+// session's stretch keeps its window in its session's record and starts from what that kept. Every
+// word is a file's: the lines of `.prompts/window.md`, the layout of `.prompts/window-kept.md`, and
+// what others changed in a shared window, `.prompts/window-changed.md`.
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";
@@ -25,7 +29,7 @@ import { lines, template } from "./means";
 import type { NamedText } from "./parts";
 import { placed, placedAs } from "./requests";
 
-/** Where the windows' kept files are, under the turn's folder or the session's. */
+/** Where the windows' kept files are, under the turn's folder or the session's: a seat in memory's, and an earlier build's. */
 const KEPT = "cache/window/";
 
 /** The lines of the window's answers and the line in a thing's place (`.prompts/window.md`). */
@@ -212,10 +216,10 @@ export function windowed(window: Window, base: DescribeMessage): DescribeMessage
 }
 
 /**
- * A window's kept file: what the window keeps whole as it stands, and, for an agent whose work can be
- * gone back to a point (a turn's lead), the point it was written at (`at`: how many whole answers the
- * work held) and every point a copy was kept at along this work (`points`), each copy the window as
- * it stood at that point (`<session>@<point>.json` beside it).
+ * A window's kept file, as a seat in memory's window or an earlier build wrote it: what the window kept whole as it stood, and,
+ * for an agent whose work can be gone back to a point (a turn's lead), the point it was written at
+ * (`at`: how many whole answers the work held) and every point a copy was kept at along this work
+ * (`points`), each copy the window as it stood at that point (`<session>@<point>.json` beside it).
  */
 interface KeptFile extends KeptWindow {
   at?: number;
@@ -240,7 +244,7 @@ function pointPath(path: string, point: number): string {
 
 export interface WindowsDeps {
   files: FilesPort;
-  /** Where the run works: its kept files are written there, by the harness. */
+  /** Where the run works: where its windows' files are, where its seat keeps nothing (and where an earlier build kept them). */
   scope: RunScope;
   places(): Promise<Places>;
   guidance: Pick<Guidance, "part">;
@@ -286,21 +290,25 @@ export class Windows {
   }
 
   /**
-   * Makes an agent's window over what its builder placed, its session's kept file read back where
-   * the run goes on in a session it worked in before (`again`: a job carried on or resumed, a turn's
-   * run that goes on with one that ended unfinished), once every write of it made so far has landed.
-   * `upTo`: the run goes back to that point of the agent's work, and the window is read back as it
-   * stood there (the copy kept at the latest point not past it, none where it had changed at none,
-   * with the sizes its answers were first counted at). `point`: how many whole answers the agent's
-   * work holds now, for an agent whose work can be gone back to: each write where the window changed
-   * is kept as a copy at its point too. `keep`: a standing session's stretch, whose window its
-   * session's record keeps (`kept`, as its start kept it, and each change after into `keep`), and no
-   * file of the run's.
+   * Makes an agent's window over what its builder placed. `kept`: what its conversation's record
+   * kept of it, where the run goes on in a session it worked in before (a turn's run that goes on
+   * with one that ended unfinished, as it stood at the point the run goes back to; a standing
+   * session's stretch, as the stretch it starts from left it). What it keeps whole is held for its
+   * run's point to take, which its loop keeps in its conversation's record. `files`: its seat keeps
+   * nothing past its close (a seat in memory), so the window keeps what it keeps whole in its
+   * session's kept file instead, written after each change, which a run that goes on in a session it
+   * worked in before (`again`) reads, once every write of it made so far has landed. With `again`
+   * and nothing kept in the record, that file is read too, as an earlier build wrote it. `upTo`: the
+   * run goes back to that point of the agent's work, and the file is read as it stood there (the copy
+   * kept at the latest point not past it, none where it had changed at none, with the sizes its
+   * answers were first counted at). `point`: how many whole answers the agent's work holds now, for
+   * an agent whose work can be gone back to: what each state it keeps is kept at, and, in a file,
+   * each write where the window changed is kept as a copy at its point too.
    */
-  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window> {
-    const path = made.keep !== undefined ? undefined : await this.#path(made.session);
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; files?: boolean; rescue?: WindowDeps["rescue"] }): Promise<Window> {
     let kept: KeptFile | undefined = made.kept;
-    if (made.again === true && path !== undefined) {
+    const path = made.files === true || (kept === undefined && made.again === true) ? await this.#path(made.session) : undefined;
+    if (path !== undefined && kept === undefined && made.again === true) {
       // A window opened again within the run that wrote it reads what it last kept, not a write still on its way.
       await this.#writes.get(path);
       kept = await this.#read(path);
@@ -316,6 +324,7 @@ export class Windows {
     }
     // The points of this work a copy was kept at, those past where the run went back to left out: a copy is read only along the work that kept it.
     const pointed = made.point === undefined ? undefined : { at: made.point, points: [...(kept?.points ?? [])] };
+    const filed = made.files === true ? path : undefined;
     const window = new Window(
       {
         agent,
@@ -326,7 +335,7 @@ export class Windows {
         weights: () => this.#d.weights(),
         pictureTokens: () => this.#d.pictureTokens(),
         words: async () => (await this.words()).window,
-        ...(made.keep !== undefined ? { keep: made.keep } : path !== undefined ? { keep: (state: KeptWindow, sizesOnly?: boolean) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }, sizesOnly === true) } : {}),
+        ...(filed !== undefined ? { keep: (state: KeptWindow, sizesOnly?: boolean) => this.#keep(filed, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }, sizesOnly === true) } : made.point !== undefined ? { at: made.point } : {}),
         ...(this.#d.shared !== undefined ? { shared: this.#d.shared } : {}),
         copied: (from, to) => {
           const block = placedAs(from);
@@ -357,12 +366,12 @@ export class Windows {
   }
 
   /**
-   * Writes what a window keeps whole, after its write before, the run's end waiting for it; a write
-   * that fails is logged, and the window goes on. `point`: the point of the agent's work it is
-   * written at, and the points copies were kept at before. Where the window changed (`sizesOnly`
-   * false), it is kept as that point's copy too, which going back to the point reads (`open`'s
-   * `upTo`), and the file names every point with a copy; where only the sizes of answers come in
-   * changed, the file alone is written, a copy reading its sizes from it.
+   * Writes what a window of a seat in memory keeps whole, after its write before, the run's end
+   * waiting for it; a write that fails is logged, and the window goes on. `point`: the point of the
+   * agent's work it is written at, and the points copies were kept at before. Where the window
+   * changed (`sizesOnly` false), it is kept as that point's copy too, which going back to the point
+   * reads (`open`'s `upTo`), and the file names every point with a copy; where only the sizes of
+   * answers come in changed, the file alone is written, a copy reading its sizes from it.
    */
   #keep(path: string, state: KeptWindow, point: { at: number; points: number[] } | undefined, sizesOnly: boolean): void {
     const writes: [string, string][] = [];

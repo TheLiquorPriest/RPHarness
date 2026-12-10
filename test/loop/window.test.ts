@@ -50,7 +50,7 @@ interface Rig {
   answers: Asked[];
   /** The ledger as each `window` call found it, before it asked anything. */
   ledgers: LedgerRow[][];
-  /** What the window gave to keep, latest last. */
+  /** What the window held to keep, taken as a seat's loop takes it (before each request, and at the run's end), latest last. */
   kept: KeptWindow[];
 }
 
@@ -70,7 +70,12 @@ async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; 
     { name: "given:map", kind: "given", places: [{ message: brief, ranges: [at(MAP)] }], piece: { part: "given", name: "map" } },
   ];
   const words = options.words ?? WORDS;
-  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
+  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words }, [{ message: brief, part: "brief" }], things, options.kept);
+  const point = window.point(options.inner);
+  const take = (): void => {
+    const held = point.kept?.();
+    if (held !== undefined) kept.push(held.state as unknown as KeptWindow);
+  };
   const asked: Asked[] = [];
   const ledgers: LedgerRow[][] = [];
   const windowTool: LoopTool = {
@@ -89,8 +94,15 @@ async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; 
   const weather: LoopTool = { name: "weather", description: "Fixture weather.", parameters: { type: "object", properties: {} }, run: async () => said(WEATHER) };
   // An answer with a report after it: the model reads two parts of text.
   const sound: LoopTool = { name: "sound", description: "Fixture sounding.", parameters: { type: "object", properties: {} }, run: async () => ({ ...said(SOUNDING), reports: [FRAYED] }) };
-  const rigged = await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool, ...(options.tools ?? [])], point: window.point(options.inner) });
-  const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done);
+  const rigged = await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool, ...(options.tools ?? [])], point: { ...point, check: async (request) => {
+    const spans = await point.check(request);
+    take();
+    return spans;
+  } } });
+  const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done).then((outcome) => {
+    take();
+    return outcome;
+  });
   return { run, requests: rigged.scripted.requests, recorder, window, brief, answers: asked, ledgers, kept };
 }
 

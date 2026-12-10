@@ -18,7 +18,9 @@ import type { RequestPoint } from "../../src/loop/types";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
-import { gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
+import { fired, gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
+import { memorySeat } from "../../src/testing/rig";
+import { entriesOf, INPUT } from "../../src/durable/view";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
 /** A seat over `file`, with pi durable's own defaults for its pacing and limits: a cut-off run of a conversation a key names waits there to be taken up. */
@@ -289,6 +291,29 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(await work.done).toMatchObject({ status: "stopped" });
     await seat.close();
     seat = undefined;
+  });
+
+  test("a steer given as a round of calls ends (an after-message rule's line) is placed by Pi at that round's end, as an input of its own after the round's result, and the next request carries it there", async () => {
+    const rigged = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+    try {
+      const conversation = await rigged.seat.side("steered");
+      const due = [fired("mind-the-lamp", "after-message", "Fixture rule: mind the lamp.")];
+      const rig = await rigAgent({ id: "lead-1", definition: "lead" }, [{ pieces: [{ call: "note_read", args: {}, id: "n-1" }] }, { pieces: [{ text: "Done." }] }], {
+        tools: [tool("note_read", async () => said("The lamp is lit."))],
+        afterMessage: { due: () => due.splice(0) },
+        loop: await rigged.seat.loop(conversation, { fresh: true }, rigged.seat.own),
+      });
+      expect(await rig.runner.start({ messages: [user("Fixture: check the lamp.")] }).done).toMatchObject({ status: "done" });
+      const second = rig.scripted.requests[1]!.messages.filter((message) => message.role !== "system");
+      expect(second.slice(-2).map((message) => message.role)).toEqual(["toolResult", "user"]);
+      expect(textOf(second.at(-1)!)).toContain("Fixture rule: mind the lamp.");
+      // In the record: the result's entry, then the steer's, given as a steer.
+      const handle = await rigged.seat.harness.conversation(conversation, rigged.seat.own);
+      const placed = (await entriesOf(handle!, rigged.seat.own)).flatMap((entry) => (entry.kind === "pi.tool-result" ? ["result"] : entry.kind === INPUT && (entry.data as { as?: unknown } | undefined)?.as === "steer" ? ["steer"] : []));
+      expect(placed).toEqual(["result", "steer"]);
+    } finally {
+      await rigged.close();
+    }
   });
 }
 

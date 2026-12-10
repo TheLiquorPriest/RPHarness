@@ -1,5 +1,5 @@
 // What the agent runner takes and gives, beyond the contract's own types.
-import type { Api, AssistantMessage, AssistantMessageEvent, ImageContent, Message, Model, ModelThinkingLevel, SimpleStreamOptions, TextContent, Tool, ToolResultMessage, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEvent, ImageContent, Message, Model, ModelThinkingLevel, SimpleStreamOptions, SystemMessage, TextContent, Tool, ToolResultMessage, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import type { RetryDecision, ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
@@ -9,6 +9,7 @@ import type { NextModel, StreamFn } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { KeptWindow } from "./window";
 import type { AgentSpan } from "./telemetry";
 import type { ParentCall } from "./trace";
 
@@ -154,6 +155,12 @@ export interface LoopOptions {
   sessionId?: string;
   identity?: SimpleStreamOptions["identity"];
   prepareRequest?(request: { context: { messages: Message[] }; model: Model<Api>; thinkingLevel: ModelThinkingLevel }): Promise<AgentRequestUpdate | undefined>;
+  /** At the gate before each request (a seat's `beforeTurn`), before the request is laid: the runner's steps that change what it carries (the owner's hold and words, a change told, what is handed again, the run's point, the room of a start, the tools offered now). */
+  gate?(): Promise<void>;
+  /** The request as the runner lays it now: its opening block (none where it lays none), the run's fixed context, the agent's own work, and what follows them for this request alone (a prefilled start). */
+  laid?(): { opening: SystemMessage | undefined; fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] };
+  /** What its window kept whole since this was last asked, taken out (`RequestPoint.kept`): what a seat keeps in its conversation's record, with the gate's next write or alone. */
+  kept?(): KeptHeld | undefined;
   finishTurn?(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined>;
   estimate?(): EstimateOptions;
   failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision>;
@@ -170,9 +177,11 @@ export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { o
  * tools it holds, and the runner's steps around each call (`LoopCalls`), which Pi runs each call
  * through; and how each run of its work is made in its agent's span (`AgentSpan`), where its seat
  * keeps telemetry. `held`: the work it starts holding, where it goes on with a conversation's earlier
- * work (its next request carries it), which its start is checked with.
+ * work (its next request carries it), which its start is checked with; `window`: what its window
+ * kept in the conversation's record there, which its window is made again from; `inMemory`: its
+ * seat keeps nothing past its close, so its window keeps its state in files of its own.
  */
-export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly held?: readonly Message[] };
+export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly held?: readonly Message[]; readonly window?: KeptWindow; readonly inMemory?: true };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -516,6 +525,8 @@ export interface LoopToolResult extends ToolResult {
   parked?: number;
   /** The tools a search found to load for its agent (`tool_search`, on a model that loads them): from its next call each is one of its own. */
   load?: readonly LoopTool[];
+  /** A handoff the call asked (`window`): the text of the message its agent's work goes on from, which its engine puts in place of its whole context at the round's end (a seat's: Pi's `ToolControl.handoff`, a new context of the conversation). */
+  handoff?: string;
   /**
    * Ends the agent's work with this question for whoever started it (`ask_author`, §10.5): the
    * outcome is `asked`, and the next message the agent is given becomes this call's answer. A
@@ -779,6 +790,15 @@ export interface RequestPoint {
   resend: number;
   /** What to put in place before the request goes out: nothing, or spans of `request.messages` with what stands in their place. */
   check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> | readonly RequestSpan[] | undefined;
+  /** What the agent's window kept whole since this was last asked, taken out: what its loop keeps with the next change it writes to its conversation's record, or alone. None: nothing new. */
+  kept?(): KeptHeld | undefined;
+}
+
+/** What a window kept whole (`RequestPoint.kept`): its state, whether only the sizes of answers changed since it was last kept, and the point of the agent's work it was kept at, where its work can be gone back to. */
+export interface KeptHeld {
+  state: JsonObject;
+  sizesOnly: boolean;
+  at?: number;
 }
 
 /**

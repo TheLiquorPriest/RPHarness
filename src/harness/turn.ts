@@ -23,7 +23,7 @@ import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "..
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
-import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
+import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, type PiCacheTarget, PROMPT_MAP_KEY, readCached, standing as legacyStandingCache } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
@@ -41,10 +41,10 @@ import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
 import { isPartName, type PartEdit, RELEASED_FILE, readDraft, WHOLE_PART } from "../reply/draft";
 import { SwitchedReply } from "../reply/switched";
-import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, type Unreadable } from "../sessions/book";
+import { sessionScope, type Unreadable } from "../sessions/book";
+import { type LoadedSession, type PiSessionStore, readConversationCache } from "../durable/session-record";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { type EarlierTurns, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
-import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
 import { codemodeAllowed } from "../tools/codemode";
@@ -78,7 +78,7 @@ import { failedOpen, stoppedBy } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { RunAbout, Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import { recordedOf, type SessionLog } from "../sessions/file";
+import type { SessionLog } from "../sessions/file";
 import { type ReplyPicture, type TurnPictures, turnPictures } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
@@ -289,8 +289,8 @@ export interface TurnCore {
   hub: LiveHub;
   usage: UsageBook;
   sessions: Sessions;
-  /** Each session's file (§11), which the turn's own entries are written to. */
-  book: SessionBook;
+  /** Pi-backed session store (task 4.90): the single source of truth for session records and turn conversations. */
+  sessionStore: PiSessionStore;
   /** The harness's jobs, which `job_start` starts (§13.5). */
   jobs: JobsWork;
   /** His own tools and rule commands (C3). */
@@ -488,16 +488,22 @@ export class Turn {
   #briefed: PointedFile | undefined;
   /** What the turn's agents reach: the host's, with a files port whose read of a view still being written waits for that write. */
   readonly #env: Environment;
-  /** The session's file, once the turn has its entry in it. */
-  #file: SessionFile | undefined;
-  /** The session's file, held for the turn: let go once the turn's lines are written. */
-  #holding: Promise<HeldFile> | undefined;
+  /** The session's loaded record (Pi entries + any read-only legacy prefix). */
+  #loaded: LoadedSession | undefined;
+  /** The current turn's `rph.turn` entry id, once begun in `PiSessionStore`. */
+  #turnEntryId: string | undefined;
+  /** Current lead call number, used to tag `rph.intent` entries cleanly before their assistant message. */
+  #leadCall = 0;
+  /** Count of completed whole assistant messages of the lead since `#workFrom` (for `leadWindow.point`). */
+  #leadPoints = 0;
+  /** Set of all RPH-owned filenames in the session cache folder (for `hostCached`). */
+  #ownedCacheFiles = new Set<string>();
+  /** Left turns of the session, for filtering `CACHE_DOC`. */
+  #leftTurns = new Set<string>();
   /** The session's turns on this turn's path, this one with them: the fact `session.turns`. */
   #sessionTurns = 0;
-  /** Why the session's file could not be read at this turn's start, where it could not (§17.2): the briefing says so. */
+  /** Why a legacy session file could not be read at this turn's start, where it could not (§17.2): the briefing says so. */
   #unreadable: Unreadable | undefined;
-  /** Why the session's file could not be written when the lines held passed `sessions.maxUnwrittenMiB` and the turn was stopped, where they did. */
-  #full: string | undefined;
   /** The turn's reply draft (RPH 1.2.1.3.05), the window `reply`, once the turn's folder is known: what an earlier run of the turn left in that folder, read back. */
   #draft: ReplyWindow | undefined;
   /** The turn's one writer, once `write_reply` made it: every later call goes on with it. */
@@ -690,12 +696,9 @@ export class Turn {
     if (this.#left && !this.#desk.released) outcome = (await this.#stopWon()) ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
     this.#played = true;
     this.#keep?.stop();
-    // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
     // One a close left is told last, once it is known whether his stop ended its run.
     const leftUntold = this.#left && !this.#desk.released;
     if (!this.#desk.released && !leftUntold) {
-      await this.#file?.flush();
-      outcome = this.#unkept(outcome);
       this.#sink.error(replyError(outcome, this.#lastText));
     }
     // Every sub-agent ends with the turn's work, once what of it is still going has ended: its session closes.
@@ -711,34 +714,42 @@ export class Turn {
     this.#open = false;
     this.#c.standing.turnEnded(this.scope, { stopped: this.#stopped, ...(this.#timeUp !== undefined ? { timeUp: this.#timeUp } : {}) });
     this.#letGo();
+    // Its own version of each scratch file the session carries becomes the standing one, as its work (written into Pi's `CACHE_DOC` before releasing the seat).
+    await this.#keepScratch().catch((error: unknown) => env.log.error("The session's cache could not keep the turn's scratch files.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
+    // Flush any pending Pi record appends (`rph.intent`, `rph.compacted`, `recordRelease`, cache keeps) before finalizing the turn.
+    await this.#told();
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22). Its own agents' is what it reports; what its limits held counts the pieces tagged with it while its runs were open besides.
-    const begun = this.#file?.log.turn(this.scope.turn);
     const runs = [...new Set([...(this.#earlier?.runs ?? []), ...(!this.#refusedResume ? [this.run] : [])])];
-    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ...(runs.length > 0 ? { runs } : {}), ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
-    // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
     const cause = this.#desk.released ? undefined : this.#left && !(await this.#stopWon()) ? "restart" : haltCauseOf(outcome);
-    if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
-      const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
-      if (cause === "restart" && this.#left) this.#keptAsLeft = true;
-      this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
+    if (this.#turnEntryId !== undefined && !this.#refusedResume) {
+      const spent = {
+        usage: { ...this.#budget.used },
+        rounds: this.#budget.rounds,
+        limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds },
+        ...(runs.length > 0 ? { runs } : {}),
+        ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt,
+      };
+      let halted: { cause: HaltCause; error?: JsonObject; limit?: JsonObject; shown: string; lead: { definition: string; connection: string; model: string; effort?: Effort }; from: string; whole: boolean } | undefined;
+      // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
+      if (cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
+        const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
+        if (cause === "restart" && this.#left) this.#keptAsLeft = true;
+        halted = { cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true };
+      }
+      const seatForFinish = this.#left ? undefined : this.#seat?.seat;
+      await this.#c.sessionStore.finishTurn(seatForFinish, this.scope, this.#conversation, spent, halted).catch((error: unknown) => env.log.error("The turn's end could not be kept in its session.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
     }
     await this.#picturesKept?.settled();
     await this.#runs?.close();
     this.#seat?.release();
-    // Its own version of each scratch file the session carries becomes the standing one, as its work.
-    await this.#keepScratch().catch((error: unknown) => env.log.error("The session's cache could not keep the turn's scratch files.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
     // What was written of its reply's draft, by it or by a piece tagged with it, is kept before its end.
     await this.#shared?.settled();
     await this.#settled();
     if (leftUntold) {
-      await this.#file?.flush();
       // Left by the close and told what became of its run: stopped where his stop, asked meanwhile, ended it or was kept; else closed, its run parked. A stop after this is told nothing here, and the turn reads after as one he stopped.
       if (outcome.status !== "stopped" && (await this.#stopWon())) outcome = this.#outcome({ status: "stopped" });
-      outcome = this.#unkept(outcome);
       this.#sink.error(replyError(outcome, this.#lastText));
     }
-    // Its reply, released, stands in the chat: a run whose session's lines are still not written ends failed after it, as a run that broke after its reply does.
-    outcome = this.#unkept(outcome);
     this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
@@ -829,13 +840,21 @@ export class Turn {
       }
     }
     if (won && this.#keptAsLeft) {
-      await this.#c.book.with(this.scope, async (file) => {
-        const last = file.log.lastWorked(this.scope.turn);
-        if (last?.type !== "halted" || last.cause !== "restart") return;
-        const { id: _id, at: _at, ...halted } = last;
-        file.add({ ...halted, cause: "stopped" });
-        await file.settled();
-      });
+      const loaded = await this.#c.sessionStore.read(this.scope);
+      const last = loaded.log.lastWorked(this.scope.turn);
+      if (last?.type === "halted" && last.cause === "restart") {
+        await this.#c.sessionStore.recordHalted(this.scope, {
+          id: this.#c.ids(),
+          at: this.#c.env.clock.now(),
+          cause: "stopped",
+          ...(last.error !== undefined ? { error: last.error } : {}),
+          ...(last.limit !== undefined ? { limit: last.limit } : {}),
+          shown: last.shown,
+          lead: last.lead,
+          from: last.from,
+          whole: last.whole,
+        });
+      }
     }
     return won;
   }
@@ -925,8 +944,7 @@ export class Turn {
       Object.assign(this.#lead, { definition: named, key: named });
     }
     const req = this.#req;
-    // Its first read of its session's lines opens the chat's database, which may wait on another process or a carry: a stop ends that wait at once, and the turn stopped.
-    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote, file] = await Promise.race([stoppedBy(this.#halt.signal), Promise.all([
+    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote] = await Promise.race([stoppedBy(this.#halt.signal), Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
       guidance.definition(req.lead),
@@ -938,7 +956,6 @@ export class Turn {
       guidance.part("briefing"),
       guidance.part("carried"),
       guidance.part("role-note"),
-      (this.#holding = this.#c.book.hold(scope)).then((held) => held.file),
     ])]);
     this.#settings = settings;
     // Its definition's lane and tier on the lead's ref, before its first record.
@@ -953,13 +970,13 @@ export class Turn {
       if (scope.chat !== undefined) env.log.error("The chat's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, chat: scope.chat, error: errorWords(error) });
       else env.log.error("The session's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, error: errorWords(error) });
       unkept = unkeptOf(error);
-      // Its agents run on a seat in memory, which keeps nothing of their work (`seat.kept`).
+      // Its agents run on a seat in memory, which keeps nothing of their work past the harness's close (`seat.kept`).
       return seats.memory(owner, settings.durable);
     });
-    // How many sessions the harness keeps read between their turns, as this turn reads the setting.
-    this.#c.book.held = settings.sessions.held;
-    // The most the session files may hold unwritten, every session's, as this turn reads the setting.
-    this.#c.book.heldMost = settings.sessions.unwrittenMost * MIB;
+    const loaded = await this.#c.sessionStore.read(scope, { seat: this.#seat.seat });
+    this.#loaded = loaded;
+    this.#ownedCacheFiles = new Set(loaded.ownedCacheFiles);
+    this.#leftTurns = new Set(loaded.log.leftTurns());
     this.#roleMark = roleMark(roleNote);
     this.#places = places;
     // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with). Through the process's windows, which the pieces tagged with it reach too: one draft of its reply.
@@ -989,29 +1006,30 @@ export class Turn {
       words: (name, fields) => this.#words(name, fields),
       tools: () => this.#registry?.all() ?? [],
       tell: (written) => void this.#tell(written),
-      book: this.#c.book,
+      sessions: this.#c.sessionStore,
+      seat: () => this.#seat?.seat,
+      conversationOf: (id) => (id === this.#lead.id ? this.#conversation : undefined),
       hooks,
-      // The lead's session is the turn's own file: what it keeps of each answer of the lead's.
+      // The lead's session is on Pi: what it keeps of each answer of the lead's.
       recorded: async (agent, callId) => {
         if (agent.id !== this.#lead.id) return undefined;
-        const entry = this.#file?.log.result(callId);
-        return entry === undefined ? undefined : recordedOf(entry);
+        return this.#c.sessionStore.recordedResult(scope, callId, {
+          ...(this.#seat !== undefined ? { seat: this.#seat.seat } : {}),
+          ...(this.#conversation !== undefined ? { conversationId: this.#conversation } : {}),
+        });
       },
     });
-    // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
-    // A continue is the same turn, extended (§10.10): a turn the file holds already is not begun again, and its work goes on from the turn's newest entry.
-    this.#file = file;
-    // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the file is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
+    // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the session is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
     // Its limits go on from what they held when the turn's earlier runs ended (a mark written before the two were kept apart held one), with what the pieces count into them since the turn was open besides; its own count, what it reports, from what its own agents had spent.
     // If resuming a parked turn from a crash/close, check refusal first before settling parked spend so `haltedRun` still sees the crashed entry.
-    const earlier = file.log.spent(scope.turn);
+    const earlier = loaded.log.spent(scope.turn);
     this.#earlier = earlier;
     const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
     if (counts !== undefined) this.#limits.carry({ used: counts.usage, rounds: counts.rounds });
     const weighed = { cachedWeight: settings.cachedWeight };
     this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
-    const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(file, req.resume, settings);
+    const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(loaded, req.resume, settings);
     if (refusal === undefined && this.#seat.seat.kept) {
       if (req.resume !== undefined) {
         const conv = await this.#seat.seat.find(scope.session, this.#waits(this.#seat.seat));
@@ -1029,15 +1047,15 @@ export class Turn {
         if (!this.#seat.seat.hasParkedRun(dead.run)) runs.push(dead.run);
       }
       if (ownDead.length > 0) this.#earlier = { usage: { ...this.#budget.used }, ms: (this.#earlier?.ms ?? 0) + addedMs, ...(runs.length > 0 ? { runs } : {}) };
-      await flushTurnDead(this.#c.book, this.#seat.seat, this.#seat.seat.takeTurnDead());
+      await flushTurnDead(this.#c.sessionStore, this.#seat.seat, this.#seat.seat.takeTurnDead());
     }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
     const going = this.#resuming;
     this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
-    // A file that could not be read is told, not hidden (§17.2): the trace and the live view have it, and the briefing says so; the turn goes on from what was read.
-    if (file.unreadable !== undefined) {
-      this.#unreadable = file.unreadable;
-      this.#trace.event(this.#lead, undefined, { kind: "session", session: scope.session, change: "unreadable", turn: scope.turn, reason: "reason" in file.unreadable ? file.unreadable.reason : `lines ${file.unreadable.lines.join(", ")}` });
+    // A legacy file that could not be read is told, not hidden (§17.2): the trace and the live view have it, and the briefing says so; the turn goes on from what was read.
+    if (loaded.unreadable !== undefined) {
+      this.#unreadable = loaded.unreadable;
+      this.#trace.event(this.#lead, undefined, { kind: "session", session: scope.session, change: "unreadable", turn: scope.turn, reason: "reason" in loaded.unreadable ? loaded.unreadable.reason : `lines ${loaded.unreadable.lines.join(", ")}` });
     }
     // A session's database that could not be opened is told, not hidden: the turn runs with nothing of it kept there.
     if (unkept !== undefined) this.#tellUnkept(unkept);
@@ -1047,17 +1065,38 @@ export class Turn {
       this.#refusedResume = true;
       return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });
     }
+    // Optional sub-turn begin point for the lead (RPE 4.75): fork lead conversation at that exact entry before beginning the turn.
+    if (req.beginAt !== undefined) {
+      await this.#c.sessionStore.beginLeadAt(scope, req.beginAt, this.#seat.seat);
+    }
     const resuming = this.#resuming;
     // A continue, and a run that goes on with one that ended unfinished, is the same turn, extended (§10.10).
-    const continued = req.kind === "continue" || resuming !== undefined ? file.log.turn(scope.turn) : undefined;
-    const begun = continued ?? file.add({ type: "turn", parent: file.log.anchor(req.parent), turn: scope.turn, kind: req.kind, lead: req.lead, ...(typeof req.parent === "string" ? { follows: req.parent } : {}) });
+    const continued = (req.kind === "continue" || resuming !== undefined) && loaded.log.turn(scope.turn) !== undefined;
+    const legacyFrom = req.parent === undefined ? loaded.log.leaf : req.parent === null ? null : (loaded.log.tip(req.parent) ?? null);
+    const legacyCache = loaded.doc === undefined && loaded.log.entries.length > 0 ? legacyStandingCache(loaded.log, legacyFrom) : undefined;
+    const begun = await this.#c.sessionStore.beginTurn(this.#seat.seat, scope, {
+      kind: req.kind,
+      lead: req.lead,
+      parent: req.parent,
+      continued,
+      resuming: resuming !== undefined,
+      ...(legacyCache !== undefined ? { legacyCache } : {}),
+      legacyLog: loaded.log,
+    });
+    this.#conversation = begun.conversationId;
+    this.#turnEntryId = begun.turnId;
+    const afterBegin = await this.#c.sessionStore.read(scope, { seat: this.#seat.seat, conversationId: begun.conversationId });
+    this.#loaded = afterBegin;
+    this.#leftTurns = new Set(afterBegin.log.leftTurns());
+    const turnEntry = afterBegin.log.turn(scope.turn)!;
     // Where this run's work starts on the path: before the turn, or after what a continued turn did already. What the session carries and what the rules remembered are read there.
-    const from = continued === undefined ? begun.parent : (file.log.tip(scope.turn) ?? continued.id);
-    // Where the lead's work this run goes on with began in the file: the earlier run's, where it goes on with one; else this run's own start.
-    this.#workFrom = resuming?.from ?? (continued === undefined ? begun.id : (from ?? continued.id));
-    this.#sessionTurns = pathTurns(file.log, file.log.tip(scope.turn) ?? begun.id).length;
-    // The scratch files the session carries, as they stand on this turn's path, put in its own scratch (R-111): a swipe starts from its parent's. A continue has its own already.
-    if (continued === undefined) await this.#carryIn(file, from, places, settings.sessions.carried);
+    const from = !continued ? turnEntry.parent : (loaded.log.tip(scope.turn) ?? turnEntry.id);
+    // Where the lead's work this run goes on with began in the session: the earlier run's, where it goes on with one; else this run's own start.
+    this.#workFrom = resuming?.from ?? (!continued ? turnEntry.id : (from ?? turnEntry.id));
+    this.#leadPoints = resuming !== undefined ? workPoints(afterBegin.log, scope.turn, this.#workFrom).points.length : 0;
+    this.#sessionTurns = pathTurns(afterBegin.log, afterBegin.log.tip(scope.turn) ?? turnEntry.id).length;
+    // The scratch files the session carries, as they stand on this turn's path, put in its own scratch (R-111): a swipe starts from its parent's (inherited automatically via Pi `fork: "asOf"` on `rph.cache`). A continue has its own already.
+    if (!continued) await this.#carryIn(places, settings.sessions.carried);
     this.#progress = lines(progress);
     const answers = lines(toolNotices);
     this.#words = (name, fields) => answers?.line(name, fields);
@@ -1103,8 +1142,8 @@ export class Turn {
     session.turnAt = turnAt;
     const facts = createFacts(env.facts, (_scope, agent) => this.#ownFacts(agent));
     this.#facts = facts;
-    // The rules go on from what they remembered where this run starts in the session file, or at the turn it follows in the scene before, so a swipe starts where the attempt it replaces did, and a continue where its turn left off.
-    const memory = await memoryAt(session, env, scope, file.log, from, req.parent);
+    // The rules go on from what they remembered where this run starts in the session record, or at the turn it follows in the scene before, so a swipe starts where the attempt it replaces did, and a continue where its turn left off.
+    const memory = await memoryAt(session, env, scope, afterBegin.log, from, req.parent);
     const watches = this.#c.watches;
     const rules = await guidance.ruleRun({
       facts,
@@ -1177,8 +1216,8 @@ export class Turn {
       gauge: (agent, limits) => this.#c.usage.gauge(scope, this.run, agent.id, limits.contextWindow?.tokens ?? 0, limits.maxTokens?.tokens ?? 0),
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
-      // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
-      session: (agent, kind, by, laidAt) => this.#agentRuns().session(agent, kind, by, laidAt),
+      // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's record.
+      session: (agent, kind, by, laidAt, conversation) => this.#agentRuns().session(agent, kind, by, laidAt, conversation),
       laidAt: (session, standing) => this.#agentRuns().laidAt(session, standing),
       // Each sub-agent the lead starts by `delegate`, kept in the turn's folder by the call that started it: a run that goes on with the turn makes one a stop cut off again.
       delegated: (parent, started) => {
@@ -1243,8 +1282,8 @@ export class Turn {
       signal: () => this.#halt.signal,
     });
     this.#judges = judges;
-    // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
-    let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
+    // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its Pi session document keeps it. Made afresh, it is kept in `rph.session`.
+    let opening = session.openings.get(req.lead) ?? keptOpening(afterBegin.log, req.lead);
     // Where a file or tool declaration it was made from changed since, weigh the changed share against `sessions.openingChangedShare`: past it (or at 0), remake the opening afresh and emit `guidance_changed`; otherwise keep the cached opening K and let Pi's prompt sections lay per-part updates after the briefing.
     this.#opensAt = ratioOn(callTerms(settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), connection.label);
     let openingUpdated = false;
@@ -1253,7 +1292,7 @@ export class Turn {
       const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
-      file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
+      await this.#c.sessionStore.recordOpening(this.#seat.seat, scope, req.lead, opening as unknown as JsonObject);
     } else {
       const [nowTools, sameToolsBlock] = await Promise.all([
         worded(registry.hold(definition.tools).tools, guidance.as(definition.name)),
@@ -1280,7 +1319,7 @@ export class Turn {
         const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
         if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
         opening = opened;
-        file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
+        await this.#c.sessionStore.recordOpening(this.#seat.seat, scope, req.lead, opening as unknown as JsonObject);
         this.#guidanceChanged = guidanceChangedLine(sameChange ?? { changed: [definition.source.path], off: [] }, lines(notices));
       } else if (sameChange !== undefined || (opening.workflows ?? "") !== sameToolsBlock.workflows) {
         openingUpdated = true;
@@ -1326,7 +1365,7 @@ export class Turn {
     // A request that carries no prompt (a run asked for to settle a turn's records, say) leaves the prompt's record as it was: nothing of it is compared, kept or saved, no view of it is written over the turn's, and its prompt tools find none.
     if (req.prompt.length > 0) {
       // The turn it follows may have been played in the chat this one was branched from: its prompt is compared with that turn's there.
-      const parentChat = req.parent === undefined || req.parent === null ? undefined : file.log.turn(req.parent)?.played?.chat;
+      const parentChat = req.parent === undefined || req.parent === null ? undefined : afterBegin.log.turn(req.parent)?.played?.chat;
       const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, ...(parentChat !== undefined && parentChat !== scope.chat ? { parentChat } : {}), by: this.#lead, sceneMap: this.#sceneMap() });
       this.#prompt = prompt;
       this.#notices = located.notices.length;
@@ -1375,7 +1414,7 @@ export class Turn {
     const record = layout?.header["record"];
     // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole, counted at the lead's ratio. The message it is carried in follows the turn's prompt, which is new each turn, so a cut that moves with the ratio moves nothing the provider's cache holds.
     const results = { charsPerToken: ratio, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
-    const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, results, ...(typeof record === "string" ? { record } : {}) };
+    const carry: CarriedInput = { carry: req.carry, tree: afterBegin.log, from, scope, files: env.files, log: env.log, results, ...(typeof record === "string" ? { record } : {}) };
     let carryMessage: Message | undefined;
     let carriedNow: Fields | undefined;
     if (opening.given.includes("session:carry") && layout !== undefined) {
@@ -1448,14 +1487,14 @@ export class Turn {
     // a later run that goes back there.
     const upTo = req.resume?.from;
     const resumedOn = resuming !== undefined ? this.#held().seat : undefined;
-    const keptBefore = resumedOn !== undefined ? await resumedOn.windowKept(await resumedOn.conversation(scope.session, this.#waits(resumedOn)), upTo, this.#waits(resumedOn)) : undefined;
+    const keptBefore = resumedOn !== undefined ? await resumedOn.windowKept(begun.conversationId, upTo, this.#waits(resumedOn)) : undefined;
     const leadWindow = await windows.open(this.#lead, {
       session: scope.session,
       ratio: leadRatio,
       rescue: rescueOf(leadGate, this.#lead),
       ...(this.#held().seat.kept ? {} : { files: true }),
       ...(resuming !== undefined ? { again: true, ...(upTo !== undefined ? { upTo } : {}), ...(keptBefore !== undefined ? { kept: keptBefore } : {}) } : {}),
-      point: () => workPoints(file.log, scope.turn, this.#workFrom).points.length,
+      point: () => this.#leadPoints,
       placed: leadPlaced({
         ...(this.#prompt !== undefined && promptAt.size > 0 ? { prompt: { turn: this.#prompt, at: promptAt, lore } } : {}),
         ...(carryMessage !== undefined ? { carry: carryMessage } : {}),
@@ -1477,18 +1516,20 @@ export class Turn {
     // (`briefing.md`) is what is sent.
     let carrying = carry;
     const earlierPlan = () => {
-      const current = file.log.turn(scope.turn);
-      return current === undefined || carrying.carry === "nothing" ? undefined : compactionAt(file.log, carrying.from, current, settings.compaction.keepTurns, carrying.compacted);
+      const log = this.#loaded?.log ?? afterBegin.log;
+      const current = log.turn(scope.turn);
+      return current === undefined || carrying.carry === "nothing" ? undefined : compactionAt(log, carrying.from, current, settings.compaction.keepTurns, carrying.compacted);
     };
     const earlierTurns: EarlierTurns | undefined =
       carryMessage === undefined || carriedNow === undefined || layout === undefined
         ? undefined
         : {
-            starting: () => (file.log.asked !== undefined ? "asked" : recordsTokens(carriedNow, leadRatio()) > settings.compaction.recordsTokens ? "fold" : undefined),
+            starting: () => ((this.#loaded?.log ?? afterBegin.log).asked !== undefined ? "asked" : recordsTokens(carriedNow, leadRatio()) > settings.compaction.recordsTokens ? "fold" : undefined),
             // Earlier turns are left to summarize while the lead carries what the session carries as itself: one it let go stays let go.
             left: () => leadWindow.carried("carry") !== undefined && earlierPlan() !== undefined,
             compact: async (summarize, facts) => {
-              const current = file.log.turn(scope.turn);
+              const log = this.#loaded?.log ?? afterBegin.log;
+              const current = log.turn(scope.turn);
               const plan = earlierPlan();
               const replaces = leadWindow.carried("carry");
               if (current === undefined || plan === undefined || replaces === undefined) return undefined;
@@ -1497,11 +1538,19 @@ export class Turn {
               if (summary === undefined || this.#ended()) return undefined;
               // What the turn carries from here, laid out first so the entry keeps the request's size after it: a second compaction in the turn starts after this one.
               const was = joined([layout.render(carriedNow ?? {}).text]);
-              const entry = { type: "compacted" as const, parent: file.log.tip(scope.turn) ?? current.id, turn: scope.turn, summary, kept: plan.kept ?? current.id, turns: plan.turns.map((turn) => turn.entry.turn), reason: facts.reason, before: facts.before };
-              const fields = (await carriedFields({ ...carrying, compacted: { ...entry, id: "", at: env.clock.now() } })) ?? {};
+              const pendingCompacted = { type: "compacted" as const, id: "", parent: null, at: env.clock.now(), turn: scope.turn, summary, kept: plan.kept ?? current.id, turns: plan.turns.map((turn) => turn.entry.turn), reason: facts.reason, before: facts.before };
+              const fields = (await carriedFields({ ...carrying, compacted: pendingCompacted })) ?? {};
               const now = joined([layout.render(fields).text]);
-              const compacted = file.add({ ...entry, after: facts.before - tokensOf(was, ratio) + tokensOf(now, ratio) });
-              carrying = { ...carrying, compacted };
+              const compacted = await this.#c.sessionStore.recordTurnsCompaction(this.#held().seat, scope, begun.conversationId, {
+                summary,
+                kept: plan.kept ?? current.id,
+                turns: plan.turns.map((turn) => turn.entry.turn),
+                ...(facts.reason !== undefined ? { reason: facts.reason } : {}),
+                ...(facts.before !== undefined ? { before: facts.before } : {}),
+                after: facts.before - tokensOf(was, ratio) + tokensOf(now, ratio),
+              });
+              this.#loaded = await this.#c.sessionStore.read(scope, { seat: this.#held().seat, conversationId: begun.conversationId });
+              carrying = { ...carrying, tree: this.#loaded.log, compacted };
               carriedNow = fields;
               return { replaces, message: placed(systemMessage(now, env.clock.now()), "session:carry"), keptTurns: plan.keptTurns };
             },
@@ -1527,8 +1576,20 @@ export class Turn {
       stopped: () => this.#ended(),
       before: (ctx) => saveBeforeCompaction(ctx, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), loop: (agent) => this.#own(agent), track, stopped: () => this.#ended(), given: handed, sent }),
       ...(earlierTurns !== undefined ? { earlier: earlierTurns } : {}),
-      // A summary of the lead's own older calls is the turn's compaction too; it stands for those entries, which the file keeps.
-      written: (summary, facts) => void file.add({ type: "compacted", parent: file.log.tip(scope.turn) ?? begun.id, turn: scope.turn, summary, kept: begun.id, of: "run", ...facts }),
+      // A summary of the lead's own older calls is kept in Pi's `pi.compaction` and indexed in `rph.session` (`4.86` Commit 8).
+      written: (summary, facts) => {
+        this.#leadPoints = 0;
+        if (this.#seat !== undefined && !this.#left) {
+          this.#tell(
+            this.#c.sessionStore.recordRunCompaction(this.#seat.seat, scope, scope.turn, {
+              ...facts,
+              summary,
+              kept: begun.turnId,
+              conversationId: begun.conversationId as number,
+            }),
+          );
+        }
+      },
       hooks,
     });
     const streamRules = rules.stream(this.#lead);
@@ -1655,19 +1716,18 @@ export class Turn {
     // What the Author was told, as sent: what the session carried into the turn and the briefing (§5.3 l.489).
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
 
-    // On the session's seat the lead's work is the session's conversation's, from this run's start; a run that goes on with one that ended unfinished starts from that run's work, as the conversation, or else the session file, keeps it.
+    // On the session's seat the lead's work is on `begun.conversationId` (continued when parent is tip, forked via Pi when swiping/branching); a run that goes on with one that ended unfinished starts from that run's work.
     const { seat } = this.#held();
-    const conversation = await seat.conversation(scope.session, this.#waits(seat));
+    const conversation = begun.conversationId;
     this.#conversation = conversation;
     let loop: WorkMaker;
     let first: Message[] = [];
     if (resuming === undefined || req.resume === undefined) {
       // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
       if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run left parked by a restart was ended: a new turn of its session began, and its work so far is kept.", { session: scope.session, turn: scope.turn });
-      await flushTurnDead(this.#c.book, seat, seat.takeTurnDead());
+      await flushTurnDead(this.#c.sessionStore, seat, seat.takeTurnDead());
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
-    }
-    else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
+    } else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: afterBegin.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
     const inboxPart = await guidance.part(INBOX_PART);
     // Check before `new AgentRunner(...)` resolves `Seat.#made` and unblocks any waking parked `listen` task.
     const parkedListen = resuming !== undefined && (await seat.hasLiveTool(conversation, "listen", seat.own));
@@ -1702,7 +1762,8 @@ export class Turn {
     if (outcome === undefined) return this.#timeUp !== undefined ? this.#outcome({ status: "limit", limit: this.#timeUp }) : this.#outcome({ status: "stopped" });
     // What the rules remembered is kept once every judgment still running has come in: through the host's store, and in memory only for the turns a later turn can still follow.
     await judges.settled();
-    await keepMemory(session, env, scope, rules.memory(), new Set(pathTurns(file.log, file.log.tip(scope.turn) ?? null).map((turn) => turn.entry.turn)));
+    const finalLog = this.#loaded?.log ?? afterBegin.log;
+    await keepMemory(session, env, scope, rules.memory(), new Set(pathTurns(finalLog, finalLog.tip(scope.turn) ?? null).map((turn) => turn.entry.turn)));
     return this.#outcomeOf(outcome);
   }
 
@@ -1995,7 +2056,10 @@ export class Turn {
     await Promise.all(
       going.map(async ({ at, started }) => {
         const parent = { agent: this.#lead.id, run: this.run, call: started.callId };
-        const answer = await team.goOn(started.call, started, this.#lead, parent, this.#halt.signal, (model) => this.#c.book.with(sessionScope(this.scope, started.session), (file) => keptWork(file.log, this.scope.turn, model, unfinished)));
+        const answer = await team.goOn(started.call, started, this.#lead, parent, this.#halt.signal, async (model) => {
+          const sub = await this.#c.sessionStore.read(sessionScope(this.scope, started.session), { ...(this.#seat !== undefined ? { seat: this.#seat.seat } : {}) });
+          return keptWork(sub.log, this.scope.turn, model, unfinished);
+        });
         if (answer === undefined) return;
         const content = [...answer.content.flatMap((part) => (part.type === "text" ? [{ type: "text" as const, text: part.text }] : [])), ...(answer.reports ?? []).map((text) => ({ type: "text" as const, text }))];
         out[at] = { role: "toolResult", toolCallId: started.callId, toolName: "delegate", content, isError: answer.error === true, timestamp: this.#c.env.clock.now() };
@@ -2028,7 +2092,7 @@ export class Turn {
       ...(this.#c.models.classifyWhole !== undefined ? { classifyWhole: this.#c.models.classifyWhole } : {}),
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
-      keptSessions: (scope) => this.#c.book.seatedSessions(scope),
+      keptSessions: (scope) => this.#c.sessionStore.searchableSessions(scope),
       words: (name, fields) => this.#words(name, fields),
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
@@ -2229,12 +2293,31 @@ export class Turn {
     return { files: env.files, scope: { user: this.scope.user, chat: this.scope.chat, session: this.scope.session }, places, log: env.log };
   }
 
-  /** Each scratch file the session carries that stands on the path at `from`, written into this turn's own scratch. */
-  async #carryIn(file: SessionFile, from: string | null, places: Places, carried: readonly string[]): Promise<void> {
+  /** Target for writing `rph.cache` on the lead's Pi conversation. */
+  #cacheTarget(): PiCacheTarget | undefined {
+    if (this.#seat === undefined || this.#conversation === undefined || this.#left) return undefined;
+    return {
+      seat: this.#seat.seat,
+      conversationId: this.#conversation,
+      session: this.scope.session,
+      ownedFiles: this.#ownedCacheFiles,
+      ids: () => this.#c.ids(),
+      now: () => this.#c.env.clock.now(),
+    };
+  }
+
+  /** Standing cache entries on the lead's current Pi conversation (`rph.cache`), filtered by left turns. */
+  async #standingCache(): Promise<Map<string, import("../sessions/file").CachedEntry>> {
+    if (this.#seat === undefined || this.#conversation === undefined || this.#left) return new Map();
+    return readConversationCache(this.#seat.seat, this.#conversation, this.#leftTurns);
+  }
+
+  /** Each scratch file the session carries that stands on this turn's conversation (`rph.cache`, inherited `asOf` on fork), written into this turn's own scratch. */
+  async #carryIn(places: Places, carried: readonly string[]): Promise<void> {
     const at = places.turn;
     if (at === undefined || carried.length === 0) return;
     const d = this.#cacheDeps(places);
-    const kept = standing(file.log, from);
+    const kept = await this.#standingCache();
     for (const path of carried) {
       const entry = kept.get(path);
       const text = entry === undefined ? undefined : await readCached(d, entry);
@@ -2246,13 +2329,13 @@ export class Turn {
 
   /** At the turn's end: the turn's own version of each carried scratch file becomes the standing one, as its work. */
   async #keepScratch(): Promise<void> {
-    const file = this.#file;
+    const target = this.#cacheTarget();
     const places = this.#places;
-    if (file === undefined || places?.turn === undefined) return;
+    if (target === undefined || places?.turn === undefined) return;
     const d = this.#cacheDeps(places);
     for (const path of this.#settings.sessions.carried) {
       const read = await d.files.read(this.scope, `${places.turn}${path}`);
-      if (read.status === "read") await keepCached(file, d, this.scope.turn, path, read.text);
+      if (read.status === "read") await keepCached(target, d, this.scope.turn, path, read.text);
     }
   }
 
@@ -2276,10 +2359,10 @@ export class Turn {
    * once; one whose text and fields stand there already is not written again.
    */
   #keepEntry(entry: LoreEntry): void {
-    const file = this.#file;
+    const target = this.#cacheTarget();
     const places = this.#places;
-    if (file === undefined || places === undefined) return;
-    const kept = this.#loreKeeping.then(() => keepCached(file, this.#cacheDeps(places), this.scope.turn, loreKey(entry.id), entry.text, { id: entry.id, title: entry.title, source: entry.source, ...(entry.revision !== undefined ? { revision: entry.revision } : {}) }));
+    if (target === undefined || places === undefined) return;
+    const kept = this.#loreKeeping.then(() => keepCached(target, this.#cacheDeps(places), this.scope.turn, loreKey(entry.id), entry.text, { id: entry.id, title: entry.title, source: entry.source, ...(entry.revision !== undefined ? { revision: entry.revision } : {}) }));
     this.#loreKeeping = kept.then(
       () => undefined,
       () => undefined,
@@ -2291,16 +2374,15 @@ export class Turn {
   #sceneMap(): SceneMap {
     return {
       standing: async () => {
-        const file = this.#file;
         const places = this.#places;
-        const entry = file === undefined ? undefined : standing(file.log, file.log.tip(this.scope.turn) ?? null).get(PROMPT_MAP_KEY);
+        const entry = (await this.#standingCache()).get(PROMPT_MAP_KEY);
         const text = entry === undefined || places === undefined ? undefined : await readCached(this.#cacheDeps(places), entry);
         return text === undefined ? undefined : { text, ...(entry?.meta !== undefined ? { meta: entry.meta } : {}) };
       },
       keep: async (text, meta) => {
-        const file = this.#file;
+        const target = this.#cacheTarget();
         const places = this.#places;
-        if (file !== undefined && places !== undefined) await keepCached(file, this.#cacheDeps(places), this.scope.turn, PROMPT_MAP_KEY, text, meta);
+        if (target !== undefined && places !== undefined) await keepCached(target, this.#cacheDeps(places), this.scope.turn, PROMPT_MAP_KEY, text, meta);
       },
     };
   }
@@ -2309,9 +2391,8 @@ export class Turn {
   #guidesGiven(): GuidesGiven {
     const lead = (agent: AgentRef): boolean => agent.id === this.#lead.id;
     const leads = async (): Promise<Set<string>> => {
-      const file = this.#file;
       const places = this.#places;
-      const entry = file === undefined ? undefined : standing(file.log, file.log.tip(this.scope.turn) ?? null).get(GUIDES_KEY);
+      const entry = (await this.#standingCache()).get(GUIDES_KEY);
       const text = entry === undefined || places === undefined ? undefined : await readCached(this.#cacheDeps(places), entry);
       let list: unknown = [];
       try {
@@ -2330,12 +2411,12 @@ export class Turn {
           this.#guides.set(agent.id, given);
           return;
         }
-        const file = this.#file;
+        const target = this.#cacheTarget();
         const places = this.#places;
-        if (file === undefined || places === undefined) return;
+        if (target === undefined || places === undefined) return;
         const given = await leads();
         for (const family of families) given.add(family);
-        await keepCached(file, this.#cacheDeps(places), this.scope.turn, GUIDES_KEY, JSON.stringify([...given]));
+        await keepCached(target, this.#cacheDeps(places), this.scope.turn, GUIDES_KEY, JSON.stringify([...given]));
       },
     };
   }
@@ -2347,11 +2428,10 @@ export class Turn {
    * its size in tokens, where the host gives a file's size.
    */
   async #cacheFields(places: Places): Promise<Fields> {
-    const file = this.#file;
-    if (file === undefined) return {};
+    if (this.#seat === undefined || this.#conversation === undefined) return {};
     const d = this.#cacheDeps(places);
     const folder = `${places.session}${CACHE}`;
-    const kept = standing(file.log, file.log.tip(this.scope.turn) ?? null);
+    const kept = await this.#standingCache();
     const files = await cacheFiles(d);
     const sizes = this.#sizes();
     const size = (path: string): { tokens?: number } => {
@@ -2372,7 +2452,7 @@ export class Turn {
       return entry.key.startsWith("lore/") && entry.meta !== undefined && !(typeof id === "string" && held.has(id)) ? [{ id: id ?? "", title: entry.meta["title"] ?? "", path: `${folder}${entry.file}`, ...size(`${folder}${entry.file}`) }] : [];
     });
     const map = kept.get(PROMPT_MAP_KEY);
-    const host = hostCached(files, d, file.log).map((path) => ({ path, ...size(path) }));
+    const host = hostCached(files, d, this.#ownedCacheFiles).map((path) => ({ path, ...size(path) }));
     if (carried.length === 0 && lore.length === 0 && map === undefined && host.length === 0) return {};
     const mapSize = map === undefined ? {} : size(`${folder}${map.file}`);
     return {
@@ -3136,7 +3216,6 @@ export class Turn {
   #watch(record: AgentRecord): void {
     this.#c.usage.record(record);
     this.#record(record);
-    this.#heldPast();
     this.#shown(record);
     const { event } = record;
     const agent = record.agent.id;
@@ -3213,43 +3292,32 @@ export class Turn {
     }
   }
 
-  /** Past the lines held while session files cannot be written (`sessions.maxUnwrittenMiB`), with the turn's own among them: every agent of the turn stops, and its run ends failed. What is held stays held. */
-  #heldPast(): void {
-    const failure = this.#file?.failure;
-    if (this.#full !== undefined || failure === undefined || !this.#c.book.over) return;
-    this.#full = failure;
-    this.stop();
-  }
-
   /**
-   * A run whose session file still holds lines it could not write, or that was stopped past the lines
-   * held, ends failed, in the words of `session_unwritten` (`.prompts/tool-notices.md`), naming the file
-   * and the host's reason. A run that failed already keeps its own failure. The lines stay with the
-   * file, which the book keeps, for a later write to land.
-   */
-  #unkept(outcome: RunOutcome): RunOutcome {
-    const file = this.#file;
-    if (outcome.status === "failed" || file === undefined || (!file.unwritten && this.#full === undefined)) return outcome;
-    const detail = this.#words("session_unwritten", { path: file.path, reason: file.failure ?? this.#full ?? "", ...(this.#full !== undefined ? { over: true, most: this.#settings.sessions.unwrittenMost } : {}) });
-    return this.#outcome({ status: "failed", error: { code: "failed", ...(detail !== undefined ? { detail } : {}) } });
-  }
-
-  /**
-   * The lead's work, into the session file as it happens (§11): its intent records, what it wrote in
-   * each call, its calls and what came back. Never its thinking: a lead with no seat keeps the
-   * thinking of each message that ended whole beside it, in the turn's folder, by the message's entry.
+   * The lead's work on Pi: Pi Durable already keeps `pi.assistant` and `pi.tool-result` entries on
+   * the turn's conversation; here we track call numbers/points and write `rph.intent` entries onto
+   * the lead's conversation so intents sit strictly before their assistant message.
    */
   #record(record: AgentRecord): void {
-    const file = this.#file;
-    if (file === undefined || record.agent.id !== this.#lead.id) return;
-    const entry = entryOf(record.event, this.scope.turn, file.log.tip(this.scope.turn) ?? null);
-    if (entry === undefined) return;
-    const added = file.add(entry);
-    if (added.type !== "message") return;
-    const thought = this.#thought;
-    this.#thought = undefined;
-    if (thought === undefined || thought.length === 0 || this.#thoughts === undefined || added.stop === "error" || added.stop === "aborted" || added.stop === "cut") return;
-    this.#tell(this.#c.env.files.write(this.scope, this.#thoughts, { op: "append", text: `${JSON.stringify({ entry: added.id, thinking: thought })}\n` }, "harness"));
+    if (record.agent.id !== this.#lead.id) return;
+    const { event } = record;
+    if (event.kind === "call_started") {
+      this.#leadCall = event.call;
+      return;
+    }
+    if (event.kind === "call_ended") {
+      this.#thought = undefined;
+      if (event.stop !== "error" && event.stop !== "aborted" && event.stop !== "cut" && event.cutToFit !== true) {
+        this.#leadPoints += 1;
+      }
+      return;
+    }
+    if (event.kind === "intent") {
+      const seat = this.#seat?.seat;
+      const conv = this.#conversation;
+      if (seat !== undefined && conv !== undefined && !this.#left) {
+        this.#tell(this.#c.sessionStore.recordIntent(seat, conv, this.scope.turn, event.text, this.run, this.#leadCall));
+      }
+    }
   }
 
   /**
@@ -3292,10 +3360,6 @@ export class Turn {
 
   async #settled(): Promise<void> {
     await this.#told();
-    await this.#file?.flush();
-    // A hold a stop left coming (its database still waited for) is let go once it comes; the turn does not wait for it.
-    if (this.#file === undefined) void this.#holding?.then((held) => held.release(), () => undefined);
-    else (await this.#holding?.catch(() => undefined))?.release();
   }
 
   /** What this run spent: the turn's counts less what its earlier runs had spent (N-22). */

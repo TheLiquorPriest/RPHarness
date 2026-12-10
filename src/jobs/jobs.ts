@@ -488,10 +488,11 @@ export class Jobs implements JobsApi, JobsWork {
     return { points, whole: this.#core.env.durable !== undefined && view.check === undefined };
   }
 
-  /** A job's first agent's work as its session file keeps it, as points to go back to. */
-  #pointsOf(view: JobView): Promise<{ points: ResumePoint[] }> {
+  /** A job's first agent's work as its session record keeps it, as points to go back to. */
+  async #pointsOf(view: JobView): Promise<{ points: ResumePoint[] }> {
     const { scope } = view;
-    return this.#core.book.with(sessionScope(scope, scope.session), (file) => workPoints(file.log, scope.turn ?? view.id));
+    const loaded = await this.#core.sessions.read(sessionScope(scope, scope.session));
+    return workPoints(loaded.log, scope.turn ?? view.id);
   }
 
   /**

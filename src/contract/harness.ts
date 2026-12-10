@@ -9,7 +9,7 @@ import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
 import type { AgentOperation, CarryProgress, SeatUnkept, StretchBegan, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
-import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, TurnOutcome, TurnRequest } from "./turn";
+import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, SessionBeginPoint, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
 import type { JsonObject, JsonSchema, JsonValue } from "./json";
 import type { PromptMapApi } from "./prompt";
@@ -488,6 +488,35 @@ export interface SessionsApi {
   compactStore(user: string, chat: string): Promise<CompactView>;
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
+  /**
+   * Sets a sub-turn begin/fork point for ONE session (a standing session by key, or the scene's lead)
+   * for a new attempt `scope.turn` (4.90 / RPE 4.75 `play_carry`): forks that session's conversation
+   * at the exact entry recorded at `point` and withdraws any untaken `rph.said` inbox words queued
+   * after that point.
+   */
+  beginAt(scope: Scope & { turn: string }, target: { lead: true } | { standing: string }, point: SessionBeginPoint): Promise<BeginAtResult>;
+  /** Reads the release point recorded when `scope.turn`'s reply went out; undefined if no release was recorded for `scope.turn`. */
+  releasePoint(scope: Scope & { turn: string }): Promise<TurnReleasePoint | undefined>;
+}
+
+/** Entry cursors and turn-window watermarks recorded when a turn's reply went out (`SessionsApi.releasePoint`, task 4.90). */
+export interface TurnReleasePoint {
+  turn: string;
+  at: number;
+  lead?: { conversation: number; entry: number };
+  standing: Record<string, { conversation: number; entry: number; stretch?: string }>;
+  /** Highest change number (`n`) per turn-owned window (`outline`, `play/...`, `sandbox`, `told`) at reply release. */
+  windows: Record<string, number>;
+  /** Ids of queued `rph.said` submissions already present at reply release, by conversation id string. */
+  queuedSaid?: Record<string, string[]>;
+}
+
+/** What `SessionsApi.beginAt` applied: the targeted session, the entry id forked at, and how many untaken `rph.said` inbox words queued after that point were cut. */
+export interface BeginAtResult {
+  target: "lead" | string;
+  applied: boolean;
+  entry?: number;
+  cutWords: number;
 }
 
 /**
@@ -651,9 +680,35 @@ export interface SharedWindowView {
   inside: string[];
 }
 
+/** Options for carrying turn-owned shared windows from an earlier attempt onto another turn (`WindowsApi.carry`). */
+export interface CarryWindowsOptions {
+  /**
+   * Point of `from.turn` to snapshot the windows at:
+   * - `"release"` (default): as each window stood when `from.turn`'s reply went out (post-reply writes excluded; falls back to all lines of `from.turn` if no release mark exists).
+   * - `"latest"`: every line currently standing in `from.turn`'s windows.
+   * - `{ at: number }`: lines with `at <= options.at`.
+   */
+  asOf?: "release" | "latest" | { at: number };
+  /** Optional subset of carryable window names (`outline`, `play`, `play/<name>`, `sandbox`, `told`; `reply` is always excluded). */
+  names?: string[];
+}
+
+/** Result of `WindowsApi.carry`: carried window names and any skipped names. */
+export interface CarriedWindowsView {
+  carried: string[];
+  skipped: string[];
+}
+
 export interface WindowsApi {
   /** A shared window read whole, as the line of `scope.turn` stands (at the chat's head where it names none); undefined where there is none of that name. A read: it changes nothing. */
   read(scope: Scope, name: string): Promise<SharedWindowView | undefined>;
+  /**
+   * Carries turn-owned shared windows (`outline`, `play/<name>` with everything inside it,
+   * `sandbox`, `told`; never `reply`) from an earlier attempt `from.turn` onto `to.turn` as they
+   * stood at `options.asOf` (default: when `from.turn`'s reply went out), readable on `to.turn`
+   * by their names and members while leaving `from.turn`'s own copies intact (4.90 / RPE 4.75).
+   */
+  carry(from: Scope & { turn: string }, to: Scope & { turn: string }, options?: CarryWindowsOptions): Promise<CarriedWindowsView>;
 }
 
 /** A compaction as the Sessions page shows it (S-8). */

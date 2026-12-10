@@ -18,7 +18,7 @@ import { itemKey, writtenKey } from "../files/tree";
 import { Budget, RunTrace } from "../loop";
 import type { ModelSource } from "../model/source";
 import type { HeldSeat, Seats } from "../durable/seats";
-import type { SessionBook } from "../sessions/book";
+import type { PiSessionStore } from "../durable/session-record";
 import { Judges } from "./judge";
 import type { Judged } from "../loop/rules";
 import { askRuleCommand } from "../external/command";
@@ -103,7 +103,7 @@ export interface RuleTestDeps {
   env: Environment;
   /** The environment of this machine, which runs a rule's command. */
   shell: Shell;
-  book: SessionBook;
+  sessions: PiSessionStore;
   hub: LiveHub;
   models: ModelSource;
   connections: ModelsApi;
@@ -170,7 +170,8 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
   if (rule === undefined) throw new Error(`No rule named ${name} reads whole: see it on the Rules page.`);
   const folder = places.turn;
   if (folder === undefined) throw new Error(`The turn ${turn} has no folder to read.`);
-  const lead = await d.book.with(at, (file) => file.log.turn(turn)?.lead);
+  const loaded = await d.sessions.read(at);
+  const lead = loaded.log.turn(turn)?.lead;
   if (lead === undefined) throw new Error(`The turn ${turn} is not in the session ${scope.session}.`);
   const agents = (await recorded(env, at, folder, definitions.map((v) => v.name))).filter((r) => rule.agents === "all" || rule.agents.includes(r.agent.definition));
   const leadRef = agents.find((r) => r.agent.definition === lead)?.agent ?? { id: lead, definition: lead };
@@ -203,10 +204,8 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
   } else if (when.trigger === "moment" || when.trigger === "interval") {
     let due = true;
     if (when.trigger === "interval") {
-      const count = await d.book.with(at, (file) => {
-        const tip = file.log.tip(turn);
-        return tip === undefined ? 0 : file.log.path(tip).filter((entry) => entry.type === "turn").length;
-      });
+      const tip = loaded.log.tip(turn);
+      const count = tip === undefined ? 0 : loaded.log.path(tip).filter((entry) => entry.type === "turn").length;
       due = count > 0 && count % when.every === 0;
     }
     const command = when.trigger === "moment" ? when.command : undefined;

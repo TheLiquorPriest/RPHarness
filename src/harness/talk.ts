@@ -33,7 +33,7 @@ import { type JobCore, prepareJob } from "../jobs/run";
 import type { AgentOutcome } from "../loop";
 import type { RuleMemory } from "../files/api";
 import type { Joins } from "../loop/types";
-import { closingOf } from "../sessions/api";
+import { standingClosingOf } from "../sessions/api";
 import type { OpeningMark } from "./opening";
 import { readSettings } from "./settings";
 import { lines } from "./means";
@@ -226,10 +226,7 @@ export class Talks {
     });
     if (!reopened) return;
     // Its session's closing by the owner is taken back, as his Reopen takes it back.
-    await this.#d.core.book.with(scope, async (file) => {
-      for (let closing = closingOf(file); closing?.by === "user"; closing = closingOf(file)) file.add({ type: "reopened", parent: closing.id, closing: closing.id });
-      await file.settled();
-    });
+    if (scope.chat !== undefined) await this.#d.core.sessions.reopenSession({ user: scope.user, chat: scope.chat, session: scope.session });
   }
 
   /** The thread was at work: its record says when it last was. */
@@ -493,11 +490,12 @@ export class Talks {
       );
       if (closed === undefined) throw new Error(`There is no talk thread ${scope.session}: no message opened it.`);
       // Its session closes as the owner's close does, so his Sessions page says the same.
-      await this.#d.core.book.with(scope, async (file) => {
-        if (closingOf(file) !== undefined || file.header === undefined) return;
-        file.add({ type: "closed", parent: file.log.leaf, by: "user" });
-        await file.settled();
-      });
+      if (scope.chat !== undefined) {
+        const loaded = await this.#d.core.sessions.read(scope);
+        if (standingClosingOf(loaded.log) === undefined && loaded.header !== undefined) {
+          await this.#d.core.sessions.closeSession({ user: scope.user, chat: scope.chat, session: scope.session }, { by: "user" });
+        }
+      }
       return this.#view(scope, closed);
     },
   };

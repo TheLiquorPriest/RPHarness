@@ -300,11 +300,27 @@ export type CallBefore = { block: true } | { sleep: string[] } | { args: JsonObj
 /** How a call ended: its tool ran, with what it gave (`pictures`: its pictures were fitted to what the agent's model takes, how many it holds now and how many were left out), or it did not run, and why. */
 export type CallEnding = { ran: ToolContent[]; isError: boolean; pictures?: { fitted: number; left: number } } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
 
+/** Metadata carried onto Pi's `pi.tool-result` entry so Pi is the single session record (4.90). */
+export interface CallRecorded {
+  /** Result text before reports and reminders were appended for the model. */
+  text?: string;
+  reports?: string[];
+  /** Path, as agents see the files, of the file holding the whole answer (`ToolResult.kept`). */
+  file?: string;
+  /** The answer was cut to fit and its whole kept nowhere (`ToolResult.notKept`). */
+  notKept?: true;
+  /** When invoked through `tool_use`, the real tool name, arguments, and carrier marker. */
+  tool?: string;
+  args?: JsonValue;
+  via?: "tool_use";
+}
+
 /** What the model reads of a call, whether it failed, what the tool gave beside it, and whether the call ends the agent's work (a question, `ask_author`). */
 export interface CallAnswer {
   content: ToolContent[];
   isError: boolean;
   details?: JsonValue;
+  recorded?: CallRecorded;
   terminate: boolean;
 }
 

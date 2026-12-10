@@ -589,7 +589,7 @@ export class AgentRunner {
   /** Whether the tools its work holds as loaded were found again in this process (`#reload`). */
   #reloaded = false;
   /** Run-level compaction adopted from Pi Durable, awaiting emission at the first request actually carrying it (`Q11`). */
-  #pendingCompaction: { summary: string; reason: "would-not-fit" | "background" | "refused" | "asked"; before: number } | undefined;
+  #pendingCompaction: { id?: string; entryId: number; summary: string; reason: "would-not-fit" | "background" | "refused" | "asked"; before: number } | undefined;
   /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
   #rowRead = false;
   /** Its tools by name, as the model was told them. */
@@ -1812,7 +1812,8 @@ export class AgentRunner {
               ? "asked"
               : "would-not-fit";
       const before = typeof info.data["before"] === "number" ? info.data["before"] : 0;
-      this.#pendingCompaction = { summary, reason, before };
+      const id = typeof info.data["id"] === "string" ? info.data["id"] : undefined;
+      this.#pendingCompaction = { ...(id !== undefined ? { id } : {}), entryId: info.headId, summary, reason, before };
     }
   }
 
@@ -2145,7 +2146,13 @@ export class AgentRunner {
       if (pendingCompaction !== undefined) {
         this.#pendingCompaction = undefined;
         const after = requestTokens(context.messages, this.#ratio(), this.#o.terms.pictureTokens);
-        this.#o.compaction?.written(pendingCompaction.summary, { reason: pendingCompaction.reason, before: pendingCompaction.before, after });
+        this.#o.compaction?.written(pendingCompaction.summary, {
+          ...(pendingCompaction.id !== undefined ? { id: pendingCompaction.id } : {}),
+          entryId: pendingCompaction.entryId,
+          reason: pendingCompaction.reason,
+          before: pendingCompaction.before,
+          after,
+        });
         this.#o.compaction?.report("run", pendingCompaction.reason, pendingCompaction.before, after);
       }
       this.#o.channel?.begin();
@@ -2934,7 +2941,26 @@ export class AgentRunner {
     stint.results.set(id, taken.kept);
     stint.read.set(id, taken.read);
     stint.reading.set(id, tokensOf(taken.read.map((part) => (part.type === "text" ? part.text : "")).join(""), this.#ratio()));
-    const answer: CallAnswer = { content: taken.read, ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}), isError: taken.kept.error === true, terminate: false };
+    const keptText = taken.kept.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+    const readText = taken.read.map((part) => (part.type === "text" ? part.text : "")).join("");
+    const ranAs = carrier ? stint.ranAs.get(id) : undefined;
+    const carriedCall = carrier ? stint.carried.get(id) : undefined;
+    const namedCall = carriedCall !== undefined ? foundOf(carriedCall.args) : undefined;
+    const recordedTool = ranAs ?? (taken.kept.refused !== undefined ? namedCall?.name : undefined);
+    const recorded = {
+      ...(keptText !== readText ? { text: keptText } : {}),
+      ...(taken.kept.reports !== undefined && taken.kept.reports.length > 0 ? { reports: [...taken.kept.reports] } : {}),
+      ...(taken.kept.kept !== undefined ? { file: taken.kept.kept } : {}),
+      ...(taken.kept.notKept === true ? { notKept: true as const } : {}),
+      ...(recordedTool !== undefined ? { tool: recordedTool, ...(namedCall !== undefined ? { args: namedCall.args, via: "tool_use" as const } : {}) } : {}),
+    };
+    const answer: CallAnswer = {
+      content: taken.read,
+      ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}),
+      ...(Object.keys(recorded).length > 0 ? { recorded } : {}),
+      isError: taken.kept.error === true,
+      terminate: false,
+    };
     // A found tool's answer goes back through its carrier's call, which decides whether the work ends.
     if (found) return answer;
     return { ...answer, terminate: this.#ending(stint, id, ran) };

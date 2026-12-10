@@ -177,8 +177,8 @@ export interface TeamDeps {
   keep?(agent: AgentRef, kind?: "call" | "save"): KeepRequest | undefined;
   /** The run's compaction settings (§11): each agent the team makes is compacted on Pi Durable at any call that would not fit, as the lead is. None: its requests go out as set. */
   compaction?(): CompactionSettingsTerms;
-  /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
-  session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void;
+  /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`); `by` the call that started it, none for a job the owner started or a talk. None: no record is kept. */
+  session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number, conversation?: ConversationId): void;
   /** The characters to a token a session's start was laid at, as its opening names it (`SessionHeader.laidAt`); `standing` for a standing session's. Undefined where it names none. */
   laidAt?(session: string, standing: boolean): Promise<number | undefined>;
   /** A `delegate` call started a sub-agent: the call, its handle and its session, which a run that goes on with the turn makes it again from (`Team.goOn`). */
@@ -1220,7 +1220,7 @@ export class Team implements TeamWork {
     const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), ...(made.door !== undefined ? { door: made.door } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}), limits: made.limits, ...(made.placeHolder !== undefined ? { placeHolder: made.placeHolder } : {}), ...(made.runner.conversation !== undefined ? { conversation: made.runner.conversation } : {}), ...(made.cacheSession !== undefined ? { cacheSession: made.cacheSession } : {}) };
     if (member.placeHolder !== undefined) member.placeHolder.gate = () => this.#placeGate(member);
     this.#members.set(member.ref.id, member);
-    d.session?.(member.ref, "agent", parent, made.laidAt);
+    d.session?.(member.ref, "agent", parent, made.laidAt, made.runner.conversation);
     d.gauge?.(member.ref, made.limits);
     d.progress?.("delegate", {}, member.ref);
     return member;
@@ -1281,7 +1281,7 @@ export class Team implements TeamWork {
     const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
-    this.#d.session?.(made.ref, "job", parent, made.laidAt);
+    this.#d.session?.(made.ref, "job", parent, made.laidAt, made.runner.conversation);
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits };
   }
 
@@ -1313,7 +1313,7 @@ export class Team implements TeamWork {
     const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening, replaceBaseline }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
-    this.#d.session?.(made.ref, "talk", undefined, made.laidAt);
+    this.#d.session?.(made.ref, "talk", undefined, made.laidAt, made.runner.conversation);
     let told: Message | undefined;
     const { block } = seen;
     if (opened !== undefined && block !== undefined) {
@@ -2067,7 +2067,7 @@ export class Team implements TeamWork {
       handles.set(input.key, taken);
     }
     d.gauge?.(made.ref, made.limits);
-    d.session?.(made.ref, "standing", input.parent, made.laidAt);
+    d.session?.(made.ref, "standing", input.parent, made.laidAt, made.runner.conversation);
     // Its first request, the work its conversation goes on from and its input among it, is weighed as it is about to go, once its run's point did what it does; refused there, its input is taken out of its work, and its words go back to its inbox.
     const room = this.#room(made.ref, made.ref.definition, made.limits, [], () => this.#ratioOf(made.ref), await this.#load());
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) };

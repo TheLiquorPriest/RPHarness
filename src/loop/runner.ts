@@ -52,13 +52,29 @@ import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptToken
 import { ratioOn } from "../model/ratio";
 import { type ToolChanges, toolChangesOf } from "../model/tool-changes";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
+import { type CallStamp, stamp, stampOf } from "../durable/spent";
 import { PlaceLine } from "./line";
 import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
+
+/** Normalizes `RunnerOptions.opening` / `instructions` into the `LoopOpening` stored in Pi's `SystemEntry` `sections`. */
+function loopOpeningOf(o: Pick<RunnerOptions, "instructions" | "opening">): LoopOpening {
+  if (o.opening !== undefined) return o.opening;
+  const trimmed = o.instructions?.trimEnd() ?? "";
+  return { first: true, baseline: trimmed.trim() === "" ? [] : [{ key: "opening", text: trimmed }] };
+}
+
+/** The joined baseline text of a `LoopOpening`, matching Pi's `getSystemMessageText` byte-for-byte. */
+function openingTextOf(opening: LoopOpening): string {
+  return opening.baseline
+    .map((s) => s.text.trimEnd())
+    .filter((t) => t.trim() !== "")
+    .join("\n\n");
+}
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
 export function openingBlock(instructions: string | undefined, tools: readonly LoopTool[]): SystemMessage | undefined {
@@ -73,13 +89,17 @@ export function openingBlock(instructions: string | undefined, tools: readonly L
  * for one already made); a start that goes on from earlier work is weighed as its first request is
  * about to go (`WorkOptions.room`).
  */
-export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly Message[], charsPerToken: number): number {
-  return requestOf(openingBlock(o.instructions, o.tools ?? []), o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
+export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "opening" | "tools" | "context" | "prefill" | "terms">, start: readonly Message[], charsPerToken: number): number {
+  const loopOpening = loopOpeningOf(o);
+  const text = openingTextOf(loopOpening);
+  return requestOf(openingBlock(text === "" ? undefined : text, o.tools ?? []), loopOpening.first, o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
 }
 
 /** A first request's tokens, from its parts as a runner lays them. */
-function requestOf(opening: SystemMessage | undefined, context: readonly Message[], start: readonly Message[], prefill: Message | undefined, charsPerToken: number, pictureTokens: number): number {
-  const request = [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])];
+function requestOf(opening: SystemMessage | undefined, first: boolean, context: readonly Message[], start: readonly Message[], prefill: Message | undefined, charsPerToken: number, pictureTokens: number): number {
+  const request = first
+    ? [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])]
+    : [...context, ...(opening !== undefined ? [opening] : []), ...start, ...(prefill !== undefined ? [prefill] : [])];
   return requestTokens(request as Message[], charsPerToken, pictureTokens);
 }
 
@@ -161,6 +181,8 @@ export interface RunnerOptions {
   effortSet?: Effort;
   /** Its instructions, as its definition and the files it reads give them: with its tools, the opening block every request carries first. */
   instructions?: string;
+  /** Structured opening sections stored in Pi's `SystemEntry` `sections` (over `instructions`). */
+  opening?: LoopOpening;
   /**
    * The run's fixed context (§10.2), which every request carries right after the opening block and
    * ahead of the agent's own work: a lead's prompt, what its session carries and its briefing; a
@@ -204,14 +226,6 @@ export interface RunnerOptions {
   channel?: TextChannel;
   /** Keeps what its calls are sent, where the user's setting asks for it; none keeps nothing. */
   keep?: KeepRequest;
-  /**
-   * What of its opening block no longer stands, in the words it is told it (§5.2, R-128): asked
-   * before each request once it has made a call. When that is something other than it last said, it
-   * goes into the agent's work as a message, so an agent that goes on past an edit (a job's agent, a
-   * sub-agent continued) is told the file's new text in its next message, as the lead is in its next
-   * briefing.
-   */
-  changed?(): Promise<string>;
   /**
    * What is handed to it again before a request, once it has made a call (a file pinned for it that
    * changed since it was handed it, 4.103): a message that goes into its work after all its work so
@@ -269,6 +283,14 @@ export interface RunnerOptions {
    * Asked once in the agent's life: from then on every call of its goes there. None: a refused call
    * whose retries are spent ends the work.
    */
+  /** Whether this run's calls may ask for a lower-price deferred answer when nothing waits right away (`4.111`). */
+  deferred?: boolean;
+  /** Per-agent definition deferred override (`config.yml` `deferred`), resolved for this run (`4.111`). */
+  agentDeferred?: "on" | "off";
+  /** Whether the initial underlying model/provider supports `fetchDeferred` (`AgentModel.canDefer`). */
+  canDefer?: boolean;
+  /** Optional job clock pause callback (`pauseClock`), paused while a deferred call waits in `poll` (`4.111 (d)`). */
+  pauseClock?: () => () => void;
   fallback?(): Promise<RunsOn | { error: string }>;
   /** The child's place gate (`limits.turn.agentsAtOnce` and `limits.chat.agentsAtOnce`) asked at `beforeTurn`. */
   placeAt?: () => { until: Promise<void> } | undefined;
@@ -378,6 +400,8 @@ interface Stint {
   callStartedAt: number;
   /** What the call under way was sent: the request a provider's count of it is a count of. */
   callSent: readonly Message[];
+  /** Whether the run was taken up under its own run id (`resume` input): numbering continues on it. */
+  readonly resumed: boolean;
   /** The limit on one call's time, while the call is under way. */
   callTimer?: unknown;
   /** Tokens of what the model reads of this batch's calls, not yet in the transcript, by call id. */
@@ -500,6 +524,18 @@ interface Stint {
    */
   failure?: string;
   asked?: { call: string; question: JsonValue };
+  /** Remaining run time ceiling (`limits.seconds`), active milliseconds elapsed, and when the active timer last resumed (`4.111`). */
+  timeBudget?: number;
+  timeActiveMs: number;
+  timerStartedAt: number;
+  /** Releases the outer job clock pause while waiting on a deferred poll (`4.111 (d)`). */
+  resumeClock?: () => void;
+  /** Set while the current call is queued asynchronously with the provider (`call_deferred` -> terminal poll or fallback). */
+  deferring?: { since: number };
+  /** Set once a deferred poll resolved terminally, for `call_ended.deferred` (`4.111`). */
+  deferredResolved?: { waitedMs: number; billed: boolean };
+  /** Set once a timed-out deferred call fell back to an immediate request, for `call_ended.deferred` (`4.111 (c)`). */
+  deferredFallback?: { waitedMs: number };
   last?: AssistantMessage;
   timer?: unknown;
 }
@@ -540,14 +576,16 @@ export class AgentRunner {
   readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
-  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentWork.declared`). The run's point never touches it (R-119). */
+  /** The normalized opening sections stored in Pi's `SystemEntry` `sections`. */
+  readonly #loopOpening: LoopOpening;
+  /** The opening block laid first by Pi (`first: true`), updated when Pi lays the baseline `SystemEntry`. The run's point never touches it (R-119). */
   #opening: SystemMessage | undefined;
+  /** For a `first: false` writer, its opening block for token estimation (`startTokens`, `#atPoint`). */
+  readonly #writerOpening: SystemMessage | undefined;
   /** Its opening declares the tools as its loop's engine resolves them. */
   #declared = false;
   /** The run's fixed context (`RunnerOptions.context`), as the run's point last left it. */
   readonly #context: Message[];
-  /** What `changed` last said: the same is not told twice. */
-  #told = "";
   /** The settings decided for the request being prepared, which its call goes out with. */
   #settings: CallSettings = {};
   /** The provider's count of the last request it counted: an estimate of a later request starts from it. */
@@ -584,7 +622,7 @@ export class AgentRunner {
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
-    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
+    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}), ...(options.canDefer !== undefined ? { canDefer: options.canDefer } : {}) };
     this.#clock = options.trace.clock;
     this.#count = { terms: options.terms, connection: options.connection };
     options.trace.counts(options.agent.id, this.#count);
@@ -605,18 +643,27 @@ export class AgentRunner {
         alongside.push(heldOf(more));
       }
     }
-    this.#opening = openingBlock(options.instructions, options.tools ?? []);
+    this.#loopOpening = loopOpeningOf(options);
+    const openingText = openingTextOf(this.#loopOpening);
+    const initialBlock = openingBlock(openingText === "" ? undefined : openingText, options.tools ?? []);
+    this.#opening = this.#loopOpening.first ? initialBlock : undefined;
+    this.#writerOpening = this.#loopOpening.first ? undefined : initialBlock;
     this.#context = [...(options.context ?? [])];
-    // Its opening block, its tools and the run's fixed context go with each request as its work lays
-    // it (`LoopOptions.laid`): a seat writes the fixed context and what the gate put in place into its
-    // conversation's record, and lays each request from it.
+    // Its opening block lives in Pi's `SystemEntry` `sections`, and the run's fixed context and work
+    // go with each request as its seat lays them (`LoopOptions.laid`): a seat writes the baseline
+    // `SystemEntry`, fixed context and what the gate put in place into its conversation's record,
+    // and lays each request directly from it.
     const made: LoopOptions = {
       model: options.model,
       ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
+      opening: this.#loopOpening,
       prepareRequest: () => this.#prepare(),
       failedAttempt: (earlier) => this.#failedAttempt(earlier),
       gate: () => this.#gate(),
-      laid: () => ({ opening: this.#opening, fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
+      laid: () => ({ fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
+      laidOpening: (opening) => {
+        if (this.#loopOpening.first) this.#opening = opening;
+      },
       kept: () => this.#o.point?.kept?.(),
       restarted: (partial) => this.#restarted(partial),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
@@ -627,6 +674,20 @@ export class AgentRunner {
       identity: { attribution: null },
       // The count its requests are made at, as it stands when asked: a seat gives it Pi Durable with the model its conversation is configured to.
       estimate: () => estimateAt(this.#ratio(), this.#o.terms.pictureTokens),
+      stamp: {
+        run: options.trace.run,
+        scope: options.trace.scope,
+        agent: options.agent,
+        ...(options.operation !== undefined ? { operation: options.operation } : {}),
+        connection: options.connection,
+        ...(this.#opening !== undefined ? { openingTokens: requestTokens([this.#opening], options.terms.charsPerToken, options.terms.pictureTokens) } : {}),
+      },
+      deferred: {
+        policy: () => this.#deferredPolicy(),
+        onDeferred: (message) => this.#onDeferred(message),
+        onResolved: (message) => this.#onDeferredResolved(message),
+        onFallback: (info) => this.#onDeferredFallback(info),
+      },
     };
     const calls: LoopCalls = {
       before: (callId, tool, args, signal, pass) => this.#before(callId, tool, args, signal, pass),
@@ -732,7 +793,7 @@ export class AgentRunner {
    * is started.
    */
   startTokens(start: readonly Message[]): number {
-    return requestOf(this.#opening, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
+    return requestOf(this.#opening ?? this.#writerOpening, this.#loopOpening.first, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
   }
 
   /** Whether pi's loop has settled: nothing streaming, no tool running. */
@@ -759,7 +820,11 @@ export class AgentRunner {
         first = () => this.#open(stint, [message], options.submit);
       }
     } else if ("resume" in input) {
-      first = () => this.#pi.run(undefined, options.submit);
+      first = async () => {
+        const past = await this.#pi.stampedCalls?.(this.#o.trace.run, this.agent.id);
+        if (past !== undefined) this.#calls = Math.max(this.#calls, past);
+        await this.#pi.run(undefined, options.submit);
+      };
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#open(stint, input.messages, options.submit);
@@ -785,6 +850,7 @@ export class AgentRunner {
       callText: "",
       callThinking: "",
       callStartedAt: 0,
+      resumed: "resume" in input,
       callSent: [],
       reading: new Map(),
       callFrom: 0,
@@ -827,8 +893,12 @@ export class AgentRunner {
       hooked: false,
       estimated: false,
       unreported: undefined,
+      timeActiveMs: 0,
+      timerStartedAt: 0,
       ...(options.room !== undefined ? { room: options.room } : {}),
     };
+    if (this.#o.limits?.time !== undefined) stint.timeBudget = this.#o.limits.time;
+    stint.timerStartedAt = stint.startedAt;
     this.#stint = stint;
     this.#begun.resolve();
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
@@ -854,12 +924,7 @@ export class AgentRunner {
       // Its work goes on where its database kept it, after RPH started again (build 2), or where a run the host went on with left it.
       ...("resume" in input || options.resumed === true ? { resumed: true as const } : {}),
     });
-    const time = this.#o.limits?.time;
-    if (time !== undefined) {
-      stint.timer = this.#clock.setTimeout(() => {
-        this.#halt(stint, { status: "limit", hit: { limit: "time", per: "agent", max: time, value: this.#clock.now() - stint.startedAt, agent: this.agent } });
-      }, time);
-    }
+    if (stint.timeBudget !== undefined) this.#resumeRunTimer(stint);
     void this.#drive(stint, first);
     return { done: promise, stop: () => this.#halt(stint, { status: "stopped" }) };
   }
@@ -968,7 +1033,9 @@ export class AgentRunner {
     if (stint === undefined || stint.halt !== undefined) return;
     const piece = partial?.content.at(-1);
     const at: CallBreakPoint = piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
-    this.#emit(stint, { kind: "call_failed", call: this.#calls + 1, failure: "restarted", words: "", at, tries: 1, retries: 0, retried: true, wait: 0 });
+    const prior = partial !== undefined ? stampOf(partial) : undefined;
+    const call = stint.resumed ? (partial !== undefined && prior !== undefined ? (this.#calls = Math.max(this.#calls, prior.call)) : (this.#calls += 1)) : this.#calls + 1;
+    this.#emit(stint, { kind: "call_failed", call, failure: "restarted", words: "", at, tries: 1, retries: 0, retried: true, wait: 0 });
   }
 
   /**
@@ -1017,6 +1084,8 @@ export class AgentRunner {
   #finish(stint: Stint, failure: string | undefined): void {
     if (stint.timer !== undefined) this.#clock.clearTimeout(stint.timer);
     if (stint.callTimer !== undefined) this.#clock.clearTimeout(stint.callTimer);
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
     // pi's own words for calls the work ended before their step finished: recorded as they are.
     for (const [id, { tool, made, ms }] of stint.reworded) this.#ended(stint, id, tool, made, true, ms);
     stint.reworded.clear();
@@ -1214,7 +1283,10 @@ export class AgentRunner {
     try {
       // The tools its requests declare are its loop's, as its engine resolves them; they never change over its life.
       if (!this.#declared && this.#pi.declared !== undefined) {
-        this.#opening = createInitialSystemMessage(this.#o.instructions, await this.#pi.declared());
+        if (this.#loopOpening.first) {
+          const text = openingTextOf(this.#loopOpening);
+          this.#opening = createInitialSystemMessage(text === "" ? undefined : text, await this.#pi.declared());
+        }
         this.#declared = true;
       }
       const hold = this.#o.trace.hold;
@@ -1224,8 +1296,6 @@ export class AgentRunner {
         const own = stint.halt === undefined ? hold.agent?.(this.agent, this.#o.trace.scope) : undefined;
         if (own !== undefined) await this.#held(stint, own);
       }
-      const changed = this.#o.changed;
-      if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
       const again = this.#o.again;
       if (stint !== undefined && again !== undefined && stint.halt === undefined && this.#calls > 0) {
         const handed = await again();
@@ -1306,14 +1376,6 @@ export class AgentRunner {
     }
   }
 
-  /** What of its opening block no longer stands, when it is news: a message in its work. */
-  async #tellChanged(changed: () => Promise<string>): Promise<void> {
-    const text = await changed();
-    if (text === this.#told) return;
-    this.#told = text;
-    if (text !== "") this.#pi.state.messages = [...this.#pi.state.messages, this.#message([text], "reminder")];
-  }
-
   /** The request as it would go now: the opening block, the run's fixed context, then the agent's own work. */
   #request(): Message[] {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
@@ -1346,7 +1408,7 @@ export class AgentRunner {
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
     // The model layer's own estimate of the whole request as it is sent, the tools its opening block declares and a prefilled start it goes on from included, as its limits count it.
-    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -1527,6 +1589,7 @@ export class AgentRunner {
       }
       model = next?.model ?? on.model;
       if (next !== undefined && setting?.effort === undefined) level = levelOf(next.thinkingLevel, next.asked);
+      if (next?.canDefer !== undefined) this.#on = { ...on, canDefer: next.canDefer };
     }
     await this.#configure(model, level);
   }
@@ -1623,16 +1686,159 @@ export class AgentRunner {
     return this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
   }
 
+  #pauseRunTimer(stint: Stint): void {
+    if (stint.timer === undefined) return;
+    this.#clock.clearTimeout(stint.timer);
+    stint.timer = undefined;
+    stint.timeActiveMs += Math.max(0, this.#clock.now() - stint.timerStartedAt);
+  }
+
+  #resumeRunTimer(stint: Stint): void {
+    if (stint.timeBudget === undefined || stint.timer !== undefined || stint.halt !== undefined) return;
+    const max = stint.timeBudget;
+    const left = Math.max(0, max - stint.timeActiveMs);
+    stint.timerStartedAt = this.#clock.now();
+    stint.timer = this.#clock.setTimeout(() => {
+      this.#halt(stint, { status: "limit", hit: { limit: "time", per: "agent", max, value: max, agent: this.agent } });
+    }, left);
+  }
+
+  #deferredPolicy(): { maxWaitMs?: number; pollIntervalMs?: number } {
+    const d = this.#o.terms.deferred;
+    return {
+      ...(d?.waitMs !== undefined ? { maxWaitMs: d.waitMs } : {}),
+      ...(d?.pollMs !== undefined ? { pollIntervalMs: d.pollMs } : {}),
+    };
+  }
+
+  #deferAsk(): true | "15m" | "1h" | "24h" | undefined {
+    if (this.#o.deferred !== true || this.#on.canDefer !== true) return undefined;
+    const own = this.#o.agentDeferred;
+    let enabled: boolean;
+    if (own !== undefined) enabled = own === "on";
+    else {
+      const conn = this.#o.terms.deferred?.connections[this.#on.connection];
+      enabled = conn !== undefined && conn !== null ? conn === "on" : (this.#o.terms.deferred?.enabled === true);
+    }
+    if (!enabled) return undefined;
+    return this.#o.terms.deferred?.window ?? true;
+  }
+
+  #onDeferred(message: AssistantMessage): void {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined) return;
+    if (stint.callTimer !== undefined) {
+      this.#clock.clearTimeout(stint.callTimer);
+      stint.callTimer = undefined;
+    }
+    this.#pauseRunTimer(stint);
+    stint.resumeClock ??= this.#o.pauseClock?.();
+    const at = this.#clock.now();
+    stint.deferring = { since: at };
+    const pollMs = this.#o.terms.deferred?.pollMs ?? message.deferred?.pollAfterMs ?? 5000;
+    this.#emit(stint, {
+      kind: "call_deferred",
+      call: this.#calls,
+      model: message.model,
+      pollAt: at + pollMs,
+      ...(message.deferred?.expiresAt !== undefined ? { expiresAt: message.deferred.expiresAt } : {}),
+    });
+  }
+
+  #onDeferredResolved(message: AssistantMessage): void {
+    const stint = this.#stint;
+    if (stint === undefined) return;
+    const at = this.#clock.now();
+    if (!stint.calling) {
+      this.#calls += 1;
+      stint.usage.calls += 1;
+      stint.countedIn = this.#budget.begin();
+      stint.callText = "";
+      stint.callThinking = "";
+      stint.callStartedAt = at;
+      stint.callSent = this.#pi.state.messages;
+      stint.facts = undefined;
+      stint.shownAt = this.#o.channel?.shown.length ?? 0;
+      stint.unmade = false;
+      stint.price = undefined;
+      stint.estimated = false;
+      stint.unreported = undefined;
+      stint.callCache = undefined;
+      stint.callLayout = undefined;
+      stint.callFront = `${this.#on.model.id}\n${this.#fixed}`;
+      stint.callFrontSent = this.#fronts.has(stint.callFront);
+      stint.callFrom = this.#pi.state.messages.length;
+      stint.calling = true;
+      stint.writing.clear();
+      stint.sent.clear();
+      this.#emit(stint, {
+        kind: "call_started",
+        call: this.#calls,
+        connection: this.#on.connection,
+        model: this.#on.model.id,
+        deferred: this.#deferAsk() ?? true,
+        messages: this.#pi.state.messages.length,
+        tools: this.#tools.size,
+      });
+    }
+    const waitedMs = stint.deferring !== undefined ? Math.max(0, at - stint.deferring.since) : 0;
+    stint.deferring = undefined;
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
+    this.#resumeRunTimer(stint);
+    stint.callStartedAt = at;
+    const billed = message.usage.cost.totalFromProvider === true;
+    stint.deferredResolved = { waitedMs, billed };
+    if (!billed) {
+      stint.price = undefined;
+      message.usage = {
+        ...message.usage,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+      };
+    }
+    this.#complete(stint, this.#on.model, message);
+    if (!billed) {
+      message.usage = {
+        ...message.usage,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+      };
+    }
+  }
+
+  #onDeferredFallback(info: { waitedMs: number; reason: "wait" | "expired" }): void {
+    const stint = this.#stint;
+    if (stint === undefined) return;
+    const waitedMs = stint.deferring !== undefined ? Math.max(0, this.#clock.now() - stint.deferring.since) : info.waitedMs;
+    stint.deferring = undefined;
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
+    this.#resumeRunTimer(stint);
+    stint.deferredFallback = { waitedMs };
+    this.#emit(stint, {
+      kind: "call_deferred_fallback",
+      call: stint.calling ? this.#calls : this.#calls + 1,
+      waitedMs,
+      reason: info.reason,
+    });
+  }
+
   /** The model call pi's loop makes, wrapped: limits first, then the settings decided for its request, then a stream that ends the moment the work stops. */
   #call(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined): AssistantMessageEventStream {
     const out = createAssistantMessageEventStream();
     const stint = this.#stint;
     const signal = options?.signal;
+    const isFallback = stint !== undefined && stint.calling && stint.deferredFallback !== undefined && options?.deferred === false;
     let room: number | undefined;
-    if (stint !== undefined && stint.halt === undefined) {
+    if (stint !== undefined && stint.halt === undefined && !isFallback) {
       const before = this.#limitsBefore(model, context.messages);
       if ("hit" in before) this.#halt(stint, { status: "limit", hit: before.hit });
       else room = before.room;
+    } else if (stint !== undefined && stint.halt === undefined && isFallback) {
+      const limits = this.#o.limits ?? {};
+      const prompt = requestTokens(context.messages, this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+      const checked = this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
+      if ("hit" in checked) this.#halt(stint, { status: "limit", hit: checked.hit });
+      else room = checked.room;
     }
     const now = (): number => this.#clock.now();
     if (stint === undefined || stint.halt !== undefined || signal?.aborted === true) {
@@ -1640,10 +1846,12 @@ export class AgentRunner {
       endAborted(out, emptyAnswer(model, now()), () => {});
       return out;
     }
-    this.#calls += 1;
-    // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
-    stint.usage.calls += 1;
-    stint.countedIn = this.#budget.begin();
+    if (!isFallback) {
+      this.#calls += 1;
+      // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
+      stint.usage.calls += 1;
+      stint.countedIn = this.#budget.begin();
+    }
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1667,44 +1875,62 @@ export class AgentRunner {
     stint.calling = true;
     stint.writing.clear();
     stint.sent.clear();
-    this.#o.channel?.begin();
-    // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
-    try {
-      const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
-      const tools = getCurrentTools(context.messages);
-      const declared = JSON.stringify(tools);
-      stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
-      this.#emit(stint, {
-        kind: "call_started",
-        call: this.#calls,
-        connection: this.#on.connection,
-        model: model.id,
-        ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
-        ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
-        messages: context.messages.length,
-        tools: this.#tools.size,
-        ...(request !== undefined ? { request } : {}),
-        // The model layer's own estimate, so these weigh as its counts of a whole request do.
-        toolTokens: tokensOf(declared, this.#ratio()),
-        openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
-        parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
-        ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
-      });
-    } catch (error) {
-      stint.failure = error instanceof Error ? error.message : String(error);
-      throw error;
+    if (!isFallback) {
+      this.#o.channel?.begin();
+      // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
+      try {
+        const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
+        const tools = getCurrentTools(context.messages);
+        const declared = JSON.stringify(tools);
+        stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
+        const openingText = this.#loopOpening.first ? (this.#opening !== undefined ? contentText(this.#opening.content) : openingTextOf(this.#loopOpening)) : "";
+        const deferredAsk = options?.deferred === false ? undefined : this.#deferAsk();
+        this.#emit(stint, {
+          kind: "call_started",
+          call: this.#calls,
+          connection: this.#on.connection,
+          model: model.id,
+          ...(deferredAsk !== undefined ? { deferred: deferredAsk } : {}),
+          ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
+          ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
+          messages: context.messages.length,
+          tools: this.#tools.size,
+          ...(request !== undefined ? { request } : {}),
+          // The model layer's own estimate, so these weigh as its counts of a whole request do.
+          toolTokens: tokensOf(declared, this.#ratio()),
+          openingTokens: tokensOf(openingText, this.#ratio()),
+          parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
+          ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
+        });
+      } catch (error) {
+        stint.failure = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
     }
+    let stampedDetails: Record<string, unknown> | undefined;
+    const stampCall = (message: AssistantMessage): void => {
+      const info: CallStamp = { run: this.#o.trace.run, agent: this.agent, call: callNo, connection: this.#count.connection, model: model.id, ...(this.#o.operation !== undefined ? { operation: this.#o.operation } : {}), ...(stint.price !== undefined ? { priced: true as const } : {}) };
+      stampedDetails = stamp(message, stint.callStartedAt, info);
+    };
+    const callNo = this.#calls;
     let source: Promise<AssistantMessageEventStream>;
     try {
+      const deferEligible = this.#o.deferred === true && options?.deferred !== false;
       const layered: SimpleStreamOptions & LayerOptions = {
         ...options,
         ...streamSettings(settings),
+        ...(deferEligible ? { deferEligible: true } : {}),
+        ...(options?.deferred === false ? { deferred: false } : {}),
         heard: (event) => {
           if (event.kind === "call_unmade") stint.unmade = true;
-          else if (event.kind === "priced") stint.price = event.price;
+          else if (event.kind === "priced") {
+            stint.price = event.price;
+            if (stampedDetails !== undefined) stampedDetails["priced"] = true;
+          }
           // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
           else if (event.kind === "connection_stand_in") {
             this.#count.connection = event.used;
+            if (stampedDetails !== undefined) stampedDetails["connection"] = event.used;
             this.#emit(stint, event);
           } else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
@@ -1718,7 +1944,10 @@ export class AgentRunner {
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
-        cache: { ...this.#o.cache?.(), ...(this.#o.instructions !== undefined && this.#o.instructions !== "" ? { opening: this.#o.instructions } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
+        cache: (() => {
+          const text = this.#loopOpening.first ? (this.#opening !== undefined ? contentText(this.#opening.content) : openingTextOf(this.#loopOpening)) : "";
+          return { ...this.#o.cache?.(), ...(text !== "" ? { opening: text } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id };
+        })(),
         // The call is fitted at this agent's ratio, as every count of its own is: read once the layer has said which connection carries it, so a stand-in's call is fitted at the stand-in's.
         ratio: () => this.#ratio(),
       };
@@ -1726,7 +1955,10 @@ export class AgentRunner {
     } catch (error) {
       source = Promise.reject(error);
     }
-    void pump(source, out, signal, model, now, (message) => this.#complete(stint, model, message));
+    void pump(source, out, signal, model, now, (message) => {
+      stampCall(message);
+      this.#complete(stint, model, message);
+    }, stampCall);
     return out;
   }
 
@@ -1926,6 +2158,14 @@ export class AgentRunner {
           if (message.stopReason === "error" || message.stopReason === "aborted" || cutToFit) this.#o.channel?.cut();
           else this.#o.channel?.end(message);
         }
+        const deferredInfo =
+          stint.deferredResolved !== undefined
+            ? { waitedMs: stint.deferredResolved.waitedMs, ...(stint.deferredResolved.billed ? { billed: true as const } : {}) }
+            : stint.deferredFallback !== undefined
+              ? { waitedMs: stint.deferredFallback.waitedMs, ...(message.usage.cost.totalFromProvider === true ? { billed: true as const } : {}), fallback: true as const }
+              : undefined;
+        stint.deferredResolved = undefined;
+        stint.deferredFallback = undefined;
         const thinking = thinkingOf(message);
         this.#emit(stint, {
           kind: "call_ended",
@@ -1941,6 +2181,7 @@ export class AgentRunner {
           stop: stint.cut !== undefined ? "cut" : cutToFit ? "length" : message.stopReason,
           usage: used,
           ms: this.#clock.now() - stint.callStartedAt,
+          ...(deferredInfo !== undefined ? { deferred: deferredInfo } : {}),
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
           ...(parts !== undefined ? { parts } : {}),
@@ -3152,7 +3393,7 @@ function endAborted(out: AssistantMessageEventStream, partial: AssistantMessage,
  * it has to make up itself carries the host's clock's time (`now`). Every answer it ends with is
  * first given what its call spent (`complete`), so that pi records what the harness counts.
  */
-async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void): Promise<void> {
+async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void, onPartial?: (partial: AssistantMessage) => void): Promise<void> {
   let partial: AssistantMessage | undefined;
   let open = true;
   const abort = (): void => {
@@ -3169,20 +3410,21 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
       if (event.type === "done" || event.type === "error") {
         open = false;
         const message = event.type === "done" ? event.message : event.error;
-        complete(message);
+        if (message.stopReason !== "deferred") complete(message);
         out.push(event);
         out.end(message);
         return;
       }
+      onPartial?.(event.partial);
       partial = event.partial;
       out.push(event);
     }
     if (!open) return;
     const message = await inner.result();
     open = false;
-    complete(message);
+    if (message.stopReason !== "deferred") complete(message);
     if (message.stopReason === "error" || message.stopReason === "aborted") out.push({ type: "error", reason: message.stopReason, error: message });
-    else out.push({ type: "done", reason: message.stopReason === "pending" ? "stop" : message.stopReason, message });
+    else out.push({ type: "done", reason: message.stopReason === "pending" || message.stopReason === "deferred" ? "stop" : message.stopReason, message });
     out.end(message);
   } catch (error) {
     if (!open) return;

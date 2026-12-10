@@ -154,6 +154,7 @@ export function runsOn(o: Order, list: ConnectionList | undefined): RunsOnResolv
     skills[entry.name] = { mode: entry.state as SkillMode, from: { by: "key", source: entry.source, ours: entry.ours } };
   }
   const cache = o.keys.key("config", "cacheRetention");
+  const deferred = o.keys.key("config", "deferred");
   const atOnce = o.keys.key("config", "jobs.atOnce");
   const inForce = typeof o.profile === "string" && o.profiles.has(o.profile) ? o.profile : null;
   return {
@@ -161,6 +162,7 @@ export function runsOn(o: Order, list: ConnectionList | undefined): RunsOnResolv
     model: runModel(o, view),
     effort: runEffort(o, on),
     ...(typeof cache?.value === "string" ? { cacheRetention: { value: cache.value as NonNullable<RunsOnResolved["cacheRetention"]>["value"], from: keyed(cache) } } : {}),
+    ...(deferred !== undefined ? { deferred: { value: (deferred.value === "on" || deferred.value === "off" ? deferred.value : null), from: keyed(deferred) } } : {}),
     sampling,
     limits: runLimits(o),
     ...(typeof atOnce?.value === "number" ? { jobsAtOnce: { value: atOnce.value, from: keyed(atOnce) } } : {}),

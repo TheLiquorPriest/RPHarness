@@ -51,12 +51,12 @@ import { codemodeAllowed } from "../tools/codemode";
 import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
+import { desiredSections, DELEGATION_PART, GIVEN_PART, guidanceChangedLine, leadOpening, type OpeningBlock, openingChangedShare, openingOf, openingSectionsOf, ownFolderOf, pinsOf, shouldRemakeOpening } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
+import { toToolDeclaration } from "@earendil-works/pi-ai";
 import type { WorkflowEvent } from "../tools/base/workflow";
-import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
 import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptSlices, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
@@ -70,7 +70,7 @@ import { assistantMessage, fitPrompt, type PictureFits, promptMessages, promptTe
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
-import type { UsageBook } from "./usage";
+import { deadRunSummary, flushTurnDead, type UsageBook } from "./usage";
 import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
@@ -448,7 +448,7 @@ export class Turn {
   /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */
-  #earlier: { usage: Usage; ms: number } | undefined;
+  #earlier: { usage: Usage; ms: number; runs?: string[] } | undefined;
   #settings: Settings = DEFAULT_SETTINGS;
   #keep: KeepAlive | undefined;
   /** The agents' thinking on its way to the chat's thinking block, where the sink takes it (`progress.thinking`). */
@@ -713,7 +713,8 @@ export class Turn {
     this.#letGo();
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22). Its own agents' is what it reports; what its limits held counts the pieces tagged with it while its runs were open besides.
     const begun = this.#file?.log.turn(this.scope.turn);
-    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
+    const runs = [...new Set([...(this.#earlier?.runs ?? []), ...(!this.#refusedResume ? [this.run] : [])])];
+    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ...(runs.length > 0 ? { runs } : {}), ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
     const cause = this.#desk.released ? undefined : this.#left && !(await this.#stopWon()) ? "restart" : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
@@ -1002,6 +1003,7 @@ export class Turn {
     this.#file = file;
     // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the file is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
     // Its limits go on from what they held when the turn's earlier runs ended (a mark written before the two were kept apart held one), with what the pieces count into them since the turn was open besides; its own count, what it reports, from what its own agents had spent.
+    // If resuming a parked turn from a crash/close, check refusal first before settling parked spend so `haltedRun` still sees the crashed entry.
     const earlier = file.log.spent(scope.turn);
     this.#earlier = earlier;
     const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
@@ -1010,6 +1012,25 @@ export class Turn {
     this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
     const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(file, req.resume, settings);
+    if (refusal === undefined && this.#seat.seat.kept) {
+      if (req.resume !== undefined) {
+        const conv = await this.#seat.seat.find(scope.session, this.#waits(this.#seat.seat));
+        if (conv !== undefined) await this.#seat.seat.settleParked(conv, true, this.#waits(this.#seat.seat));
+      }
+      const ownDead = this.#seat.seat.takeTurnDead(scope.turn);
+      const runs = [...(this.#earlier?.runs ?? [])];
+      let addedMs = 0;
+      for (const dead of ownDead) {
+        if (runs.includes(dead.run)) continue;
+        const summary = deadRunSummary(dead);
+        this.#limits.carry({ used: summary.usage, rounds: summary.rounds });
+        this.#budget.carry({ used: summary.usage, rounds: summary.rounds });
+        addedMs += summary.ms;
+        if (!this.#seat.seat.hasParkedRun(dead.run)) runs.push(dead.run);
+      }
+      if (ownDead.length > 0) this.#earlier = { usage: { ...this.#budget.used }, ms: (this.#earlier?.ms ?? 0) + addedMs, ...(runs.length > 0 ? { runs } : {}) };
+      await flushTurnDead(this.#c.book, this.#seat.seat, this.#seat.seat.takeTurnDead());
+    }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
     const going = this.#resuming;
     this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
@@ -1224,16 +1245,41 @@ export class Turn {
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
-    // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    // Where a file or tool declaration it was made from changed since, weigh the changed share against `sessions.openingChangedShare`: past it (or at 0), remake the opening afresh and emit `guidance_changed`; otherwise keep the cached opening K and let Pi's prompt sections lay per-part updates after the briefing.
     this.#opensAt = ratioOn(callTerms(settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), connection.label);
-    const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
-    if (opening === undefined || change !== undefined) {
+    let openingUpdated = false;
+    let currentLeadBlock: OpeningBlock | undefined;
+    if (opening === undefined) {
       const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
+    } else {
+      const nowTools = await worded(registry.hold(definition.tools).tools, guidance.as(definition.name));
+      const nowOwn = await ownFolderOf(this.#env.files, this.scope, this.#lead, nowTools);
+      const nowBlock = await openingOf({
+        guidance,
+        agent: req.lead,
+        definition,
+        tools: nowTools,
+        ratio: this.#opensAt,
+        isTool: (name) => registry.has(name),
+        skills: definition.skills,
+        ...(contract !== undefined ? { contract: { part: template(contract)!, form: opening.form } } : {}),
+        ...(nowOwn !== undefined ? { own: nowOwn } : {}),
+      });
+      const measured = openingChangedShare(opening, nowBlock, nowTools.map(toToolDeclaration), this.#opensAt);
+      if (shouldRemakeOpening(settings.sessions.openingChangedShare, measured)) {
+        const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
+        if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
+        opening = opened;
+        file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
+        this.#guidanceChanged = guidanceChangedLine(measured.change ?? { changed: [], off: [] }, lines(notices));
+      } else if (measured.hasChange) {
+        openingUpdated = true;
+        currentLeadBlock = nowBlock;
+      }
     }
-    if (change !== undefined) this.#guidanceChanged = guidanceChangedLine(change, lines(notices));
     session.openings.set(req.lead, opening);
     this.#opening = opening;
     this.#texts = await this.#textsOf(req.lead);
@@ -1525,6 +1571,25 @@ export class Turn {
             find: async (names) => await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice),
             lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
           });
+    const initialLeadBlock = currentLeadBlock;
+    let firstOpeningCheck = true;
+    const leadOpeningConfig = {
+      first: true,
+      baseline: openingSectionsOf(opening),
+      ...(notices !== undefined ? { notices } : {}),
+      ...(openingUpdated ? { checkFirst: true } : {}),
+      current: async () => {
+        if (firstOpeningCheck && initialLeadBlock !== undefined) {
+          firstOpeningCheck = false;
+          return { sections: desiredSections(opening, initialLeadBlock), ...(notices !== undefined ? { notices } : {}) };
+        }
+        firstOpeningCheck = false;
+        const fresh = loadGuidance(env.files, scope);
+        const [curDef, curContract, curNotices] = await Promise.all([fresh.definition(req.lead), fresh.as(req.lead).part("reply-contract"), fresh.as(req.lead).part("notices")]);
+        const curBlock = await this.#leadBlock(fresh, curDef ?? definition, template(curContract), opening);
+        return { sections: desiredSections(opening, curBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
+      },
+    };
     const leadOptions: Omit<RunnerOptions, "loop"> = {
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: this.#lead,
@@ -1537,7 +1602,7 @@ export class Turn {
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: leadTerms,
-      instructions: opening.text,
+      opening: leadOpeningConfig,
       context: messages,
       tools: declared,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
@@ -1586,6 +1651,7 @@ export class Turn {
     if (resuming === undefined || req.resume === undefined) {
       // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
       if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run left parked by a restart was ended: a new turn of its session began, and its work so far is kept.", { session: scope.session, turn: scope.turn });
+      await flushTurnDead(this.#c.book, seat, seat.takeTurnDead());
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
@@ -1637,7 +1703,7 @@ export class Turn {
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
     this.#handedWorkflows(block);
-    const changed = joined([this.#guidanceChanged, workflowsChangedText(opening.workflows, block.workflows, await guidance.part("notices"))]);
+    const changed = this.#guidanceChanged;
     const rulesDue = joined(due);
     const noticesText = this.#prompt === undefined ? [] : noticeLines(this.#prompt, await noticeWords(guidance));
     // The host's parts by name, and by the same name with "-" as "_", as a template names a field.
@@ -2720,6 +2786,7 @@ export class Turn {
     const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<Message, number>();
+    const promptContext: Message[] = [];
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
     const prefilled = givesPrompt && req.prefill !== undefined && req.prefill !== "";
     if (givesPrompt) {
@@ -2730,7 +2797,7 @@ export class Turn {
       const converted = { ...made, messages: await this.#fitPictures(made.messages, model.model) };
       this.#picturesLeft(ref, parent, converted.pictures);
       converted.messages.forEach((message, index) => promptAt.set(message, index));
-      messages.push(...converted.messages.map((message) => placed(message, "prompt")));
+      promptContext.push(...converted.messages.map((message) => placed(message, "prompt")));
       if (req.prompt.length > 0) {
         const refs = definition.given.filter((item) => item.startsWith("prompt:*"));
         given.push(...refs);
@@ -2738,7 +2805,7 @@ export class Turn {
         sent.push(...refs.map((ref_) => ({ name: ref_, tokens, from: "definition" as const })));
       }
     }
-    if (block.text !== "") messages.push(placed(systemMessage(block.text, at), "opening"));
+    const writerOpening = { first: !givesPrompt || promptContext.length === 0, baseline: block.sections };
     // Everything else its definition's `given:` names but its own blocks (the prompt, the brief), and
     // each file pinned for it, read whole now, as a sub-agent's run is handed them (R-174).
     const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item, from: "definition" as const })), ...(await pinsOf(guidance, name, env.log))];
@@ -2760,7 +2827,7 @@ export class Turn {
     // Never cut, never silent (§10.5): its first request (the prompt, its block, what it is given, its brief and the prefilled start), as its runner will count it, against its model's window less the reserve for its reply; past it, it is not made and its caller is told the sizes, to decide.
     const contextWindow = model.limits.contextWindow?.tokens;
     if (contextWindow !== undefined && contextWindow > 0) {
-      const size = firstRequestTokens({ tools, terms }, messages, ratio);
+      const size = firstRequestTokens({ opening: writerOpening, context: promptContext, tools, terms }, messages, ratio);
       const room = contextWindow - this.#settings.compaction.reserveTokens;
       if (size > room) return { tooLarge: { size, room, ratio } };
     }
@@ -2799,6 +2866,8 @@ export class Turn {
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms,
+      opening: writerOpening,
+      ...(promptContext.length > 0 ? { context: promptContext } : {}),
       tools,
       texts: await this.#textsOf(name),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),

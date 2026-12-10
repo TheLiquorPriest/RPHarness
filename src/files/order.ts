@@ -53,7 +53,7 @@ export function withPromptBase(chain: Chain): Chain {
 
 /** The keys whose `~` takes back what the user's farther levels set, so the next source decides (section 3.1's table); every other key's `~` is a value of none. */
 const TAKEN_BACK: Readonly<Partial<Record<FolderFileKind, (path: string) => boolean>>> = {
-  config: (path) => path === "connection" || path === "cacheRetention" || path.startsWith("sampling.") || path === "jobs.atOnce" || path === "profile" || path === "weightyProfile",
+  config: (path) => path === "connection" || path === "cacheRetention" || path === "deferred" || path.startsWith("sampling.") || path === "jobs.atOnce" || path === "profile" || path === "weightyProfile",
 };
 
 /** Which of the user's places stand over a whole file for a key (section 8.2): every level's, those at its level or nearer, or none. */

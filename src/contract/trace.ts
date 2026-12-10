@@ -347,7 +347,19 @@ export type TraceEvent =
    * characters add up to the whole request the model layer was handed; `sinceLast`: milliseconds
    * since this agent's last request ended, absent on its first.
    */
-  | { kind: "call_started"; call: number; connection: string; model: string; sampling?: Sampling; maxTokens?: number; messages: number; tools: number; request?: string; toolTokens?: number; openingTokens?: number; parts?: RequestPart[]; sinceLast?: number }
+  | { kind: "call_started"; call: number; connection: string; model: string; deferred?: true | "15m" | "1h" | "24h"; sampling?: Sampling; maxTokens?: number; messages: number; tools: number; request?: string; toolTokens?: number; openingTokens?: number; parts?: RequestPart[]; sinceLast?: number }
+  /**
+   * A model call asked the provider for a deferred answer and was queued asynchronously (`4.111`):
+   * the host sleeps until `pollAt` (and no longer than `calls.deferredWaitSeconds` or `expiresAt`).
+   * Emitted once when the call enters deferred polling, never again on intermediate polls or restarts.
+   */
+  | { kind: "call_deferred"; call: number; model: string; pollAt: number; expiresAt?: number }
+  /**
+   * A deferred call waited past `calls.deferredWaitSeconds` (`wait`) or past its provider handle's
+   * expiration (`expired`) without a terminal answer, so the deferred handle was cancelled and the
+   * same call is sent immediately as an ordinary request (`4.111 (c)`).
+   */
+  | { kind: "call_deferred_fallback"; call: number; waitedMs: number; reason: "wait" | "expired" }
   /**
    * A model call's answer, whole: its text, its thinking where the provider gave it, its tool calls,
    * why it stopped, its tokens, its time; or its failure. `cache`: what it asked of its provider's
@@ -362,7 +374,7 @@ export type TraceEvent =
    * its stream last said it spent, which may be less than it did: `cutShort`, so a page can say "at
    * least".
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; answerCost?: number; pastWindow?: true; cutToFit?: true; cutShort?: true }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; answerCost?: number; pastWindow?: true; cutToFit?: true; cutShort?: true; deferred?: { waitedMs: number; billed?: true; fallback?: true } }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.

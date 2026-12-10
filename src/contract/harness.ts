@@ -1136,6 +1136,7 @@ export interface RunsOnResolved {
   model: { value: string | null; from: RunSource };
   effort: { value: Effort | null; from: RunSource };
   cacheRetention?: { value: "none" | "short" | "long" | "auto"; from: RunSource };
+  deferred?: { value: "on" | "off" | null; from: RunSource };
   sampling: Record<string, { value: number; from: RunSource }>;
   limits: Partial<Record<keyof DefinitionLimitsView, { value: number | null; from: RunSource }>>;
   jobsAtOnce?: { value: number; from: RunSource };

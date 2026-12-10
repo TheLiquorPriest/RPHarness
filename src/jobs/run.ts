@@ -19,7 +19,7 @@ import type { LiveHub } from "../harness/live";
 import { lines, refusalFallback, type RunMeans, runMeans, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
-import { type DaySpend, storedUsage, type UsageBook } from "../harness/usage";
+import { type DaySpend, emitDeadTrace, storedUsage, type UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
 import type { External } from "../external";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
@@ -333,9 +333,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const runOf = (agent: AgentRef): RunAs => (agent.key !== undefined ? (agent.key === firstAt.key ? firstRun() : { session: agent.key, ways: ["session"] }) : agent.id === firstAt.id ? firstRun() : team.runOf(agent.id));
   /** The place the job's first agent holds in the chat's line while it works (`limits.chat.agentsAtOnce`), once it has one. */
   let firstPlace: HeldPlace | undefined;
-  /** While its run waits for a place in the chat's line, its time does not run: what holds its clock, once its run runs. */
+  /** While its run waits for a place in the chat's line, or for a deferred provider answer, its time does not run: what holds its clock, once its run runs. */
   let pauseClock: (() => () => void) | undefined;
   const lined = (): (() => void) => pauseClock?.() ?? (() => undefined);
+  /** Whether runs here may ask for deferred lower-price answers: detached background jobs and work owed with no open turn waiting; never a talk with the owner. */
+  const canDefer = (): boolean => ask.talk === undefined && ask.owner?.turn?.() === undefined;
   /** Its run is under way: what binds a piece its words wake (`CauseRun.bond`) holds while it is. */
   let running = false;
   /** The limit its time reached, once it has. */
@@ -644,6 +646,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     keep: (agent, kind) => runs.keep(agent, kind),
     // A job's agents are compacted at any call that would not fit, as a turn's are (§11).
     compaction: () => settings.compaction,
+    deferred: canDefer,
+    pauseClock: lined,
     ...(ask.talk === undefined && ask.owner === undefined ? { job: ask.id } : {}),
     slice: promptSlice(prompt, guidance),
     slices: promptSlices(prompt, guidance),
@@ -1089,6 +1093,18 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
         // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
         const resumed = seated?.resumed === true;
+        if (resumed && seated?.takeUpCalls !== undefined && keepsSpent) {
+          const deadRuns = await seated.takeUpCalls();
+          if (deadRuns.length > 0) {
+            const allCalls = deadRuns.flatMap((d) => d.calls);
+            const untold = await madeUp(allCalls);
+            const byKey = new Map(untold.map((c) => [`${c.key.agent}:${c.key.call}`, c] as const));
+            for (const dead of deadRuns) {
+              const ownUntold = dead.calls.filter((c) => byKey.has(`${c.key.agent}:${c.key.call}`));
+              emitDeadTrace(dead, ownUntold, (record) => trace.port.event(record), env.clock.now());
+            }
+          }
+        }
         let messages: Message[] = first.told !== undefined ? [first.told] : [];
         // The line it goes on under: what a job that goes on adds to its earlier work, taken out again where its start is refused.
         const goesOnUnder: Message[] = [];

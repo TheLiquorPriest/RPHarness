@@ -100,6 +100,7 @@ import { type OpeningKey, requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
 import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
+import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
 import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
@@ -425,17 +426,6 @@ const HOLD = defineSignal({ name: "rph.hold", version: 1, schema: obj({}) });
 /** Raised to a helper's gate when its place among the agents at once (`limits.turn.agentsAtOnce` / `limits.chat.agentsAtOnce`) is granted. */
 const PLACE = defineSignal({ name: "rph.place", version: 1, schema: obj({}) });
 
-/** The last settled outcome of a helper stretch on its conversation, for a parked caller waking after a restart. */
-const HELPER_OUTCOME = defineDoc<{ requestId?: string; outcome?: JsonObject }>({
-  kind: "rph.helper-outcome",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  initial: () => ({}),
-  checkpointWhen: () => true,
-});
-
 /** Started sub-agent members of a caller's conversation, by handle, so a restart keeps handles reachable for `agent_message` and `agent_drop`. */
 const MEMBERS = defineDoc<{ members: Record<string, JsonObject> }>({
   kind: "rph.members",
@@ -542,6 +532,8 @@ export class Seat {
   readonly #ready = new WeakMap<SeatWork, Promise<void>>();
   /** How each loop's work begins, until its first run has written it. */
   readonly #begins = new WeakMap<SeatWork, Begin>();
+  /** Earlier-build carry deferred to the first `beforeTurn` gate when an `rph.said` submission started the generation ahead of `Seat.run`. */
+  readonly #carryAtGate = new WeakMap<SeatWork, Extract<Begin, { from: "carry" | "carry-view" }>>();
   /** What a run taken up was started with, which its gate writes as the work's own inputs. */
   readonly #written = new WeakSet<Message>();
   /** The hashes of the texts each conversation's record holds for its windows' states (`keptData`), by the conversation, as read and written here. */
@@ -804,12 +796,18 @@ export class Seat {
       return await this.#captureState(conversation, generation.record);
     };
     const now = Date.now();
-    // First pass: classify root/top-level conversations (turns, jobs, talks, standing stretches); defer potential helper/target conversations owned or awaited by parked tool tasks or `rph.said` reporters.
+    // First pass: classify root/top-level conversations (turns, jobs, talks, standing stretches); defer potential helper/target conversations owned or awaited by parked tool tasks, `rph.said` reporters, or `rph.helper` async helper reporters.
     const parkedTools = new Map<TaskId, (typeof tasks)[number]>();
+    const asyncHelpers = new Map<TaskId, (typeof tasks)[number]>();
     for (const task of tasks) {
       const status = task.record.state.status;
       if (status === "terminal" || status === "completing") continue;
       if (task.record.kind === SAID) {
+        parkedTools.set(task.record.id, task);
+        continue;
+      }
+      if (task.record.kind === HELPER) {
+        asyncHelpers.set(task.record.id, task);
         parkedTools.set(task.record.id, task);
         continue;
       }
@@ -874,7 +872,12 @@ export class Seat {
       // One with no record of what it is was begun by no work of this build (a build before it wrote none): it is ended as an earlier build's is, and what it was part of goes on from its own record.
       ended?.(conversation, kind, earlier || takeable);
     }
-    // Second pass: propagate survival from surviving parent conversations to helper conversations awaited by their parked tool tasks (transitively for nested helpers).
+    // Second pass: propagate survival from surviving parent conversations to helper conversations awaited by their parked tool tasks (transitively for nested helpers), plus `rph.helper` conversations belonging to standing sessions at rest (`wakeStarter: true`).
+    const asyncSurvives = (task: (typeof tasks)[number] | undefined): boolean => {
+      if (task === undefined || !asyncHelpers.has(task.record.id)) return false;
+      const input = task.record.input as Partial<HelperReporterInput> | undefined;
+      return input?.wakeStarter === true && named.has(task.record.conversationId);
+    };
     let added = true;
     while (added) {
       added = false;
@@ -883,11 +886,11 @@ export class Seat {
         if (surviving.has(conversation)) continue;
         const owner = item.owner;
         const ownerParked = owner !== undefined ? parkedTools.get(owner) : undefined;
-        const keptByOwner = ownerParked !== undefined && surviving.has(ownerParked.record.conversationId);
+        const keptByOwner = ownerParked !== undefined && (surviving.has(ownerParked.record.conversationId) || asyncSurvives(ownerParked));
         const keptByNotify = submissions.some((sub) => {
           if (sub.conversationId !== conversation || sub.notify === undefined) return false;
           const waiting = parkedTools.get(sub.notify.taskId);
-          return waiting !== undefined && surviving.has(waiting.record.conversationId);
+          return waiting !== undefined && (surviving.has(waiting.record.conversationId) || asyncSurvives(waiting));
         });
         if (keptByOwner || keptByNotify) {
           surviving.add(conversation);
@@ -1202,8 +1205,8 @@ export class Seat {
     return out;
   }
 
-  /** Unedited active `rph.said` entries in `conversation`'s current context whose ids are not in `seen`. */
-  async newSaidEntries(conversation: ConversationId, seen: ReadonlySet<number>): Promise<{ entryId: EntryId; data: SaidData; timestamp: number }[]> {
+  /** Unedited active `rph.said` entries in `conversation`'s current context whose ids are not in `seen` (and whose item `data.id`s are not in `seenIds`). */
+  async newSaidEntries(conversation: ConversationId, seen: ReadonlySet<number>, seenIds?: ReadonlySet<string>): Promise<{ entryId: EntryId; data: SaidData; timestamp: number }[]> {
     const handle = await this.#conversation(conversation, this.own);
     const view = await handle.context(this.own);
     const out: { entryId: EntryId; data: SaidData; timestamp: number }[] = [];
@@ -1213,7 +1216,8 @@ export class Seat {
       if (contrib?.length !== 1 || entry.model?.length !== 1) return;
       if (sentOf(contrib[0]!) !== sentOf(entry.model[0]!)) return;
       const data = saidDataOf(entry);
-      if (data !== undefined) out.push({ entryId: entry.id, data, timestamp: contrib[0]!.timestamp });
+      if (data === undefined || seenIds?.has(data.id)) return;
+      out.push({ entryId: entry.id, data, timestamp: contrib[0]!.timestamp });
     });
     return out;
   }
@@ -1544,6 +1548,67 @@ export class Seat {
   }
 
   /**
+   * Flushes an earlier-build carry (`rph.carried-work` under a fresh `pi.reset` head, plus baseline
+   * `SystemEntry` and re-placed waking `rph.said` entries) at the first `beforeTurn` gate when an
+   * `rph.said` submission woke the conversation before `Seat.run` could run `#begin`.
+   */
+  async syncCarry(loop: SeatWork): Promise<boolean> {
+    const carry = this.#carryAtGate.get(loop);
+    if (carry === undefined) return false;
+    this.#carryAtGate.delete(loop);
+    const context = this.own;
+    const handle = await this.#conversation(loop.conversation, context);
+    const keys = await loop.refreshOpening();
+    const newKeys = loop.unpersistedOpeningKeys();
+    if (newKeys !== undefined) {
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(SECTION_KEYS, loop.conversation);
+        doc.keys = { ...doc.keys, ...newKeys };
+      }, context);
+      loop.markOpeningKeysPersisted(Object.keys(newKeys));
+    }
+    const sectionsExt = this.#sectionsOf(keys);
+    if (this.#sectionExt.get(loop) !== sectionsExt.name) {
+      const wraps = this.#wrapExt.get(loop);
+      await handle.configure({ extensions: { add: wraps !== undefined ? [wraps, sectionsExt] : [sectionsExt] } }, context);
+      this.#sectionExt.set(loop, sectionsExt.name);
+    }
+    const view = await handle.context(context);
+    const live = await this.harness.snapshot(LiveDoc, loop.conversation, context);
+    const liveFirst = live?.run?.first;
+    const liveSaid = liveFirst !== undefined ? view.entries.filter((entry) => entry.kind === SAID && entry.id >= liveFirst) : [];
+    const [head, ...carried] = carry.from === "carry" ? carriedDrafts(carry.entries) : carriedViewDrafts(carry.work);
+    const fixed = loop
+      .laidNow()
+      .fixed.filter(isMessage)
+      .map((message): EntryDraft => ({ kind: INPUT, model: [message], data: { fixed: true } }));
+    const baseline = this.#baselineDraft(loop.openingBaseline(), await this.declared(loop));
+    const drafts: EntryDraft[] = [];
+    if (head !== undefined) drafts.push(head);
+    if (loop.openingFirst) {
+      if (baseline !== undefined) drafts.push(baseline);
+      drafts.push(...fixed);
+    } else {
+      drafts.push(...fixed);
+      if (baseline !== undefined) drafts.push(baseline);
+    }
+    drafts.push(...carried);
+    for (const entry of liveSaid) {
+      drafts.push({
+        kind: SAID,
+        ...(entry.model !== undefined ? { model: entry.model } : {}),
+        ...(entry.data !== undefined ? { data: entry.data } : {}),
+      });
+    }
+    if (drafts.length > 0) {
+      await handle.commit(async (tx) => {
+        for (const draft of drafts) await tx.appendEntry(handle.id, draft);
+      }, context);
+    }
+    return drafts.length > 0;
+  }
+
+  /**
    * The gate's write (`SeatWork.gate`): what the runner's steps put in place in its request that
    * the record does not hold, written there as one change Pi places at the gate. Edits of the
    * entries whose messages it changed (`editsOf`), with how many messages at the front of the
@@ -1750,6 +1815,115 @@ export class Seat {
     const conversation = await call.api.commit(async (tx) => (await tx.forkConversation(caller.conversation, answer.id, { ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
     const kept = slot !== undefined ? ((await call.api.memo<number>(`rph.child.${slot}`, conversation as number, call.context)) as ConversationId) : conversation;
     return { conversation: kept, work: work.slice(0, at + 1) };
+  }
+
+  /**
+   * A `wait: false` helper conversation owned by a conversation-scoped background `rph.helper` task
+   * on the caller's session conversation: outlasts both the tool call and the caller's piece, and
+   * survives restarts. Idempotent by `slot` via tool memo. None outside a seat's tool call.
+   */
+  async asyncChild(input: HelperReporterInput, slot?: number): Promise<{ conversation: ConversationId; reporterTaskId: TaskId } | undefined> {
+    const call = this.#call();
+    if (call === undefined) return undefined;
+    if (slot !== undefined) {
+      const known = await call.api.memo<{ conversation: number; reporter: number }>(`rph.async.${slot}`, call.context);
+      if (known !== undefined) return { conversation: known.conversation as ConversationId, reporterTaskId: known.reporter as TaskId };
+    }
+    const made = await call.api.commit(async (tx) => {
+      const reporterTaskId = await tx.createTask(HELPER_REPORTER, input, {
+        ownership: { kind: "conversation" },
+        background: true,
+        abandonOnRestart: false,
+      });
+      const owned = await tx.createConversation({ ownership: { kind: "task", taskId: reporterTaskId } });
+      return { conversation: owned.id, reporterTaskId };
+    }, call.context);
+    if (slot !== undefined) {
+      const kept = await call.api.memo<{ conversation: number; reporter: number }>(
+        `rph.async.${slot}`,
+        { conversation: made.conversation as number, reporter: made.reporterTaskId as number },
+        call.context,
+      );
+      return { conversation: kept.conversation as ConversationId, reporterTaskId: kept.reporter as TaskId };
+    }
+    return made;
+  }
+
+  /**
+   * A `wait: false` fork of the caller's conversation at the answer that made `callId`, owned by a
+   * conversation-scoped background `rph.helper` task so it outlasts the tool call and piece.
+   * Idempotent by `slot` via tool memo. None outside a seat's tool call.
+   */
+  async asyncFork(callId: string, input: HelperReporterInput, slot?: number): Promise<{ conversation: ConversationId; reporterTaskId: TaskId; work: Message[] } | undefined> {
+    const call = this.#call();
+    if (call === undefined) return undefined;
+    const caller = call.loop;
+    const entries = await entriesOf(await this.#conversation(caller.conversation, call.context), call.context);
+    const answer = entries.findLast((entry) => entry.kind === "pi.assistant" && (entry.model?.[0]?.role === "assistant" ? entry.model[0].content.some((part) => part.type === "toolCall" && part.id === callId) : false));
+    if (answer === undefined) return undefined;
+    const work = caller.state.messages.filter((message) => !isEmptyAnswer(message));
+    const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
+    if (at < 0) return undefined;
+    if (slot !== undefined) {
+      const known = await call.api.memo<{ conversation: number; reporter: number }>(`rph.async.${slot}`, call.context);
+      if (known !== undefined) return { conversation: known.conversation as ConversationId, reporterTaskId: known.reporter as TaskId, work: work.slice(0, at + 1) };
+    }
+    const made = await call.api.commit(async (tx) => {
+      const reporterTaskId = await tx.createTask(HELPER_REPORTER, input, {
+        ownership: { kind: "conversation" },
+        background: true,
+        abandonOnRestart: false,
+      });
+      const owned = await tx.forkConversation(caller.conversation, answer.id, { ownership: { kind: "task", taskId: reporterTaskId } });
+      return { conversation: owned.id, reporterTaskId };
+    }, call.context);
+    if (slot !== undefined) {
+      const kept = await call.api.memo<{ conversation: number; reporter: number }>(
+        `rph.async.${slot}`,
+        { conversation: made.conversation as number, reporter: made.reporterTaskId as number },
+        call.context,
+      );
+      return { conversation: kept.conversation as ConversationId, reporterTaskId: kept.reporter as TaskId, work: work.slice(0, at + 1) };
+    }
+    return { ...made, work: work.slice(0, at + 1) };
+  }
+
+  /** Whether a run of this process currently holds `conversation` taken up. */
+  isTaken(conversation: ConversationId): boolean {
+    return this.#taken.has(conversation);
+  }
+
+  /** All live (non-terminal) `rph.helper` tasks on this seat (optionally filtered to those owned by `conversation`). */
+  async activeHelpers(conversation?: ConversationId, context: Context = this.own): Promise<{ taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }[]> {
+    const inspection = await this.harness.inspect(context);
+    const matches = inspection.tasks.filter((task) => {
+      if (task.record.kind !== HELPER) return false;
+      const status = task.record.state.status;
+      if (status === "terminal" || status === "completing") return false;
+      if (conversation !== undefined && task.record.conversationId !== conversation) return false;
+      return true;
+    });
+    if (matches.length === 0) return [];
+    const out: { taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }[] = [];
+    for (const task of matches) {
+      const input = task.record.input as unknown as HelperReporterInput;
+      const cp = task.record.state.checkpoint as { helperConversation?: unknown } | undefined;
+      let helperConversation = typeof cp?.helperConversation === "number" ? (cp.helperConversation as ConversationId) : undefined;
+      if (helperConversation === undefined) {
+        helperConversation = await this.harness.commit(async (tx) => (await tx.scanConversations({ ownerTaskId: task.record.id }, 1)).items[0]?.id, context);
+      }
+      if (helperConversation !== undefined) out.push({ taskId: task.record.id, helperConversation, input });
+    }
+    return out;
+  }
+
+  /** Aborts live `rph.helper` tasks matching `filter` (by owner conversation and/or turn); Pi cascades each abort to the helper's conversation. */
+  async abortHelpers(filter: { conversation?: ConversationId; turn?: string }, context: Context = this.own): Promise<void> {
+    const active = await this.activeHelpers(filter.conversation, context);
+    for (const item of active) {
+      if (filter.turn !== undefined && item.input.turn !== filter.turn) continue;
+      await this.harness.abortTask(item.taskId, context).catch(() => undefined);
+    }
   }
 
   /** The leading fixed-context messages of `conversation` as Pi's context holds them (a helper's brief or a fork's inherited fixed context), for reconstructing a resumed helper's runner after a restart. */
@@ -2193,11 +2367,18 @@ export class Seat {
       this.#begins.delete(loop);
       // Mark all `rph.said` entries already in the context before this run starts as seen so `#adoptExternalSaid` only adopts steers arriving during this run.
       const existingView = await handle.context(context);
-      loop.markSaidSeen(existingView.entries.filter((entry) => entry.kind === SAID).map((entry) => entry.id as number));
+      loop.markSaidSeen(
+        existingView.entries.filter((entry) => entry.kind === SAID).map((entry) => entry.id as number),
+        existingView.entries.flatMap((entry) => {
+          const d = saidDataOf(entry);
+          return d !== undefined ? [d.id] : [];
+        }),
+      );
       // What was followed up before the run starts, held back from its start and queued again once it is under way.
       let held: Parameters<SeatWork["requeue"]>[0] = [];
       const live = await this.harness.snapshot(LiveDoc, conversation, context);
       if (live?.run !== undefined) {
+        if (begin?.from === "carry" || begin?.from === "carry-view") this.#carryAtGate.set(loop, begin);
         claimedRun = live.run.inputs[0];
         if (claimedRun !== undefined) {
           this.#takenRun.set(conversation, claimedRun);
@@ -2252,7 +2433,13 @@ export class Seat {
           claimedRun = startedLive?.run?.inputs[0] ?? submitted.id;
           this.#takenRun.set(conversation, claimedRun);
           const afterView = await handle.context(context);
-          loop.markSaidSeen(afterView.entries.filter((entry) => entry.kind === SAID).map((entry) => entry.id as number));
+          loop.markSaidSeen(
+            afterView.entries.filter((entry) => entry.kind === SAID).map((entry) => entry.id as number),
+            afterView.entries.flatMap((entry) => {
+              const d = saidDataOf(entry);
+              return d !== undefined ? [d.id] : [];
+            }),
+          );
           take();
         } finally {
           this.#claiming.delete(conversation);
@@ -2666,6 +2853,16 @@ export class Seat {
         const forked = await this.fork(callId, slot);
         return forked !== undefined ? this.loop(forked.conversation, { fresh: true, view: forked.work }, this.own) : undefined;
       },
+      asyncChild: async (input, slot) => {
+        const made = await this.asyncChild(input, slot);
+        if (made === undefined) return undefined;
+        return { loop: await this.loop(made.conversation, { fresh: true }, this.own), reporterTaskId: made.reporterTaskId };
+      },
+      asyncFork: async (callId, input, slot) => {
+        const forked = await this.asyncFork(callId, input, slot);
+        if (forked === undefined) return undefined;
+        return { loop: await this.loop(forked.conversation, { fresh: true, view: forked.work }, this.own), reporterTaskId: forked.reporterTaskId };
+      },
       // A kept agent's conversation is owned by a background task of its own, which ends with its turn's or job's work.
       kept: () => keptLoop(this),
       // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the root session it is for and the agent's id, which a forget of that session finds it by.
@@ -2676,6 +2873,10 @@ export class Seat {
       },
       parkedTasks: (conversation) => this.parkedTasks(conversation, this.own),
       isLive: (conversation) => this.isLive(conversation, this.own),
+      isTaken: (conversation) => this.isTaken(conversation),
+      activeHelpers: (conversation) => this.activeHelpers(conversation, this.own),
+      abortHelpers: (filter) => this.abortHelpers(filter, this.own),
+      notifyHeard: () => this.notifyHeard(),
       saveOutcome: (conversation, requestId, outcome) => this.saveOutcome(conversation, requestId, outcome),
       readOutcome: (conversation, requestId, settled) => this.readOutcome(conversation, requestId, settled),
       saveMember: (parentConversation, id, data) => this.saveMember(parentConversation, id, data),
@@ -3075,7 +3276,7 @@ export class Seat {
       defineExtension({
         name: RPH,
         tools: [...this.#tools.values()],
-        tasks: [END, SAID_REPORTER, ...this.#tasks.values()],
+        tasks: [END, SAID_REPORTER, HELPER_REPORTER, ...this.#tasks.values()],
         hooks: [
           hook(GenerationTask, {
             // The gate before each request: a run no run of this process works on (one a restart left, or a fresh run started by `rph.said` at a boundary) parks here until one takes it up (`run`). Runs are identified by `pi.live.run.inputs[0]` (shared across every tool round of the same run, distinct across consecutive runs).

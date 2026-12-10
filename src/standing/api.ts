@@ -11,6 +11,7 @@ import type { ConversationId, EntryId, SubmissionId, SubmissionNotify, TaskId } 
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { PromptPart } from "../files/api";
 import type { SaidData } from "../durable/said";
+import type { HelperReporterInput } from "../durable/helpers";
 import type { TeamLoops } from "../agents/team";
 import type { PictureFit, RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
@@ -237,6 +238,14 @@ export interface SessionRecords {
   isSessionLive?(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Omits any placed `rph.said` entries in `conversation` whose `data.id` is in `itemIds` so `listen`ed words are never laid twice. */
   omitHeardSaid?(user: string, chat: string, conversation: ConversationId, itemIds: readonly string[]): Promise<void>;
+  /** Subscribes to surviving `wait: false` helpers (`rph.helper` with `wakeStarter: true`) found on a newly opened chat seat whose starter session is at rest. */
+  onSurvivingHelper?(listener: (user: string, chat: string, helper: { taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }) => void): () => void;
+  /** Aborts all live `rph.helper` tasks owned by standing session `key` on `chat`'s seat. */
+  abortSessionHelpers?(user: string, chat: string, key: SessionKey): Promise<void>;
+  /** Aborts all live `rph.helper` tasks tagged with `turn` on `chat`'s seat. */
+  abortTurnHelpers?(user: string, chat: string, turn: string): Promise<void>;
+  /** Acquires a `"work"` hold on `chat`'s seat for an active `wait: false` helper that may outlast its starting piece. */
+  holdWork?(user: string, chat: string, key: SessionKey): Promise<{ loops: TeamLoops; release(): void; close(): Promise<void> }>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -311,6 +320,8 @@ export interface MadeStretch {
 /** The team a stretch's agent stands in, made by the run that runs the stretch: a refusal comes back as a tool's answer. */
 export interface StretchTeam {
   make(input: StretchInput): Promise<MadeStretch | LoopToolResult>;
+  /** Resumes a surviving `wait: false` helper conversation on its session's seat after a restart. */
+  resumeHelper?(helper: { conversation: ConversationId; input: HelperReporterInput; loops: TeamLoops }): Promise<void>;
   over(): Promise<void>;
 }
 
@@ -511,4 +522,6 @@ export interface StandingApi {
   turnLeft(scope: Scope): Promise<void>;
   /** Re-submits passively (`startsRun: false`) any queued words moved off-line when the turn was left. */
   turnShown?(scope: Scope): Promise<void>;
+  /** Tracks a `wait: false` helper started by a standing session (or resumed after restart) so it can outlast its starting piece, hold the chat seat open, stop with its session or turn, and be left cleanly on harness close. */
+  trackAsyncHelper?(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void;
 }

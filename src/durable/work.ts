@@ -88,6 +88,8 @@ export class SeatWork implements AgentWork {
   onExternalSaid: ((items: readonly SaidData[]) => void) | undefined;
   /** `rph.said` entry ids already accounted for in `this.#messages`. */
   readonly #seenSaid = new Set<number>();
+  /** `rph.said` item ids (`SaidData.id`) already accounted for in `this.#messages`, including re-placed carry entries. */
+  readonly #seenSaidIds = new Set<string>();
   readonly #seat: Seat;
   readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
@@ -713,16 +715,20 @@ export class SeatWork implements AgentWork {
     return this.#o.laid?.() ?? { fixed: [], work: this.#messages, after: [] };
   }
 
-  /** Marks `rph.said` entry ids as already accounted for in `this.#messages`. */
-  markSaidSeen(ids: Iterable<number>): void {
+  /** Marks `rph.said` entry ids (and optional item `data.id`s) as already accounted for in `this.#messages`. */
+  markSaidSeen(ids: Iterable<number>, dataIds?: Iterable<string>): void {
     for (const id of ids) this.#seenSaid.add(id);
+    if (dataIds !== undefined) for (const id of dataIds) this.#seenSaidIds.add(id);
   }
 
   /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`). */
   async #adoptExternalSaid(): Promise<void> {
-    const fresh = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid);
+    const fresh = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid, this.#seenSaidIds);
     if (fresh.length === 0) return;
-    for (const one of fresh) this.#seenSaid.add(one.entryId as number);
+    for (const one of fresh) {
+      this.#seenSaid.add(one.entryId as number);
+      this.#seenSaidIds.add(one.data.id);
+    }
     const text = inboxText(
       this.inboxPart,
       fresh.map((one) => inboxEntryOf(one.data)),
@@ -745,6 +751,7 @@ export class SeatWork implements AgentWork {
     }
     if (this.#failed !== undefined || this.#aborted) return false;
     try {
+      await this.#seat.syncCarry(this);
       await this.#placeGiven();
       await this.#seat.adoptCompaction(this);
       await this.#adoptExternalSaid();

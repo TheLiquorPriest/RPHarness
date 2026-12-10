@@ -31,6 +31,8 @@ export interface DelegateCall {
   plays?: string;
   returns?: string;
   keep?: boolean;
+  /** `false` to start the helper and return immediately with its handle; omitted or `true` holds until done. */
+  wait?: boolean;
 }
 
 /**
@@ -57,6 +59,8 @@ export interface TaskCall {
   shared?: string;
   together?: boolean;
   agent?: string;
+  /** `false` to start all pieces and return immediately with their handles; omitted or `true` holds until all end. */
+  wait?: boolean;
   pieces: TaskPiece[];
 }
 
@@ -173,6 +177,7 @@ export function delegate(work: TeamWork, own: ToolText | undefined): OwnTool {
         keep: { type: "boolean" },
         for: { type: "string" },
         leave: { type: "array", items: { type: "string" } },
+        wait: { type: "boolean" },
         preview: { type: "boolean" },
       },
       ["agent", "brief"],
@@ -185,6 +190,7 @@ export function delegate(work: TeamWork, own: ToolText | undefined): OwnTool {
       const plays = filled(given, "plays");
       const returns = filled(given, "returns");
       const keep = yesNo(given, "keep");
+      const wait = yesNo(given, "wait");
       const call: DelegateCall = {
         agent: text(given, "agent") ?? "",
         brief: text(given, "brief") ?? "",
@@ -194,6 +200,7 @@ export function delegate(work: TeamWork, own: ToolText | undefined): OwnTool {
         ...(plays !== undefined ? { plays } : {}),
         ...(returns !== undefined ? { returns } : {}),
         ...(keep !== undefined ? { keep } : {}),
+        ...(wait !== undefined ? { wait } : {}),
       };
       return yesNo(given, "preview") === true ? work.preview(call, ctx, "sub") : work.delegate(call, ctx);
     },
@@ -241,18 +248,20 @@ export function task(work: TeamWork, own: ToolText | undefined): OwnTool {
     tier: "read",
     replay: "safe",
     description: own?.description ?? "",
-    parameters: argumentsOf({ shared: { type: "string" }, together: { type: "boolean" }, agent: { type: "string" }, pieces: { type: "array", items: piece } }, ["pieces"], own),
+    parameters: argumentsOf({ shared: { type: "string" }, together: { type: "boolean" }, agent: { type: "string" }, wait: { type: "boolean" }, pieces: { type: "array", items: piece } }, ["pieces"], own),
     run: (args, ctx) => {
       const given = fieldsOf(args);
       const pieces = given["pieces"];
       const shared = filled(given, "shared");
       const together = yesNo(given, "together");
       const agent = filled(given, "agent");
+      const wait = yesNo(given, "wait");
       const call: TaskCall = {
         pieces: Array.isArray(pieces) ? pieces.flatMap(pieceOf) : [],
         ...(shared !== undefined ? { shared } : {}),
         ...(together !== undefined ? { together } : {}),
         ...(agent !== undefined ? { agent: agent.trim() } : {}),
+        ...(wait !== undefined ? { wait } : {}),
       };
       return work.task(call, ctx);
     },

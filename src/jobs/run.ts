@@ -678,11 +678,17 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     loops: {
       child: (slot) => onCall((one) => one.child(slot)),
       fork: (callId, slot) => onCall((one) => one.fork(callId, slot)),
+      asyncChild: (input, slot) => onCall(async (one) => one.asyncChild?.(input, slot)),
+      asyncFork: (callId, input, slot) => onCall(async (one) => one.asyncFork?.(callId, input, slot)),
       kept: () => onCall(async (one) => one.kept?.()),
       own: (agent) => loops().own(agent),
       resume: (conversation) => loops().resume!(conversation),
       parkedTasks: (conversation) => loops().parkedTasks!(conversation),
       isLive: (conversation) => loops().isLive!(conversation),
+      isTaken: (conversation) => loops().isTaken?.(conversation) ?? false,
+      activeHelpers: (conversation) => loops().activeHelpers?.(conversation) ?? Promise.resolve([]),
+      abortHelpers: (filter) => loops().abortHelpers?.(filter) ?? Promise.resolve(),
+      notifyHeard: () => loops().notifyHeard?.() ?? Promise.resolve(),
       saveOutcome: (conversation, requestId, outcome) => loops().saveOutcome!(conversation, requestId, outcome),
       readOutcome: (conversation, requestId, settled) => loops().readOutcome!(conversation, requestId, settled),
       saveMember: (parentConversation, id, data) => loops().saveMember!(parentConversation, id, data),
@@ -703,6 +709,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ...(shared !== undefined ? { sharedWindows: shared } : {}),
   };
   const team = new Team(teamDeps);
+  const stretchTeams: Team[] = [];
   // The team one stretch of a standing session stands in: made with the run's own means, what its agent starts on its session's seat (a helper as a child of the call that starts it, a fork as a fork of its conversation), its window kept in its session's record.
   const stretchTeam = (key: SessionKey): StretchTeam => {
     const on = (): TeamLoops => {
@@ -713,11 +720,17 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     const stretchTeamLoops: TeamLoops = {
       child: (slot) => on().child(slot),
       fork: (callId, slot) => on().fork(callId, slot),
+      asyncChild: (input, slot) => on().asyncChild?.(input, slot) ?? Promise.resolve(undefined),
+      asyncFork: (callId, input, slot) => on().asyncFork?.(callId, input, slot) ?? Promise.resolve(undefined),
       kept: async () => on().kept?.(),
       own: (agent) => on().own(agent),
       resume: (conversation) => on().resume!(conversation),
       parkedTasks: (conversation) => on().parkedTasks!(conversation),
       isLive: (conversation) => on().isLive!(conversation),
+      isTaken: (conversation) => on().isTaken?.(conversation) ?? false,
+      activeHelpers: (conversation) => on().activeHelpers?.(conversation) ?? Promise.resolve([]),
+      abortHelpers: (filter) => on().abortHelpers?.(filter) ?? Promise.resolve(),
+      notifyHeard: () => on().notifyHeard?.() ?? Promise.resolve(),
       saveOutcome: (conversation, requestId, outcome) => on().saveOutcome!(conversation, requestId, outcome),
       readOutcome: (conversation, requestId, settled) => on().readOutcome!(conversation, requestId, settled),
       saveMember: (parentConversation, id, data) => on().saveMember!(parentConversation, id, data),
@@ -726,6 +739,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     };
     // A piece of the job's own session (a job whose agent stands) is the job's first agent: it runs as a piece of its session and as a job's first agent.
     const made = new Team({ ...teamDeps, key, loops: stretchTeamLoops, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
+    stretchTeams.push(made);
     const handles: string[] = [];
     return {
       make: async (input) => {
@@ -736,6 +750,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           handles.push(stretch.ref.id);
         }
         return stretch;
+      },
+      resumeHelper: async (helper) => {
+        stretchLoops.set(key, helper.loops);
+        await made.resumeAsyncHelper(helper.conversation, helper.input, true);
       },
       over: async () => {
         try {
@@ -893,6 +911,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       end: async () => {
         try {
           await team.over();
+          await Promise.allSettled(stretchTeams.map((one) => one.asyncOver()));
           await judges.settled();
           await runs.close();
           while (pending.size > 0) await Promise.allSettled([...pending]);

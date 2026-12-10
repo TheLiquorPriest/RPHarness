@@ -266,6 +266,8 @@ export interface ParkedListenCheckpoint {
   callerKey: SessionKey;
   from: SessionKey[];
   until: SessionKey[];
+  /** Helper handles or piece names to wait for (`listen` with `until`). */
+  untilHelpers?: string[];
   windows: string[];
   unfound: string[];
   /** Monotonic sleep sequence so each re-park uses a fresh `rph.heard` signal key (`heard:<seq>`). */

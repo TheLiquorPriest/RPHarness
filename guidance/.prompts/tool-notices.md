@@ -74,6 +74,9 @@ part_name: {{part}} cannot name a part of the reply: a part's name is letters, d
 writer_busy: {{writer}} is still at work on what it was last asked; what it writes comes back to that call.
 second_reply: The reply for this turn has already gone out. Nothing more goes to the chat.
 released: The reply went out.
+released_through: The reply went out through {{through}} ({{parts}}); the reply stays open for the rest.
+parts_off: Release part by part is off: nothing went out, and the draft stays as it is. Leave through out to send the whole draft.
+part_out: The part {{part}} has already gone out, and is not changed by this turn.
 not_written: {{writer}} gave no reply{{#failed}}: a call to its model failed{{/failed}}{{#limit}}: it reached its limit on {{hit.limit}} per {{hit.per}}, {{hit.value}} against {{hit.max}}{{/limit}}{{#stopped}}: it was stopped{{/stopped}}.
 not_written_floor: {{writer}} gave no reply: of its limit of {{hit.max}} on {{hit.limit}} per {{hit.per}}, {{hit.left}} was left{{#hit.is.tokens}} once its next call's prompt was counted{{/hit.is.tokens}}, less than the least room an answer is given ({{hit.floor}} tokens), so its call was not made.
 empty_answer: {{tool}} answered with nothing.

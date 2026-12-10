@@ -21,6 +21,9 @@ export const REPLY = worded(
     tailSentences: { key: "reply.tailSentences", takes: { type: "whole", least: 0 }, default: 3, perConnection: false, at: "tailSentences" },
     // RPH 1.2.1.3.05: the reply draft's parts are sent as one reply, a blank line between each two. A whole number of blank lines, since a text setting cannot be blank.
     partsJoin: { key: "reply.partsJoin", takes: { type: "whole", least: 0 }, default: 1, perConnection: false, at: "partsJoin" },
+    // 4.01-tasks.md §4.1 (4.48): how many parts of one reply may be written at once, and whether the lead may release part by part.
+    partsAtOnce: { key: "reply.partsAtOnce", takes: { type: "whole", least: 1 }, default: 1, perConnection: false, at: "partsAtOnce" },
+    releaseParts: { key: "reply.releaseParts", takes: { type: "yesNo" }, default: false, perConnection: false, at: "releaseParts" },
     // Appendix D.1: the lead's sampling is its own.
     leadSampling: { key: "reply.leadSampling", takes: { type: "oneOf", values: ["own", "preset"] }, default: "own", perConnection: false, at: "leadSampling" },
     // Appendix D.1: progress lines in the thinking block.

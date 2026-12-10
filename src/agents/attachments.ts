@@ -172,7 +172,7 @@ function kindOf(ref: string): Kind {
   if (ref.startsWith("file:") && ref.length > "file:".length) return { kind: "file", path: ref.slice("file:".length) };
   if (ref.startsWith("lore:") && ref.length > "lore:".length) return { kind: "lore", id: ref.slice("lore:".length) };
   if (ref.startsWith("prompt:")) return { kind: "prompt" };
-  if (ref.startsWith("reply:") && ref.length > "reply:".length) return { kind: "reply" };
+  if (ref.startsWith("reply:") && ref.length > "reply:".length && !ref.includes("(")) return { kind: "reply" };
   const shared = SHARED.exec(ref)?.[1];
   if (shared !== undefined) return { kind: "shared", path: shared };
   if (WINDOW.test(ref)) return { kind: "window" };
@@ -331,8 +331,11 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: true, text: scope.chat === undefined ? undefined : await loreText(scope, kind.id) };
         case "prompt":
           return { own: true, text: await deps.slice?.(ref, reader) };
-        case "reply":
-          return { own: true, text: deps.draft?.(ref) };
+        case "reply": {
+          const text = deps.draft?.(ref);
+          if (text === undefined && ref === "reply:part" && deps.moment.reply !== undefined) return { own: false };
+          return { own: true, text };
+        }
         case "shared":
           // Read as the agent given it may read the window: a window it may not read, or none, is not found.
           return { own: true, text: await sharedText(deps, kind.path, reader) };

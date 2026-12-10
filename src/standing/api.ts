@@ -8,7 +8,7 @@
 
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId, EntryId, SubmissionId, SubmissionNotify, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, BeginAtResult, ContextBlock, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, TurnReleasePoint, Usage } from "../contract/index";
+import type { AgentRef, BeginAtResult, ContextBlock, JsonObject, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingHandoffResult, StandingLetGoResult, StandingView, StandingWindowView, StretchStatus, StretchView, TurnReleasePoint, Usage } from "../contract/index";
 import type { PromptPart, TemplatePart } from "../files/api";
 import type { ReplyFormSetting } from "../harness/settings";
 import type { SaidData } from "../durable/said";
@@ -25,6 +25,7 @@ import type { WorkMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, PastPiece, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { RunAbout } from "../durable/seat";
+import type { HandNotice } from "./inbox";
 
 export type { StretchStatus };
 
@@ -140,6 +141,8 @@ export interface BegunStretch {
   pieces?: PastPiece[];
   /** Scenes for which this session has already been shown `scene_closed` (`sizes.tellAtSceneEnd`, 4.51 (d)). */
   shownClosedScenes?: string[];
+  /** Changes made to this session's window by another's hand since its last piece (`4.48 (d)`), laid once in `inbox.md`'s `{{#hand}}` section. */
+  hand?: HandNotice[];
 }
 
 /** Result of admitting words as a Pi `input` submission (`rph.said`). */
@@ -208,9 +211,16 @@ export interface SessionRecord {
   stretches(): Promise<StretchRecord[]>;
   /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept (given back where its input was never laid). Answers those it settled. */
   settle(): Promise<StretchRecord[]>;
+  /** Clears delivered `{{#hand}}` notices once a stretch's input is laid (`4.48 (d)`). */
+  clearHand?(ids: readonly string[]): Promise<void>;
+  /** Records the timestamp when this session was asked to put itself in order (`purpose: "tidy"`). */
+  markTidy?(at: number): Promise<void>;
   /** Nothing of this process works on it now: its seat is closed where nothing holds it, and opened again at its next read or write. */
   letGo(): Promise<void>;
 }
+
+/** Who acted on a standing session's window by another's hand: the player on the Sessions page, or another agent (`@<key>` / definition). */
+export type WindowActor = { owner: true } | { by: string };
 
 /** The records of a process's standing sessions, each on its own seat. */
 export interface SessionRecords {
@@ -271,6 +281,26 @@ export interface SessionRecords {
   beginStandingAt?(scope: Scope & { turn: string }, key: SessionKey, point: { turn: string; at: "release" | number }, release?: TurnReleasePoint): Promise<BeginAtResult>;
   /** Snapshots latest entry cursors and queued `rph.said` IDs for all standing sessions of a chat on the already-held seat (called at reply release). */
   snapshotCursors?(user: string, chat: string, seat: import("../durable/seat").Seat): Promise<{ standing: NonNullable<TurnReleasePoint["standing"]>; queuedSaid: Record<string, string[]> }>;
+  /** Reads what a standing session currently holds in its Pi conversation window, largest item first (`4.48 (d)`). */
+  holding?(user: string, chat: string, key: SessionKey, options: { ratio: number; whatOf(kind: string, what: JsonObject): string }): Promise<StandingWindowView>;
+  /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model — and records a durable `{{#hand}}` notice (`4.48 (d)`). */
+  letGoWindow?(
+    user: string,
+    chat: string,
+    key: SessionKey,
+    items: readonly { name: string; note?: string }[],
+    actor: WindowActor,
+    options: { ratio: number; letGoByLine(fields: { name: string; tokens: number; note?: string; why?: string; owner?: true; by?: string }): string; why?: string },
+  ): Promise<StandingLetGoResult>;
+  /** Hands off a standing session's Pi conversation to a fresh window via `pi.reset` — calling no model — keeping any named `keep` items whole and recording a durable `{{#hand}}` notice (`4.48 (d)`). */
+  handoffWindow?(
+    user: string,
+    chat: string,
+    key: SessionKey,
+    handoff: { note: string; keep?: readonly string[] },
+    actor: WindowActor,
+    options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string },
+  ): Promise<StandingHandoffResult>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -343,6 +373,8 @@ export interface StretchInput {
   inboxPart?: PromptPart;
   /** Called when Pi places externally admitted `rph.said` entries during this stretch (urgent steers at `postTools`). */
   onExternalSaid?: (items: readonly SaidData[]) => void;
+  /** For a standing writer's stretch (`write_reply`, 4.48 (b)): the part being written and any beats named for it. */
+  reply?: { part: string; beats?: string[] };
 }
 
 /** A stretch's agent, made: its ref and runner, and what it was handed by name. */
@@ -357,7 +389,7 @@ export interface MadeStretch {
   /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
-  input?(text: string, inbox?: readonly import("./inbox").InboxEntry[]): Promise<{ message: Message; shownClosedScenes?: string[] }>;
+  input?(text: string, inbox?: readonly import("./inbox").InboxEntry[], hand?: readonly import("./inbox").HandNotice[]): Promise<{ message: Message; shownClosedScenes?: string[] }>;
   /** Runs the net at a piece's close when `sizes.compactAtCloseTokens` is exceeded (4.51 (e)). */
   compactAtClose?(): Promise<void>;
   /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
@@ -546,6 +578,10 @@ export interface OwnerWords {
   urgent?: boolean;
   session?: string;
   turn?: string;
+  /** Optional purpose (`"tidy"` for Housekeeping from the Sessions page, 4.48 (d) / 4.60). */
+  purpose?: string;
+  /** Optional names from the definition's `given:` list to leave out for this piece. */
+  leave?: string[];
 }
 
 /** The standing sessions of a process (`Standing`). */
@@ -605,4 +641,12 @@ export interface StandingApi {
   answerParked?(scope: Scope, match: { target: SessionKey; from: SessionKey; onBehalfOf?: SessionKey; words: string }): Promise<boolean>;
   /** Records that `scene` has closed in `(user, chat)` (4.51 (d) / 4.55 (c)): sessions with `sizes.tellAtSceneEnd` that lived work in `scene` receive `scene_closed` once at their next piece. */
   sceneClosed?(user: string, chat: string, scene: string): Promise<void>;
+  /** What a standing session currently holds in its Pi conversation window (`4.48 (d)`). */
+  holding?(user: string, chat: string, key: SessionKey): Promise<StandingWindowView>;
+  /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model (`4.48 (d)`). */
+  letGoWindow?(user: string, chat: string, key: SessionKey, items: readonly { name: string; note?: string }[], actor: WindowActor, why?: string): Promise<StandingLetGoResult>;
+  /** Hands off a standing session's Pi conversation via `pi.reset` by another's hand — calling no model (`4.48 (d)`). */
+  handoffWindow?(user: string, chat: string, key: SessionKey, handoff: { note: string; keep?: readonly string[] }, actor: WindowActor, why?: string): Promise<StandingHandoffResult>;
+  /** Whether a standing session is currently at work and what piece/purpose it is working on (`4.48 (d)`). */
+  doing?(user: string, chat: string, key: SessionKey): { atWork: boolean; on?: string };
 }

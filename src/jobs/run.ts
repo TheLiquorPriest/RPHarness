@@ -36,7 +36,7 @@ import { userMessage } from "../harness/prompt";
 import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import type { Ratios } from "../model/ratio";
-import { answer, fileFind, fileRead, fileWrite, type OwnTool, Registry, replyEdit, replyRelease, type ReplyWork, todo, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
+import { answer, fileFind, fileRead, fileWrite, type OwnTool, Registry, replyEdit, replyRelease, type ReplyWork, SESSION, sessionTool, todo, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { PullSizes } from "../tools/pull";
 import { pullSizes } from "../harness/door";
@@ -48,7 +48,7 @@ import { CODEMODE, codemodeAllowed, codemodeTool, scriptModels } from "../tools/
 import type { Scripts } from "../harness/scripts";
 import { DRAW_TOOL } from "../files/api";
 import { HeldPlace, PlaceLine } from "../loop/line";
-import type { CauseHandle, CauseRun, PieceBond, SayAnswer, SessionKey, StretchTeam } from "../standing/api";
+import type { CauseHandle, CauseRun, PieceBond, SayAnswer, SessionKey, Speaker, StretchTeam } from "../standing/api";
 import type { OwnerRun, Standing } from "../standing/standing";
 import type { SharedWindows } from "../windows/api";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
@@ -63,7 +63,7 @@ import type { Joins } from "../loop/types";
 import type { FirstAgent, TalkOpened, TeamLoops } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
-const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
+const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, SESSION, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
 
 /** The reply's tools, which a stretch's own run holds where it is made while the turn it is tagged with is open. */
 const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
@@ -800,9 +800,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   }
   const replyGone = async (): Promise<LoopToolResult> => answer(words("second_reply"), true);
   const reply: ReplyWork = {
-    write: (call, ctx) => turn()?.reply.write(call, ctx) ?? replyGone(),
+    write: (call, ctx) => turn()?.reply.write(call, ctx, (name) => windows.of(ctx.agent)?.text(name)) ?? replyGone(),
     edit: (call, ctx) => turn()?.reply.edit(call, ctx) ?? replyGone(),
-    release: (path, ctx) => turn()?.reply.release(path, ctx, trace) ?? replyGone(),
+    release: (call, ctx) => turn()?.reply.release(call, ctx, trace) ?? replyGone(),
   };
   const runAs = (tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> => {
     for (const { runner } of working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
@@ -835,7 +835,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     fileWrite({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     todo({ words, text: own.get("todo"), changed: (agent, items) => trace.event(agent, undefined, { kind: "todo", items: [...items] }) }),
-    ...(replying ? [writeReply(reply, own.get("write_reply")), replyEdit(reply, own.get("reply_edit")), replyRelease(reply, own.get("reply_release"))] : []),
+    ...(replying ? [writeReply(reply, own.get("write_reply"), settings.partsAtOnce > 1), replyEdit(reply, own.get("reply_edit")), replyRelease(reply, own.get("reply_release"))] : []),
     delegate(team, own.get("delegate")),
     task(team, own.get("task")),
     askAuthor(team, own.get("ask_author")),
@@ -843,6 +843,43 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     agentDrop(team, own.get("agent_drop")),
     sayTool(team, own.get("say")),
     listenTool(team, own.get("listen")),
+    ...(standing !== undefined && chat !== undefined
+      ? [
+          sessionTool({
+            text: own.get(SESSION),
+            words: async () => {
+              const parsed = lines(await guidance.part("session"));
+              return (name, fields) => parsed?.line(name, fields);
+            },
+            definition: (name) => guidance.definition(name),
+            resolve: (at, definition, plays) => standing.resolve({ ...at, chat: at.chat ?? chat }, definition, plays),
+            ...(shared?.ownsMember !== undefined ? { ownsMember: (caller, targetKey) => shared.ownsMember!(caller, targetKey) } : {}),
+            holding: (at, targetKey) => standing.holding(at.user, at.chat ?? chat, targetKey),
+            doing: (at, targetKey) => standing.doing(at.user, at.chat ?? chat, targetKey),
+            tidy: async (ctx, targetKey, text) => {
+              const from: Speaker = ctx.agent.key !== undefined ? { key: ctx.agent.key, agent: ctx.agent } : { helper: ctx.agent };
+              await standing.say({
+                scope: { ...ctx.scope, chat: ctx.scope.chat ?? chat },
+                ...(cause !== undefined ? { cause } : {}),
+                from,
+                to: targetKey,
+                text,
+                attached: [],
+                wait: false,
+                wake: true,
+                urgent: false,
+                purpose: "tidy",
+                signal: ctx.signal,
+              });
+            },
+            letGoWindow: (ctx, targetKey, items, actor, why) => standing.letGoWindow(ctx.scope.user, ctx.scope.chat ?? chat, targetKey, items, actor, why),
+            handoffWindow: (ctx, targetKey, handoff, actor, why) => standing.handoffWindow(ctx.scope.user, ctx.scope.chat ?? chat, targetKey, handoff, actor, why),
+            pause: (at, targetKey) => core.hub.pauseSession(at.user, at.chat ?? chat, targetKey),
+            resume: (at, targetKey) => core.hub.letGoSession(at.user, at.chat ?? chat, targetKey),
+            stop: (at, targetKey) => core.hub.stopSession(at.user, at.chat ?? chat, targetKey),
+          }),
+        ]
+      : []),
     jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team, (agent) => runs.rootOf(agent)),
     ...jobTools(core.jobs, own, settings.perCall),
     // A job's run follows no lead's window: every activated entry is read whole. A stretch's own run reads the lore as the lead of the turn it is tagged with keeps it, while that turn's run is open.

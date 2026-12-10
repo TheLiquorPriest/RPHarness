@@ -6,7 +6,7 @@ import { DRAW_TOOL, type Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
 import { PROMPT_TOOLS, promptMapWrite, promptTool, type SceneMap, type TurnPrompt } from "../prompt";
-import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyEdit, replyRelease, type ReplyWork, todo, type TodoDeps, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
+import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyEdit, replyRelease, type ReplyWork, SESSION, sessionTool, type SessionToolDeps, todo, type TodoDeps, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
@@ -25,7 +25,7 @@ import type { Settings } from "./settings";
 import type { Windows } from "./window";
 
 /** RPH's own tools a turn's agents may hold: the sub-agents' and the standing sessions', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's, the window and `window_write` among them, and `picture_draw` where pictures are named. */
-export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
+export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, SESSION, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
 
 /**
  * Of the tools an agent's definition lists that its run does not hold, those no registration knows
@@ -108,6 +108,8 @@ export interface OwnToolsDeps {
   workflows?: NonNullable<BaseToolsDeps["workflows"]>;
   /** The run each agent was made for, which `skill_load` and `workflow` read its definition for. */
   runOf: BaseToolsDeps["runOf"];
+  /** Steering another standing session (`session` tool, 4.48 (d)); none where no standing sessions exist. */
+  session?: Omit<SessionToolDeps, "text">;
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
@@ -138,7 +140,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     fileFind(fileDeps),
     fileWrite(fileDeps),
     todo({ words: d.words, text: texts.get("todo"), changed: d.todoChanged }),
-    writeReply(d.reply, texts.get("write_reply")),
+    writeReply(d.reply, texts.get("write_reply"), settings.partsAtOnce > 1),
     replyEdit(d.reply, texts.get("reply_edit")),
     replyRelease(d.reply, texts.get("reply_release")),
     delegate(d.team, texts.get("delegate")),
@@ -148,6 +150,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     agentDrop(d.team, texts.get("agent_drop")),
     sayTool(d.team, texts.get("say")),
     listenTool(d.team, texts.get("listen")),
+    ...(d.session !== undefined ? [sessionTool({ ...d.session, text: texts.get(SESSION) })] : []),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team, d.rootOf),
     ...jobTools(d.jobs, texts, settings.perCall),
     ...baseTools({ env, guidance, texts, runOf: d.runOf, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
@@ -206,5 +209,6 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     ...(scripts !== undefined ? { scripts } : {}),
     reach: { of: never, run: never },
     runOf: never,
+    session: { words: never, definition: never, resolve: never, holding: never, doing: never, tidy: never, letGoWindow: never, handoffWindow: never, pause: never, resume: never, stop: never },
   });
 }

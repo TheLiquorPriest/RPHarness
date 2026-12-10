@@ -63,7 +63,7 @@ import { briefPlaced, doorInboxEntries, givenThings, type HandedText, windowed, 
 import type { KeptWindow, PlacedHome } from "../loop/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
 import type { CauseHandle, HandedItems, Heard, MadeStretch, ParkedSayPlan, Resolved, SaidStatus, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
-import { type InboxEntry, inboxText } from "../standing/inbox";
+import { type HandNotice, type InboxEntry, inboxText } from "../standing/inbox";
 import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
 
@@ -438,7 +438,7 @@ interface Made {
   /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
   handed?: { text: string; items: HandedItems };
   /** A stretch's: its input as its first message, what it is handed and any doored inbox attachments in it things of its window (`MadeStretch.input`), plus any `scene_closed` notices shown. */
-  input?: (text: string, inbox?: readonly InboxEntry[]) => Promise<{ message: Message; shownClosedScenes?: string[] }>;
+  input?: (text: string, inbox?: readonly InboxEntry[], hand?: readonly HandNotice[]) => Promise<{ message: Message; shownClosedScenes?: string[] }>;
   /** At-close net compaction (`sizes.compactAtCloseTokens`), run after the stretch finishes (`4.51 (e)`). */
   compactAtClose?: () => Promise<void>;
   /** Durable `rph.helper` reporter task id for `wait: false` helpers. */
@@ -482,7 +482,7 @@ interface Origin {
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
    */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string; closedScenes?: string[] };
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string; closedScenes?: string[]; reply?: { part: string; beats?: string[] } };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -1643,8 +1643,15 @@ export class Team implements TeamWork {
     // A stretch's body names whom it plays by name; its ref, by the host's id. What a stretch starts that plays the same (a piece of it, a reader for it) is told the same name.
     if (stand?.name !== undefined && call.plays !== undefined) d.shared?.names?.set(call.plays, stand.name);
     const fields = this.#fields(ref, stand?.name);
-    // The moment its items are for: a stretch's, with whether it is its session's first and what it goes on from.
-    const moment: AttachMoment = stand === undefined ? momentOf(call) : { ...momentOf(call), stretch: { key: stand.key, first: stand.first, ...(stand.since !== undefined ? { since: stand.since } : {}), ...(stand.sinceAt !== undefined ? { sinceAt: stand.sinceAt } : {}) } };
+    // The moment its items are for: a stretch's, with whether it is its session's first and what it goes on from, and any reply part/beats.
+    const moment: AttachMoment =
+      stand === undefined
+        ? momentOf(call)
+        : {
+            ...momentOf(call),
+            stretch: { key: stand.key, first: stand.first, ...(stand.since !== undefined ? { since: stand.since } : {}), ...(stand.sinceAt !== undefined ? { sinceAt: stand.sinceAt } : {}) },
+            ...(stand.reply !== undefined ? { reply: stand.reply } : {}),
+          };
     // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
     const held = d.hold(definition.tools);
     const tools = await worded(held.tools, d.guidance.as(definition.name));
@@ -1671,15 +1678,22 @@ export class Team implements TeamWork {
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
     // A writer's or standing lead's stretch is laid the prompt (and briefing) as sent (`StretchInput.fixed`): its definition's `prompt:*` (and excluded lead-only refs) are not handed besides.
     const asked = await this.#wanted(definition, call);
+    const subPart = (ref: string): string => (stand?.reply !== undefined ? ref.replaceAll("<part>", stand.reply.part) : ref);
     const excluded = new Set(fixed?.excludeGiven ?? []);
     const promptRefs = fixed === undefined ? [] : asked.named.filter((ref) => ref.startsWith("prompt:*"));
     const wanted: Handed =
       fixed === undefined
-        ? asked
+        ? {
+            ...asked,
+            list: asked.list.map((item) => ({ ...item, ref: subPart(item.ref) })),
+            named: asked.named.map(subPart),
+          }
         : {
             ...asked,
-            list: asked.list.filter((item) => item.from !== "definition" || (!item.ref.startsWith("prompt:*") && !excluded.has(item.ref))),
-            named: asked.named.filter((ref) => !ref.startsWith("prompt:*") && !excluded.has(ref)),
+            list: asked.list
+              .filter((item) => item.from !== "definition" || (!item.ref.startsWith("prompt:*") && !excluded.has(item.ref)))
+              .map((item) => ({ ...item, ref: subPart(item.ref) })),
+            named: asked.named.filter((ref) => !ref.startsWith("prompt:*") && !excluded.has(ref)).map(subPart),
           };
     const slice = d.slice?.bind(d);
     const slices = d.slices?.bind(d);
@@ -1768,8 +1782,8 @@ export class Team implements TeamWork {
       return placed(message, "prompt");
     });
     const briefingContext = fixed?.briefing !== undefined && fixed.briefing !== "" ? [placed(systemMessage(fixed.briefing, at), "briefing")] : [];
-    const prefill = laid !== undefined && fixed?.prefill !== undefined && fixed.prefill !== "" ? placed(assistantMessage(fixed.prefill, model.model, at), "prompt") : undefined;
-    if (prefill !== undefined) promptAt.set(prefill, laid?.messages.length ?? 0);
+    const prefill = fixed?.prefill !== undefined && fixed.prefill !== "" ? placed(assistantMessage(fixed.prefill, model.model, at), "prompt") : undefined;
+    if (prefill !== undefined && laid !== undefined) promptAt.set(prefill, laid.messages.length);
     const openingLaid = fixed?.openingFirst === true ? false : laid !== undefined && instructions !== "";
     const notices = await d.guidance.as(definition.name).part("notices");
     const replaceBaseline = origin.replaceBaseline?.(block) === true;
@@ -1946,12 +1960,12 @@ export class Team implements TeamWork {
     const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, ratio(), terms.pictureTokens) + tokensOf(fixed?.prefill ?? "", ratio()), from: "definition" }));
     const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ thing, hash }) => [thing, hash])) } } : {};
     // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line; attachments on words said to it pass the door (`4.51`); and `scene_closed` is laid once when `sizes.tellAtSceneEnd` is set.
-    const input = async (handedStr: string, inboxEntries?: readonly InboxEntry[]): Promise<{ message: Message; shownClosedScenes?: string[] }> => {
+    const input = async (handedStr: string, inboxEntries?: readonly InboxEntry[], hand?: readonly HandNotice[]): Promise<{ message: Message; shownClosedScenes?: string[] }> => {
       const inboxDoored: HandedText[] = [];
       let formattedInbox = "";
-      if (inboxEntries !== undefined && inboxEntries.length > 0) {
+      if ((inboxEntries !== undefined && inboxEntries.length > 0) || (hand !== undefined && hand.length > 0)) {
         const processed: InboxEntry[] = await Promise.all(
-          inboxEntries.map(async (entry) => {
+          (inboxEntries ?? []).map(async (entry) => {
             if (entry.attached.length === 0) return entry;
             const nextAttached = await Promise.all(
               entry.attached.map(async (att) => {
@@ -1968,7 +1982,7 @@ export class Team implements TeamWork {
             return { ...entry, attached: nextAttached };
           }),
         );
-        formattedInbox = inboxText(stand?.inboxPart, processed);
+        formattedInbox = inboxText(stand?.inboxPart, processed, hand);
       }
       let shownClosedScenes: string[] | undefined;
       let closedNotice = "";
@@ -2498,6 +2512,7 @@ export class Team implements TeamWork {
       ...(input.weighty === true ? { weighty: true as const } : {}),
       ...(input.woke?.window !== undefined ? { wakingWindow: input.woke.window } : {}),
       ...(input.closedScenes !== undefined ? { closedScenes: input.closedScenes } : {}),
+      ...(input.reply !== undefined ? { reply: input.reply } : {}),
     };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;

@@ -2422,7 +2422,7 @@ export class Window {
         this.#d.copied?.(message, placed);
       }
       const home: Home = { placed, current: message, part: "brief", things: [], made: "back", ...(saved.back?.after !== undefined ? { after: saved.back.after } : {}), ...(letGo ? { cuts: [{ start: range[0], end: range[1], text: textOf(message).slice(at.start, at.end) }] } : {}) };
-      const thing: Thing = { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? textOf(message).slice(at.start, at.end), tokens: saved.tokens, state: letGo ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(saved.note !== undefined && letGo ? { note: saved.note } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) };
+      const thing: Thing = { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? textOf(message).slice(at.start, at.end), tokens: saved.tokens, state: letGo ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(saved.note !== undefined && letGo ? { note: saved.note } : {}), ...(saved.door !== undefined && letGo ? { door: saved.door } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) };
       this.#homes.push(home);
       const existing = this.#things.get(saved.name);
       // A newer copy of an item handed to a standing session's next stretch: one whose copies add keeps this one under `earlier:`; any other replaces it for good.
@@ -2520,7 +2520,7 @@ export class Window {
         const range = one.at === undefined ? undefined : movedBy(behind, one.at.start, one.at.end);
         if (range === undefined) continue;
         const text = one.state === "let_go" && one.text !== undefined ? one.text : textOf(placed).slice(range[0], range[1]);
-        const thing: Thing = { name: one.name, kind: one.kind, what: one.what, since: one.since, text, tokens: one.tokens, state: one.state === "let_go" ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(one.note !== undefined ? { note: one.note } : {}), ...unreadableOf(one), ...(one.atHand !== undefined ? { atHand: one.atHand } : {}), ...(one.hash !== undefined ? { hash: one.hash } : {}), ...(one.piece !== undefined ? { piece: one.piece } : {}), ...(one.adds === true ? { adds: true as const } : {}) };
+        const thing: Thing = { name: one.name, kind: one.kind, what: one.what, since: one.since, text, tokens: one.tokens, state: one.state === "let_go" ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(one.note !== undefined ? { note: one.note } : {}), ...(one.door !== undefined && one.state === "let_go" ? { door: one.door } : {}), ...unreadableOf(one), ...(one.atHand !== undefined ? { atHand: one.atHand } : {}), ...(one.hash !== undefined ? { hash: one.hash } : {}), ...(one.piece !== undefined ? { piece: one.piece } : {}), ...(one.adds === true ? { adds: true as const } : {}) };
         const newer = this.#things.get(one.name);
         // A newer copy of it was handed to this stretch: one whose copies add stays where it was laid, a thing of its own; any other is the copy before it, and leaves.
         if (newer !== undefined && newer.adds !== true) old.push({ thing, range });
@@ -2663,8 +2663,8 @@ export class Window {
         ...(handed !== undefined && thing.atHand !== undefined ? { atHand: thing.atHand } : {}),
         ...(handed !== undefined && thing.piece !== undefined ? { piece: thing.piece } : {}),
         ...(thing.adds === true ? { adds: true as const } : {}),
-        // The door's line the rescue let it go as: laid again after a restart, whatever the work comes back holding.
-        ...(thing.door !== undefined && thing.state === "let_go" && thing.call !== undefined ? { door: thing.door } : {}),
+        // A custom line (the rescue's door, or another's hand `let_go_by`): laid again after a restart, whatever the work comes back holding.
+        ...(thing.door !== undefined && thing.state === "let_go" ? { door: thing.door } : {}),
         ...(thing.thinkingRef?.broughtBack === true ? { broughtBack: true as const } : {}),
       });
     }

@@ -18,7 +18,10 @@ import type {
   SessionBeginPoint,
   SessionsApi,
   SessionView,
+  StandingHandoffResult,
+  StandingLetGoResult,
   StandingView,
+  StandingWindowView,
   StoreCopy,
   StretchView,
   TraceEvent,
@@ -64,6 +67,9 @@ export interface SessionsDeps {
     stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
     beginStandingAt?(scope: Scope & { turn: string }, key: string, point: SessionBeginPoint, release?: TurnReleasePoint): Promise<BeginAtResult>;
     sceneClosed?(user: string, chat: string, scene: string): Promise<void>;
+    holding?(user: string, chat: string, key: string): Promise<StandingWindowView>;
+    letGoWindow?(user: string, chat: string, key: string, items: readonly { name: string; note?: string }[], actor: { owner: true } | { by: string }, why?: string): Promise<StandingLetGoResult>;
+    handoffWindow?(user: string, chat: string, key: string, handoff: { note: string; keep?: readonly string[] }, actor: { owner: true } | { by: string }, why?: string): Promise<StandingHandoffResult>;
   };
   /** Resolves the host's scene id for `scope` (`ChatPort.scene`), falling back to `scope.session`. */
   sceneOf?(scope: Scope): Promise<string>;
@@ -233,6 +239,14 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
       const resolved = scene ?? (d.sceneOf !== undefined ? await d.sceneOf(scope) : scope.session);
       if (resolved !== "") await d.standing.sceneClosed(scope.user, scope.chat, resolved);
     },
+
+    holding: async (user, chat, key) => (await d.standing?.holding?.(user, chat, key)) ?? { key, tokens: 0, count: 0, atWork: false, items: [] },
+
+    letGo: async (user, chat, key, items, options) =>
+      (await d.standing?.letGoWindow?.(user, chat, key, items, { owner: true }, options?.why)) ?? { ok: false, why: "not_held", name: items[0]?.name ?? "" },
+
+    handoff: async (user, chat, key, handoff) =>
+      (await d.standing?.handoffWindow?.(user, chat, key, { note: handoff.note, ...(handoff.keep !== undefined ? { keep: handoff.keep } : {}) }, { owner: true }, handoff.why)) ?? { ok: false, why: "not_held", name: handoff.keep?.[0] ?? "" },
   };
 }
 

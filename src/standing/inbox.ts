@@ -10,6 +10,18 @@ import type { Heard, InboxItem, Speaker } from "./api";
 /** The part the inbox is laid out by. */
 export const INBOX_PART = "inbox";
 
+/** One change made to a standing session's window by another's hand (`session` `let_go` / `handoff`, or the player on the Sessions page, 4.48 (d)), shown once at its next piece of work via `inbox.md`'s `{{#hand}}` section. */
+export type HandNotice = {
+  id: string;
+  at: number;
+  owner?: true;
+  by?: string;
+  kind: "let_go" | "handoff";
+  names?: string[];
+  note?: string;
+  why?: string;
+};
+
 /** One item as the inbox lays it out. */
 export interface InboxEntry {
   from: Speaker;
@@ -55,15 +67,25 @@ function fieldsOf(entry: InboxEntry): Field {
   };
 }
 
-/** The entries laid out by the part: the words first, then the payloads, each oldest first. */
-export function inboxText(part: PromptPart | undefined, entries: readonly InboxEntry[]): string {
-  if (entries.length === 0) return "";
+function handFieldsOf(item: HandNotice): Field {
+  return {
+    ...(item.owner === true ? { owner: true } : { by: item.by ?? "" }),
+    ...(item.kind === "let_go" ? { let_go: true, names: item.names ?? [] } : { handoff: true, note: item.note ?? "" }),
+    ...(item.why !== undefined && item.why !== "" ? { why: item.why } : {}),
+  };
+}
+
+/** The entries laid out by the part: the words first, then the payloads, each oldest first, and any `{{#hand}}` notices of changes made to the session's window by another. */
+export function inboxText(part: PromptPart | undefined, entries: readonly InboxEntry[], hand?: readonly HandNotice[]): string {
+  const hasHand = hand !== undefined && hand.length > 0;
+  if (entries.length === 0 && !hasHand) return "";
   const words = entries.filter((entry) => entry.wake);
   const payloads = entries.filter((entry) => !entry.wake);
   if (part === undefined || part.format !== "template") return joined(entries.flatMap((entry) => [entry.text, ...entry.attached.map((one) => one.text)]));
   return part.render({
     ...(words.length > 0 ? { words: { items: words.map(fieldsOf) } } : {}),
     ...(payloads.length > 0 ? { payloads: { items: payloads.map(fieldsOf) } } : {}),
+    ...(hasHand ? { hand: { items: hand.map(handFieldsOf) } } : {}),
     ...(entries.some((entry) => entry.waits) ? { waited: true } : {}),
   }).text;
 }

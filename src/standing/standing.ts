@@ -32,7 +32,7 @@
 // writes after the close.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, EntryId, SubmissionId, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, BeginAtResult, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent, TurnReleasePoint, Usage } from "../contract";
+import type { AgentRef, BeginAtResult, ChatPort, JsonObject, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingHandoffResult, StandingLetGoResult, StandingView, StandingWindowView, StorePort, StretchView, TraceEvent, TurnReleasePoint, Usage } from "../contract";
 import { heardOfSaid, inboxItemOf, type SaidData } from "../durable/said";
 import type { HelperReporterInput } from "../durable/helpers";
 import { outsideCall } from "../durable/seat";
@@ -51,7 +51,9 @@ import { emptyUsage } from "../loop/budget";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
 import type { LoopToolResult } from "../loop/types";
-import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, ParkedSayPlan, ParkedSayTarget, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd } from "./api";
+import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, ParkedSayPlan, ParkedSayTarget, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd, WindowActor } from "./api";
+import { lines, template } from "../harness/means";
+import { DEFAULT_SETTINGS } from "../harness/settings";
 import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
 
@@ -112,6 +114,8 @@ export interface StandingDeps {
   ended?(user: string, session: string): void;
   /** Called once a stretch tagged with a turn ends (after its own run ends), so the harness can persist post-release scratch and check whether the turn has settled (`4.45 (b)`). */
   onStretchEnded?(scope: Scope): Promise<void>;
+  /** Characters-per-token ratio for reading or editing a standing session's window (`4.48 (d)`). */
+  windowRatio?(scope: Scope): Promise<number>;
 }
 
 /** The turn of words said before the chat played any: on every line, before every turn. */
@@ -191,6 +195,8 @@ interface Stretch {
   readonly wokenBy: Set<string>;
   /** Its place in the chat's line, where the run that runs it gives the line. */
   place?: HeldPlace;
+  /** What this piece of work is for (`for`), when woken with a purpose (such as `tidy`). */
+  purpose?: string;
   /** Its maker let go of its warm session while it worked (`StandingApi.cold`): its end ends that session with the model layer. */
   cold: boolean;
 }
@@ -1810,6 +1816,7 @@ export class Standing implements StandingApi {
       }
       const plays = session.plays ?? (await this.#plays(chat, asked, session));
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
+      if (purposed?.purpose !== undefined) stretch.purpose = purposed.purpose;
       // The earliest of the items it begins with that wakes: who it answers a question to, and whether its window was weighty.
       const waker = items.find((item) => item.wake);
       const weighty = items.some((item) => item.wake && item.weighty === true);
@@ -1903,11 +1910,11 @@ export class Standing implements StandingApi {
         let first: { messages: import("@earendil-works/pi-ai").Message[] } | { message: string } | undefined;
         if (!stretch.stopped) {
           if (made.input !== undefined) {
-            const built = await made.input(made.handed, inboxEntries);
+            const built = await made.input(made.handed, inboxEntries, begun.hand);
             first = { messages: [built.message] };
             shownClosedNow = built.shownClosedScenes;
           } else {
-            first = { message: joined([made.handed, inboxText(inboxPart, inboxEntries)]) };
+            first = { message: joined([made.handed, inboxText(inboxPart, inboxEntries, begun.hand)]) };
           }
         }
         if (first !== undefined && !stretch.stopped) {
@@ -1915,6 +1922,8 @@ export class Standing implements StandingApi {
           if (shownClosedNow !== undefined && shownClosedNow.length > 0) {
             await record.markScenesClosedShown?.(stretch.id, shownClosedNow);
           }
+          if (begun.hand !== undefined && begun.hand.length > 0) await record.clearHand?.(begun.hand.map((item) => item.id));
+          if (purposed?.purpose === "tidy") await record.markTidy?.(this.#d.now());
         }
         if (first === undefined || stretch.stopped) status = "stopped";
         else {
@@ -2813,7 +2822,22 @@ export class Standing implements StandingApi {
     // Where no turn of the chat is known (a process that has played none), under the turn of the newest piece of the session's own work, so that they come after it on the line.
     const turn = scope.turn ?? (await this.#newestTurn(state, key)) ?? BEFORE_ANY;
     const spoke: TraceEvent = { kind: "spoke", to: key, text: words, wait: false, wake, urgent, from: "owner" };
-    const got = await this.#deliver(state, key, { scope, from: { owner: true }, text: words, attached: [], wake, urgent, turn }, [spoke]);
+    const got = await this.#deliver(
+      state,
+      key,
+      {
+        scope,
+        from: { owner: true },
+        text: words,
+        attached: [],
+        wake,
+        urgent,
+        turn,
+        ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
+        ...(options.leave !== undefined ? { leave: options.leave } : {}),
+      },
+      [spoke],
+    );
     return got?.became ?? false;
   }
 
@@ -2838,7 +2862,24 @@ export class Standing implements StandingApi {
       { kind: "spoke", to: window, window: true, text: words, wait: false, wake, urgent, from: "owner" },
       { kind: "window_changed", window, life, op: "said", length: words.length, by: "owner" },
     ]);
-    await this.#intoWindow(state, window, hear, { scope, from: { owner: true }, text: words, attached: [], wake, urgent, turn: turn ?? BEFORE_ANY, ...(options.weighty === true ? { weighty: true as const } : {}) }, false);
+    await this.#intoWindow(
+      state,
+      window,
+      hear,
+      {
+        scope,
+        from: { owner: true },
+        text: words,
+        attached: [],
+        wake,
+        urgent,
+        turn: turn ?? BEFORE_ANY,
+        ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
+        ...(options.leave !== undefined ? { leave: options.leave } : {}),
+        ...(options.weighty === true ? { weighty: true as const } : {}),
+      },
+      false,
+    );
     return "window";
   }
 
@@ -2869,6 +2910,71 @@ export class Standing implements StandingApi {
     }
     // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
     return ((await this.#d.records?.stopParked(user, chat, key)) ?? false) || stoppedAsync;
+  }
+
+  /** Whether a standing session is currently at work and what piece/purpose it is working on (`4.48 (d)`). */
+  doing(user: string, chat: string, key: SessionKey): { atWork: boolean; on?: string } {
+    const stretch = this.#chats.get(chatKey(user, chat))?.sessions.get(key)?.stretch;
+    if (stretch === undefined) return { atWork: false };
+    const on = stretch.purpose ?? (stretch.turn !== BEFORE_ANY ? stretch.turn : undefined);
+    return { atWork: true, ...(on !== undefined ? { on } : {}) };
+  }
+
+  /** Resolves a standing session key for window operations (`@gm`, `@Mara`, `gm`, `character:c1`). */
+  async #windowKey(user: string, chat: string, named: SessionKey): Promise<{ key: SessionKey; scope: Scope }> {
+    const head = await this.#d.head(user, chat);
+    const scope: Scope = { user, chat, session: head?.session ?? "", ...(head?.turn !== undefined ? { turn: head.turn } : {}) };
+    if (!named.startsWith("@")) return { key: named, scope };
+    const resolved = await this.ownerKey(user, chat, named, { session: scope.session, ...(scope.turn !== undefined ? { turn: scope.turn } : {}) });
+    return { key: resolved ?? named.slice(1), scope };
+  }
+
+  /** Reads what a standing session currently holds in its Pi conversation window, largest first (`4.48 (d)`). */
+  async holding(user: string, chat: string, named: SessionKey): Promise<StandingWindowView> {
+    const { key, scope } = await this.#windowKey(user, chat, named);
+    const live = this.doing(user, chat, key);
+    if (this.#d.records?.holding === undefined) return { key, tokens: 0, count: 0, ...live, items: [] };
+    const guidance = this.#d.guidance(scope);
+    const [windowPart, ratio] = await Promise.all([guidance.part("window"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
+    const windowLines = lines(windowPart);
+    const whatOf = (kind: string, what: JsonObject): string => {
+      const rendered = windowLines?.line("item", { name: "", [kind]: true, ...what, tokens: 0, age: 0, carried: true }) ?? "";
+      const prefix = ": ";
+      const marker = ", 0 tokens";
+      const start = rendered.indexOf(prefix);
+      const end = rendered.indexOf(marker);
+      return start >= 0 && end > start + prefix.length ? rendered.slice(start + prefix.length, end) : kind;
+    };
+    const view = await this.#d.records.holding(user, chat, key, { ratio, whatOf });
+    return { ...view, ...live };
+  }
+
+  /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model (`4.48 (d)`). */
+  async letGoWindow(user: string, chat: string, named: SessionKey, items: readonly { name: string; note?: string }[], actor: WindowActor, why?: string): Promise<StandingLetGoResult> {
+    const { key, scope } = await this.#windowKey(user, chat, named);
+    if (this.#d.records?.letGoWindow === undefined) return { ok: false, why: "not_held", name: items[0]?.name ?? "" };
+    const guidance = this.#d.guidance(scope);
+    const [windowPart, ratio] = await Promise.all([guidance.part("window"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
+    const windowLines = lines(windowPart);
+    return await this.#d.records.letGoWindow(user, chat, key, items, actor, {
+      ratio,
+      letGoByLine: (fields) => windowLines?.line("let_go_by", fields) ?? "",
+      ...(why !== undefined && why !== "" ? { why } : {}),
+    });
+  }
+
+  /** Hands off a standing session's Pi conversation via `pi.reset` by another's hand — calling no model (`4.48 (d)`). */
+  async handoffWindow(user: string, chat: string, named: SessionKey, handoff: { note: string; keep?: readonly string[] }, actor: WindowActor, why?: string): Promise<StandingHandoffResult> {
+    const { key, scope } = await this.#windowKey(user, chat, named);
+    if (this.#d.records?.handoffWindow === undefined) return { ok: false, why: "not_held", name: handoff.keep?.[0] ?? "" };
+    const guidance = this.#d.guidance(scope);
+    const [keptPart, ratio] = await Promise.all([guidance.part("window-kept"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
+    const keptTemplate = template(keptPart);
+    return await this.#d.records.handoffWindow(user, chat, key, handoff, actor, {
+      ratio,
+      renderKept: (fields) => keptTemplate?.render(fields).text.trim() ?? fields.note,
+      ...(why !== undefined && why !== "" ? { why } : {}),
+    });
   }
 
   trackAsyncHelper(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void {

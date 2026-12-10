@@ -327,6 +327,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       ruleFired: (scope, firing) => tell("ruleFired", scope, firing, () => inner.ruleFired(scope, firing)),
       suggestion: (scope, agent, suggestion) => tell("suggestion", scope, suggestion, () => inner.suggestion(scope, agent, suggestion)),
       released: (scope, release) => tell("released", scope, release, () => inner.released(scope, release)),
+      partReleased: (scope, part) => tell("partReleased", scope, part, () => inner.partReleased?.(scope, part) ?? Promise.resolve()),
       ended: (scope, outcome) => tell("ended", scope, outcome, () => inner.ended(scope, outcome)),
       settled: (scope) => {
         settled.push(scope);

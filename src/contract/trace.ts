@@ -551,6 +551,8 @@ export type TraceEvent =
   | { kind: "said"; call: number; text: string }
   /** The reply was released (§10.7). */
   | { kind: "released"; release: Release }
+  /** A part of the reply went out to the player (`reply_release` with `through` or final release, 4.48 (c)). */
+  | { kind: "part_released"; part: string; order: number; text: string; beats?: string[]; by?: AgentRef; final: boolean }
   /**
    * A part of the turn's reply draft changed (RPH 1.2.1.3.05): `part`, its name, at its place
    * `order` (from 1); `written` by the writer for the first time, `rewritten` by it in its place, or

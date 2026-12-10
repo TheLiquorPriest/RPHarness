@@ -488,6 +488,7 @@ class Opened implements SharedWindows {
     const draft = await this.#draftNow();
     // The reply went out: a write of a part is a second reply, and nothing is written.
     if (draft.released) return { refused: "released", window: REPLY, part };
+    if (draft.isReleased(part)) return { refused: "part_out", window: REPLY, part };
     const fresh = await this.#fresh(REPLY);
     const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() }, this.#now);
     if (view === undefined) return { refused: "no_window", window: REPLY };
@@ -596,6 +597,32 @@ class Opened implements SharedWindows {
     return members === undefined ? undefined : roleIn(members, agent, this.#now);
   }
 
+  async ownsMember(owner: AgentRef, targetKey: string): Promise<boolean> {
+    await this.#s.ready;
+    await this.#s.index();
+    const targetAddr = `@${targetKey}`;
+    const targetAddrNow = this.#now(targetAddr);
+    const targetDef = targetKey.includes(":") ? targetKey.slice(0, targetKey.indexOf(":")) : targetKey;
+    const targetDefNow = this.#now(targetDef);
+    for (const name of [...this.#s.members.keys()]) {
+      const fresh = await this.#fresh(name);
+      const members = fresh?.view.members ?? this.#s.members.get(name);
+      if (members === undefined) continue;
+      if (roleIn(members, owner, this.#now) !== "owner") continue;
+      const list = [members.owner, ...members.writers, ...members.readers];
+      if (
+        list.some((m) => {
+          if (m === "*") return false;
+          const mNow = this.#now(m);
+          return m === targetAddr || mNow === targetAddrNow || m === targetDef || mNow === targetDefNow;
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async since(name: string, seen: number): Promise<WindowChange[]> {
     const found = await this.#locateForRead(name);
     if (found === undefined) return [];
@@ -688,6 +715,10 @@ class Moving implements SharedWindows {
 
   writes(agent: AgentRef): Promise<string[]> {
     return this.#inner.writes(agent);
+  }
+
+  ownsMember(owner: AgentRef, targetKey: string): Promise<boolean> {
+    return this.#inner.ownsMember?.(owner, targetKey) ?? Promise.resolve(false);
   }
 
   since(name: string, seen: number): Promise<WindowChange[]> {

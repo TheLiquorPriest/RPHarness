@@ -12,7 +12,7 @@
 
 import type { DefinitionKeySource, DefinitionLimitsView, DefinitionPartView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
 import { AT_HAND_MARK, FIRST_MARK } from "../agents/attachments";
-import type { AgentDefinition, DefinitionKeys, DefinitionLimits, DefinitionPart, DefinitionSizes, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
+import type { AgentDefinition, DefinitionKeys, DefinitionLimits, DefinitionPart, DefinitionSizes, Fields, Problem, Replaced, ReplyRights, RunAs, SessionRightState, SessionRights, SkillChoices, Template } from "./api";
 import { BODY_FIELDS, DEFINITION_FIELDS, DRAW_TOOL, NAME, SKILL_MODES } from "./api";
 import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import type { At, Split } from "./header";
@@ -429,8 +429,8 @@ function bodyFieldProblems(template: Template, text: string, firstLine: number, 
 
 // ---------------------------------------------------------------- a definition as a folder
 
-/** What a header gives a definition, before what every definition carries besides: its form, its parts, its sources, its keys. */
-export type HeaderFields = Omit<AgentDefinition, "form" | "parts" | "sources" | "keys" | "sizes" | "toolStates">;
+/** What a header gives a definition, before what every definition carries besides: its form, its parts, its sources, its keys, its sizes, and folder permissions. */
+export type HeaderFields = Omit<AgentDefinition, "form" | "parts" | "sources" | "keys" | "sizes" | "toolStates" | "sessions" | "reply">;
 
 /** Resolves `sizes.*` from a definition's `context.yml` keys (4.51); returns an empty object when none are set. */
 export function definitionSizes(keys: DefinitionKeys | undefined): DefinitionSizes {
@@ -713,8 +713,36 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   // The right to draw is closed unless a file opens it: without it the tool is not held, and no state of the tools' files reaches it. The families it keeps out stand as they were, in the section that sets it off, where no file gave states.
   const drawn = value("permissions", "draw");
   const draw = drawn === "yes" || drawn === "reply" ? drawn : undefined;
-  const closed = { tools: { [DRAW_TOOL]: "off" as const }, families: {} };
-  const toolStates = draw !== undefined ? stated : stated !== undefined && stated.sections.length > 0 ? { sections: [closed, ...stated.sections] } : { sections: [{ ...closed, families: Object.fromEntries(outOfReach.map((family) => [family, "out" as const])) }] };
+  // Folder `permissions.yml` rights over other sessions (`4.48 (d)`) and reply (`4.48 (a)`).
+  const sessionState = (k: string): SessionRightState => {
+    const v = value("permissions", `sessions.${k}`);
+    return v === "yes" || v === "own-table" ? v : "no";
+  };
+  const sessions: SessionRights | undefined =
+    whole !== undefined
+      ? undefined
+      : {
+          read: sessionState("read"),
+          pause: sessionState("pause"),
+          stop: sessionState("stop"),
+          tidy: value("permissions", "sessions.tidy") === "yes" ? "yes" : "no",
+        };
+  const replyMendRaw = value("permissions", "reply.mend");
+  const replyReleaseRaw = value("permissions", "reply.release");
+  const reply: ReplyRights | undefined =
+    whole !== undefined || (replyMendRaw === undefined && replyReleaseRaw === undefined)
+      ? undefined
+      : {
+          ...(replyMendRaw === "yes" || replyMendRaw === "no" || replyMendRaw === "lent" ? { mend: replyMendRaw } : {}),
+          ...(replyReleaseRaw === "yes" || replyReleaseRaw === "no" ? { release: replyReleaseRaw } : {}),
+        };
+  const closedTools: Record<string, "off"> = {
+    ...(draw === undefined ? { [DRAW_TOOL]: "off" as const } : {}),
+    ...(reply?.release === "no" ? { reply_release: "off" as const } : {}),
+  };
+  const hasClosed = Object.keys(closedTools).length > 0;
+  const closed = { tools: closedTools, families: {} };
+  const toolStates = !hasClosed ? stated : stated !== undefined && stated.sections.length > 0 ? { sections: [closed, ...stated.sections] } : { sections: [{ ...closed, families: Object.fromEntries(outOfReach.map((family) => [family, "out" as const])) }] };
   const nearest = parts.reduce<DefinitionPart | undefined>((near, part) => (near === undefined || LEVEL_ORDER.indexOf(part.source.level) > LEVEL_ORDER.indexOf(near.source.level) ? part : near), undefined);
   const source = whole?.source ?? (reading.home.hash !== undefined ? { path: reading.home.path, level: reading.home.level, hash: reading.home.hash } : (nearest?.source ?? { path: reading.home.path, level: reading.home.level, hash: "" }));
   const sources = [...keys.sources(), ...keys.held()];
@@ -727,7 +755,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(toolsAs !== undefined ? { toolsAs } : {}),
-      tools: draw !== undefined ? [...tools] : tools.filter((tool) => tool !== DRAW_TOOL),
+      tools: tools.filter((tool) => closedTools[tool] !== "off"),
       outOfReach: [...outOfReach],
       reads: [...reads],
       given: [...given],
@@ -753,6 +781,8 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       ...(Object.keys(sizes).length > 0 ? { sizes } : {}),
       ...(toolStates !== undefined && toolStates.sections.length > 0 ? { toolStates } : {}),
       ...(draw !== undefined ? { draw } : {}),
+      ...(sessions !== undefined ? { sessions } : {}),
+      ...(reply !== undefined ? { reply } : {}),
     },
     problems,
   };

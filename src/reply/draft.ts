@@ -27,10 +27,12 @@ export const RELEASED_FILE = "output/reply.md";
 /** Where what the draft keeps of its parts beside their text is, inside the turn's folder: what a turn gone on with needs to name them again. */
 const DRAFT_STATE = "cache/draft.json";
 
-/** What the draft's state file keeps of a part: its edits, and the thing of the lead's window that holds it whole, with the part's edits when it did. */
+/** What the draft's state file keeps of a part: its edits, beats, release timestamp, and the thing of the lead's window that holds it whole, with the part's edits when it did. */
 interface PartState {
   edits: number;
   held?: { thing: string; edits: number };
+  beats?: string[];
+  releasedAt?: number;
 }
 
 /** A part's name: letters, digits, `-` and `_`. */
@@ -78,10 +80,14 @@ export interface DraftPart {
   edits: number;
   /** The thing of the lead's window that holds it whole (`reply:<part>` there), and its edits when it did. */
   held?: { thing: string; edits: number };
+  /** The beats `write_reply` named for this part, where any were named. */
+  beats?: string[];
+  /** Timestamp when this part was released to the player (`reply_release` with `through` or final release); immutable once set. */
+  releasedAt?: number;
 }
 
 /** What an edit came to: the part as it now stands, how many places changed, and the line that holds the first change; or why nothing changed. */
-export type Edited = { ok: true; part: DraftPart; times: number; at?: string } | { ok: false; why: "no_part" | "unmatched" | "ambiguous"; times?: number };
+export type Edited = { ok: true; part: DraftPart; times: number; at?: string } | { ok: false; why: "no_part" | "unmatched" | "ambiguous" | "part_out"; times?: number };
 
 export interface DraftDeps {
   files: Pick<FilesPort, "write">;
@@ -120,7 +126,35 @@ export class ReplyDraft {
   /** A draft, with what a turn gone on with read back from its folder (`readDraft`). */
   constructor(deps: DraftDeps, read: readonly ReadPart[] = []) {
     this.#d = deps;
-    for (const part of [...read].sort((a, b) => a.order - b.order)) this.#parts.push({ name: part.name, order: part.order, text: part.text, since: [], edits: part.edits ?? 0, ...(part.held !== undefined ? { held: part.held } : {}) });
+    for (const part of [...read].sort((a, b) => a.order - b.order)) {
+      this.#parts.push({
+        name: part.name,
+        order: part.order,
+        text: part.text,
+        since: [],
+        edits: part.edits ?? 0,
+        ...(part.held !== undefined ? { held: part.held } : {}),
+        ...(part.beats !== undefined ? { beats: [...part.beats] } : {}),
+        ...(part.releasedAt !== undefined ? { releasedAt: part.releasedAt } : {}),
+      });
+    }
+  }
+
+  /** Whether a named part has already gone out to the player (`reply_release` with `through` or final release). */
+  isReleased(name: string): boolean {
+    return this.part(name)?.releasedAt !== undefined;
+  }
+
+  /** Marks the named parts as released at `at` and persists `cache/draft.json`. */
+  markReleased(names: readonly string[], at: number): void {
+    let changed = false;
+    for (const name of names) {
+      const part = this.part(name);
+      if (part === undefined || part.releasedAt !== undefined) continue;
+      part.releasedAt = at;
+      changed = true;
+    }
+    if (changed) this.#keepState();
   }
 
   /** The turn's reply went out, as its parts or otherwise: nothing more is written into the draft through the window `reply`. */
@@ -161,12 +195,14 @@ export class ReplyDraft {
   }
 
   /** The writer's text for a part: a new part after the others, or one written again in its place. What was changed in it before is what the writer was shown, and is cleared. `reason`: the owner's, for an amendment of a part locked in the window `reply`. */
-  write(name: string, text: string, by: AgentRef, reason?: string): { part: DraftPart; again: boolean } {
+  write(name: string, text: string, by: AgentRef, reason?: string, beats?: readonly string[]): { part: DraftPart; again: boolean } {
     const had = this.part(name);
     const part = had ?? { name, order: (this.#parts.at(-1)?.order ?? 0) + 1, text, since: [], edits: 0 };
     part.text = text;
     part.by = by;
     part.since = [];
+    if (beats !== undefined) part.beats = [...beats];
+    else delete part.beats;
     if (had === undefined) this.#parts.push(part);
     this.#keep(part);
     this.#d.window?.changed(part, { text }, by, had === undefined, reason);
@@ -177,6 +213,7 @@ export class ReplyDraft {
   edit(name: string, edit: PartEdit, by?: AgentRef, reason?: string): Edited {
     const part = this.part(name);
     if (part === undefined) return { ok: false, why: "no_part" };
+    if (part.releasedAt !== undefined) return { ok: false, why: "part_out" };
     const mended = mend(part.text, edit);
     if (!mended.ok) return mended;
     part.text = mended.text;
@@ -196,7 +233,12 @@ export class ReplyDraft {
 
   /** The parts' texts in their order, each without the blank lines it begins and ends on, `between` each two: the reply the draft sends. */
   joined(between: string): string {
-    return this.#parts
+    return this.joinParts(this.#parts, between);
+  }
+
+  /** Joins a subset of parts in the given order, using the same trimming and separator as `joined`. */
+  joinParts(parts: readonly Pick<DraftPart, "text">[], between: string): string {
+    return parts
       .map((part) => part.text.replace(/^\s*\n/, "").trimEnd())
       .filter((text) => text.trim() !== "")
       .join(between);
@@ -214,7 +256,14 @@ export class ReplyDraft {
   #keepState(): void {
     if (this.#d.turn === undefined) return;
     const parts: Record<string, PartState> = {};
-    for (const part of this.#parts) parts[part.name] = { edits: part.edits, ...(part.held !== undefined ? { held: part.held } : {}) };
+    for (const part of this.#parts) {
+      parts[part.name] = {
+        edits: part.edits,
+        ...(part.held !== undefined ? { held: part.held } : {}),
+        ...(part.beats !== undefined ? { beats: [...part.beats] } : {}),
+        ...(part.releasedAt !== undefined ? { releasedAt: part.releasedAt } : {}),
+      };
+    }
     this.#write(`${this.#d.turn}${DRAFT_STATE}`, JSON.stringify({ parts }));
   }
 
@@ -243,6 +292,10 @@ export interface ReadPart {
   edits?: number;
   /** The thing of the lead's window that held it whole, and the part's edits when it did. */
   held?: { thing: string; edits: number };
+  /** The beats `write_reply` named for this part, where any were named. */
+  beats?: string[];
+  /** Timestamp when this part was released to the player. */
+  releasedAt?: number;
 }
 
 /** The draft's state file's text read back: what it keeps of each part, by name (each checked as it is read); none where it is not one. */
@@ -288,6 +341,8 @@ export async function readDraft(files: Pick<FilesPort, "find" | "read">, scope: 
       text: read.text,
       ...(typeof kept?.edits === "number" ? { edits: kept.edits } : {}),
       ...(typeof kept?.held?.thing === "string" && typeof kept.held.edits === "number" ? { held: { thing: kept.held.thing, edits: kept.held.edits } } : {}),
+      ...(Array.isArray(kept?.beats) && kept.beats.every((b) => typeof b === "string") ? { beats: [...kept.beats] } : {}),
+      ...(typeof kept?.releasedAt === "number" ? { releasedAt: kept.releasedAt } : {}),
     });
   }
   return parts.sort((a, b) => a.order - b.order);

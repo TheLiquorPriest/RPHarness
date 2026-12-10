@@ -49,8 +49,8 @@ import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../c
 import type { PromptPart } from "../files/api";
 import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
-import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
-import { inboxItemOf, type SaidData, saidDataOf } from "./said";
+import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
+import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
 import { itemsOf, keptState, type RunAbout, type Seat, textsIn, workItems } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
@@ -309,6 +309,65 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
+  async ensureConversation(user: string, chat: string, key: SessionKey): Promise<ConversationId> {
+    const owner = this.#owner(user, chat, key);
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      this.watchSeat(held.seat, user, chat);
+      const conv = await held.seat.conversation(conversationKey(key), held.seat.own);
+      stateOf(held.seat).keys.set(conv, key);
+      return conv;
+    } finally {
+      held.release();
+    }
+  }
+
+  async interruptParkedSay(user: string, chat: string, match: { target?: SessionKey; window?: string; from: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      return await held.seat.interruptParkedSay(match);
+    } finally {
+      held.release();
+    }
+  }
+
+  async answerDirectParkedSay(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string } | { by: SessionKey; off: "left" | "stopped" }): Promise<void> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.answerDirectParkedSay(answer);
+    } finally {
+      held.release();
+    }
+  }
+
+  async signalRunStatus(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words = "", stretch?: string): Promise<void> {
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv !== undefined) await held.seat.signalRunStatus(conv, status, words, stretch);
+    } finally {
+      held.release();
+    }
+  }
+
+  async waitForReadyReporters(user: string, chat: string, key: SessionKey): Promise<void> {
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv !== undefined) await held.seat.waitForReadyReporters(conv);
+    } finally {
+      held.release();
+    }
+  }
+
   sessionOf(key: SessionKey): string {
     return standingSession(key);
   }
@@ -526,11 +585,27 @@ class StandingRecord implements SessionRecord {
     });
   }
 
-  async giveBackSaid(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[]): Promise<void> {
+  async giveBackSaid(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string }): Promise<void> {
     await this.#use(async (seat) => {
       const conv = await this.#ensureConversation(seat);
       const live = await seat.liveGeneration(conv, seat.own);
+      // Inspect existing `notify` metadata before aborting so any `SAID_REPORTER` learns about retries (`retry`) or RPH's exact failure/limit status (`status`).
+      const retryNotifies = new Map<string, SubmissionNotify>();
       if (live?.inputs[0] === runKey) {
+        const placed = await seat.placedSaidOf(conv, live.inputs, seat.own);
+        const byItem = new Map(items.map((one) => [one.data.id, one]));
+        for (const one of placed) {
+          const sub = await seat.submitted(one.submissionId);
+          if (sub?.notify === undefined) continue;
+          const re = byItem.get(one.data.id);
+          if (re?.wake === true) {
+            const nextKey = `${sub.notify.key}:r`;
+            retryNotifies.set(one.data.id, { taskId: sub.notify.taskId, key: nextKey });
+            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
+          } else if (end !== undefined && (end.status === "failed" || end.status === "limit" || end.status === "stopped")) {
+            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "status", status: end.status, words: end.words, stretch: end.stretch }, seat.own);
+          }
+        }
         await seat.harness.abortTask(live.taskId, seat.own);
         await seat.harness.waitForTask(live.taskId, seat.own);
       }
@@ -538,7 +613,8 @@ class StandingRecord implements SessionRecord {
       for (const one of existing) await seat.withdraw(one.submissionId);
       if (entryIds.length > 0) await seat.omitEntries(conv, entryIds, seat.own);
       for (const { data, wake } of items) {
-        await seat.admitSaid(conv, data, { passive: !wake, requestId: `retry:${crypto.randomUUID()}`, standalone: true });
+        const notify = retryNotifies.get(data.id);
+        await seat.admitSaid(conv, data, { passive: !wake, requestId: `retry:${crypto.randomUUID()}`, ...(notify !== undefined ? { notify } : {}), standalone: true });
       }
       for (const one of existing) {
         await seat.admitSaid(conv, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
@@ -809,6 +885,7 @@ class StandingRecord implements SessionRecord {
     const laid = new Map<string, boolean>();
     for (const one of left) laid.set(one.id, await this.#laid(seat, one.from, last));
     const settled: StretchRecord[] = [];
+    const unlaid: { id: string; from: number }[] = [];
     await seat.harness.commit(async (tx) => {
       for (const one of left) {
         const doc = await tx.doc(STRETCH, one.id, plain(one));
@@ -816,10 +893,30 @@ class StandingRecord implements SessionRecord {
         if (stored.status !== "working") continue;
         doc.status = "cut";
         doc.last = Math.max(last, stored.from);
-        const kept = laid.get(one.id) === true ? stored : await this.#givingBack(tx, one.id, doc, stored);
+        const wasLaid = laid.get(one.id) === true;
+        const kept = wasLaid ? stored : await this.#givingBack(tx, one.id, doc, stored);
+        if (!wasLaid) unlaid.push({ id: one.id, from: stored.from });
         settled.push(stretchRecord({ ...kept, status: "cut" }));
       }
     }, seat.own);
+    // Return `rph.said` entries placed for a stretch that was cut before its first gate/request back to Pi's inbox passively, preserving FIFO order.
+    if (conversation !== undefined && unlaid.length > 0) {
+      const handle = await this.#conversation(seat, conversation);
+      const minFrom = Math.min(...unlaid.map((one) => one.from));
+      const entries = await entriesOf(handle, seat.own, minFrom);
+      const unlaidSaid = entries.flatMap((entry) => {
+        if (entry.id > last || entry.kind !== SAID) return [];
+        const data = saidDataOf(entry);
+        return data !== undefined ? [{ entryId: entry.id, data }] : [];
+      });
+      if (unlaidSaid.length > 0) {
+        const existing = await seat.queuedSaid(conversation, seat.own);
+        for (const one of existing) await seat.withdraw(one.submissionId);
+        await seat.omitEntries(conversation, unlaidSaid.map((one) => one.entryId), seat.own);
+        for (const one of unlaidSaid) await seat.admitSaid(conversation, one.data, { passive: true, requestId: `cut-back:${one.entryId}`, standalone: true });
+        for (const one of existing) await seat.admitSaid(conversation, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
+      }
+    }
     if (settled.length > 0) {
       this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work stands, with the words each took once its input was laid, and each whose input was not gave its words back to the inbox.", { session: this.session, stretches: settled.map((one) => one.id) });
     }
@@ -864,10 +961,10 @@ class StandingRecord implements SessionRecord {
     }
   }
 
-  /** Whether a stretch's input is in its work: the conversation holds an input written after `from`, its start, up to `last`. */
+  /** Whether a stretch's input is in its work: its gate ran (`rph.window`), it wrote a non-`rph.said` input, or its model answered after `from`, up to `last`. */
   async #laid(seat: Seat, from: number, last: number): Promise<boolean> {
     const entries = await entriesOf(await this.#conversation(seat, await seat.conversation(this.#conversationKey(), seat.own)), seat.own, from);
-    return entries.some((entry) => ownInput(entry) && entry.id <= last);
+    return entries.some((entry) => entry.id <= last && (entry.kind === "pi.assistant" || entry.kind === WINDOW_KEPT || (entry.kind !== SAID && ownInput(entry))));
   }
 
   /** Marks a stretch as having given back what it took (no `rph.inbox` writes; Pi's `pi.inbox` holds returned words). */

@@ -224,7 +224,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     await s.trace.seen(of(key, "agent_ended"));
   }
 
-  test.failing("a lead's say that waits on the GM, cut by a restart while the GM's piece works, is answered by the GM's piece once the GM is told the turn goes on and the turn is gone on with (fails today: the say's call is not kept across the restart; the lead's run is taken up, and its say answered as cut off)", async () => {
+  test("a lead's say that waits on the GM, cut by a restart while the GM's piece works, is answered by the GM's piece once the GM is told the turn goes on and the turn is gone on with", async () => {
     const { s, asked } = await after("say", (whom) => ({ pieces: [{ text: whom === "gm" ? GM_DONE : REPLY }] }));
     try {
       await told(s, "gm");
@@ -236,7 +236,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a wait into a window with two members woken, cut by a restart after one answered, is answered by both once the other is told the turn goes on (fails today: the say's call is not kept across the restart; the lead's run is taken up, and its say answered as cut off)", async () => {
+  test("a wait into a window with two members woken, cut by a restart after one answered, is answered by both once the other is told the turn goes on", async () => {
     const { s, asked } = await after("window", (whom) => ({ pieces: [{ text: whom === "keeper" ? KEEPER_DONE : whom === "watch" ? WATCH_DONE : REPLY }] }));
     try {
       await told(s, "keeper");
@@ -262,7 +262,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a person's question to the GM that woke it and waits on it, cut by a restart before the GM answered, is answered by the GM's words once the GM goes on (fails today for two faults: the asker is told there is no one above it to ask, which 4.47 mends; and the asker's call is not kept across the restart, and is answered as cut off)", async () => {
+  test("a person's question to the GM that woke it and waits on it, cut by a restart before the GM answered, is answered by the GM's words once the GM goes on", async () => {
     const { s, asked } = await after("ask", (whom, n) => {
       if (whom === "gm") return n === 1 ? { pieces: [{ call: "say", args: { to: "@watch", text: GM_ANSWER }, id: "g-2" }] } : { pieces: [{ text: "Fixture GM: done." }] };
       return { pieces: [{ text: whom === "watch" ? WATCH_DONE : REPLY }] };
@@ -344,7 +344,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a session stopped while it waits on a window's members is given each member's late answer as words, laid before its next piece (fails today: the late answers of members of a wait that has ended reach nobody)", async () => {
+  test("a session stopped while it waits on a window's members is given each member's late answer as words, laid before its next piece", async () => {
     const held = { watch: gate(), keeper: gate() };
     const gm: RecordedRequest[] = [];
     const s = await stage({

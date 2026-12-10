@@ -99,7 +99,8 @@ import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, u
 import { type OpeningKey, requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
-import { LEFT_SAID, leftSaidItemsOf, plainJson, SAID, type SaidData, saidDataOf, saidDraft } from "./said";
+import { isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
+import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import type { KeptWindow } from "../loop/window";
@@ -800,12 +801,16 @@ export class Seat {
       return await this.#captureState(conversation, generation.record);
     };
     const now = Date.now();
-    // First pass: classify root/top-level conversations (turns, jobs, talks, standing stretches); defer potential helper conversations owned or awaited by parked tool tasks.
+    // First pass: classify root/top-level conversations (turns, jobs, talks, standing stretches); defer potential helper/target conversations owned or awaited by parked tool tasks or `rph.said` reporters.
     const parkedTools = new Map<TaskId, (typeof tasks)[number]>();
     for (const task of tasks) {
-      if (task.record.kind !== "pi.tool") continue;
       const status = task.record.state.status;
       if (status === "terminal" || status === "completing") continue;
+      if (task.record.kind === SAID) {
+        parkedTools.set(task.record.id, task);
+        continue;
+      }
+      if (task.record.kind !== "pi.tool") continue;
       const checkpoint = task.record.state.checkpoint as { phase?: unknown } | undefined;
       if (checkpoint?.phase === "parked") parkedTools.set(task.record.id, task);
     }
@@ -1267,6 +1272,71 @@ export class Seat {
     return undefined;
   }
 
+  /** Signals any live sleeping parked `say`/`ask_author` tool task on this seat interrupted early (`asked`) by `match`; returns interrupted caller keys. */
+  async interruptParkedSay(match: { target?: SessionKey; window?: string; from: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
+    const inspection = await this.harness.inspect(this.own);
+    const interrupted: SessionKey[] = [];
+    for (const task of inspection.tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
+      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+      if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
+      const cp = toolState.checkpoint;
+      if (match.window !== undefined) {
+        if (cp.window !== match.window || cp.callerKey === match.from) continue;
+        if (!match.wait && cp.waitingOn.length > 0) continue;
+      } else {
+        if (cp.window !== undefined || cp.callerKey !== match.target || !cp.waitingOn.includes(match.from)) continue;
+      }
+      const res = await this.harness.signal(
+        task.record.id,
+        SAID_SIGNAL,
+        "said",
+        { kind: "asked", by: match.from, words: match.words, ...(match.window !== undefined ? { window: match.window } : {}) },
+        this.own,
+      );
+      if (res === "delivered") interrupted.push(cp.callerKey);
+    }
+    return interrupted;
+  }
+
+  /** Signals any live sleeping parked `say`/`ask_author` tool task waiting directly on `answer.by` (after early `asked`, with no new submission). */
+  async answerDirectParkedSay(answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string } | { by: SessionKey; off: "left" | "stopped" }): Promise<void> {
+    const inspection = await this.harness.inspect(this.own);
+    for (const task of inspection.tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
+      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+      if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
+      const cp = toolState.checkpoint;
+      if (cp.direct !== true || !cp.waitingOn.includes(answer.by)) continue;
+      if ("off" in answer && cp.window !== undefined) continue;
+      const payload = "off" in answer ? { kind: "off" as const, why: answer.off } : { kind: "answered" as const, by: answer.by, stretch: answer.stretch, status: answer.status, words: answer.words };
+      await this.harness.signal(task.record.id, SAID_SIGNAL, "said", payload, this.own);
+    }
+  }
+
+  /** Signals `SAID_UPDATE` (`status`) on any submission in `conversation`'s active run whose `notify` points to a `SAID_REPORTER` before aborting on limit/failure. */
+  async signalRunStatus(conversation: ConversationId, status: "limit" | "failed" | "stopped", words = "", stretch?: string): Promise<void> {
+    const live = await this.liveGeneration(conversation, this.own);
+    if (live === undefined) return;
+    for (const subId of live.inputs) {
+      const sub = await this.submitted(subId);
+      if (sub?.notify === undefined) continue;
+      await this.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "status", status, words, ...(stretch !== undefined ? { stretch } : {}) }, this.own);
+    }
+  }
+
+  /** Waits briefly for any active (non-sleeping) `rph.said` reporter tasks on `conversation` to finish committing late answers. */
+  async waitForReadyReporters(conversation: ConversationId): Promise<void> {
+    for (let step = 0; step < 50; step += 1) {
+      const inspection = await this.harness.inspect(this.own);
+      const active = inspection.tasks.filter(
+        (task) => task.record.kind === SAID && task.record.conversationId === conversation && (task.record.state.status === "pending" || task.record.state.status === "running"),
+      );
+      if (active.length === 0) return;
+      await Bun.sleep(2);
+    }
+  }
+
   /**
    * Gives a message to a loop's agent while it works, as Pi's input placed as an entry of its own
    * (`rph.input`, `as`), stored at once and after any given before it, so that a crash before a
@@ -1705,10 +1775,12 @@ export class Seat {
   }
 
   /** Stops the work of a conversation and of everything owned beneath it, under the seat's own context: a stop is owed whole. */
-  abort(conversation: ConversationId): void {
-    void this.#conversation(conversation, this.own)
-      .then((handle) => handle.abort(this.own))
-      .catch(() => undefined);
+  abort(conversation: ConversationId, status?: "limit" | "failed" | "stopped"): void {
+    void (async () => {
+      if (status === "limit" || status === "failed") await this.signalRunStatus(conversation, status).catch(() => undefined);
+      const handle = await this.#conversation(conversation, this.own);
+      await handle.abort(this.own);
+    })().catch(() => undefined);
   }
 
   /** The keys of its database's own documents of `kind`, oldest first: those alive, or with `all`, every key any incarnation had, live or retired. None for a seat in memory. */
@@ -2892,7 +2964,7 @@ export class Seat {
       defineExtension({
         name: RPH,
         tools: [...this.#tools.values()],
-        tasks: [END, ...this.#tasks.values()],
+        tasks: [END, SAID_REPORTER, ...this.#tasks.values()],
         hooks: [
           hook(GenerationTask, {
             // The gate before each request: a run no run of this process works on (one a restart left, or a fresh run started by `rph.said` at a boundary) parks here until one takes it up (`run`). Runs are identified by `pi.live.run.inputs[0]` (shared across every tool round of the same run, distinct across consecutive runs).

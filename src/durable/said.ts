@@ -7,12 +7,20 @@
 // passively (`startsRun: false`).
 import {
   defineDocFamily,
+  defineSignal,
+  defineTask,
+  SubmissionSettled,
+  type ConversationId,
   type EntryRecord,
   type InputSubmissionDraft,
   type JsonObject,
+  type SettledSubmissionRecord,
   type SubmissionNotify,
+  type TaskId,
 } from "@earendil-works/pi-durable";
-import type { CauseIds, Heard, InboxItem, SessionKey, Speaker } from "../standing/api";
+import { arr, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import type { AgentRef } from "../contract";
+import type { CauseIds, Heard, InboxItem, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
 import type { InboxEntry } from "../standing/inbox";
 
 /** Entry kind for words said to a session, lead, helper, or kept member (`rph.said`). */
@@ -185,4 +193,286 @@ export function saidDraft(
     ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
     ...(options.notify !== undefined ? { notify: options.notify } : {}),
   };
+}
+
+// ---------------------------------------------------------------- parked say / ask_author signals and reporter (Commit 7)
+
+const ONE_ANSWER_SCHEMA = obj({
+  by: str(),
+  stretch: str(),
+  status: str(),
+  words: str(),
+});
+
+/** Signal delivered to a parked `say` / `ask_author` tool task (`key: "said"`) when its target(s) settle or interrupt early (`asked`). */
+export const SAID_SIGNAL = defineSignal({
+  name: "rph.said",
+  version: 1,
+  schema: union([
+    obj({ kind: lit("answered"), by: str(), stretch: str(), status: str(), words: str() }),
+    obj({ kind: lit("window"), window: str(), answers: arr(ONE_ANSWER_SCHEMA) }),
+    obj({ kind: lit("asked"), by: str(), words: str(), window: opt(str()) }),
+    obj({ kind: lit("off"), why: union([lit("left"), lit("stopped"), lit("no-session")]) }),
+  ]),
+});
+
+/** Signal delivered to `SAID_REPORTER` by `Standing` before aborting a pre-first-request retry or non-done stretch end. */
+export const SAID_UPDATE = defineSignal({
+  name: "rph.said-update",
+  version: 1,
+  schema: union([
+    obj({ action: lit("retry"), nextKey: str() }),
+    obj({ action: lit("status"), status: union([lit("failed"), lit("limit"), lit("stopped")]), words: str(), stretch: opt(str()) }),
+  ]),
+});
+
+/** Durable checkpoint held on a parked `say` / `ask_author` `pi.tool` task while sleeping on `SAID_SIGNAL`. */
+export interface ParkedSayCheckpoint {
+  rphSay: 1;
+  tool: "say" | "ask_author" | "delegate" | "agent_message";
+  callId: string;
+  caller: AgentRef;
+  callerKey: SessionKey;
+  /** Display address (`@key` or window name) passed to `#sayAnswer`. */
+  to: string;
+  window?: string;
+  /** Session keys waited on (used for early `asked` interruption matching). */
+  waitingOn: SessionKey[];
+  /** True when the wait has no new submission (target already received the words via early `asked`). */
+  direct?: true;
+  /** Background `SAID_REPORTER` task id, if one was created. */
+  reporterTaskId?: number;
+  reports: string[];
+  nobody?: { who: SessionKey; near?: string[] }[];
+}
+
+export function isParkedSayCheckpoint(value: unknown): value is ParkedSayCheckpoint {
+  return isObject(value) && value["rphSay"] === 1 && typeof value["callerKey"] === "string" && typeof value["to"] === "string" && Array.isArray(value["waitingOn"]);
+}
+
+/** Extracts plain assistant text from a `pi.assistant` entry's model message. */
+export function assistantTextOf(entry: EntryRecord | undefined): string {
+  const message = entry?.model?.[0];
+  if (message === undefined || message.role !== "assistant") return "";
+  return message.content
+    .flatMap((part) => (part.type === "text" ? [part.text] : []))
+    .join("");
+}
+
+/** Maps a Pi Durable `unanswered` submission reason to RPH's `SaidStatus` (`cut` is never emitted to a waiting speaker). */
+export function mapUnansweredReason(reason: string): SaidStatus {
+  if (reason === "reset") return "reset";
+  if (reason === "nothing_to_answer") return "nothing_to_answer";
+  if (reason === "aborted") return "stopped";
+  if (reason === "turn_limit") return "limit";
+  return "failed";
+}
+
+export interface SaidReporterTarget {
+  key: SessionKey;
+  conversation: ConversationId;
+  signalKey: string;
+  itemId: string;
+}
+
+export interface SaidReporterInput {
+  callerTaskId: TaskId;
+  callerConversation: ConversationId;
+  callerKey: SessionKey;
+  turn: string;
+  session: string;
+  window?: string;
+  targets: SaidReporterTarget[];
+}
+
+export interface SaidReporterAnswer {
+  by: SessionKey;
+  stretch: string;
+  status: SaidStatus;
+  words: string;
+}
+
+export interface SaidReporterState {
+  phase: "wait";
+  keys: string[];
+  answers: Record<string, SaidReporterAnswer>;
+  lateDelivered: Record<string, boolean>;
+}
+
+/** Definition name of a session key (`character:wren` -> `character`, `gm` -> `gm`). */
+function definitionOfKey(key: SessionKey): string {
+  const colon = key.indexOf(":");
+  return colon < 0 ? key : key.slice(0, colon);
+}
+
+/**
+ * Conversation-owned background reporter task (`rph.said`): wakes on `SubmissionSettled` (and
+ * `SAID_UPDATE` for pre-first-request retries or RPH limit/failure statuses), collects every
+ * target's answer into durable checkpoints, and delivers `SAID_SIGNAL` back to the parked caller.
+ * If the caller already closed, aborted, or woke early, delivers each non-empty answer back to
+ * `callerConversation` as a passive `rph.said` input with `waitedBefore: true`.
+ */
+export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, null>({
+  name: "rph.said",
+  version: 1,
+  initial: (input) => ({
+    phase: "wait",
+    keys: input.targets.map((target) => target.signalKey),
+    answers: {},
+    lateDelivered: {},
+  }),
+  phases: {
+    wait: async (task, runtime, phaseContext) => {
+      const input = task.input;
+      const prev = task.state.checkpoint ?? {
+        phase: "wait" as const,
+        keys: input.targets.map((target) => target.signalKey),
+        answers: {},
+        lateDelivered: {},
+      };
+      const keys = [...prev.keys];
+      const answers: Record<string, SaidReporterAnswer> = { ...prev.answers };
+      const lateDelivered: Record<string, boolean> = { ...prev.lateDelivered };
+
+      for (let i = 0; i < input.targets.length; i += 1) {
+        if (answers[String(i)] !== undefined) continue;
+        const target = input.targets[i]!;
+        // Follow any pre-first-request retry chain (`SAID_UPDATE` `retry`).
+        for (let hops = 0; hops < 8; hops += 1) {
+          const upd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
+          if (upd?.kind === "value" && upd.value.action === "retry") {
+            keys[i] = upd.value.nextKey;
+            continue;
+          }
+          break;
+        }
+        const sig = await runtime.readSignal(SubmissionSettled, keys[i]!, phaseContext);
+        if (sig?.kind !== "value") continue;
+        // Re-check `SAID_UPDATE` after `SubmissionSettled` arrived (in case a retry/status update committed right before abort).
+        const upd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
+        if (upd?.kind === "value" && upd.value.action === "retry") {
+          keys[i] = upd.value.nextKey;
+          // Check whether the retried submission already settled too.
+          const retrySig = await runtime.readSignal(SubmissionSettled, keys[i]!, phaseContext);
+          if (retrySig?.kind !== "value") continue;
+          const retryUpd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
+          if (retryUpd?.kind === "value" && retryUpd.value.action === "status") {
+            answers[String(i)] = { by: target.key, stretch: retryUpd.value.stretch ?? "", status: retryUpd.value.status, words: retryUpd.value.words };
+            continue;
+          }
+          answers[String(i)] = await settledAnswerOf(runtime, target, retrySig.value, phaseContext);
+          continue;
+        }
+        if (upd?.kind === "value" && upd.value.action === "status") {
+          answers[String(i)] = { by: target.key, stretch: upd.value.stretch ?? "", status: upd.value.status, words: upd.value.words };
+          continue;
+        }
+        answers[String(i)] = await settledAnswerOf(runtime, target, sig.value, phaseContext);
+      }
+
+      const callerTask = await runtime.getTask(input.callerTaskId, phaseContext);
+      const callerClosed = callerTask === undefined || callerTask.state.status === "terminal" || callerTask.abortRequested;
+
+      const deliverLate = async (indices: readonly number[]): Promise<void> => {
+        const callerHandle = await runtime.conversation(input.callerConversation, phaseContext);
+        if (callerHandle === undefined) return;
+        for (const i of indices) {
+          const idx = String(i);
+          if (lateDelivered[idx] === true) continue;
+          const one = answers[idx];
+          if (one === undefined || one.words.trim() === "") {
+            lateDelivered[idx] = true;
+            continue;
+          }
+          const lateData: SaidData = {
+            id: `late:${task.id}:${i}`,
+            to: input.callerKey,
+            from: { key: one.by, agent: { id: `@${one.by}`, definition: definitionOfKey(one.by), key: one.by } },
+            text: one.words,
+            attached: [],
+            turn: input.turn,
+            wake: false,
+            urgent: false,
+            waitedBefore: true,
+            ...(input.window !== undefined ? { window: input.window } : {}),
+            session: input.session,
+            answer: true,
+            at: runtime.now(),
+          };
+          const draft = saidDraft(lateData, { passive: true, requestId: `late:${task.id}:${i}` });
+          await runtime.commit(async (tx) => {
+            await callerHandle.admit(tx, draft);
+            return undefined;
+          }, phaseContext);
+          lateDelivered[idx] = true;
+        }
+      };
+
+      const pending = input.targets.map((_, i) => i).filter((i) => answers[String(i)] === undefined);
+      if (pending.length > 0) {
+        if (callerClosed) {
+          const ready = input.targets.map((_, i) => i).filter((i) => answers[String(i)] !== undefined && lateDelivered[String(i)] !== true);
+          if (ready.length > 0) await deliverLate(ready);
+        }
+        const signals = pending.map((i) => SubmissionSettled.key(keys[i]!));
+        await runtime.commit(
+          () => ({
+            status: "sleeping",
+            signals,
+            checkpoint: { phase: "wait", keys, answers, lateDelivered },
+          }),
+          phaseContext,
+        );
+        return;
+      }
+
+      // All targets settled.
+      const ordered = input.targets.map((_, i) => answers[String(i)]!);
+      const payload: Extract<SayAnswer, { kind: "answered" | "window" }> =
+        input.window !== undefined
+          ? { kind: "window", window: input.window, answers: ordered }
+          : { kind: "answered", ...ordered[0]! };
+
+      if (!callerClosed) {
+        let delivered = false;
+        await runtime.commit(async (tx) => {
+          const result = await tx.signal(input.callerTaskId, SAID_SIGNAL, "said", payload);
+          if (result === "delivered") {
+            delivered = true;
+            return { status: "terminal", outcome: { status: "completed", result: null } };
+          }
+          return undefined;
+        }, phaseContext);
+        if (delivered) return;
+      }
+
+      // Caller closed, aborted, or woke early (`asked`): deliver any non-empty answers back passively with `waitedBefore: true`.
+      await deliverLate(input.targets.map((_, i) => i));
+      await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), phaseContext);
+    },
+  },
+  abort: async (_task, runtime, abortContext) => {
+    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), abortContext);
+  },
+});
+
+async function settledAnswerOf(
+  runtime: Parameters<Parameters<typeof defineTask<SaidReporterInput, SaidReporterState, null>>[0]["phases"]["wait"]>[1],
+  target: SaidReporterTarget,
+  settled: SettledSubmissionRecord,
+  phaseContext: Parameters<Parameters<typeof defineTask<SaidReporterInput, SaidReporterState, null>>[0]["phases"]["wait"]>[2],
+): Promise<SaidReporterAnswer> {
+  if (settled.status === "done" && settled.type === "input") {
+    let words = "";
+    try {
+      const view = await runtime.context(target.conversation, phaseContext, { at: settled.answer });
+      const entry = view.entries.findLast((one) => one.id === settled.answer);
+      words = assistantTextOf(entry);
+    } catch {
+      words = "";
+    }
+    return { by: target.key, stretch: "", status: "done", words };
+  }
+  const reason = settled.status === "unanswered" ? settled.reason : "failed";
+  return { by: target.key, stretch: "", status: mapUnansweredReason(reason), words: "" };
 }

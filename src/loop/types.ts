@@ -44,7 +44,7 @@ export interface AgentWork {
   steer(message: Message): void;
   followUp(message: Message): void;
   /** Stops the run under way, and the call in flight with it. */
-  abort(): void;
+  abort(status?: "limit" | "failed" | "stopped"): void;
   /** Ends the call in flight alone, for a rule's cut: the run goes on as the runner decides after that failed try (`LoopOptions.failedAttempt`). */
   cut(): void;
   /**

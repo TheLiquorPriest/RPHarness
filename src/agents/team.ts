@@ -33,7 +33,7 @@
 import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
-import { saidDraft } from "../durable/said";
+import { isParkedSayCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
@@ -61,7 +61,7 @@ import { attach, type Given, type GivenBlock, type Hands, joined, headed, type K
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
 import type { KeptWindow, PlacedHome } from "../loop/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
-import type { CauseHandle, HandedItems, Heard, MadeStretch, Resolved, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
+import type { CauseHandle, HandedItems, Heard, MadeStretch, ParkedSayPlan, Resolved, SaidStatus, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
 import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
 
@@ -234,7 +234,7 @@ export interface TeamDeps {
    * `plays` carries (`names`), which `stretch` adds to: what the stretch starts that plays the same is
    * told the same name, and the host is asked by the id. None: the team counts and lines up its own.
    */
-  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string> };
+  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string>; stretches?: Map<string, { key: SessionKey; woke?: StretchInput["woke"] }> };
   /** The standing session whose stretch the team's run works for (a stretch's team): its helpers' calls are that session's, so its own pieces of its own definition stay instances. None for a run's own team. */
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
@@ -718,7 +718,7 @@ export class Team implements TeamWork {
   /** How many agents the run has started: the count the team shares (`TeamDeps.shared`), or its own. */
   readonly #count: { n: number };
   /** The stretches' agents the team made (`stretch`), by handle: the session each is, and who woke it. */
-  readonly #stretches = new Map<string, { key: SessionKey; woke?: StretchInput["woke"] }>();
+  readonly #stretches: Map<string, { key: SessionKey; woke?: StretchInput["woke"] }>;
   /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
   readonly #spoken = new Map<string, Set<SessionKey>>();
   /** The session each `say` call's words found, by its agent and call, until the say takes it (`#resolve`). */
@@ -738,6 +738,7 @@ export class Team implements TeamWork {
     this.#d = deps;
     this.#numbers = deps.numbers ?? new Map();
     this.#count = deps.shared?.started ?? { n: 0 };
+    this.#stretches = deps.shared?.stretches ?? new Map();
   }
 
   get #started(): number {
@@ -762,6 +763,7 @@ export class Team implements TeamWork {
   async delegate(asked: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const pi = (ctx as LoopToolCtx).pi;
     if (pi !== undefined && isParkedCheckpoint(pi.api.checkpoint)) return this.#wakeParked(pi.api.checkpoint, ctx, pi);
+    if (pi !== undefined && isParkedSayCheckpoint(pi.api.checkpoint)) return this.#wakeParkedSay(pi.api.checkpoint, ctx, pi);
     const d = this.#d;
     // A definition named by a name that moved is the new one.
     const call: DelegateCall = { ...asked, agent: (await d.guidance.moved()).definition(asked.agent) };
@@ -2075,6 +2077,8 @@ export class Team implements TeamWork {
    * writers as payloads unless `wake` is true. With `wait`, the call answers with what came of them.
    */
   async say(asked: SayCall, ctx: ToolCtx): Promise<LoopToolResult> {
+    const pi = (ctx as LoopToolCtx).pi;
+    if (pi !== undefined && isParkedSayCheckpoint(pi.api.checkpoint)) return this.#wakeParkedSay(pi.api.checkpoint, ctx, pi);
     const d = this.#d;
     const call: SayCall = { ...asked, to: (await d.guidance.moved()).address(asked.to) };
     const loaded = await this.#load(ctx.agent.definition);
@@ -2104,6 +2108,9 @@ export class Team implements TeamWork {
     if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
     if (!(await this.#speaks(speaker, call.to, key, scope, standing))) return refused(call.to);
     const to: Reached = { key, ...(resolved?.plays !== undefined ? { plays: resolved.plays } : {}) };
+    if (wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
+      return this.#tellParked(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded, pi, "say");
+    }
     const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded);
     return this.#sayAnswer(back, addressOf(key), reports, loaded);
   }
@@ -2157,6 +2164,8 @@ export class Team implements TeamWork {
   }
 
   async ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult> {
+    const pi = (ctx as LoopToolCtx).pi;
+    if (pi !== undefined && isParkedSayCheckpoint(pi.api.checkpoint)) return this.#wakeParkedSay(pi.api.checkpoint, ctx, pi);
     const stretch = this.#stretches.get(ctx.agent.id);
     // A stretch's question is said to whoever woke it, or into the window its waking words were said into, and it waits for the answer.
     if (stretch !== undefined) return this.#askWaker(call, ctx, stretch);
@@ -2176,9 +2185,13 @@ export class Team implements TeamWork {
     if (woke === undefined || scope === undefined || standing === undefined || "owner" in woke.from) return nobody();
     const text = loaded.question?.render({ ...fieldsOf(ctx.agent), agent: addressOf(stretch.key), question: call.question, searched: call.searched }).text ?? joined([call.question, call.searched]);
     const words = { text, attach: [], wait: true, wake: true, urgent: false };
-    if (woke.window !== undefined) return this.#intoWindow(woke.window, words, ctx, scope, standing, loaded);
+    if (woke.window !== undefined) return this.#intoWindow(woke.window, words, ctx, scope, standing, loaded, "ask_author");
     if (!("key" in woke.from)) return nobody();
     const to: Reached = { key: woke.from.key };
+    const pi = (ctx as LoopToolCtx).pi;
+    if (pi !== undefined && standing.prepareParkedSay !== undefined) {
+      return this.#tellParked(to, await this.#sessionRef(to), words, ctx, scope, standing, loaded, pi, "ask_author");
+    }
     const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), words, ctx, scope, standing, loaded);
     return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
   }
@@ -2275,10 +2288,19 @@ export class Team implements TeamWork {
    * it attaches found for the session, and its purpose and what it leaves out for its stretch. A
    * piece's caller already waits in no place of its own (`away` false).
    */
-  async #toSession(to: Reached, start: Start, ctx: ToolCtx, loaded: Loaded, away = true, framed = true): Promise<LoopToolResult> {
+  async #toSession(to: Reached, start: Start, ctx: ToolCtx, loaded: Loaded, away = true, framed = true, tool: "delegate" | "agent_message" = "delegate"): Promise<LoopToolResult> {
     const scope = this.#chat();
     const standing = this.#d.standing;
     if (scope === undefined || standing === undefined) return answer(loaded.words("said_off", { to: addressOf(to.key), no_session: true }), true);
+    const pi = (ctx as LoopToolCtx).pi;
+    if (away && pi !== undefined && standing.prepareParkedSay !== undefined) {
+      const reader = await this.#sessionRef(to);
+      const own = await this.#load(reader.definition);
+      const fields = { ...fieldsOf(reader), ...(to.plays !== undefined ? { plays: to.plays.name } : {}) };
+      const text = framed ? (own.brief?.render({ ...fields, task: start.brief, attachments: [], ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief])) : start.brief;
+      const words = { text, attach: start.attach, wait: true, wake: true, urgent: false, ...(start.for !== undefined ? { purpose: start.for } : {}), ...(start.leave !== undefined ? { leave: start.leave } : {}) };
+      return this.#tellParked(to, reader, words, ctx, scope, standing, loaded, pi, tool);
+    }
     const { answer: back, reports } = await this.#said(to, start, ctx, scope, standing, loaded, away, framed);
     return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
   }
@@ -2334,8 +2356,109 @@ export class Team implements TeamWork {
     return { answer: answered, reports };
   }
 
+  /** Parked `say`/`ask_author`/`delegate`/`agent_message` to one session: admits `rph.said` with `SAID_REPORTER` inside the caller's commit and sleeps on `SAID_SIGNAL`. */
+  async #tellParked(to: Reached, reader: AgentRef, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, pi: NonNullable<LoopToolCtx["pi"]>, tool: ParkedSayCheckpoint["tool"]): Promise<LoopToolResult> {
+    const { attached, reports } = await this.#handed(words, reader, ctx, loaded);
+    this.#spoke(ctx, to.key, false, words, attached);
+    const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
+    spoken.add(to.key);
+    this.#spoken.set(ctx.agent.id, spoken);
+    const cause = this.#d.cause?.();
+    const requestId = `said:${pi.api.taskId}:${ctx.callId}`;
+    const plan = await standing.prepareParkedSay!({
+      scope,
+      ...(cause !== undefined ? { cause } : {}),
+      from: this.#speaker(ctx.agent),
+      to: to.key,
+      text: words.text,
+      attached,
+      wait: true,
+      wake: words.wake,
+      urgent: words.urgent,
+      ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
+      ...(words.leave !== undefined ? { leave: words.leave } : {}),
+      callerConversation: pi.api.conversationId,
+      requestId,
+      signal: ctx.signal,
+    });
+    return this.#commitParkedSay(plan, addressOf(to.key), reports, tool, ctx, loaded, pi);
+  }
+
+  /** Commits `SAID_REPORTER` + target `rph.said` admissions inside the caller's tool invocation and parks on `SAID_SIGNAL`, yielding the caller's chat place. */
+  async #commitParkedSay(plan: ParkedSayPlan, to: string, reports: readonly string[], tool: ParkedSayCheckpoint["tool"], ctx: ToolCtx, loaded: Loaded, pi: NonNullable<LoopToolCtx["pi"]>): Promise<LoopToolResult> {
+    if (plan.kind === "immediate") return this.#sayAnswer(plan.answer, to, reports, loaded);
+    let reporterTaskId: TaskId | undefined;
+    if (plan.targets.length > 0) {
+      reporterTaskId = await pi.api.createTask(
+        SAID_REPORTER,
+        {
+          callerTaskId: pi.api.taskId,
+          callerConversation: pi.api.conversationId,
+          callerKey: plan.callerKey,
+          turn: plan.turn,
+          session: plan.session,
+          ...(plan.window !== undefined ? { window: plan.window } : {}),
+          targets: plan.targets.map((target) => ({ key: target.key, conversation: target.conversation, signalKey: target.signalKey, itemId: target.data.id })),
+        },
+        { ownership: { kind: "conversation" }, background: true, abandonOnRestart: false, key: `said:${ctx.callId}` },
+        pi.context,
+      );
+      for (const target of plan.targets) {
+        const handle = await pi.api.conversation(target.conversation, pi.context);
+        if (handle === undefined) continue;
+        const draft = saidDraft(target.data, {
+          requestId: target.requestId,
+          notify: { taskId: reporterTaskId, key: target.signalKey },
+          ...(target.passive !== undefined ? { passive: target.passive } : {}),
+          ...(target.whenBusy !== undefined ? { whenBusy: target.whenBusy } : {}),
+        });
+        await pi.api.commit((tx) => handle.admit(tx, draft), pi.context);
+      }
+      plan.afterAdmit?.();
+    }
+    this.#parkAway(pi.api.taskId, ctx, tool);
+    const checkpoint: ParkedSayCheckpoint = {
+      rphSay: 1,
+      tool,
+      callId: ctx.callId,
+      caller: ctx.agent,
+      callerKey: plan.callerKey,
+      to,
+      ...(plan.window !== undefined ? { window: plan.window } : {}),
+      waitingOn: plan.waitingOn,
+      ...(plan.targets.length === 0 && plan.directTargets.length > 0 ? { direct: true as const } : {}),
+      ...(reporterTaskId !== undefined ? { reporterTaskId: reporterTaskId as number } : {}),
+      reports: [...reports],
+      ...(plan.nobody !== undefined ? { nobody: plan.nobody } : {}),
+    };
+    return {
+      content: [],
+      park: {
+        kind: "sleep",
+        signals: [SAID_SIGNAL.key("said")],
+        checkpoint: checkpoint as unknown as JsonObject,
+      },
+    };
+  }
+
+  /** Resumes a parked `say` / `ask_author` / `delegate` / `agent_message` tool task when `SAID_SIGNAL` arrives (including across a process restart). */
+  async #wakeParkedSay(cp: ParkedSayCheckpoint, ctx: ToolCtx, pi: NonNullable<LoopToolCtx["pi"]>): Promise<LoopToolResult> {
+    await this.#unparkAway(pi.api.taskId);
+    const loaded = await this.#load(ctx.agent.definition);
+    const sig = await pi.api.readSignal(SAID_SIGNAL, "said", pi.context);
+    const unfound = cp.nobody !== undefined ? { nobody: cp.nobody } : {};
+    if (sig?.kind !== "value") return this.#sayAnswer({ kind: "off", why: "stopped", ...unfound }, cp.to, cp.reports, loaded);
+    const val = sig.value;
+    let back: SayAnswer;
+    if (val.kind === "answered") back = { kind: "answered", by: val.by, stretch: val.stretch, status: val.status as SaidStatus, words: val.words, ...unfound };
+    else if (val.kind === "window") back = { kind: "window", window: val.window, answers: val.answers.map((one) => ({ ...one, status: one.status as SaidStatus })), ...unfound };
+    else if (val.kind === "asked") back = { kind: "asked", by: val.by, words: val.words, ...(val.window !== undefined ? { window: val.window } : {}), ...unfound };
+    else back = { kind: "off", why: val.why, ...unfound };
+    return this.#sayAnswer(back, cp.to, cp.reports, loaded);
+  }
+
   /** Words into a shared window: a line of its conversation, then to its owner and its writers that are sessions (never a reader, never the speaker) as `say` puts them. A window that refuses them is answered with why. */
-  async #intoWindow(name: string, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded): Promise<LoopToolResult> {
+  async #intoWindow(name: string, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, tool: ParkedSayCheckpoint["tool"] = "say"): Promise<LoopToolResult> {
     const windows = this.#d.sharedWindows;
     const lines = loaded.words;
     if (windows === undefined) return answer(lines("said_refused", { window: name, no_window: true }), true);
@@ -2348,6 +2471,25 @@ export class Team implements TeamWork {
     const pi = (ctx as LoopToolCtx).pi;
     const cause = this.#d.cause?.();
     const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
+    if (words.wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
+      const plan = await standing.prepareParkedSay({
+        scope,
+        ...(cause !== undefined ? { cause } : {}),
+        from: this.#speaker(ctx.agent),
+        to: { window: name, hear },
+        text: words.text,
+        attached,
+        wait: true,
+        wake: words.wake,
+        urgent: words.urgent,
+        ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
+        ...(words.leave !== undefined ? { leave: words.leave } : {}),
+        callerConversation: pi.api.conversationId,
+        requestId: requestId!,
+        signal: ctx.signal,
+      });
+      return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi);
+    }
     const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: { window: name, hear }, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}), ...(requestId !== undefined ? { requestId } : {}), signal: ctx.signal });
     const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
     return this.#sayAnswer(answered, name, reports, loaded);
@@ -2407,6 +2549,7 @@ export class Team implements TeamWork {
   async message(call: MessageCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const pi = (ctx as LoopToolCtx).pi;
     if (pi !== undefined && isParkedCheckpoint(pi.api.checkpoint)) return this.#wakeParked(pi.api.checkpoint, ctx, pi);
+    if (pi !== undefined && isParkedSayCheckpoint(pi.api.checkpoint)) return this.#wakeParkedSay(pi.api.checkpoint, ctx, pi);
     const d = this.#d;
     const loaded = await this.#load(ctx.agent.definition);
     let member = this.#members.get(call.agent);
@@ -2416,7 +2559,7 @@ export class Team implements TeamWork {
       const session = await this.#named(call.agent, ctx.agent);
       if (session !== undefined) {
         if (call.consent !== undefined) await this.#consent(await this.#sessionRef(session), call.consent, ctx);
-        return this.#toSession(session, { agent: session.key, brief: call.message, attach: [], ...(call.for !== undefined ? { for: call.for } : {}) }, ctx, loaded, true, false);
+        return this.#toSession(session, { agent: session.key, brief: call.message, attach: [], ...(call.for !== undefined ? { for: call.for } : {}) }, ctx, loaded, true, false, "agent_message");
       }
     }
     // A handle is held by the agent that started it (§10.5, §13.4), in the turn it started it: no other answers, continues or grants it consent.
@@ -3009,6 +3152,11 @@ export class Team implements TeamWork {
   async resumeParked(conversation: ConversationId): Promise<void> {
     const tasks = (await this.#d.loops.parkedTasks?.(conversation)) ?? [];
     for (const task of tasks) {
+      if (isParkedSayCheckpoint(task.checkpoint)) {
+        const cp = task.checkpoint;
+        this.#parkAway(task.taskId, { agent: cp.caller, callId: cp.callId, signal: new AbortController().signal }, cp.tool);
+        continue;
+      }
       if (!isParkedCheckpoint(task.checkpoint)) continue;
       const cp = task.checkpoint;
       for (const h of cp.helpers) {

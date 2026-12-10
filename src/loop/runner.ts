@@ -1128,7 +1128,7 @@ export class AgentRunner {
     stint.stopped.abort();
     if (halt.status === "limit") this.#emit(stint, { kind: "limit", hit: halt.hit });
     this.#o.channel?.cut();
-    this.#pi.abort();
+    this.#pi.abort(halt.status === "limit" ? "limit" : "stopped");
   }
 
   /**

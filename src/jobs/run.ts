@@ -583,7 +583,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The runner of each stretch it caused while it works: the run's time reaches it, and `tool_use` runs as it. */
   const stretchRunners = new Map<string, AgentRunner>();
   // The count of the agents its teams start, the handles the sessions' pieces take in it, and the names its characters are told by: a stretch's own run's are the turn's it is tagged with while that turn's run is open, so the turn's `limits.turn.agents` counts what its pieces start and its lead finds what they took (agents at once stay the run's own).
-  const ownShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
+  const ownShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
   const sharedNow = (): typeof ownShared => turn()?.team ?? ownShared;
   const teamShared = {
     started: {
@@ -601,6 +601,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     get names(): Map<string, string> {
       return sharedNow().names;
     },
+    stretches: ownShared.stretches,
   };
   const teamDeps: TeamDeps = {
     env,
@@ -1213,7 +1214,7 @@ function sessionOutcome(agent: AgentRef, back: SayAnswer, usage: Usage): AgentOu
   const spent = { ...usage };
   switch (back.kind) {
     case "answered":
-      return { agent, status: back.status === "cut" || back.status === "working" ? "stopped" : back.status, text: back.words, ...(back.status === "failed" ? { error: back.words, failure: "harness" as const } : {}), usage: spent };
+      return { agent, status: back.status === "cut" || back.status === "working" || back.status === "reset" || back.status === "nothing_to_answer" ? "stopped" : back.status, text: back.words, ...(back.status === "failed" ? { error: back.words, failure: "harness" as const } : {}), usage: spent };
     case "asked":
       return { agent, status: "done", text: back.words, usage: spent };
     case "off":

@@ -50,7 +50,7 @@ import { emptyUsage } from "../loop/budget";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
 import type { LoopToolResult } from "../loop/types";
-import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd } from "./api";
+import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, ParkedSayPlan, ParkedSayTarget, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd } from "./api";
 import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
 
@@ -166,6 +166,8 @@ interface Stretch {
   readonly halt: AbortController;
   /** The items it took, in the order taken. */
   readonly took: InboxItem[];
+  /** Item ids taken by this stretch whose caller is parked on `SAID_REPORTER` (`data.waits === true`): `SAID_REPORTER` owns answering them. */
+  readonly waitedItems: Set<string>;
   /** Who it answers when it ends: the speakers of the words it took that woke it or that someone waits on, by id. */
   readonly callers: Map<string, Speaker>;
   /** The speakers whose words woke it, by id. */
@@ -480,6 +482,228 @@ export class Standing implements StandingApi {
     return { ...(await this.#waitOn(chat, say.from, waiter, say.signal)), ...unfound };
   }
 
+  async prepareParkedSay(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan> {
+    const records = this.#d.records;
+    if (records?.ensureConversation === undefined) return { kind: "immediate", answer: await this.say(say) };
+    const chat = this.#chat(say.scope.user, say.scope.chat);
+    const fromId = speakerId(say.from);
+    if ("helper" in say.from) chat.helperConversations.set(fromId, say.callerConversation);
+    const cause = this.#causeOf(chat, say);
+    const turn = say.scope.turn ?? (await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY;
+    const at = this.#d.now();
+
+    if (typeof say.to === "string") {
+      const found = await this.#keyOf(chat, say.scope, say.to);
+      if ("nobody" in found) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
+      const key = found.key;
+      const kind = await this.#target(chat, key, say.scope);
+      if (kind === undefined) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
+      // Check early `asked` interruption against both in-memory waiters and durable parked `say`/`ask_author` tasks.
+      let heard = false;
+      for (const waiter of chat.waiters) {
+        if (waiter.done || waiter.window !== undefined || waiter.from !== key || waiter.target !== fromId) continue;
+        heard = true;
+        this.#finish(waiter, { kind: "asked", by: fromId, words: say.text });
+      }
+      const interrupted = (await records.interruptParkedSay?.(chat.user, chat.chat, { target: key, from: fromId, words: say.text, wait: true })) ?? [];
+      if (interrupted.includes(key)) {
+        heard = true;
+        await this.#resumeInterrupted(chat, key, say.scope, turn);
+      }
+      if (heard) {
+        // Target already received the words via early `asked`; record on active stretch if running, and park waiting on reply `say` or stretch end.
+        const targetSession = chat.sessions.get(key);
+        const working = targetSession?.stretch;
+        if (targetSession !== undefined && working !== undefined && working.ref !== undefined) {
+          const itemId = this.#d.ids();
+          const item: InboxItem = { id: itemId, to: key, from: say.from, text: say.text, attached: say.attached, turn, wake: say.wake, urgent: say.urgent, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause: cause.run.ids } : {}), at };
+          const record = await targetSession.record;
+          await record.take([item.id], working.id);
+          working.waitedItems.add(item.id);
+          this.#took(chat, targetSession, working, item);
+          working.run?.trace?.event(working.ref, undefined, heardEvent(heardOf(item), item.wake, "listen"));
+          this.#pulse();
+        }
+        return { kind: "park", callerKey: fromId, turn, session: say.scope.session, targets: [], directTargets: [key], waitingOn: [key] };
+      }
+      if (kind !== "session") return { kind: "immediate", answer: await this.say(say) };
+      const session = this.#session(chat, key);
+      const record = await session.record;
+      await records.waitForReadyReporters?.(chat.user, chat.chat, key);
+      const conv = await records.ensureConversation(chat.user, chat.chat, key);
+      const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
+      const itemId = this.#d.ids();
+      const data: SaidData = {
+        id: itemId,
+        to: key,
+        from: say.from,
+        text: say.text,
+        attached: say.attached,
+        turn,
+        wake: say.wake,
+        urgent: say.urgent,
+        waits: true,
+        ...(say.purpose !== undefined ? { purpose: say.purpose } : {}),
+        ...(say.leave !== undefined ? { leave: say.leave } : {}),
+        ...(cause !== undefined ? { cause: cause.run.ids } : {}),
+        session: say.scope.session,
+        at,
+      };
+      if (say.wake) {
+        session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(cause !== undefined ? { cause } : {}) });
+        if (cause !== undefined) {
+          cause.pending.add(itemId);
+          this.#itemCause.set(itemId, cause);
+        }
+      }
+      const target: ParkedSayTarget = {
+        key,
+        conversation: conv,
+        signalKey: "t:0",
+        requestId: `${say.requestId}:${key}`,
+        data,
+        ...(restartRun !== undefined && say.wake ? { passive: false, whenBusy: "steer" as const, restartRun } : say.wake ? {} : { passive: true }),
+      };
+      const wordsForResume: Words = { scope: say.scope, from: say.from, text: say.text, attached: say.attached, wake: say.wake, urgent: say.urgent, turn, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}) };
+      const afterAdmit = restartRun !== undefined && say.wake ? () => this.#resumeGeneration(chat, session, restartRun, wordsForResume, inboxItemOf(data)) : undefined;
+      return { kind: "park", callerKey: fromId, turn, session: say.scope.session, targets: [target], directTargets: [], waitingOn: [key], ...(afterAdmit !== undefined ? { afterAdmit } : {}) };
+    }
+
+    // Window wait (`say` or `ask_author` into a shared window).
+    const { window: winName, hear } = say.to;
+    if (!say.wake) return { kind: "immediate", answer: await this.say(say) };
+    const line: WindowLine = { id: this.#d.ids(), from: say.from, text: say.text, turn, urgent: say.urgent, at, delivered: new Set(), heardBy: new Set([fromId]) };
+    let lines = chat.windows.get(winName);
+    if (lines === undefined) chat.windows.set(winName, (lines = []));
+    lines.push(line);
+    const endedFor = new Set<string>();
+    for (const other of chat.waiters) {
+      if (other.done || other.window !== winName || other.from === fromId) continue;
+      endedFor.add(other.from);
+      this.#finish(other, { kind: "asked", by: fromId, words: say.text, window: winName });
+    }
+    const interrupted = (await records.interruptParkedSay?.(chat.user, chat.chat, { window: winName, from: fromId, words: say.text, wait: true })) ?? [];
+    for (const who of interrupted) {
+      endedFor.add(who);
+      await this.#resumeInterrupted(chat, who, say.scope, turn);
+    }
+    const members = new Map<SessionKey, "lead" | "helper" | "session" | "stored">();
+    const nobody: { who: SessionKey; near?: string[] }[] = [];
+    for (const named of new Set(hear)) {
+      const found = await this.#keyOf(chat, say.scope, named);
+      if ("nobody" in found) {
+        nobody.push({ who: named, ...(found.near !== undefined ? { near: found.near } : {}) });
+        continue;
+      }
+      if (found.key === fromId || members.has(found.key)) continue;
+      const kind = await this.#target(chat, found.key, say.scope);
+      if (kind === undefined) nobody.push({ who: named });
+      else members.set(found.key, kind);
+    }
+    const unfound = nobody.length > 0 ? { nobody } : {};
+    if (members.size === 0) {
+      this.#pulse();
+      if (nobody.length > 0) return { kind: "immediate", answer: { kind: "off", why: "no-session", nobody } };
+      return { kind: "immediate", answer: { kind: "window", window: winName, answers: [] } };
+    }
+    const targets: ParkedSayTarget[] = [];
+    const directTargets: SessionKey[] = [];
+    const resumes: (() => void)[] = [];
+    const baseWords: Words = { scope: say.scope, from: say.from, text: say.text, attached: say.attached, wake: say.wake, urgent: say.urgent, turn, window: winName, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}) };
+    for (const [key, kind] of members) {
+      if (endedFor.has(key)) {
+        line.delivered.add(key);
+        const targetSession = chat.sessions.get(key);
+        const working = targetSession?.stretch;
+        if (targetSession !== undefined && working !== undefined && working.ref !== undefined) {
+          const itemId = this.#d.ids();
+          const item: InboxItem = { id: itemId, to: key, from: say.from, text: say.text, attached: say.attached, turn, wake: say.wake, urgent: say.urgent, window: winName, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause: cause.run.ids } : {}), at };
+          const record = await targetSession.record;
+          await record.take([item.id], working.id);
+          working.waitedItems.add(item.id);
+          this.#took(chat, targetSession, working, item);
+          working.run?.trace?.event(working.ref, undefined, heardEvent(heardOf(item), item.wake, "listen"));
+        }
+        if (kind === "session") directTargets.push(key);
+        continue;
+      }
+      if (kind !== "session") {
+        await this.#deliver(chat, key, { ...baseWords, requestId: `${say.requestId}:${key}` });
+        line.delivered.add(key);
+        continue;
+      }
+      const session = this.#session(chat, key);
+      const record = await session.record;
+      await records.waitForReadyReporters?.(chat.user, chat.chat, key);
+      const conv = await records.ensureConversation(chat.user, chat.chat, key);
+      const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
+      const itemId = this.#d.ids();
+      const data: SaidData = {
+        id: itemId,
+        to: key,
+        from: say.from,
+        text: say.text,
+        attached: say.attached,
+        turn,
+        wake: true,
+        urgent: say.urgent,
+        waits: true,
+        window: winName,
+        ...(say.purpose !== undefined ? { purpose: say.purpose } : {}),
+        ...(say.leave !== undefined ? { leave: say.leave } : {}),
+        ...(cause !== undefined ? { cause: cause.run.ids } : {}),
+        session: say.scope.session,
+        at,
+      };
+      session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(cause !== undefined ? { cause } : {}) });
+      if (cause !== undefined) {
+        cause.pending.add(itemId);
+        this.#itemCause.set(itemId, cause);
+      }
+      const signalKey = `t:${targets.length}`;
+      targets.push({
+        key,
+        conversation: conv,
+        signalKey,
+        requestId: `${say.requestId}:${key}`,
+        data,
+        ...(restartRun !== undefined ? { passive: false, whenBusy: "steer" as const, restartRun } : {}),
+      });
+      line.delivered.add(key);
+      if (restartRun !== undefined) resumes.push(() => this.#resumeGeneration(chat, session, restartRun, baseWords, inboxItemOf(data)));
+    }
+    this.#pulse();
+    if (targets.length === 0 && directTargets.length === 0) return { kind: "immediate", answer: { kind: "window", window: winName, answers: [], ...unfound } };
+    const waitingOn = [...targets.map((t) => t.key), ...directTargets];
+    return {
+      kind: "park",
+      callerKey: fromId,
+      turn,
+      session: say.scope.session,
+      window: winName,
+      targets,
+      directTargets,
+      waitingOn,
+      ...unfound,
+      ...(resumes.length > 0 ? { afterAdmit: () => { for (const fn of resumes) fn(); } } : {}),
+    };
+  }
+
+  /** Takes up a surviving `#fromRestart` run on `key` after its parked `say`/`ask_author` tool call received an early `asked` signal. */
+  async #resumeInterrupted(chat: ChatState, key: SessionKey, scope: Scope, turn: string): Promise<void> {
+    if (this.#d.records === undefined) return;
+    const kind = await this.#target(chat, key, scope);
+    if (kind !== "session") return;
+    const session = this.#session(chat, key);
+    if (session.stretch !== undefined) return;
+    const record = await session.record;
+    const restartRun = await record.fromRestart?.();
+    if (restartRun === undefined) return;
+    const placeholder: InboxItem = { id: this.#d.ids(), to: key, from: { owner: true }, text: "", attached: [], turn, wake: true, urgent: false, at: this.#d.now() };
+    const dummyWords: Words = { scope, from: { owner: true }, text: "", attached: [], wake: true, urgent: false, turn };
+    this.#resumeGeneration(chat, session, restartRun, dummyWords, placeholder);
+  }
+
   /** A wait taken back before it was waited on: it ends, and is gone from the chat's waits. */
   #unwait(chat: ChatState, waiter: Waiter | undefined): void {
     if (waiter === undefined) return;
@@ -506,6 +730,11 @@ export class Standing implements StandingApi {
       if (!wait && other.members.size > 0) continue;
       endedFor.add(other.from);
       this.#finish(other, { kind: "asked", by: fromId, words: words.text, window });
+    }
+    const interrupted = (await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { window, from: fromId, words: words.text, wait })) ?? [];
+    for (const who of interrupted) {
+      endedFor.add(who);
+      await this.#resumeInterrupted(chat, who, words.scope, words.turn);
     }
     // A member written by a name goes to the session of whom the host finds for it, once; one it finds nobody for, to none.
     const members = new Map<SessionKey, "lead" | "helper" | "session" | "stored">();
@@ -795,6 +1024,11 @@ export class Standing implements StandingApi {
         heard = true;
         this.#finish(waiter, { kind: "asked", by: fromId, words: words.text });
       }
+      const interrupted = (await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { target: key, from: fromId, words: words.text, wait: words.waiter !== undefined })) ?? [];
+      if (interrupted.includes(key)) {
+        heard = true;
+        await this.#resumeInterrupted(chat, key, words.scope, words.turn);
+      }
     }
     if (kind === "session") return await this.#toSession(chat, key, words, heard, untold);
     const at = this.#d.now();
@@ -889,6 +1123,14 @@ export class Standing implements StandingApi {
     };
     if (record.pi === true && record.giveSaid !== undefined) {
       const working = session.stretch;
+      if (heard && working === undefined) {
+        // Interrupted a parked `say`/`ask_author` on a `#fromRestart` session (already resumed via `#resumeInterrupted`): do not admit a duplicate inbox word.
+        const id = this.#d.ids();
+        words.waiter?.items.add(id);
+        this.#told(chat, words.scope, untold);
+        this.#pulse();
+        return { id, became: "at-work" };
+      }
       if (working !== undefined && working.ref !== undefined && heard) {
         const id = this.#d.ids();
         words.waiter?.items.add(id);
@@ -901,6 +1143,7 @@ export class Standing implements StandingApi {
         this.#pulse();
         return { id: item.id, became: "at-work" };
       }
+      if (words.wake) await this.#d.records?.waitForReadyReporters?.(chat.user, chat.chat, key);
       // Check if a surviving parked generation from a restart is waiting on this session's conversation.
       const restartTask = working === undefined ? await record.fromRestart?.() : undefined;
       if (restartTask !== undefined) {
@@ -1256,7 +1499,7 @@ export class Standing implements StandingApi {
         begun.record.id,
       );
     }
-    const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, halt: new AbortController(), took: [], callers: new Map(), wokenBy: new Set(), cold: false };
+    const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, halt: new AbortController(), took: [], waitedItems: new Set((piRun?.data ?? []).filter((one) => one.waits === true).map((one) => one.id)), callers: new Map(), wokenBy: new Set(), cold: false };
     cause.stretches.add(stretch);
     session.stretch = stretch;
     // Begun as the harness closed: it ends stopped before its agent works.
@@ -1460,7 +1703,7 @@ export class Standing implements StandingApi {
           stretch.took.splice(0, stretch.took.length, ...kept);
           for (const id of [...stretch.callers.keys()]) if (!kept.some((item) => speakerId(item.from) === id)) stretch.callers.delete(id);
         }
-        await record.giveBackSaid(piRun.runKey, piRun.entryIds, reItems).catch((error: unknown) => this.#d.log.warn("Words from a stretch that ended before its first request could not be returned to Pi's inbox.", { key: session.key, stretch: stretch.id, error: errorText(error) }));
+        await record.giveBackSaid(piRun.runKey, piRun.entryIds, reItems, { status: finalStatus, words, stretch: stretch.id }).catch((error: unknown) => this.#d.log.warn("Words from a stretch that ended before its first request could not be returned to Pi's inbox.", { key: session.key, stretch: stretch.id, error: errorText(error) }));
       } else if (piRun === undefined && finalStatus === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) {
         // Non-Pi fallback retry for `FakeRecord` unit tests.
         this.#again(session, stretch, wakings);
@@ -1584,8 +1827,12 @@ export class Standing implements StandingApi {
     }
     for (const [id, from] of stretch.callers) {
       const waiting = [...chat.waiters].filter((waiter) => !waiter.done && waiter.from === id && waiter.window === undefined && stretch.took.some((item) => waiter.items.has(item.id)));
-      if (waiting.length === 0) back.set(id, from);
+      const hasUnwaited = stretch.took.some((item) => speakerId(item.from) === id && !stretch.waitedItems.has(item.id));
+      if (waiting.length === 0 && hasUnwaited) back.set(id, from);
       for (const waiter of waiting) this.#finish(waiter, { kind: "answered", ...answer });
+    }
+    if (this.#d.records?.answerDirectParkedSay !== undefined) {
+      this.#hold(this.#d.records.answerDirectParkedSay(chat.user, chat.chat, answer).catch(() => undefined));
     }
     const ref = stretch.ref;
     if (ref === undefined || words.trim() === "") return;
@@ -1754,6 +2001,7 @@ export class Standing implements StandingApi {
         chat.leads.delete(key);
         for (const waiter of chat.waiters) if (!waiter.done && waiter.target === key && waiter.window === undefined) this.#finish(waiter, { kind: "off", why: "left" });
         const records = this.#d.records;
+        if (records?.answerDirectParkedSay !== undefined) this.#hold(records.answerDirectParkedSay(chat.user, chat.chat, { by: key, off: "left" }).catch(() => undefined));
         if (lead.conversation !== undefined && records?.queuedOn !== undefined && records.admitOn !== undefined) {
           const conv = lead.conversation;
           this.#hold(

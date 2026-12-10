@@ -547,10 +547,10 @@ export class SeatWork implements AgentWork {
     this.#given.push({ id: this.#seat.input(this, message, "follow-up"), message, kind: "follow-up", as: "follow-up" });
   }
 
-  abort(): void {
+  abort(status?: "limit" | "failed" | "stopped"): void {
     this.#aborted = true;
     this.#call?.abort();
-    this.#seat.abort(this.conversation);
+    this.#seat.abort(this.conversation, status);
   }
 
   /**

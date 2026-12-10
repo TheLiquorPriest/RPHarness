@@ -264,6 +264,7 @@ export function askAuthor(work: TeamWork, own: ToolText | undefined): OwnTool {
     callers: ["model"],
     family: "agents",
     tier: "read",
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ question: { type: "string" }, searched: { type: "string" } }, ["question", "searched"], own),
     run: (args, ctx) => {

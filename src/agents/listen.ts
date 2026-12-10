@@ -19,6 +19,7 @@ export function listenTool(work: TeamWork, own: ToolText | undefined): OwnTool {
     name: "listen",
     family: "agents",
     tier: "read",
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ from: names, until: names }, [], own),
     run: (args, ctx) => {

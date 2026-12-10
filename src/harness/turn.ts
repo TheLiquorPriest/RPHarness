@@ -345,7 +345,7 @@ export interface OpenTurn {
   /** Settles once a view of it being written at `path` is. */
   written(path: string): Promise<void>;
   /** The agents its runs start (`limits.turn.agents`, counted with its own), the handles the sessions' pieces take in it, and the name each character is told by. */
-  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string> };
+  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string>; stretches: Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }> };
   /** Its reply's tools' work. */
   readonly reply: ReplyWork;
   /** Its own tools' ways: a lore entry read whole kept for the session, the scene's copy of the prompt map, the prompt as it carries it, and how its lead keeps its lore. */
@@ -423,7 +423,7 @@ export class Turn {
   /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
   #shared: SharedWindows | undefined;
   /** The count of the agents the turn's runs start, the handles the sessions' pieces take in it, and the names its characters are told by: its own team's and every team of a piece tagged with it while its run is open. */
-  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
+  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
   /** Its run is open: the pieces tagged with it are given what it lends them (`open`). Shut as what its runs spent is written. */
   #open = true;
   /** What it lends the pieces tagged with it while its run is open, made once. */
@@ -648,7 +648,7 @@ export class Turn {
       written: async (path) => {
         await this.#views?.written(path);
       },
-      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names },
+      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names, stretches: this.#teamShared.stretches },
       reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),

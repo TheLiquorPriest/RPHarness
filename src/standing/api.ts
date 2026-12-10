@@ -53,6 +53,8 @@ export interface InboxItem {
   wake: boolean;
   /** Whether it goes before a session at work at its next request. */
   urgent: boolean;
+  /** Whether the speaker is waiting on the answer to these words (`say { wait: true }` / `ask_author`). */
+  waits?: true;
   /** The shared window it was said into, where it was. */
   window?: string;
   /** What the stretch is given for (`for`), and the names of its definition's list it leaves out (`leave`). */

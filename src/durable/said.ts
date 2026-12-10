@@ -137,6 +137,7 @@ export function inboxItemOf(data: SaidData): InboxItem {
     turn: data.turn,
     wake: data.wake,
     urgent: data.urgent,
+    ...(data.waits === true ? { waits: true } : {}),
     ...(data.window !== undefined ? { window: data.window } : {}),
     ...(data.purpose !== undefined ? { purpose: data.purpose } : {}),
     ...(data.leave !== undefined ? { leave: [...data.leave] } : {}),

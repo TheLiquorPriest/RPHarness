@@ -1277,7 +1277,7 @@ export class Standing implements StandingApi {
     if (working !== undefined && working.ref !== undefined && (heard || (words.urgent && working.runner?.working === true))) {
       await record.take([item.id], working.id);
       this.#took(chat, session, working, item);
-      if (!heard) working.runner!.tell(inboxText(await this.#inboxPart(words.scope), [entryOf(item, this.#waited(chat, item.id))]), "steer");
+      if (!heard) working.runner!.tell(inboxText(await this.#inboxPart(words.scope), [entryOf(item, item.waits === true || this.#waited(chat, item.id))]), "steer");
       const trace = working.run?.trace;
       for (const event of untold ?? []) trace?.host(event);
       trace?.event(working.ref, undefined, heardEvent(heardOf(item), item.wake, heard ? "listen" : "request"));
@@ -1672,7 +1672,7 @@ export class Standing implements StandingApi {
         }
       } else {
         // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
-        const input = stretch.stopped ? undefined : joined([made.handed, inboxText(inboxPart, items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
+        const input = stretch.stopped ? undefined : joined([made.handed, inboxText(inboxPart, items.map((item) => entryOf(item, item.waits === true || this.#waited(chat, item.id))))]);
         // Its input is its first message, what it is handed in it things of its window.
         const first = input === undefined ? undefined : made.input !== undefined ? { messages: [await made.input(input)] } : { message: input };
         if (first !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
@@ -1851,7 +1851,7 @@ export class Standing implements StandingApi {
     this.#unwake(session, item.id);
     const from = speakerId(item.from);
     if (item.wake) stretch.wokenBy.add(from);
-    if (!("owner" in item.from) && item.window === undefined && (item.wake || this.#waited(chat, item.id))) stretch.callers.set(from, item.from);
+    if (!("owner" in item.from) && item.window === undefined && (item.wake || item.waits === true || this.#waited(chat, item.id))) stretch.callers.set(from, item.from);
     const of = cause ?? (item.cause !== undefined ? this.#causes.get(item.cause.run) : undefined);
     if (of !== undefined) {
       stretch.causes.add(of);

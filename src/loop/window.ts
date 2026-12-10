@@ -235,7 +235,7 @@ export interface Asked {
 type Change =
   | { op: "let_go"; name: string; note?: string; quiet?: true }
   | { op: "bring_back"; name: string; quiet?: true; after?: string }
-  | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true }
+  | { op: "handoff"; note: string; keep: readonly string[]; after: string; text?: string; quiet?: true }
   | { op: "open"; name: string; view: SharedWindowView; role: MemberRole | undefined; seen: number; quiet?: true }
   | { op: "reopen"; name: string; seen: number }
   | { op: "close"; name: string; life: WindowLife };
@@ -1165,9 +1165,10 @@ export class Window {
    */
   handedText(): string | undefined {
     const change = this.#queued.findLast((one) => one.op === "handoff");
+    if (change?.op !== "handoff" || change.quiet === true) return undefined;
+    if (change.text !== undefined) return change.text;
     const words = this.#words;
-    if (change?.op !== "handoff" || change.quiet === true || words === undefined) return undefined;
-    return this.#laid(words, change.note, change.keep.flatMap((name) => this.#keptOf(name))).text;
+    return words === undefined ? undefined : this.#laid(words, change.note, change.keep.flatMap((name) => this.#keptOf(name))).text;
   }
 
   /**
@@ -1299,7 +1300,8 @@ export class Window {
         // A name is kept where the window can give its text whole: a thing of it, or a stretch of the agent's own work.
         const known = keep.filter((name) => this.text(name) !== undefined);
         handoff = { keep: known, unknown: keep.filter((name) => !known.includes(name)) };
-        tried({ op: "handoff", note: asked.handoff.note, keep: known.map((name) => this.#resolve(name)), after: callId });
+        const change: Extract<Change, { op: "handoff" }> = { op: "handoff", note: asked.handoff.note, keep: known.map((name) => this.#resolve(name)), after: callId };
+        if (tried(change) !== undefined && scene.fixed[0] !== undefined) change.text = textOf(scene.fixed[0]);
       }
     } finally {
       restore();

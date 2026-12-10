@@ -47,17 +47,28 @@ export function earlier(view: Pick<ContextView, "entries">): boolean {
 }
 
 /**
+ * What the commit that begins the first run under this build writes before that run's own input
+ * when the caller already rebuilt the work it goes on from (a halted lead, a standing session's
+ * next stretch): a head, and that work as one `rph.carried-work` entry with copied answers' usage
+ * zeroed and cut results marked.
+ */
+export function carriedViewDrafts(work: readonly Message[]): EntryDraft[] {
+  const messages = work.filter(isMessage);
+  const cut = cutPlaces(messages);
+  const carried = messages.map((message): Message => (message.role === "assistant" ? ({ ...message, usage: NO_USAGE } satisfies AssistantMessage) : message));
+  const drafts: EntryDraft[] = [{ kind: ResetEntry.kind, head: "self" }];
+  if (carried.length > 0) drafts.push({ kind: CARRIED_WORK, model: carried, ...(cut.length > 0 ? { data: { cut } } : {}) });
+  return drafts;
+}
+
+/**
  * What the commit that begins the first run under this build writes before that run's own input, from
  * every entry the conversation sees (`entries`, oldest first, as `view.ts`'s `entriesOf` reads them):
  * a head, the rebuilt work where there is any, and each message no request took.
  */
 export function carriedDrafts(entries: readonly EntryRecord[]): EntryDraft[] {
-  const work = rebuilt(entries).filter(isMessage);
-  const cut = cutPlaces(work);
-  const carried = work.map((message): Message => (message.role === "assistant" ? ({ ...message, usage: NO_USAGE } satisfies AssistantMessage) : message));
+  const drafts = carriedViewDrafts(rebuilt(entries));
   const waiting = unplaced(entries).flatMap(({ id, message }) => (isMessage(message) ? [{ id, message }] : []));
-  const drafts: EntryDraft[] = [{ kind: ResetEntry.kind, head: "self" }];
-  if (carried.length > 0) drafts.push({ kind: CARRIED_WORK, model: carried, ...(cut.length > 0 ? { data: { cut } } : {}) });
   for (const { id, message } of waiting) drafts.push({ kind: INPUT, model: [message], data: { given: id } });
   return drafts;
 }

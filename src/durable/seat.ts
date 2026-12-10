@@ -42,6 +42,18 @@
 // such port or the database could not be opened, which keeps nothing past the seat's close. Every
 // agent runs on a seat of one or the other: one engine, pi durable's, runs every run.
 //
+// What each request carries is Pi's context of the conversation (`Conversation.context`, laid in
+// the runner's opening and words by `context.ts` and verified against the runner's work by `laid`).
+// Before each request, the `beforeTurn` gate runs `sync`: window changes become stored `ContextEdit`
+// entries in `rph.window` (with `data.kept`, texts hashed once in `data.texts`, and `data.fixed`
+// counting the leading fixed-context messages), and messages laid after the work become `rph.input`
+// (`data.laid`). A handoff is Pi's own reset head (`pi.reset` via `ToolControl.handoff`). Messages
+// given at work or to a talk are Pi inputs (`rph.input`, `data.as` naming `steer`, `follow-up` or
+// `message`); refused talk messages are omitted via `rph.passed` (`data.size`, `data.room`). An
+// earlier build's conversation (`rph.view` or `rph.queued`) is carried once under a `pi.reset` head
+// and `rph.carried-work` (`carried-work.ts`) without changing its earlier entries; `rph.view`,
+// `rph.start` and `rph.queued` are no longer written.
+//
 // Pi Durable's retries are on, their numbers the user's (`calls.*`): every try of a call is an
 // attempt of the conversation's one run, and its wait Pi's durable sleep on the host's clock, so a
 // restart keeps it. What follows a failed try is the runner's (`onFailedAttempt`), since the
@@ -82,7 +94,7 @@ import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, unplaced } from "./view";
 import { requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, spansBetween, WINDOW } from "./edits";
-import { carriedDrafts, earlier } from "./carried-work";
+import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import type { KeptWindow } from "../loop/window";
 
@@ -380,7 +392,7 @@ function isMessage(message: Message): message is Message {
  * the conversation holds already (`view`); the work it holds as a reopen finds it (`on`); or an
  * earlier build's work, from its records, carried once (`carry`, every entry the conversation sees).
  */
-type Begin = { from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] };
+type Begin = { from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] };
 
 /** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
 export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
@@ -765,8 +777,14 @@ export class Seat {
     let begin: Begin;
     let window: KeptWindow | undefined;
     if (start.fresh) {
-      view = [...(start.view ?? [])];
-      begin = start.view !== undefined ? { from: "view" } : { from: "fresh" };
+      const raw = [...(start.view ?? [])];
+      if (start.view !== undefined && earlier(await (await this.#conversation(conversation, context)).context(context))) {
+        view = everyResult(raw);
+        begin = { from: "carry-view", work: raw };
+      } else {
+        view = raw;
+        begin = start.view !== undefined ? { from: "view" } : { from: "fresh" };
+      }
     } else {
       const handle = await this.#conversation(conversation, context);
       const now = await handle.context(context);
@@ -985,10 +1003,12 @@ export class Seat {
     const spans = spansBetween(record.messages, wanted);
     const kept = keptData(loop.keptWindow(), await this.#textsKept(loop.conversation, handle));
     const placed = spans.length > 0 ? editsOf(view, record, spans) : { edits: [], appended: [] };
-    const data: JsonObject = { ...kept, ...(spans.length > 0 ? { fixed: loop.laidNow().fixed.filter(sent).length } : {}) };
-    if (placed.edits.length > 0 || Object.keys(data).length > 0) await handle.submit({ type: "write", entry: { kind: WINDOW, ...(placed.edits.length > 0 ? { edits: placed.edits } : {}), data } }, context);
+    const fixed = loop.laidNow().fixed.filter(sent).length;
+    const data: JsonObject = { ...kept, ...(spans.length > 0 || fixed !== fixedCount(view, record) ? { fixed } : {}) };
+    const wrote = placed.edits.length > 0 || Object.keys(data).length > 0;
+    if (wrote) await handle.submit({ type: "write", entry: { kind: WINDOW, ...(placed.edits.length > 0 ? { edits: placed.edits } : {}), data } }, context);
     for (const message of placed.appended) await handle.submit({ type: "write", entry: { kind: INPUT, model: [message], ...(this.#written.has(message) ? {} : { data: { laid: true } }) } }, context);
-    return placed.edits.length > 0 || placed.appended.length > 0;
+    return wrote || placed.appended.length > 0;
   }
 
   /** What a loop's window kept since the gate last wrote, kept alone in its conversation's record (a change after its last request, as its run ends). */
@@ -1341,8 +1361,8 @@ export class Seat {
       .laidNow()
       .fixed.filter(isMessage)
       .map((message): EntryDraft => ({ kind: INPUT, model: [message], data: { fixed: true } }));
-    if (begin?.from === "carry") {
-      const [head, ...carried] = carriedDrafts(begin.entries);
+    if (begin?.from === "carry" || begin?.from === "carry-view") {
+      const [head, ...carried] = begin.from === "carry" ? carriedDrafts(begin.entries) : carriedViewDrafts(begin.work);
       if (head !== undefined) drafts.push(head);
       drafts.push(...fixed, ...carried);
     } else if (begin?.from === "fresh") {
@@ -2125,8 +2145,10 @@ function fixedCount(view: ContextView, laid: LaidRequest): number {
   const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
   let count = 0;
   for (const source of laid.sources) {
-    const data = source !== undefined && "entry" in source ? entries.get(source.entry)?.data : undefined;
-    if (typeof data !== "object" || data === null || Array.isArray(data) || data.fixed !== true) break;
+    const entry = source !== undefined && "entry" in source ? entries.get(source.entry) : undefined;
+    const data = entry?.data;
+    const fixed = entry?.kind === ResetEntry.kind || (typeof data === "object" && data !== null && !Array.isArray(data) && data.fixed === true);
+    if (!fixed) break;
     count += 1;
   }
   return count;

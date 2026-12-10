@@ -270,13 +270,14 @@ export class SeatWork implements AgentWork {
       timestamp: Date.now(),
     };
     this.#round.set(callId, { message, terminate: answer.terminate });
+    const control = result.control !== undefined || answer.terminate ? { ...result.control, ...(answer.terminate ? { terminate: true as const } : {}) } : undefined;
     return {
       output: message.content,
       isError: answer.isError,
       ...dataOf(result, answer.isError),
       ...(answer.details !== undefined ? { details: answer.details } : {}),
       ...(result.usage !== undefined ? { usage: result.usage } : {}),
-      ...(answer.terminate ? { control: { terminate: true } } : {}),
+      ...(control !== undefined ? { control } : {}),
     };
   }
 

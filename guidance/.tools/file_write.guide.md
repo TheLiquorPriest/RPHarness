@@ -8,11 +8,12 @@ file_write changes one file where agents may write: the notes folder, and this t
 **op** - What to do:
 - write: make the file, or replace it whole; `text` is the text.
 - append: add to its end, making it if needed; `text` is the text.
-- edit: replace a piece of its text; `old` is the text to replace, exactly as it is in the file, and `new` the text to put in its place. With `all`, the old text is replaced everywhere it is, not only once.
+- edit: replace a piece of its text (`old`, exactly as it is in the file, and `new` in its place; with `all`, everywhere `old` is), or several places in one call with `edits` (a list of `{old, new}`, each matched once against the file as it stood before the call, with no overlap, and without `old`, `new` or `all` beside it; all apply or none). Line breaks match across `\n` and `\r\n` and are written in the file's first line break.
 - delete: take the file away.
 
     file_write {"path": "notes/tides.md", "op": "write", "text": "High water at six.\n"}
     file_write {"path": "notes/tides.md", "op": "append", "text": "Low water at noon.\n"}
     file_write {"path": "notes/tides.md", "op": "edit", "old": "at six", "new": "at seven"}
     file_write {"path": "notes/tides.md", "op": "edit", "old": "water", "new": "tide", "all": true}
+    file_write {"path": "notes/tides.md", "op": "edit", "edits": [{"old": "High tide", "new": "Spring tide"}, {"old": "at noon", "new": "at one"}]}
     file_write {"path": "notes/tides.md", "op": "delete"}

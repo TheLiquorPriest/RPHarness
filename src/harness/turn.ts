@@ -1655,21 +1655,23 @@ export class Turn {
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
+    const inboxPart = await guidance.part(INBOX_PART);
     const runner = new AgentRunner({
       ...leadOptions,
       point,
       loop,
       resumeParked: () => team.resumeParked(conversation),
       cancelParked: (callId, tool, taskId, cp) => team.cancelParked(callId, tool, taskId, cp),
+      ...(inboxPart !== undefined ? { inboxPart } : {}),
     });
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
-    const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);
+    const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause, conversation);
     let outcome: AgentOutcome | undefined;
     try {
       if (!this.#ended()) {
         const heard = (await asLead?.waiting()) ?? [];
-        const waited = heard.length === 0 ? "" : inboxText(await guidance.part(INBOX_PART), heard.map(heardEntry));
+        const waited = heard.length === 0 ? "" : inboxText(inboxPart, heard.map(heardEntry));
         if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
         const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
         const entry = { runner, work };

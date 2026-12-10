@@ -32,7 +32,8 @@
 // whoever woke it, and waits.
 import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
-import { SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
+import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
+import { saidDraft } from "../durable/said";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
@@ -447,7 +448,7 @@ interface Origin {
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
    */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"] };
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"] };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -1509,6 +1510,8 @@ export class Team implements TeamWork {
       // A stretch's conversation is its session's, read again at its next stretch, whether or not it holds a tool.
       ...(stand !== undefined ? { readAgain: true } : {}),
       ...(stand?.warmBetween !== undefined ? { warmBetween: () => stand.warmBetween?.(ref) === true } : {}),
+      ...(stand?.inboxPart !== undefined ? { inboxPart: stand.inboxPart } : {}),
+      ...(stand?.onExternalSaid !== undefined ? { onExternalSaid: stand.onExternalSaid } : {}),
       tools,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
       reachable,
@@ -2045,7 +2048,7 @@ export class Team implements TeamWork {
   async stretch(input: StretchInput): Promise<MadeStretch | LoopToolResult> {
     const d = this.#d;
     const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
-    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}), ...(input.rules !== undefined ? { rules: input.rules } : {}), ...(input.fixed !== undefined ? { fixed: input.fixed } : {}), ...(input.channel !== undefined ? { channel: input.channel } : {}), ...(input.warmBetween !== undefined ? { warmBetween: input.warmBetween } : {}) };
+    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}), ...(input.rules !== undefined ? { rules: input.rules } : {}), ...(input.fixed !== undefined ? { fixed: input.fixed } : {}), ...(input.channel !== undefined ? { channel: input.channel } : {}), ...(input.warmBetween !== undefined ? { warmBetween: input.warmBetween } : {}), ...(input.inboxPart !== undefined ? { inboxPart: input.inboxPart } : {}), ...(input.onExternalSaid !== undefined ? { onExternalSaid: input.onExternalSaid } : {}) };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
     this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
@@ -2146,7 +2149,8 @@ export class Team implements TeamWork {
     const windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : named.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
     const first = !this.#members.has(ctx.agent.id) && !this.#stretches.has(ctx.agent.id);
     const cause = first ? d.cause?.() : undefined;
-    const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), signal: ctx.signal }));
+    const pi = (ctx as LoopToolCtx).pi;
+    const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), ...(pi !== undefined ? { conversation: pi.api.conversationId } : {}), signal: ctx.signal }));
     if (heard.length === 0) return answer(joined([...unfound, words("listen_none") ?? ""].filter((line) => line !== "")));
     const text = joined([...unfound, ...heard.map((one) => words("heard", { ...speakerFields(one.from), text: one.text, ...(one.window !== undefined ? { window: one.window } : {}), ...(one.urgent ? { urgent: true } : {}) }) ?? one.text)]);
     return said(text, { details: { heard: heard.map((one) => one.item) } });
@@ -2322,8 +2326,10 @@ export class Team implements TeamWork {
     const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
     spoken.add(to.key);
     this.#spoken.set(ctx.agent.id, spoken);
+    const pi = (ctx as LoopToolCtx).pi;
     const cause = this.#d.cause?.();
-    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: to.key, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), signal: ctx.signal });
+    const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}:${to.key}` : undefined;
+    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: to.key, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}), ...(requestId !== undefined ? { requestId } : {}), signal: ctx.signal });
     const answered = words.wait && away ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
     return { answer: answered, reports };
   }
@@ -2339,8 +2345,10 @@ export class Team implements TeamWork {
     // A speaker is never woken by its own words.
     const hear = "hear" in into ? into.hear.filter((key) => key !== ctx.agent.key) : [];
     this.#spoke(ctx, name, true, words, attached);
+    const pi = (ctx as LoopToolCtx).pi;
     const cause = this.#d.cause?.();
-    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: { window: name, hear }, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), signal: ctx.signal });
+    const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
+    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: { window: name, hear }, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}), ...(requestId !== undefined ? { requestId } : {}), signal: ctx.signal });
     const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
     return this.#sayAnswer(answered, name, reports, loaded);
   }
@@ -2416,12 +2424,38 @@ export class Team implements TeamWork {
     // One the reply ended while it worked outside the team's own calls (the writer) is over once that work is.
     if (member.ending && !member.runner.working && !member.waiting) this.#finish(member);
     if (member.over) return answer(loaded.words("ended", fieldsOf(member.ref)), true);
-    // On a seat, a kept agent at work, or waiting for a place to work, takes the message into its work (§2 of build 2's design): it goes in with its next request, and what it says comes back to the call that set it going.
+    // On a seat, a kept agent at work, or waiting for a place to work, takes the message into its work as an `rph.said` Pi `input` submission admitted inside the caller's commit when called from a tool call.
     if (member.anchor !== undefined && (member.runner.working || member.waiting)) {
       if (member.most !== undefined && member.messages >= member.most) return answer((await d.texts(ctx.agent.definition)).pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
       if (call.keep !== undefined) member.kept = call.keep;
       member.messages += 1;
-      if (!member.runner.working || !member.runner.tell(call.message)) (member.told ??= []).push(call.message);
+      if (pi !== undefined && member.conversation !== undefined) {
+        const handle = await pi.api.conversation(member.conversation, pi.context);
+        if (handle !== undefined) {
+          const data = {
+            id: `${pi.api.taskId}:${ctx.callId}`,
+            to: member.ref.id,
+            from: this.#speaker(ctx.agent),
+            text: call.message,
+            attached: [],
+            turn: d.trace.scope.turn ?? "",
+            wake: false,
+            urgent: true,
+            at: d.trace.clock.now(),
+          };
+          const requestId = `msg:${pi.api.taskId}:${ctx.callId}`;
+          try {
+            await pi.api.commit((tx) => handle.admit(tx, saidDraft(data, { passive: false, whenBusy: "steer", whenIdle: "reject", requestId })), pi.context);
+          } catch (error) {
+            if (!(error instanceof ConversationIdle)) throw error;
+            await pi.api.commit((tx) => handle.admit(tx, saidDraft(data, { passive: true, requestId })), pi.context);
+          }
+        } else if (!member.runner.working || !member.runner.tell(call.message)) {
+          (member.told ??= []).push(call.message);
+        }
+      } else if (!member.runner.working || !member.runner.tell(call.message)) {
+        (member.told ??= []).push(call.message);
+      }
       if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
       return answer(loaded.words("busy", fieldsOf(member.ref)));
     }

@@ -119,13 +119,13 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(one.begun).toMatchObject({ first: true });
     expect(one.begun.since).toBeUndefined();
     expect(one.sent).toEqual(["user:Light the lamp."]);
-    await record.give({ to: KEY, from: { owner: true }, text: "The gulls are back.", attached: [], turn: "t2", wake: false, urgent: false });
 
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
     expect(two.begun).toMatchObject({ first: false, since: "t1", sinceAt: one.begun.record.began, window: { things: [], opened: [{ name: "lamp", seen: 0 }] } });
     expect(two.begun.record).toMatchObject({ base: one.begun.record.id, replayed: [], status: "working" });
     expect(two.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick."]);
 
+    await record.give({ to: KEY, from: { owner: true }, text: "The gulls are back.", attached: [], turn: "t2", wake: false, urgent: false });
     expect((await record.waiting(line("t1", "t2"))).map((item) => item.text)).toEqual(["The gulls are back."]);
     expect((await record.waiting(line("t1"))).map((item) => item.text)).toEqual([]);
     expect((await record.stretches()).map((one) => [one.turn, one.status, one.words, one.took.length])).toEqual([["t1", "done", "Lit.", 1], ["t2", "done", "Trimmed.", 1]]);
@@ -185,22 +185,22 @@ if (process.env.STANDING_CHILD !== undefined) {
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
     // A job of t1, run now: urgent words reach it at its second request, and other urgent words it takes are carried by none.
     const given = await record.give({ to: KEY, from: { owner: true }, text: "Log the night.", attached: [], turn: "t1", wake: true, urgent: false });
-    const urgent = await record.give({ to: KEY, from: { owner: true }, text: "The dog is loose.", attached: [], turn: "t1", wake: true, urgent: true });
-    const lost = await record.give({ to: KEY, from: { owner: true }, text: "Mind the gate.", attached: [], turn: "t1", wake: true, urgent: true });
     const job = await record.begin({ turn: "t1", cause: { run: "run-job", turn: "t1", job: "j-1" }, line: line("t1"), took: [given.id] });
-    let tell: ((text: string) => boolean) | undefined;
+    let urgentId = "";
     const tools = [tool("note_read", async () => {
-      await record.take([urgent.id, lost.id], job.record.id);
-      tell!("The dog is loose.");
+      const urgent = await record.give({ to: KEY, from: { owner: true }, text: "The dog is loose.", attached: [], turn: "t1", wake: true, urgent: true });
+      urgentId = urgent.id;
+      await record.take([urgent.id], job.record.id);
       return said("The log is open.");
     })];
     const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "log" }, id: "n-1" }] }, { pieces: [{ text: "Logged; the dog is in." }] }], { loop: job.loop, tools });
-    tell = (text) => rig.runner.tell(text);
     await rig.runner.start({ messages: [user("Log the night.")] }).done;
+    const lost = await record.give({ to: KEY, from: { owner: true }, text: "Mind the gate.", attached: [], turn: "t1", wake: false, urgent: true });
+    await record.take([lost.id], job.record.id);
     await record.end(job.record.id, "done", { usage: USAGE, words: "Logged; the dog is in." });
     const sentAt = (request: number) => rig.scripted.requests[request]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`);
     expect(sentAt(1).slice(-3)).toEqual(["assistant:", "toolResult:The log is open.", "user:The dog is loose."]);
-    expect((await record.stretches()).find((one) => one.id === job.record.id)?.took).toEqual([given.id, urgent.id, lost.id]);
+    expect((await record.stretches()).find((one) => one.id === job.record.id)?.took).toEqual([given.id, urgentId, lost.id]);
 
     // On t3's line the job's work is laid after t2's by its own, the urgent words where it heard them.
     const three = await stretch(record, "t3", line("t1", "t2", "t3"), "Is it bright?", "Bright.");
@@ -269,7 +269,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     const changed = rewritten(before!, rowsOf(file));
     expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: [] });
     // What moved is pi durable's control of the run the open ended, its ledger (its latest state alone, which gains the next stretch's spend under its model), the session's own record as it settles a stretch cut and the next takes its item, as for one this build left, and the record of the tools offered, cut at the open to those of calls still live.
-    expect(new Set([...changed.document_revisions, ...changed.tasks])).toEqual(new Set(["pi.live", "pi.usage", "pi.generation", "rph.inbox", "rph.stretch", "rph.standing", "rph.tools"]));
+    expect(new Set([...changed.document_revisions, ...changed.tasks])).toEqual(new Set(["pi.live", "pi.usage", "pi.generation", "pi.inbox", "rph.stretch", "rph.standing", "rph.tools"]));
   });
 
   test("a branch's first open copies the source chat's database, and its stretch starts as the source stood at the branch point", async () => {

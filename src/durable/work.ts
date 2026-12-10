@@ -37,6 +37,8 @@ import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type HelperSubmit, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import { CUT_RESULTS, resultOf } from "./view";
+import { inboxEntryOf, type SaidData } from "./said";
+import { inboxText } from "../standing/inbox";
 import type { JsonValue, ToolContent } from "../contract";
 import type { PromptPart } from "../files/api";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
@@ -79,6 +81,12 @@ export class SeatWork implements AgentWork {
   resumeParked: (() => Promise<void>) | undefined;
   /** Cleans up a parked tool call of this conversation if aborted while parked. */
   cancelParked: ((callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>) | undefined;
+  /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid` and adopting externally steered `rph.said` entries. */
+  inboxPart: PromptPart | undefined;
+  /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
+  onExternalSaid: ((items: readonly SaidData[]) => void) | undefined;
+  /** `rph.said` entry ids already accounted for in `this.#messages`. */
+  readonly #seenSaid = new Set<number>();
   readonly #seat: Seat;
   readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
@@ -651,6 +659,24 @@ export class SeatWork implements AgentWork {
     return this.#o.laid?.() ?? { fixed: [], work: this.#messages, after: [] };
   }
 
+  /** Marks `rph.said` entry ids as already accounted for in `this.#messages`. */
+  markSaidSeen(ids: Iterable<number>): void {
+    for (const id of ids) this.#seenSaid.add(id);
+  }
+
+  /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`). */
+  async #adoptExternalSaid(): Promise<void> {
+    const fresh = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid);
+    if (fresh.length === 0) return;
+    for (const one of fresh) this.#seenSaid.add(one.entryId as number);
+    const text = inboxText(
+      this.inboxPart,
+      fresh.map((one) => inboxEntryOf(one.data)),
+    );
+    if (text !== "") this.#place([{ role: "user", content: text, timestamp: fresh[0]!.timestamp }]);
+    this.onExternalSaid?.(fresh.map((one) => one.data));
+  }
+
   /**
    * The gate before each request (the seat's `beforeTurn`, after its own checks): what Pi placed of
    * what was given joins the work, the runner's steps that change what the request carries run, and
@@ -666,6 +692,7 @@ export class SeatWork implements AgentWork {
     if (this.#failed !== undefined || this.#aborted) return false;
     try {
       await this.#placeGiven();
+      await this.#adoptExternalSaid();
       await this.#o.gate?.();
       this.#synced = await this.#seat.sync(this);
       return this.#synced;
@@ -731,6 +758,7 @@ export class SeatWork implements AgentWork {
     if (restart !== undefined) this.#o.restarted?.(restart.partial);
     if (this.#failed !== undefined) throw this.#failed.error;
     await this.#placeGiven();
+    await this.#adoptExternalSaid();
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;

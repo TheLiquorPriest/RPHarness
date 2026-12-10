@@ -46,6 +46,8 @@ import { contentText, createAssistantMessageEventStream, createInitialSystemMess
 import type { ConversationId, RetryDecision, TaskId, ToolPark } from "@earendil-works/pi-durable";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { PromptPart } from "../files/api";
+import type { SaidData } from "../durable/said";
 import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -298,6 +300,10 @@ export interface RunnerOptions {
   resumeParked?: () => Promise<void>;
   /** Called when a parked tool call of this agent is aborted while parked (`ToolRegistration.cancel`). */
   cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
+  /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid`. */
+  inboxPart?: PromptPart;
+  /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
+  onExternalSaid?: (items: readonly SaidData[]) => void;
 }
 
 /** What a fork of an agent starts from (series 1.2's plan, its section 7.3). */
@@ -705,6 +711,8 @@ export class AgentRunner {
     if (options.placeAt !== undefined) this.#pi.placeAt = options.placeAt;
     if (options.resumeParked !== undefined) this.#pi.resumeParked = options.resumeParked;
     if (options.cancelParked !== undefined) this.#pi.cancelParked = options.cancelParked;
+    if (options.inboxPart !== undefined) this.#pi.inboxPart = options.inboxPart;
+    if (options.onExternalSaid !== undefined) this.#pi.onExternalSaid = options.onExternalSaid;
     // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
     // A configuration that failed fails the run that waits on it, with its cause.
     this.#configure(options.model, levelOf(this.#on.thinkingLevel, this.#on.effortSet)).catch(() => undefined);

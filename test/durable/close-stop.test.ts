@@ -182,7 +182,7 @@ test("the owner's stop of a piece's run, asked 0 to 50 ms into RPH's close while
       await s.restart(true);
       const file = chatDatabase(s.dir);
       // Its database is opened, so a stop kept for its open has ended the run.
-      await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: and now?");
+      await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: and now?", { wake: false });
       await s.harness.close();
       const where = `${delay} ms`;
       if (answered) expect({ where, left: runsUnderWay(file!) }).toEqual({ where, left: 0 });

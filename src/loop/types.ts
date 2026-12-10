@@ -10,6 +10,7 @@ import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { OpeningKey } from "../durable/context";
+import type { SaidData } from "../durable/said";
 import type { PromptPart } from "../files/api";
 import type { KeptWindow } from "./window";
 import type { AgentSpan } from "./telemetry";
@@ -113,6 +114,10 @@ export interface AgentWork {
   cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
   /** Highest sequential call number stored in Pi's conversation record for `agent` under `run`: taken up under the same run id, `AgentRunner` continues numbering from here. */
   stampedCalls?(run: string, agent: string): Promise<number>;
+  /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid` and adopting externally steered `rph.said` entries. */
+  inboxPart?: PromptPart;
+  /** Called when Pi places externally admitted `rph.said` entries during a busy run (urgent steers at `postTools`). */
+  onExternalSaid?: (items: readonly SaidData[]) => void;
 }
 
 /** Submission options for an awaited helper's run: idempotent request id, parent notification, and admission signal. */

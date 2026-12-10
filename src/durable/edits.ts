@@ -21,7 +21,7 @@ import type { ContextEdit, ContextView, EntryId } from "@earendil-works/pi-durab
  * it; a result Pi made up for a call of an answer, which is in no entry (`of`: the answer's entry); or
  * nothing of the record (the opening laid by the request hook, a prefilled start).
  */
-export type Source = { entry: EntryId; message: Message } | { of: EntryId } | undefined;
+export type Source = { entry: EntryId; message: Message; entries?: readonly EntryId[] } | { of: EntryId } | undefined;
 
 /** A request as the window is shown it, each message with where it came from. */
 export interface LaidRequest {
@@ -64,6 +64,12 @@ function entryOf(source: Source): EntryId | undefined {
   return "entry" in source ? source.entry : source.of;
 }
 
+/** The last entry a source covers: the last of a grouped set, or `entryOf(source)`. */
+function lastEntryOf(source: Source): EntryId | undefined {
+  if (source !== undefined && "entry" in source && source.entries !== undefined && source.entries.length > 0) return source.entries.at(-1);
+  return entryOf(source);
+}
+
 /**
  * The spans put in place on `laid` as edits of the entries of `view` they cover, and what is laid
  * after every entry. Each span's messages go to the first entry it covers, at its place among that
@@ -80,10 +86,18 @@ export function editsOf(view: Pick<ContextView, "entries" | "contributions">, la
     for (let at = span.from; at < span.to; at += 1) if (laid.sources[at] === undefined) throw new Error(`A span of the request covers a message that is no part of the record, at ${at}.`);
     end = span.to;
   }
-  // The position in the request of each message of the record that it lays.
+  // The position in the request of each message of the record that it lays (including secondary entries of a grouped `rph.said` message).
   const position = new Map<Message, number>();
+  const contribById = new Map<EntryId, readonly Message[]>();
+  view.entries.forEach((entry, index) => contribById.set(entry.id, view.contributions[index] ?? []));
   laid.sources.forEach((source, at) => {
-    if (source !== undefined && "entry" in source) position.set(source.message, at);
+    if (source === undefined || !("entry" in source)) return;
+    position.set(source.message, at);
+    if (source.entries !== undefined) {
+      for (const id of source.entries) {
+        for (const msg of contribById.get(id) ?? []) position.set(msg, at);
+      }
+    }
   });
   const lastSourced = laid.sources.findLastIndex((source) => source !== undefined);
   // For each span, the entry its messages go to; none: after every entry.
@@ -99,14 +113,18 @@ export function editsOf(view: Pick<ContextView, "entries" | "contributions">, la
         appended.push(...span.messages);
         continue;
       }
-      for (let at = span.from - 1; at >= 0 && owner === undefined; at -= 1) owner = entryOf(laid.sources[at]);
+      for (let at = span.from - 1; at >= 0 && owner === undefined; at -= 1) owner = lastEntryOf(laid.sources[at]);
       owner ??= entryOf(laid.sources[span.from]);
     }
     owners.set(span, owner);
     if (owner !== undefined) touched.add(owner);
     for (let at = span.from; at < span.to; at += 1) {
-      const entry = entryOf(laid.sources[at]);
+      const src = laid.sources[at];
+      const entry = entryOf(src);
       if (entry !== undefined) touched.add(entry);
+      if (src !== undefined && "entry" in src && src.entries !== undefined) {
+        for (const id of src.entries) touched.add(id);
+      }
     }
   }
   const edits: ContextEdit[] = [];

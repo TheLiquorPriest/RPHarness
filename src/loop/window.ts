@@ -50,7 +50,7 @@ import type { MemberRole, SharedWindows, WindowAnswer, WindowChange, WindowLife 
 import { laidOut, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
 import type { RunTrace } from "./trace";
-import type { AnswerSize, Described, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
+import type { AnswerSize, Described, KeptHeld, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
 
 /** What a thing of a window is. */
 export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work" | "window";
@@ -155,8 +155,10 @@ export interface WindowDeps {
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, as they stand. */
   weights(): { cached: number; write: number };
   words(): Promise<WindowWords>;
-  /** What to keep whole for after a restart, after each change put in place, at most once a request. `sizesOnly`: nothing changed since it was last kept but the sizes of answers come in (`KeptWindow.sizes`). None: nothing is kept. */
+  /** Where its run's seat keeps nothing past its close (a seat in memory): what to keep whole for after a restart, after each change put in place, at most once a request, kept by the deps themselves. `sizesOnly`: nothing changed since it was last kept but the sizes of answers come in (`KeptWindow.sizes`). None: the window holds it for its run's point to take (`RequestPoint.kept`), which its loop keeps in its conversation's record. */
   keep?(kept: KeptWindow, sizesOnly?: boolean): void;
+  /** The point of the agent's work now, for an agent whose work can be gone back to (how many whole answers it holds): what the state it holds for its point is kept at. */
+  at?(): number;
   /** A message the window put in place of one its builder placed: marks the copy as the original was marked (`requests.ts` `placed`). */
   copied?(from: Message, to: Message): void;
   /** The run's shared windows, which `open` opens into the window and whose changes it shows, each laid out by the role they give the agent. None: none opens. */
@@ -233,7 +235,7 @@ export interface Asked {
 type Change =
   | { op: "let_go"; name: string; note?: string; quiet?: true }
   | { op: "bring_back"; name: string; quiet?: true; after?: string }
-  | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true }
+  | { op: "handoff"; note: string; keep: readonly string[]; after: string; text?: string; quiet?: true }
   | { op: "open"; name: string; view: SharedWindowView; role: MemberRole | undefined; seen: number; quiet?: true }
   | { op: "reopen"; name: string; seen: number }
   | { op: "close"; name: string; life: WindowLife };
@@ -541,6 +543,8 @@ export class Window {
   #replacing: Thing[] = [];
   /** Whether it was made from what was kept and has not kept itself since: its first request keeps it, so a later stretch goes on from it whatever this one changes. */
   #unkept = false;
+  /** What it kept since its run's point last took it, where its deps keep nothing themselves (`#keep`). */
+  #toKeep: KeptHeld | undefined;
   /** The characters to a token what its builder placed is laid at (`WindowDeps.laidAt`). */
   readonly #laidAt: number;
   /** The words its lines are made of, once read: what says where a thing's line stands in a message, for what is kept. */
@@ -601,7 +605,7 @@ export class Window {
     const words = await this.#d.words();
     this.#words = words;
     this.#remade(home, words);
-    if (home.things.some((thing) => thing.hash !== undefined)) this.#d.keep?.(this.kept());
+    if (home.things.some((thing) => thing.hash !== undefined)) this.#keep(this.kept());
     return home.current;
   }
 
@@ -710,10 +714,27 @@ export class Window {
     return promptTokens(messages as Message[], ratio, this.#d.pictureTokens());
   }
 
-  /** The run's point before each request: the window's changes first, then the run's own point (`inner`, compaction) on the request as they leave it. */
+  /** The run's point before each request: the window's changes first, then the run's own point (`inner`, compaction) on the request as they leave it; and what the window kept since it was last taken. */
   point(inner?: RequestPoint): RequestPoint {
     this.#inner = inner;
-    return { ...(inner?.window !== undefined ? { window: inner.window } : {}), reserve: inner?.reserve ?? 0, resend: inner?.resend ?? 0, check: (request) => this.check(request) };
+    return { ...(inner?.window !== undefined ? { window: inner.window } : {}), reserve: inner?.reserve ?? 0, resend: inner?.resend ?? 0, check: (request) => this.check(request), kept: () => this.#taken() };
+  }
+
+  /** Keeps what the window keeps whole, after each change put in place: by its deps where they keep it themselves, else held for its run's point to take (`RequestPoint.kept`), which its loop keeps in its conversation's record, the newest over what was held (`sizesOnly` where every change held was only of the sizes of answers come in, `KeptWindow.sizes`). */
+  #keep(state: KeptWindow, sizesOnly = false): void {
+    if (this.#d.keep !== undefined) {
+      this.#d.keep(state, sizesOnly);
+      return;
+    }
+    const at = this.#d.at?.();
+    this.#toKeep = { state: JSON.parse(JSON.stringify(state)) as JsonObject, sizesOnly: sizesOnly && (this.#toKeep?.sizesOnly ?? true), ...(at !== undefined ? { at } : {}) };
+  }
+
+  /** What the window kept since it was last taken, taken out. */
+  #taken(): KeptHeld | undefined {
+    const held = this.#toKeep;
+    this.#toKeep = undefined;
+    return held;
   }
 
   /**
@@ -758,7 +779,7 @@ export class Window {
     // What the request holds from here, for what the window says of it until the next.
     this.#last = now;
     if (!moved) {
-      if (compacted || this.#seenMoved || this.#sized || this.#unkept) this.#d.keep?.(this.kept(), !compacted && !this.#seenMoved && !this.#unkept);
+      if (compacted || this.#seenMoved || this.#sized || this.#unkept) this.#keep(this.kept(), !compacted && !this.#seenMoved && !this.#unkept);
       this.#seenMoved = false;
       this.#sized = false;
       this.#unkept = false;
@@ -775,7 +796,7 @@ export class Window {
         cost = 0;
       }
     }
-    this.#d.keep?.(this.kept());
+    this.#keep(this.kept());
     this.#seenMoved = false;
     this.#sized = false;
     this.#unkept = false;
@@ -1133,8 +1154,21 @@ export class Window {
     const scene: Scene = { fixed: [...context], work: [] };
     const done = wanted.flatMap((name) => this.#put({ op: "let_go", name: name.trim() }, scene, words, 0));
     for (const step of done) this.#d.trace.event(this.#d.agent, undefined, { kind: "window", action: step.action, items: step.items, sparedTokens: step.spared, costTokens: 0 });
-    this.#d.keep?.(this.kept());
+    this.#keep(this.kept());
     return scene.fixed;
+  }
+
+  /**
+   * The text of the handoff asked last and not yet put in place, as its message will hold it (the
+   * agent's note and the things it keeps whole, `.prompts/window-kept.md`): what the call that asked
+   * it hands its agent's work to, as its engine's own handoff. None where none is asked.
+   */
+  handedText(): string | undefined {
+    const change = this.#queued.findLast((one) => one.op === "handoff");
+    if (change?.op !== "handoff" || change.quiet === true) return undefined;
+    if (change.text !== undefined) return change.text;
+    const words = this.#words;
+    return words === undefined ? undefined : this.#laid(words, change.note, change.keep.flatMap((name) => this.#keptOf(name))).text;
   }
 
   /**
@@ -1266,7 +1300,8 @@ export class Window {
         // A name is kept where the window can give its text whole: a thing of it, or a stretch of the agent's own work.
         const known = keep.filter((name) => this.text(name) !== undefined);
         handoff = { keep: known, unknown: keep.filter((name) => !known.includes(name)) };
-        tried({ op: "handoff", note: asked.handoff.note, keep: known.map((name) => this.#resolve(name)), after: callId });
+        const change: Extract<Change, { op: "handoff" }> = { op: "handoff", note: asked.handoff.note, keep: known.map((name) => this.#resolve(name)), after: callId };
+        if (tried(change) !== undefined && scene.fixed[0] !== undefined) change.text = textOf(scene.fixed[0]);
       }
     } finally {
       restore();

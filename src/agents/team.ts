@@ -1176,7 +1176,11 @@ export class Team implements TeamWork {
     const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     // Its window counts at its connection's ratio; where a request would not fit its model, or its provider refused it as too long, its largest answers are turned into their door's lines first (release 3.2.2's means, section 2.3).
     const rescue = rescueOf(gate, ref);
-    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined });
+    // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
+    const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
+    const loop = origin.loop ?? anchor?.loop ?? (await d.loops.child()) ?? (await d.loops.own(ref));
+    // One that goes on in its conversation is made again from what its window kept there (`WorkMaker.window`).
+    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}) }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined, ...(loop.window !== undefined ? { kept: loop.window } : {}), ...(loop.inMemory === true ? { files: true } : {}) });
     // Its brief as it is laid: each item given at hand a line in it.
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
@@ -1269,9 +1273,6 @@ export class Team implements TeamWork {
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
-    const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
-    const loop = origin.loop ?? anchor?.loop ?? (await d.loops.child()) ?? (await d.loops.own(ref));
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));

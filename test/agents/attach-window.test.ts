@@ -54,6 +54,30 @@ describe("given by name", () => {
     expect(asked[0]?.every((ref) => ref.own)).toBe(true);
   });
 
+  test("a window whose name holds / is given by name, whole or by a part, to a member, and not found for another", async () => {
+    // Invented windows: `notes/desk` with its part `aim`, and `play/hall` with a window `play/hall/nook` inside it, all Mara's to read.
+    const shared: Record<string, Record<string, string>> = { "notes/desk": { aim: "the aim" }, "play/hall": { beats: "the beats" }, "play/hall/nook": {} };
+    const withSlashes = (moment: AttachMoment, asked: AttachmentRef[][]): AttachDeps => ({
+      ...deps(moment, asked),
+      windows: async (name, part, reader) => {
+        const parts = reader.key === "character:c-12" ? shared[name] : undefined;
+        if (parts === undefined) return undefined;
+        return part === undefined ? `${name} whole` : parts[part] === undefined ? undefined : `${name}/${part}: ${parts[part]}`;
+      },
+    });
+    const wanted = ["window:notes/desk/aim", "window:play/hall", "window:play/hall/nook", "window:play/hall/beats"].map((ref) => ({ ref, from: "delegate" as const }));
+    const mara = await attach(withSlashes({ task: "Speak." }, []), MARA, wanted);
+    expect(mara.blocks).toEqual([
+      { name: "window:notes/desk/aim", text: "notes/desk/aim: the aim" },
+      { name: "window:play/hall", text: "play/hall whole" },
+      { name: "window:play/hall/nook", text: "play/hall/nook whole" },
+      { name: "window:play/hall/beats", text: "play/hall/beats: the beats" },
+    ]);
+    const scout = await attach(withSlashes({ task: "Speak." }, []), SCOUT, wanted);
+    expect(scout.blocks).toEqual([]);
+    expect(scout.missing).toEqual(wanted.map((item) => item.ref));
+  });
+
   test("an item written first: is given on a first stretch and to an agent of no stretch, and left out of a later stretch", async () => {
     const wanted = [
       { ref: "first:world:background", from: "definition" as const },

@@ -1,20 +1,25 @@
-// An agent's window on the seat (build 2's design, §8 S6): a run that let go of a result and handed
+// An agent's window on the seat (build 2's design, §8 S6): a run that let go of a result, brought it
+// back and handed
 // off is killed while its next request is out, its work empty (the handoff's window stands in place
-// of all of it); opened again, with what its window kept read back as a job carried on reads it, the
-// run goes on and makes that request again as it was cut off: the opening block, the handoff's note
-// and what it kept whole, and nothing else of the work before. The process killed is this file run
-// again. Every text is invented.
+// of all of it); opened again, with what its window kept read back from its conversation's record as
+// a job carried on reads it, the run goes on and makes that request again as it was cut off: the
+// opening block, the handoff's note and what it kept whole, and nothing else of the work before. The
+// process killed is this file run again. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
+import { ResetEntry } from "@earendil-works/pi-durable";
 import type { JsonObject } from "../../src/contract";
+import { WINDOW } from "../../src/durable/edits";
 import { Seat } from "../../src/durable/seat";
+import { entriesOf } from "../../src/durable/view";
 import { type WorkMaker, type LoopTool, RunTrace } from "../../src/loop";
 import { type KeptWindow, Window, type WindowAsk, type WindowWords } from "../../src/loop/window";
 import { type Answer, FakeClock, rigAgent, said, scope, terms, textOf, TraceRecorder, user } from "../loop/support";
+import { CHAT, request, stage, stageAt, USER, WatchedSink } from "../harness/support";
 
 const agent = { id: "scout-1", definition: "scout" };
 const OPENING = "Fixture opening: you read the harbour's records.";
@@ -40,15 +45,15 @@ function open(file: string): Promise<Seat> {
   return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
 }
 
-/** The scout on a seat's loop, over its brief, with `look`, `weather` and `window`; `kept`, what its window kept before, and `keep`, each state it keeps now. */
-async function scout(loop: WorkMaker, answers: readonly Answer[], kept: KeptWindow | undefined, keep: (state: KeptWindow) => void) {
+/** The scout on a seat's loop, over its brief, with `look`, `weather` and `window`; `kept`, what its window kept before. */
+async function scout(loop: WorkMaker, answers: readonly Answer[], kept: KeptWindow | undefined) {
   const brief = { role: "user", content: BRIEF, timestamp: 0 } as Message;
   const start = BRIEF.indexOf(LORE);
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, "run-1", clock);
   const window = new Window(
-    { agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep },
+    { agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS },
     [{ message: brief, part: "brief" }],
     [{ name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [[start, start + LORE.length]] }] }],
     kept,
@@ -56,10 +61,13 @@ async function scout(loop: WorkMaker, answers: readonly Answer[], kept: KeptWind
   const windowTool: LoopTool = {
     name: "window",
     description: "Fixture window.",
-    parameters: { type: "object", properties: { letGo: { type: "array" }, handoff: { type: "object" } } },
+    parameters: { type: "object", properties: { letGo: { type: "array" }, bringBack: { type: "array" }, handoff: { type: "object" } } },
     run: async (args, ctx) => {
       const given = args as Partial<WindowAsk>;
-      return said(JSON.stringify(await window.ask({ letGo: given.letGo ?? [], bringBack: [], ...(given.handoff !== undefined ? { handoff: given.handoff } : {}) }, ctx.callId)));
+      const outcome = await window.ask({ letGo: given.letGo ?? [], bringBack: given.bringBack ?? [], ...(given.handoff !== undefined ? { handoff: given.handoff } : {}) }, ctx.callId);
+      // A handoff is Pi's own, as the harness's `window` gives it: the fresh window's text.
+      const handed = outcome.handoff !== undefined ? window.handedText() : undefined;
+      return { ...said(JSON.stringify(outcome)), ...(handed !== undefined ? { handoff: handed } : {}) };
     },
   };
   const look: LoopTool = { name: "look", description: "Fixture look.", parameters: { type: "object", properties: {} }, run: async () => said(TIDES) };
@@ -73,29 +81,25 @@ function shown(request: { messages: Message[] }): [string, string][] {
 }
 
 if (process.env.WINDOW_CHILD !== undefined) {
-  // The process that is killed: it lets go of the weather, hands off keeping the tides, and waits in the request after, having written what its window kept and that request.
+  // The process that is killed: it lets go of the weather, brings it back, hands off keeping the tides, and waits in the request after, having written that request.
   const file = process.env.WINDOW_CHILD;
   const seat = await open(file);
   const loop = await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
-  let kept: KeptWindow | undefined;
   const rig = await scout(
     loop,
     [
       call("look", "c1"),
       call("weather", "c2"),
       call("window", "w1", { letGo: [{ name: "call:c2" }] }),
-      call("window", "w2", { handoff: { note: NOTE, keep: ["call:c1"] } }),
+      call("window", "w2", { bringBack: ["call:c2"] }),
+      call("window", "w3", { handoff: { note: NOTE, keep: ["call:c1"] } }),
       async (request) => {
-        await writeFile(`${file}.kept.json`, JSON.stringify(kept));
         await writeFile(`${file}.request.json`, JSON.stringify(shown(request)));
         process.stdout.write("asked\n");
         return new Promise(() => undefined);
       },
     ],
     undefined,
-    (state) => {
-      kept = state;
-    },
   );
   void rig.runner.start({ messages: [user("Go.")] });
 } else {
@@ -108,7 +112,7 @@ if (process.env.WINDOW_CHILD !== undefined) {
     dir = undefined;
   });
 
-  test("a run killed after a let-go and a handoff goes on when its database is opened again, its next request the one cut off: the opening, the note and what it kept, and nothing else of the work", async () => {
+  test("a run killed after a let-go, a bring-back and a handoff goes on when its database is opened again, its next request the one cut off: the opening, the note and what it kept, and nothing else of the work; its record holds the let-go and the bring-back as edits of the answer's entry", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-window-"));
     const file = join(dir, "sessions", "s1", "rph.sqlite");
     const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, WINDOW_CHILD: file }, stdout: "pipe", stderr: "inherit" });
@@ -123,16 +127,138 @@ if (process.env.WINDOW_CHILD !== undefined) {
     await child.exited;
     expect(heard).toContain("asked");
     const cutOff = JSON.parse(await readFile(`${file}.request.json`, "utf8")) as [string, string][];
-    const kept = JSON.parse(await readFile(`${file}.kept.json`, "utf8")) as KeptWindow;
     expect(cutOff.map(([, text]) => text).join("\n")).not.toContain(WEATHER);
     expect(cutOff.some(([, text]) => text.includes(NOTE) && text.includes(TIDES))).toBe(true);
 
     seat = await open(file);
-    const rig = await scout(await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "The boat came at six." }] }], kept, () => undefined);
+    const conversation = await seat.conversation(agent.id, BACKGROUND_CONTEXT);
+    const kept = await seat.windowKept(conversation, undefined, BACKGROUND_CONTEXT);
+    // The weather's answer let go, then brought back: its entry's first two changes in the record, the first its line, the second the answer whole.
+    const handle = await seat.harness.conversation(conversation, BACKGROUND_CONTEXT);
+    const entries = await entriesOf(handle!, BACKGROUND_CONTEXT);
+    const answer = entries.find((entry) => entry.kind === "pi.tool-result" && entry.model?.[0]?.role === "toolResult" && entry.model[0].toolCallId === "c2");
+    const changes = entries.flatMap((entry) => (entry.kind === WINDOW ? (entry.edits ?? []) : [])).filter((edit) => edit.target === answer?.id);
+    expect(changes.slice(0, 2).map((edit) => (edit.action === "replace" ? edit.messages.map(textOf).join("").includes(WEATHER) : "omit"))).toEqual([false, true]);
+    // The handoff is Pi's own reset head entry holding the fresh window, with no sync edits over what came before.
+    const reset = entries.findLast((entry) => entry.kind === ResetEntry.kind);
+    expect(reset).toBeDefined();
+    expect(reset?.head).toBe(reset?.id);
+    const handed = reset?.model?.map(textOf).join("") ?? "";
+    expect(handed).toContain(NOTE);
+    expect(handed).toContain(TIDES);
+    expect(handed).not.toContain(WEATHER);
+    const afterReset = entries.filter((entry) => entry.id > (reset?.id ?? 0) && entry.kind === WINDOW);
+    expect(afterReset.length).toBeGreaterThan(0);
+    expect(afterReset.flatMap((entry) => entry.edits ?? [])).toEqual([]);
+    const rig = await scout(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [call("window", "w4", { bringBack: ["call:c2"] }), { pieces: [{ text: "The boat came at six." }] }], kept);
     const outcome = await rig.runner.start({ resume: true }).done;
 
     expect(outcome).toMatchObject({ status: "done", text: "The boat came at six." });
-    const [again] = rig.scripted.requests;
+    const [again, broughtBack] = rig.scripted.requests;
     expect(shown(again!)).toEqual(cutOff);
+    // A pre-handoff item still comes back whole after the restart.
+    expect(shown(broughtBack!).map(([, text]) => text).join("\n")).toContain(WEATHER);
+  });
+
+  test("a lead's turn and a talk both write Pi's reset head on handoff, and a talk brings back a pre-handoff item after a restart", async () => {
+    const place = "chats/wren-hale/lighthouse/persistent-workspace/";
+    const files: Record<string, string> = {
+      ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [window, file_read]\n---\nFixture keeper: answer between <reply> and </reply>.\n",
+      ".agents/talker.md": "---\nname: talker\ndescription: Fixture talker.\nmodel: default\ntools: [window, file_read]\n---\nFixture talker: keep the log.\n",
+      [`${place}tides.md`]: `${TIDES}\n`,
+      [`${place}weather.md`]: `${WEATHER}\n`,
+    };
+    const leadAnswers: Answer[] = [
+      call("file_read", "l1", { path: "persistent-workspace/tides.md" }),
+      call("file_read", "l2", { path: "persistent-workspace/weather.md" }),
+      call("window", "lw1", { handoff: { note: NOTE, keep: ["call:l1"] } }),
+      { pieces: [{ text: "<reply>High water at six.</reply>" }] },
+    ];
+    const s = await stage({ durable: true, files, answers: leadAnswers });
+    dir = s.dir;
+    try {
+      const { outcome } = await s.turn(request("t1", { lead: "keeper" }));
+      expect(outcome.status).toBe("released");
+      const postHandoff = s.model.requests.at(-1)!;
+      const joined = postHandoff.messages.map(textOf).join("\n");
+      expect(joined).toContain(NOTE);
+      expect(joined).toContain(TIDES.trim());
+      expect(joined).not.toContain(WEATHER.trim());
+      await s.harness.close();
+      await s.host.close();
+
+      // Verify Pi's reset head in the lead's conversation record.
+      const dbFile = join(dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite");
+      seat = await open(dbFile);
+      const leadId = await seat.find("s1", BACKGROUND_CONTEXT);
+      expect(leadId).toBeDefined();
+      const leadHandle = await seat.harness.conversation(leadId!, BACKGROUND_CONTEXT);
+      const leadEntries = await entriesOf(leadHandle!, BACKGROUND_CONTEXT);
+      const leadReset = leadEntries.findLast((entry) => entry.kind === ResetEntry.kind);
+      expect(leadReset).toBeDefined();
+      expect(leadReset?.head).toBe(leadReset?.id);
+      expect(leadReset?.model?.map(textOf).join("")).toContain(NOTE);
+      expect(leadReset?.model?.map(textOf).join("")).toContain(TIDES.trim());
+      await seat.close();
+      seat = undefined;
+
+      // Talk handoff in one process, then restart and bring back the dropped pre-handoff item.
+      const thread = { user: USER, chat: CHAT, session: "talk-handoff" };
+      const s1 = await stageAt(dir, {
+        durable: true,
+        files,
+        answers: [
+          call("file_read", "t1", { path: "persistent-workspace/tides.md" }),
+          call("file_read", "t2", { path: "persistent-workspace/weather.md" }),
+          call("window", "tw1", { handoff: { note: NOTE, keep: ["call:t1"] } }),
+          { pieces: [{ text: "Kept the tides." }] },
+        ],
+      });
+      try {
+        const sink1 = new WatchedSink();
+        await s1.harness.talk!(thread, "talker", "Read both and hand off.", sink1);
+        expect(sink1.text).toBe("Kept the tides.");
+        await s1.harness.close();
+      } finally {
+        await s1.harness.close();
+        await s1.host.close();
+      }
+
+      seat = await open(dbFile);
+      const talkId = await seat.find("talk:talk-handoff:talker", BACKGROUND_CONTEXT);
+      expect(talkId).toBeDefined();
+      const talkHandle = await seat.harness.conversation(talkId!, BACKGROUND_CONTEXT);
+      const talkEntries = await entriesOf(talkHandle!, BACKGROUND_CONTEXT);
+      const talkReset = talkEntries.findLast((entry) => entry.kind === ResetEntry.kind);
+      expect(talkReset).toBeDefined();
+      expect(talkReset?.head).toBe(talkReset?.id);
+      expect(talkReset?.model?.map(textOf).join("")).toContain(NOTE);
+      expect(talkReset?.model?.map(textOf).join("")).toContain(TIDES.trim());
+      await seat.close();
+      seat = undefined;
+
+      const s2 = await stageAt(dir, {
+        durable: true,
+        files,
+        answers: [call("window", "tw2", { bring_back: ["call:t2"] }), { pieces: [{ text: "Gale from the west." }] }],
+      });
+      try {
+        const sink2 = new WatchedSink();
+        await s2.harness.talk!(thread, "talker", "Bring back the weather.", sink2);
+        expect(sink2.text).toBe("Gale from the west.");
+        const [firstAfter, afterBringBack] = s2.model.requests;
+        expect(firstAfter!.messages.map(textOf).join("\n")).toContain(NOTE);
+        expect(firstAfter!.messages.map(textOf).join("\n")).toContain(TIDES.trim());
+        expect(firstAfter!.messages.map(textOf).join("\n")).not.toContain(WEATHER.trim());
+        expect(afterBringBack!.messages.map(textOf).join("\n")).toContain(WEATHER.trim());
+        await s2.harness.close();
+      } finally {
+        await s2.harness.close();
+        await s2.host.close();
+      }
+    } finally {
+      await s.harness.close();
+      await s.host.close();
+    }
   });
 }

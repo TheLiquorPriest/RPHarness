@@ -13,25 +13,35 @@
 // of one answer are Pi's to order: each is asked about at once, and a tool that runs alone makes its
 // whole round run one call after another.
 //
-// The agent's own work as the runner sees it (`state.messages`) is the work's; what pi durable
-// stores is the record it is rebuilt from after the storage is opened again (`view.ts`), and the
-// messages given at work are queued here (`rph.queued`) until 4.88 lays a request from Pi's context
-// and 4.89 makes them Pi's inputs. The events the runner hears (`AgentEvent`) are told in the order
-// the work does each thing, so that the runner reads one shape from first to last.
+// The agent's own work as the runner sees it (`state.messages`) is the work's; what each request
+// carries is Pi's context of the conversation (`Conversation.context`), laid by the request hook in
+// the runner's opening and words (`context.ts`, `requestLaid`). Before each request, at the gate,
+// the runner's steps that change what it carries are done, and whatever they put in place that the
+// record does not hold yet is written there (`Seat.sync`): edits of the entries it changed (a thing let
+// go, brought back, a span the point gave), and what stands after the work as entries of its own
+// (the owner's words, a change told, a tool loaded). The gate then waits for Pi to place that write,
+// and the request is laid from the record alone, which is what the runner's copy holds: the request
+// a session that lets nothing go sends is the same, and a restart finds every change where it was
+// made. The messages given at work are Pi's inputs (a steer steers the run, a follow-up waits for
+// the next run or the answer), joined to the runner's copy where Pi placed them. The events the
+// runner hears (`AgentEvent`) are told in the order the work does each thing, so that the runner
+// reads one shape from first to last.
 //
 // Waits a hook still holds, each of a task that parks it in Pi: the owner's hold (the gate before a
 // request) and a judge's answer and the reply's hooks before release (the end of a round or an
 // answer) are 4.89's; the run's point, which may make room in the request hook and after a request
 // refused as too long, is 4.86's.
 import type { AgentEvent, AgentToolResult, AgentTurnDecision } from "../loop/types";
-import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentWork, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
-import type { ConversationId, JsonObject, RetryDecision, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
+import type { ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import { CUT_RESULTS, resultOf } from "./view";
 import type { JsonValue, ToolContent } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentSpan } from "../loop/telemetry";
 import type { Seat } from "./seat";
+import type { NoResultWords } from "./context";
 
 /** One call of the round under way, as it ended: its result message, and whether it asked to end the work. */
 interface Ended {
@@ -46,6 +56,15 @@ interface Prepared {
   thinkingLevel: ModelThinkingLevel;
 }
 
+/** A message given to the agent as Pi's input: its submission once admitted, and whether it waits for a run's start (`passive`, `startsRun: false`), or none where it could not be stored; and how it was given. */
+interface Given {
+  id: Promise<{ id: SubmissionId; passive: boolean } | undefined>;
+  message: Message;
+  kind: "steer" | "follow-up" | "queued";
+  /** How it was given, as its entry says (`data.as`). */
+  as: string;
+}
+
 export class SeatWork implements AgentWork {
   readonly conversation: ConversationId;
   readonly kept: KeptDocs;
@@ -57,10 +76,12 @@ export class SeatWork implements AgentWork {
   readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
   readonly #listeners = new Set<(event: AgentEvent) => void>();
-  readonly #steering: Message[] = [];
-  readonly #followUps: Message[] = [];
-  /** What was given to its agent before this work was made and went into no request (after a restart, or a run that ended before taking it): it goes in first, before what its next run starts with. */
+  /** What was given to its agent before this work was made that its record does not hold yet in this build's form (an earlier build's untaken messages, carried at its first run): it joins first at its next run, in the order given. */
   readonly #left: Message[] = [];
+  /** What was given to its agent as Pi's inputs that Pi has not placed yet, in the order given: each joins the work where Pi places it (`#placeGiven`). `kind`: a steer, a follow-up, or what was left queued before this work was made. */
+  readonly #given: Given[] = [];
+  /** The write the gate submitted last, which Pi places as the gate next lets the request go (`gate`). */
+  #synced = false;
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
   /** The calls of the round under way that have begun (`tool_execution_start` given), and when each one's tool began to run. */
@@ -96,7 +117,7 @@ export class SeatWork implements AgentWork {
   /** How each run of its work is made in its agent's span (`rph.agent`), where its seat keeps telemetry. */
   readonly span: AgentSpan | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: LoopOptions, tools: readonly LoopHeldTool[], view: Message[], calls: LoopCalls, kept: KeptDocs, queued: readonly Message[] = [], span?: AgentSpan) {
+  constructor(seat: Seat, conversation: ConversationId, options: LoopOptions, tools: readonly LoopHeldTool[], view: Message[], calls: LoopCalls, kept: KeptDocs, left: readonly Message[] = [], queued: readonly { id: SubmissionId; message: Message; passive: boolean; as: string }[] = [], span?: AgentSpan) {
     this.#seat = seat;
     this.kept = kept;
     this.span = span;
@@ -105,8 +126,9 @@ export class SeatWork implements AgentWork {
     this.#tools = [...tools];
     this.#messages = view;
     this.#calls = calls;
-    // What was given to it and went into no request before this work was made (a message given at work, a talk's message whose run never took it): it goes in first at its next run, in the order given, since the work it was given to has ended.
-    this.#left.push(...queued);
+    // What was given to it and went into no request before this work was made: an earlier build's, carried as inputs at its next run and joined first there; Pi's queued inputs, joined as Pi places them (at its next run's start).
+    this.#left.push(...left);
+    for (const one of queued) this.#given.push({ id: Promise.resolve({ id: one.id, passive: one.passive }), message: one.message, kind: "queued", as: one.as });
     this.#model = options.model;
     this.configuredModel = options.model;
     this.#thinkingLevel = options.thinkingLevel ?? "off";
@@ -208,9 +230,9 @@ export class SeatWork implements AgentWork {
     // How many pictures it gave, for what is said of them once they are fitted to the model.
     const pictures = ran.content.filter((part) => part.type === "image").length;
     if (pictures > 0) this.#pictures.set(callId, pictures);
-    // A search's tools loaded for its agent are offered to its model from its next request, as Pi offers tools a tool loads.
+    // A search's tools loaded for its agent are offered to its model from its next request, as Pi offers tools a tool loads; a handoff the call asked is Pi's own, a new context of the conversation from the round's end on.
     const loaded = ran.load?.map((one) => one.name) ?? [];
-    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}), ...(loaded.length > 0 ? { control: { addTools: loaded } } : {}) };
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}), ...(loaded.length > 0 || ran.handoff !== undefined ? { control: { ...(loaded.length > 0 ? { addTools: loaded } : {}), ...(ran.handoff !== undefined ? { handoff: ran.handoff } : {}) } } : {}) };
   }
 
   /**
@@ -248,13 +270,14 @@ export class SeatWork implements AgentWork {
       timestamp: Date.now(),
     };
     this.#round.set(callId, { message, terminate: answer.terminate });
+    const control = result.control !== undefined || answer.terminate ? { ...result.control, ...(answer.terminate ? { terminate: true as const } : {}) } : undefined;
     return {
       output: message.content,
       isError: answer.isError,
       ...dataOf(result, answer.isError),
       ...(answer.details !== undefined ? { details: answer.details } : {}),
       ...(result.usage !== undefined ? { usage: result.usage } : {}),
-      ...(answer.terminate ? { control: { terminate: true } } : {}),
+      ...(control !== undefined ? { control } : {}),
     };
   }
 
@@ -339,6 +362,16 @@ export class SeatWork implements AgentWork {
     return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), ...(answer.details !== undefined ? { details: answer.details } : {}), ...(result.usage !== undefined ? { usage: result.usage } : {}), ...(answer.isError && said !== "" ? { diagnostics: [{ severity: "error" as const, code: SCRIPT_FAILED, message: said }] } : {}) };
   }
 
+  /** The runner's words for a call with no result that Pi made one up for, or ended as cut off: what the seat lays them in. */
+  words(): NoResultWords {
+    return { unfinished: ({ tool }) => this.#calls.unfinished(tool) };
+  }
+
+  /** What its agent's window kept whole since this was last asked, taken out: what the seat keeps in its conversation's record. */
+  keptWindow(): KeptHeld | undefined {
+    return this.#o.kept?.();
+  }
+
   /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
   leftOut(tool: string, names: readonly string[]): string | undefined {
     return this.#calls.leftOut(tool, names);
@@ -358,16 +391,14 @@ export class SeatWork implements AgentWork {
     await this.#run(messages);
   }
 
-  /** A message for it while it works, stored at once (`rph.queued`), so a crash before a request carries it does not lose it. */
+  /** A message for it while it works: Pi's input, which steers the run under way at its next boundary (where none is under way, it waits for the next run), stored at once so that a crash before a request carries it does not lose it. */
   steer(message: Message): void {
-    this.#steering.push(message);
-    this.#seat.queue(this, message, "steer");
+    this.#given.push({ id: this.#seat.input(this, message, "steer"), message, kind: "steer", as: "steer" });
   }
 
-  /** A message for it once it would end, stored at once as a steer is. */
+  /** A message for it once it would end: Pi's input that waits for the next run (`startsRun: false`), or is taken back to go on with this one at its answer (`onYield`). */
   followUp(message: Message): void {
-    this.#followUps.push(message);
-    this.#seat.queue(this, message, "follow-up");
+    this.#given.push({ id: this.#seat.input(this, message, "follow-up"), message, kind: "follow-up", as: "follow-up" });
   }
 
   abort(): void {
@@ -411,7 +442,7 @@ export class SeatWork implements AgentWork {
     this.#prepared = undefined;
   }
 
-  /** One run of its conversation: `messages` written first where given, then a run on the context as it is; a run already under way (after a reopen) is waited for instead. Every try of every call of it is inside it. */
+  /** One run of its conversation: what it starts with joined first (`join`), then a run on the context as it is; a run already under way (after a reopen) is waited for instead. Every try of every call of it is inside it. */
   async #run(given: Message[] | undefined): Promise<void> {
     let messages = given;
     // A run taken up whose calls still work (one a restart left waiting on the owner's word) is told what it starts with at its next request, after those calls' answers, as a steer is.
@@ -421,23 +452,13 @@ export class SeatWork implements AgentWork {
     }
     this.#aborted = false;
     this.#failed = undefined;
+    this.#synced = false;
     this.#added = [];
     this.#running.resolve();
     this.#emit({ type: "agent_start" });
-    let placed = 0;
-    if (messages !== undefined) {
-      // What was given to it before this work was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
-      placed = this.#place(this.#left).length;
-      for (const message of messages) {
-        this.#emit({ type: "message_start", message });
-        this.#emit({ type: "message_end", message });
-        this.#messages.push(message);
-        this.#added.push(message);
-      }
-    }
     let thrown: { error: unknown } | undefined;
     try {
-      await this.#seat.run(this, messages, placed > 0);
+      await this.#seat.run(this, messages);
     } catch (error) {
       thrown = { error };
     } finally {
@@ -452,7 +473,107 @@ export class SeatWork implements AgentWork {
     if (failed !== undefined) throw failed.error;
   }
 
-  /** Before each request (pi durable's `beforeRequest`): what was left from before this work (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
+  /**
+   * What a run of its conversation starts with joins its work, as Pi's context will hold it
+   * (`Seat.run`, before the run is made): what was left before this work was made (an earlier build's
+   * untaken messages, carried), then, where the run is a new one (`starts`), everything given that
+   * Pi keeps queued for it, which Pi places at its start, then `messages`. A follow-up given before
+   * the run starts waits for it to end, as one given at work does: it is taken out of Pi's queue
+   * before the start places it, and queued again once the run is under way (`requeue`, with what
+   * this gives as `held`). How many of Pi's queued inputs joined: the run's own messages are queued
+   * after them, so Pi places them in this order.
+   */
+  async join(messages: readonly Message[], starts: boolean): Promise<{ joined: number; held: Given[] }> {
+    this.#place(this.#left.splice(0));
+    let joined = 0;
+    const held: Given[] = [];
+    if (starts) {
+      const queued = this.#given.splice(0);
+      for (const one of queued) {
+        const admitted = await one.id;
+        if (one.kind === "follow-up" && admitted !== undefined && (await this.#seat.withdraw(admitted.id)) === "aborted") held.push(one);
+        else joined += this.#place([one.message]).length;
+      }
+    }
+    this.#place([...messages]);
+    return { joined, held };
+  }
+
+  /** What `join` held back, queued again once its run is under way: it waits for the run's answer, or the next run. */
+  requeue(held: readonly Given[]): void {
+    for (const one of held) {
+      one.id = this.#seat.input(this, one.message, one.as, true);
+      this.#given.push(one);
+    }
+  }
+
+  /** The run's fixed context and the agent's work as the runner lays them now, without the opening and what follows them for one request alone: what the record must hold. */
+  laidNow(): { opening: SystemMessage | undefined; fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] } {
+    return this.#o.laid?.() ?? { opening: undefined, fixed: [], work: this.#messages, after: [] };
+  }
+
+  /**
+   * The gate before each request (the seat's `beforeTurn`, after its own checks): what Pi placed of
+   * what was given joins the work, the runner's steps that change what the request carries run, and
+   * what they put in place that the record does not hold is written there (`Seat.sync`). True where a
+   * write was submitted: the gate waits for Pi to place it, and the next time it is asked it passes
+   * with nothing more done, as Pi places that write then. What throws fails the request (`fail`).
+   */
+  async gate(): Promise<boolean> {
+    if (this.#synced) {
+      this.#synced = false;
+      return false;
+    }
+    if (this.#failed !== undefined || this.#aborted) return false;
+    try {
+      await this.#placeGiven();
+      await this.#o.gate?.();
+      this.#synced = await this.#seat.sync(this);
+      return this.#synced;
+    } catch (error) {
+      this.fail(error);
+      return false;
+    }
+  }
+
+  /** What Pi placed of what was given to it joins its work, in the order Pi placed it; one Pi took back joins nothing, and one that could not be stored joins now (the gate writes it). */
+  async #placeGiven(): Promise<void> {
+    if (this.#given.length === 0) return;
+    const placed: { entry: number; message: Message }[] = [];
+    for (const one of [...this.#given]) {
+      const admitted = await one.id;
+      const record = admitted === undefined ? undefined : await this.#seat.submitted(admitted.id);
+      if (record?.status === "queued") continue;
+      this.#given.splice(this.#given.indexOf(one), 1);
+      if (admitted === undefined) placed.push({ entry: Number.POSITIVE_INFINITY, message: one.message });
+      else if (record?.entry !== undefined) placed.push({ entry: record.entry, message: one.message });
+    }
+    placed.sort((a, b) => a.entry - b.entry);
+    this.#place(placed.map(({ message }) => message));
+  }
+
+  /** Its run ends at an answer with a steer still queued, which would start another: each such is queued again to wait for the next run, as a follow-up does. */
+  async #defer(): Promise<void> {
+    for (const one of this.#given) {
+      const admitted = await one.id;
+      if (admitted === undefined || admitted.passive) continue;
+      if ((await this.#seat.withdraw(admitted.id)) === "aborted") one.id = this.#seat.input(this, one.message, one.as, true);
+    }
+  }
+
+  /**
+   * Its run is one a restart left, taken up (`Seat.run`), which starts no more: what Pi keeps
+   * queued for the next run's start is given to it as steers instead, so that it goes in at its
+   * next request, as a run's own start would have placed it, after what the run is given now.
+   */
+  async steerQueued(): Promise<void> {
+    for (const one of this.#given) {
+      const admitted = await one.id;
+      if (admitted === undefined || !admitted.passive) continue;
+      if ((await this.#seat.withdraw(admitted.id)) === "aborted") one.id = this.#seat.input(this, one.message, one.as, false);
+    }
+  }
+
   configure(model: Model<Api>, thinkingLevel: ModelThinkingLevel | null): Promise<void> {
     this.configuredModel = model;
     const change = { model: { provider: model.provider, modelId: model.id }, thinkingLevel };
@@ -460,16 +581,22 @@ export class SeatWork implements AgentWork {
     return this.configured;
   }
 
+  /**
+   * Before each request (pi durable's `beforeRequest`), after the gate: what Pi placed since joins
+   * the work, the runner's request hook chooses the call's model and effort, and the request is Pi's
+   * context as the seat lays it in the runner's opening and words (`Seat.laid`), then what follows it
+   * for this request alone (a prefilled start).
+   */
   async beforeRequest(restart?: { partial?: AssistantMessage }): Promise<Message[]> {
     // A request a restart cut, made again now: told first, before anything of the request is laid.
     if (restart !== undefined) this.#o.restarted?.(restart.partial);
-    this.#place(this.#left);
-    this.#place(this.#steering);
+    if (this.#failed !== undefined) throw this.#failed.error;
+    await this.#placeGiven();
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });
-    const context = update?.context?.messages ?? this.#messages;
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;
-    this.#prepared = { context: normalizeContext({ messages: [...context] }), model: this.#model, thinkingLevel: this.#thinkingLevel };
+    const context = [...(await this.#seat.laid(this)), ...this.laidNow().after];
+    this.#prepared = { context: normalizeContext({ messages: context }), model: this.#model, thinkingLevel: this.#thinkingLevel };
     return [...this.#prepared.context.messages];
   }
 
@@ -542,7 +669,6 @@ export class SeatWork implements AgentWork {
       this.#messages.push(message);
       this.#added.push(message);
       this.#emit({ type: "message_end", message });
-      if (message.stopReason !== "error" && message.stopReason !== "aborted") this.#seat.answered(this, message);
       // An answer that failed or was stopped asks the runner's `finishTurn` as an answer does; what follows it is the decision after a failed try (`failed`).
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages }, newMessages: this.#added });
@@ -586,15 +712,33 @@ export class SeatWork implements AgentWork {
 
   /**
    * A round's tools are done (pi durable's `afterTools`): their results join its work in the order
-   * of the calls, the runner's `finishTurn` is asked, and what was steered in meanwhile is placed.
-   * Whether the work ends here.
+   * of the calls, and the runner's `finishTurn` is asked. A call whose end this work never heard (Pi
+   * ended it at an open, before this work was made: `results`, the round's result entries) is
+   * answered as Pi's entry holds it, in the runner's words for a call cut off where Pi ended it so.
+   * What was steered in meanwhile is admitted before the hook returns, so Pi places it at this
+   * round's end; it joins the work at the gate. Whether the work ends here.
    */
-  async afterTools(): Promise<boolean> {
+  async afterTools(results: readonly EntryRecord[] = []): Promise<boolean> {
     const last = this.#messages.findLast((message) => message.role === "assistant");
     if (last?.role !== "assistant") return false;
-    const results = this.#placeRound();
-    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message: last, toolResults: results, context: { messages: this.#messages }, newMessages: this.#added })) ?? undefined;
-    this.#emit({ type: "turn_end", message: last, toolResults: results });
+    for (const part of last.content) {
+      if (part.type !== "toolCall" || this.#round.has(part.id) || this.#messages.some((message) => message.role === "toolResult" && message.toolCallId === part.id)) continue;
+      const entry = results.find((one) => one.model?.[0]?.role === "toolResult" && one.model[0].toolCallId === part.id);
+      const read = entry !== undefined ? resultOf(entry) : undefined;
+      if (read === undefined) continue;
+      if (CUT_RESULTS.has(read)) {
+        this.cutOff(part.id);
+        continue;
+      }
+      this.#begin(part.id, part.name, part.arguments);
+      this.#pending.delete(part.id);
+      this.#emit({ type: "tool_execution_end", toolCallId: part.id, toolName: part.name, result: { content: [...read.content], details: read.details }, isError: read.isError });
+      this.#round.set(part.id, { message: read, terminate: false });
+    }
+    const placed = this.#placeRound();
+    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message: last, toolResults: placed, context: { messages: this.#messages }, newMessages: this.#added })) ?? undefined;
+    this.#emit({ type: "turn_end", message: last, toolResults: placed });
+    await Promise.all(this.#given.map((one) => one.id));
     if (decision?.action === "end" || this.#aborted) return true;
     return false;
   }
@@ -623,9 +767,12 @@ export class SeatWork implements AgentWork {
   /**
    * An answer (pi durable's `onYield`), the end of a round of the work: the calls of an answer
    * cut at its length limit are never run, each answered as not run (the runner words it); then the
-   * runner's `finishTurn`, then what was steered in. The run goes on after such calls, with what
-   * was steered or, where none was, followed up, or where the runner asked it to. The content pi
-   * durable writes for its record; the messages themselves are this work's own.
+   * runner's `finishTurn`. The run goes on after such calls, with what was steered (Pi places a
+   * steer queued at this answer and goes on with it: no continuation is given), else, where nothing
+   * was steered and no call was cut, with what was followed up (taken back from Pi's queue, and
+   * given as the continuation), or where the runner asked it to. A run that ends here queues what was
+   * steered again for its next run (`#defer`). The content pi durable writes for its record; the
+   * messages themselves are this work's own.
    */
   async onYield(answer: AssistantMessage): Promise<UserMessage["content"] | undefined> {
     const last = this.#messages.at(-1) ?? answer;
@@ -634,11 +781,24 @@ export class SeatWork implements AgentWork {
     const results = cut.map((call) => this.#unrun(call));
     const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message, toolResults: results, context: { messages: this.#messages }, newMessages: this.#added })) ?? undefined;
     this.#emit({ type: "turn_end", message, toolResults: results });
-    if (decision?.action === "end" || this.#aborted) return undefined;
-    const steered = this.#place(this.#steering);
-    const placed = steered.length > 0 || results.length > 0 ? steered : this.#place(this.#followUps);
-    if (placed.length === 0 && results.length === 0 && decision?.action !== "continue") return undefined;
-    return placed.flatMap((one) => (one.role === "user" ? (typeof one.content === "string" ? [{ type: "text" as const, text: one.content }] : one.content) : []));
+    if (this.#aborted) return undefined;
+    if (decision?.action === "end") {
+      await this.#defer();
+      return undefined;
+    }
+    const admitted = await Promise.all(this.#given.map(async (one) => ({ one, admitted: await one.id })));
+    for (const { admitted: steered } of admitted) if (steered !== undefined && !steered.passive && (await this.#seat.submitted(steered.id))?.status === "queued") return undefined;
+    const followed: Message[] = [];
+    if (results.length === 0) {
+      for (const { one, admitted: kept } of admitted) {
+        if (kept === undefined || (await this.#seat.withdraw(kept.id)) !== "aborted") continue;
+        this.#given.splice(this.#given.indexOf(one), 1);
+        followed.push(one.message);
+      }
+    }
+    this.#place([...followed]);
+    if (followed.length === 0 && results.length === 0 && decision?.action !== "continue") return undefined;
+    return followed.flatMap((one) => (one.role === "user" ? (typeof one.content === "string" ? [{ type: "text" as const, text: one.content }] : one.content) : []));
   }
 
   /** A call of an answer cut at its length limit: never run, and answered so, with the events of a tool call for it; the runner gives its words. */

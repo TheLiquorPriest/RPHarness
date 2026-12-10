@@ -192,4 +192,27 @@ describe("file_read and file_find", () => {
     const listed = textOf(await tools().find.run({ by: "list", path: notes }, ctx())).split("\n");
     expect(listed).toContain(worded("hit_file", { path: `${notes}log.md`, bytes, tokens: tokens(bytes) }));
   });
+
+  test("a part of a large file is read without the whole being read as text, and the whole is read past Pi's own cut of a read", async () => {
+    // Twenty thousand lines, past the two thousand lines and fifty kilobytes Pi's read cuts at of its own.
+    const many = Array.from({ length: 20_000 }, (_, i) => `Fixture tally ${i + 1}: a barrel of oil.`);
+    const text = `${many.join("\n")}\n`;
+    expect(await b.host.files.write(SCOPE, `${notes}tally.md`, { op: "write", text }, LEAD)).toMatchObject({ status: "written" });
+    const asked: string[] = [];
+    const files = { ...b.host.files, read: (...args: Parameters<typeof b.host.files.read>) => (asked.push(args[1]), b.host.files.read(...args)) };
+    const read = fileRead({ files, words, texts: new Map(), sizes: () => SMALL });
+    const part = textOf(await read.run({ path: `${notes}tally.md`, how: "part" }, ctx())).split("\n");
+    const note = /^\[Lines 1 to (\d+) of 20000 shown/.exec(part.at(-1) ?? "");
+    expect(part.slice(0, -1)).toEqual(many.slice(0, Number(note?.[1])));
+    expect(part.slice(0, -1).join("\n").length).toBeLessThanOrEqual(SMALL.partTokens * SMALL.charsPerToken);
+    expect(asked).toEqual([]);
+    expect(textOf(await read.run({ path: `${notes}tally.md` }, ctx()))).toBe(text);
+  });
+
+  test("a leading UTF-8 byte-order mark is stripped from a text file", async () => {
+    const body = "Fixture note: after the byte-order mark.\n";
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from(body, "utf8")]);
+    expect(await b.host.files.write(SCOPE, `${notes}marked.md`, { op: "bytes", data: withBom }, LEAD)).toMatchObject({ status: "written" });
+    expect(textOf(await tools().read.run({ path: `${notes}marked.md` }, ctx()))).toBe(body);
+  });
 });

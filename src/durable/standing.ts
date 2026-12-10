@@ -7,32 +7,35 @@
 // recorded under, what caused it, the stretch whose end it starts from, those laid after that start
 // by their own work, the items it took, the items it was handed in its input (each by name with its
 // text's hash), the rules `repeat: once per session` given to its session in it, its status and end,
-// and its first and last entry), each inbox
-// item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
-// (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
+// and its first and last entry), and each inbox item (`rph.inbox`, with the stretch that took it).
+// Each stretch's window state is kept in the conversation's own `rph.window` entries (`data.kept`
+// and hashed `data.texts`); the earlier-build documents `rph.stretch-window` and `rph.window-text`
+// are no longer written and are read only when continuing from earlier-build stretches. Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
 // Nothing is deleted or rewritten but a stretch's record as it ends, and as it is handed its items,
 // and an item a stretch gave back.
 //
 // A stretch that ends, for any reason, before its input is in its work (a stop, a close, a failure,
-// a kill, settled at the next open) gives back every item it took: each is untaken again and waits
-// in the inbox in the order given, so that the next stretch takes it; its record keeps none of them
-// and nothing it was handed. One whose input was laid keeps them. An item handed to a stretch is held
-// by the work a later stretch begins from only while that work still holds the input that carried it
-// by its place in the conversation: once a compaction or a handoff put something in place of that
-// input (the record of the work they wrote names it no more), the item is laid again as it stands.
+// a kill, settled at the next open) gives back every item it took (marked `givenBack` on its stretch
+// record): each is untaken again and waits in the inbox in the order given, so that the next stretch
+// takes it; its record keeps none of them and nothing it was handed. One whose input was laid keeps
+// them. An item handed to a stretch is held by the work a later stretch begins from only while that
+// work still holds the input that carried it by its place in the conversation: once a compaction or a
+// handoff put something in place of that input, the item is laid again as it stands.
 //
 // A stretch begins by the line rule: of the session's ended stretches, those whose turn stands on the
 // line of the stretch's turn (asked once of the host), in the line's order and then as they began.
 // The start is the last of them whose work stands whole on that line: itself, the stretch it started
 // from, and those laid after that start, back to the first, every one on the line. Its work as it
-// stood at its last entry is where the new stretch begins, by reference; each other stretch on the
-// line is laid after it by its own work alone (its input, its answers, its calls' results, and the
-// urgent words its agent heard at work, where it heard them), in the line's order. So a swipe begins
-// from where the session stood before the swiped turn, an attempt shown again from its own last
-// stretch, a flipped earlier swipe from where the unbroken chain ends
-// with the later turns' stretches laid again on it, and a stretch of an earlier turn that ran after a
-// later one is laid after that later one's work on its line.
+// stood at its last entry is read from Pi's context at that entry (`Conversation.context({ at })`,
+// falling back to `rph.view` for earlier builds); each other stretch on the line is laid after it by
+// its own work alone (its input, its answers, its calls' results, and the urgent words its agent
+// heard at work, where it heard them), in the line's order. An earlier-build standing conversation
+// is carried once under a `pi.reset` head and `rph.carried-work` when its next stretch begins. So a
+// swipe begins from where the session stood before the swiped turn, an attempt shown again from its
+// own last stretch, a flipped earlier swipe from where the unbroken chain ends with the later turns'
+// stretches laid again on it, and a stretch of an earlier turn that ran after a later one is laid
+// after that later one's work on its line.
 //
 // A record that cannot be read fails with what it holds and why (`StandingRecordUnreadable`): it is
 // never passed over or made again empty. An older seat holds none of these documents, and opens as it is.

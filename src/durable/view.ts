@@ -1,13 +1,12 @@
-// What a seat stores of an agent's own work (build 2's design, §2), so that the work as the runner
-// saw it is found again when the storage is opened again. Most of it is the conversation's own
-// entries, read in their natural order: what a start or a message wrote (`rph.input`), each answer
-// pi durable kept whole (`pi.assistant`, an answer that failed or was stopped left out, as the runner
-// cuts it), and each call's result after the answer that made it, in the order of the calls. Where
-// the runner's work is something else (a message it placed between requests, a stretch the run's
-// point put something in place of, a result the window let go of), a record of the work as it then
-// stood (`rph.view`) is written beside the entries, each item an entry's message by its place or a
-// message whole; the work is that record, then the natural order of every entry after it. A new
-// agent on a conversation (a turn's lead, a fork) writes one at its start, so it begins from its own.
+// Entry kinds and readers for a seat's conversation records (build 2's design, §2; task 4.88).
+// This build lays every request from Pi's context of the conversation directly (`context.ts`,
+// `edits.ts`), writing `rph.input` (with `data.as`, `data.fixed` or `data.laid`), `rph.window` and
+// `rph.passed`; `rph.view`, `rph.start` and `rph.queued` are no longer written. The readers here
+// scan a conversation's entries (`entriesOf`), strip Pi Durable's rendered diagnostics from tool
+// results and mark cut-off results (`resultOf`, `CUT_RESULTS`), distinguish a conversation's own
+// inputs (`ownInput`), and rebuild an earlier build's work (`natural`, `rebuilt`, `unplaced`,
+// `placedOf`, `passedOf`) so `carried-work.ts` can carry it once onto Pi's context without modifying
+// any earlier entry.
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import { type Conversation, type EntryRecord, UserEntry } from "@earendil-works/pi-durable";

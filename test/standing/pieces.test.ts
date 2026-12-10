@@ -73,7 +73,7 @@ test("the chat's count of agents at work at once holds across its runs: pieces w
   await s.trace.seen(() => s.trace.of("agent_ended").filter((record) => record.agent?.key === "scout").length === 1);
 });
 
-test.failing("the turn's reply is reached and released, once, from a piece of a lead whose definition stands, not from an agent of the turn's own run; the lead's first request of the next turn holds its work of the first (fails today: a lead runs in the turn's own run, and no piece of its session begins)", async () => {
+test("the turn's reply is reached and released, once, from a piece of a lead whose definition stands, not from an agent of the turn's own run; the lead's first request of the next turn holds its work of the first", async () => {
   const lead: RecordedRequest[] = [];
   const s = await stage({
     durable: true,

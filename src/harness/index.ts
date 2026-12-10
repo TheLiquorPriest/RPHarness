@@ -10,7 +10,9 @@
 // restart cut off is found in the host's store.
 import { existsSync } from "node:fs";
 import { guardedLive } from "../loop/telemetry-guard";
-import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, UserScope } from "../contract";
+import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, Usage, UserScope } from "../contract";
+import { jobSpentKey, type JobSpent, readJobSpent } from "../jobs/run";
+import { addUsage, costless, emptyUsage } from "../loop/budget";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
@@ -60,7 +62,7 @@ import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registr
 import { CODEMODE, codemodeAllowed, codemodeState } from "../tools/codemode";
 import { codemodeNotOn } from "../files/folder";
 import { problemAt } from "../files/header";
-import { UsageBook } from "./usage";
+import { emitDeadTrace, flushTurnDead, UsageBook } from "./usage";
 import { StandingRecords, standingSession } from "../durable/standing";
 import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
 import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
@@ -215,6 +217,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
   seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;
+  seats.tokensOf = async (user) => {
+    const s = await readSettings(loadGuidance(env.files, { user }), env, { user });
+    return { charsPerToken: s.tokens.charsPerToken, pictureTokens: s.tokens.pictureTokens };
+  };
   // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.
   const keeping = {
     env,
@@ -260,6 +266,38 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
     ...(env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
+  // Make up dead runs from crashed processes into RunUsage, the user's day book, the host trace, and jobs/spent/<job>.
+  // (Turn SpentEntry marks are recorded in Turn.run / endParkedTurn outside Seat.open() so SessionBook never re-enters Seat.open().)
+  seats.dead = async (dead) => {
+    const { scope } = dead;
+    const jobId = dead.agent.job ?? ("job" in scope && typeof scope.job === "string" ? scope.job : undefined);
+    if (jobId !== undefined && (dead.what === "job" || dead.agent.job !== undefined)) {
+      const keptSpent = await readJobSpent(env.store, scope.user, jobId);
+      const past = keptSpent?.through;
+      const untold = await usage.madeUp(scope.user, dead.run, dead.calls, past);
+      emitDeadTrace(dead, untold, (record) => hub.tee(env.trace, scope).event(record), env.clock.now());
+      const nextThrough: Record<string, number> = { ...(past ?? {}) };
+      const added = emptyUsage();
+      for (const call of dead.calls) {
+        if (call.key.call <= (past?.[call.key.agent] ?? 0)) continue;
+        addUsage(added, call.usage);
+        nextThrough[call.key.agent] = Math.max(nextThrough[call.key.agent] ?? 0, call.key.call);
+      }
+      if (added.calls > 0 || keptSpent === undefined) {
+        const storedJob = keptSpent === undefined ? await env.store.jobs.get({ user: scope.user }, jobId) : undefined;
+        const nextUsage: Usage = { ...(keptSpent?.usage ?? storedJob?.usage ?? emptyUsage()) };
+        const baseCounted = keptSpent?.counted ?? storedJob?.counted ?? storedJob?.usage ?? emptyUsage();
+        const nextCounted: Usage = costless(baseCounted);
+        addUsage(nextUsage, added);
+        addUsage(nextCounted, costless(added));
+        const nextSpent: JobSpent = { usage: nextUsage, counted: nextCounted, through: nextThrough };
+        await env.store.set({ user: scope.user }, jobSpentKey(jobId), nextSpent as unknown as JsonObject);
+      }
+      return;
+    }
+    const untold = await usage.madeUp(scope.user, dead.run, dead.calls);
+    emitDeadTrace(dead, untold, (record) => hub.tee(env.trace, scope).event(record), env.clock.now());
+  };
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
   const machine = machineEnv();
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
@@ -447,6 +485,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const about = await seat.about(conversation, seat.own);
       if (about?.what !== "turn" || !("turn" in about.scope) || about.scope.turn !== turn) return;
       if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run left parked by a restart was ended: its turn left the chat's path.", { session: scope.session, turn });
+      await flushTurnDead(book, seat, seat.takeTurnDead());
     });
   };
   const answering = new Set<Promise<unknown>>();

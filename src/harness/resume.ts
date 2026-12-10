@@ -8,7 +8,7 @@
 // neither: its turn's newest entry is its own work. Either is the session's newest run only until
 // another run of the session writes, and only while its turn is on the path (`turnLeft`,
 // `turnShown`). Letting it go deletes nothing.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { HaltCause, LimitHit, ReplyError, ResumableTurn, ResumeRefusal, Scope } from "../contract";
 import type { HaltedEntry, SessionLog } from "../sessions/file";
 import { workPoints } from "../sessions/work";
@@ -83,7 +83,7 @@ export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead:
  * counts them: an answer that failed or was stopped is none) and its tools' results; what was cut
  * off; undefined where the work holds no such answer.
  */
-export function cutAt(work: readonly AgentMessage[], call: number): { kept: AgentMessage[]; dropped: AgentMessage[] } | undefined {
+export function cutAt(work: readonly Message[], call: number): { kept: Message[]; dropped: Message[] } | undefined {
   let seen = 0;
   for (let at = 0; at < work.length; at += 1) {
     const message = work[at];
@@ -102,7 +102,7 @@ export function cutAt(work: readonly AgentMessage[], call: number): { kept: Agen
  * writes a run that went back to a point leaves standing, each its tool and what came back to it
  * (`receipt`; none where nothing did).
  */
-export function writesIn(dropped: readonly AgentMessage[], writes: (tool: string) => boolean): { tool: string; receipt?: string }[] {
+export function writesIn(dropped: readonly Message[], writes: (tool: string) => boolean): { tool: string; receipt?: string }[] {
   const results = new Map(dropped.flatMap((message) => (message.role === "toolResult" ? [[message.toolCallId, message] as const] : [])));
   const stood: { tool: string; receipt?: string }[] = [];
   for (const message of dropped) {
@@ -119,7 +119,7 @@ export function writesIn(dropped: readonly AgentMessage[], writes: (tool: string
 }
 
 /** Whether the work holds a call that was under way when it was cut off, answered as cut off: by its database at a stop or a restart, or in the runner's words for it (`unfinished`). */
-export function holdsCutOff(work: readonly AgentMessage[], unfinished: (tool: string) => string | undefined): boolean {
+export function holdsCutOff(work: readonly Message[], unfinished: (tool: string) => string | undefined): boolean {
   return work.some((message) => {
     if (message.role !== "toolResult") return false;
     if (CUT_RESULTS.has(message)) return true;
@@ -133,9 +133,9 @@ export function holdsCutOff(work: readonly AgentMessage[], unfinished: (tool: st
  * message has (a run stopped while a call was under way leaves it so on a seat). Each such answer is
  * a cut result (`CUT_RESULTS`), which the seat's loop words as the runner words one cut off.
  */
-export function answerUnanswered(work: readonly AgentMessage[], underWay: ReadonlySet<string> = new Set()): AgentMessage[] {
+export function answerUnanswered(work: readonly Message[], underWay: ReadonlySet<string> = new Set()): Message[] {
   const answered = new Set(work.flatMap((message) => (message.role === "toolResult" ? [message.toolCallId] : [])));
-  const out: AgentMessage[] = [];
+  const out: Message[] = [];
   let at = 0;
   while (at < work.length) {
     const message = work[at++]!;
@@ -144,7 +144,7 @@ export function answerUnanswered(work: readonly AgentMessage[], underWay: Readon
     while (at < work.length && work[at]!.role === "toolResult") out.push(work[at++]!);
     for (const part of message.content) {
       if (part.type !== "toolCall" || answered.has(part.id) || underWay.has(part.id)) continue;
-      const cut: AgentMessage = { role: "toolResult", toolCallId: part.id, toolName: part.name, content: [], isError: true, timestamp: message.timestamp };
+      const cut: Message = { role: "toolResult", toolCallId: part.id, toolName: part.name, content: [], isError: true, timestamp: message.timestamp };
       CUT_RESULTS.add(cut);
       out.push(cut);
     }

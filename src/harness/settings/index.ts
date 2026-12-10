@@ -546,6 +546,13 @@ export function callTerms(settings: Settings, sampling?: Sampling, counted?: { r
     ...(settings.repeats !== undefined ? { repeats: settings.repeats } : {}),
     ...(sampling !== undefined && Object.keys(sampling).length > 0 ? { sampling: { ...sampling } } : {}),
     retry: retryTermsOf(settings.model),
+    deferred: {
+      enabled: settings.model.deferred,
+      connections: settings.model.deferredConnections,
+      ...(settings.model.deferredWindow !== null ? { window: settings.model.deferredWindow } : {}),
+      waitMs: settings.model.deferredWait,
+      ...(settings.model.deferredPoll !== null ? { pollMs: settings.model.deferredPoll } : {}),
+    },
   };
 }
 

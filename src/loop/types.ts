@@ -1,45 +1,47 @@
 // What the agent runner takes and gives, beyond the contract's own types.
-import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEvent, ImageContent, Message, Model, ModelThinkingLevel, SimpleStreamOptions, SystemMessage, TextContent, Tool, ToolResultMessage, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import type { RetryDecision, ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
-import type { NextModel } from "../model/source";
+import type { NextModel, StreamFn } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { OpeningKey } from "../durable/context";
+import type { PromptPart } from "../files/api";
+import type { KeptWindow } from "./window";
 import type { AgentSpan } from "./telemetry";
 import type { ParentCall } from "./trace";
 
 /** What the loop needs of the host's clock: the time, and timers. */
 export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
 
-/** How a message given to an agent at work joins its work: at its next call (pi-agent-core's steer), or once it would end (its follow-up). */
+/** How a message given to an agent at work joins its work: at its next call (steered in), or once it would end (a follow-up). */
 export type Joins = "steer" | "follow-up";
 
 /**
  * An agent's work on a seat as the runner holds it (`src/durable/work.ts`): its conversation, which pi
  * durable keeps or holds in memory, whose run is Pi Durable's generation, one run for a stretch of
  * work with every try of a call inside it; the runner's steps are the hooks that run asks, and the
- * events it hears are in the order pi-agent-core's loop gave them.
+ * events it hears (`AgentEvent`) are told in the order the work does each thing.
  */
 export interface AgentWork {
   /** What its agent keeps for its work in documents of its conversation: `todo`'s list and `workflow`'s choices. */
   readonly kept: KeptDocs;
   readonly state: {
-    messages: AgentMessage[];
+    messages: Message[];
     readonly model: Model<Api>;
-    readonly thinkingLevel: ThinkingLevel;
+    readonly thinkingLevel: ModelThinkingLevel;
     readonly isStreaming: boolean;
     readonly pendingToolCalls: ReadonlySet<string>;
   };
   subscribe(listener: (event: AgentEvent) => void): () => void;
   /** One run of its conversation for a stretch of work, Pi's: `messages` written first where given; settled once the run has ended, every try of its calls made inside it. */
-  run(messages?: AgentMessage[]): Promise<void>;
-  steer(message: AgentMessage): void;
-  followUp(message: AgentMessage): void;
+  run(messages?: Message[]): Promise<void>;
+  steer(message: Message): void;
+  followUp(message: Message): void;
   /** Stops the run under way, and the call in flight with it. */
   abort(): void;
   /** Ends the call in flight alone, for a rule's cut: the run goes on as the runner decides after that failed try (`LoopOptions.failedAttempt`). */
@@ -75,7 +77,7 @@ export interface AgentWork {
    * its calls are sent at (null: the provider's own default): what its conversation is configured to,
    * from its next request (a seat's). Settled once it is.
    */
-  configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
+  configure(model: Model<Api>, thinkingLevel: ModelThinkingLevel | null): Promise<void>;
   /** The span the tool call being run here is made in, where its loop's seat keeps telemetry (Pi's phase of the call): what a model call the tool makes is observed under. */
   callTelemetry?(): TelemetrySpan | undefined;
   /** The Pi tool call being run here, where its loop's seat runs it (`PiCall`): none outside one. */
@@ -93,6 +95,8 @@ export interface AgentWork {
    * already told and `resumed` told at the end; none where nothing holds it.
    */
   heldAt?: () => GateHold | undefined;
+  /** Highest sequential call number stored in Pi's conversation record for `agent` under `run`: taken up under the same run id, `AgentRunner` continues numbering from here. */
+  stampedCalls?(run: string, agent: string): Promise<number>;
 }
 
 /** A hold the gate before a request found: why, and what settles once it is let go, or the work stopped. */
@@ -101,15 +105,114 @@ export interface GateHold {
   until: Promise<void>;
 }
 
+/** What an agent's work tells its runner as it goes, in the order it does each thing: its run, each round of it (a request and the tool calls its answer made), each message, each tool call. */
+export type AgentEvent =
+  | { type: "agent_start" }
+  | { type: "agent_end"; messages: Message[] }
+  | { type: "turn_start" }
+  | { type: "turn_end"; message: Message; toolResults: ToolResultMessage[] }
+  | { type: "message_start"; message: Message }
+  | { type: "message_update"; message: Message; assistantMessageEvent: AssistantMessageEvent }
+  | { type: "message_end"; message: Message }
+  | { type: "tool_execution_start"; toolCallId: string; toolName: string; args: unknown }
+  | { type: "tool_execution_end"; toolCallId: string; toolName: string; result: AgentToolResult; isError: boolean; durationMs?: number };
+
+/** What a tool call of an agent's work gave: what its model reads, and the details kept beside it. */
+export interface AgentToolResult<T = unknown> {
+  content: (TextContent | ImageContent)[];
+  details: T;
+}
+
+/** A round of an agent's work as it ends: the answer, the results of its tool calls, the work's messages, and those this round added. */
+export interface AgentTurnContext {
+  message: AssistantMessage;
+  toolResults: ToolResultMessage[];
+  context: { messages: Message[] };
+  newMessages: Message[];
+}
+
+/** Whether an agent's work goes on after a round of it, or ends there. */
+export type AgentTurnDecision = { action: "continue" } | { action: "end" };
+
+/** What a request about to be made is made with, where the runner's request hook changes it: the messages it carries, its model and its level. */
+export interface AgentRequestUpdate {
+  context?: { messages: Message[] };
+  model?: Model<Api>;
+  thinkingLevel?: ModelThinkingLevel;
+}
+
 /**
- * What the runner makes its work with: pi-agent-core's `AgentOptions`; the count its agent's requests
- * are made at, as it stands each time it is asked (`estimate`: its connection's characters to a
- * token, a picture at `tokens.pictureTokens`), which a seat gives Pi Durable with its model; and its
- * decision after a failed try of its run (`failedAttempt`), which a seat gives Pi Durable as its
- * `onFailedAttempt`, with the tries before it in the row, oldest first, as Pi's record of the run
- * keeps them.
+ * What the runner makes its work with: the model its agent's work starts on and the level its calls
+ * are sent at; the model call its requests go through (`streamFn`), and what each call is sent with
+ * beside its messages (`sessionId`, `identity`); its request hook (`prepareRequest`) and its end of a
+ * round (`finishTurn`); the count its agent's requests are made at, as it stands each time it is
+ * asked (`estimate`: its connection's characters to a token, a picture at `tokens.pictureTokens`),
+ * which a seat gives Pi Durable with its model; and its decision after a failed try of its run
+ * (`failedAttempt`), which a seat gives Pi Durable as its `onFailedAttempt`, with the tries before it
+ * in the row, oldest first, as Pi's record of the run keeps them.
  */
-export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions; failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision> };
+/** One section of an agent's opening block, kept in Pi's `SystemEntry` `sections`. */
+export interface OpeningSection {
+  readonly key: string;
+  readonly text: string;
+  readonly of?: OpeningKey;
+}
+
+/** Current opening sections and notices part, returned when files are checked for updates. */
+export interface OpeningState {
+  readonly sections: readonly OpeningSection[];
+  readonly notices?: PromptPart;
+}
+
+/** How an agent's opening block lives in Pi's `SystemEntry` `sections`. */
+export interface LoopOpening {
+  /** Whether the opening stands first in requests (true for every agent except a writer whose prompt precedes its opening). */
+  readonly first: boolean;
+  /** Baseline sections that open a fresh context (the session's kept opening K for a lead). */
+  readonly baseline: readonly OpeningSection[];
+  /** Notices part used to word updates of the opening (`file_changed`, `file_off`, `skills_changed`, `workflows_changed`). */
+  readonly notices?: PromptPart;
+  /** Current sections as the files stand now, checked at the gate so Pi computes section updates. */
+  current?(): Promise<OpeningState>;
+  /** Check `current()` even before the first call of this run (a lead continuing a session whose cached opening K differs from current files). */
+  readonly checkFirst?: boolean;
+  /** Replace an existing baseline `SystemEntry` on a continuing conversation (a talk whose opening was made afresh between messages). */
+  readonly replaceBaseline?: boolean;
+}
+
+export interface LoopOptions {
+  model: Model<Api>;
+  /** Absent: its calls are sent with no level of thinking asked. */
+  thinkingLevel?: ModelThinkingLevel;
+  streamFn: StreamFn;
+  sessionId?: string;
+  identity?: SimpleStreamOptions["identity"];
+  /** The agent's opening block as Pi `SystemEntry` sections. */
+  opening?: LoopOpening;
+  prepareRequest?(request: { context: { messages: Message[] }; model: Model<Api>; thinkingLevel: ModelThinkingLevel }): Promise<AgentRequestUpdate | undefined>;
+  /** At the gate before each request (a seat's `beforeTurn`), before the request is laid: the runner's steps that change what it carries (the owner's hold and words, a change told, what is handed again, the run's point, the room of a start, the tools offered now). */
+  gate?(): Promise<void>;
+  /** The run's fixed context, the agent's own work, and what follows them for this request alone (a prefilled start); the opening comes from Pi's baseline `SystemEntry`. */
+  laid?(): { fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] };
+  /** Told the baseline opening `SystemMessage` Pi laid for the request about to go out (`first: true`), so the runner measures and keeps it. */
+  laidOpening?(opening: SystemMessage | undefined): void;
+  /** What its window kept whole since this was last asked, taken out (`RequestPoint.kept`): what a seat keeps in its conversation's record, with the gate's next write or alone. */
+  kept?(): KeptHeld | undefined;
+  finishTurn?(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined>;
+  estimate?(): EstimateOptions;
+  failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision>;
+  /** The request about to be made makes again one a restart cut (a seat's run taken up after the restart), with what Pi kept of that request's answer, where anything of it had come. */
+  restarted?(partial: AssistantMessage | undefined): void;
+  /** Run, scope, agent, operation, connection and opening size of this work: kept once per run so a crash before any piece of a call is stored still knows its key. */
+  stamp?: { run: string; scope: RunScope; agent: AgentRef; operation?: AgentOperation; connection: string; openingTokens?: number };
+  /** Deferred polling lifecycle hooks between `SeatWork` and `AgentRunner` (`4.111`). */
+  deferred?: {
+    policy?(): { maxWaitMs?: number; pollIntervalMs?: number };
+    onDeferred?(message: AssistantMessage): void | Promise<void>;
+    onResolved?(message: AssistantMessage): void | Promise<void>;
+    onFallback?(info: { waitedMs: number; reason: "wait" | "expired" }): void | Promise<void>;
+  };
+}
 
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentWork.spent`). */
 export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { of: "classify"; model: string };
@@ -120,9 +223,11 @@ export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { o
  * tools it holds, and the runner's steps around each call (`LoopCalls`), which Pi runs each call
  * through; and how each run of its work is made in its agent's span (`AgentSpan`), where its seat
  * keeps telemetry. `held`: the work it starts holding, where it goes on with a conversation's earlier
- * work (its next request carries it), which its start is checked with.
+ * work (its next request carries it), which its start is checked with; `window`: what its window
+ * kept in the conversation's record there, which its window is made again from; `inMemory`: its
+ * seat keeps nothing past its close, so its window keeps its state in files of its own.
  */
-export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly held?: readonly AgentMessage[] };
+export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly held?: readonly Message[]; readonly window?: KeptWindow; readonly inMemory?: true };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -215,7 +320,7 @@ export const CUT_OFF = "rph.cutOff";
  * no part of an agent's work, on any path (a run's next request, a rebuilt or recorded work, a fork's
  * start, a summary's material); Pi's ledger alone keeps what it spent.
  */
-export function isEmptyAnswer(message: AgentMessage): boolean {
+export function isEmptyAnswer(message: Message): boolean {
   if (!("role" in message) || message.role !== "assistant" || (message.stopReason !== "aborted" && message.stopReason !== "error")) return false;
   return message.content.every((part) => (part.type === "text" ? part.text === "" : part.type === "thinking" ? part.thinking === "" && part.redacted !== true : false));
 }
@@ -466,6 +571,8 @@ export interface LoopToolResult extends ToolResult {
   parked?: number;
   /** The tools a search found to load for its agent (`tool_search`, on a model that loads them): from its next call each is one of its own. */
   load?: readonly LoopTool[];
+  /** A handoff the call asked (`window`): the text of the message its agent's work goes on from, which its engine puts in place of its whole context at the round's end (a seat's: Pi's `ToolControl.handoff`, a new context of the conversation). */
+  handoff?: string;
   /**
    * Ends the agent's work with this question for whoever started it (`ask_author`, §10.5): the
    * outcome is `asked`, and the next message the agent is given becomes this call's answer. A
@@ -618,7 +725,7 @@ export interface CallSettings {
   /** The model the call is made on; absent: the agent's own. */
   model?: Model<Api>;
   /** The effort the call is made with; absent: the agent's own. */
-  effort?: ThinkingLevel;
+  effort?: ModelThinkingLevel;
   sampling?: Sampling;
   /** The longest answer the call may give, in tokens. */
   maxTokens?: number;
@@ -644,6 +751,14 @@ export interface CallTerms {
   sampling?: Sampling;
   /** How a call that failed is made again (`calls.retries` and the settings beside it); absent, never. */
   retry?: RetryTerms;
+  /** Deferred execution policy from settings (`calls.deferred*`), read for background runs (`4.111`). */
+  deferred?: {
+    enabled: boolean;
+    connections: Readonly<Record<string, "on" | "off" | null>>;
+    window?: "15m" | "1h" | "24h";
+    waitMs: number;
+    pollMs?: number;
+  };
 }
 
 /** Which call is about to be made, for deciding its settings. */
@@ -680,8 +795,9 @@ export interface RunsOn {
   /** The model its next call goes on as its connection stands now (`AgentModel.next`); absent: always `model`. */
   next?: () => Promise<NextModel>;
   connection: string;
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: ModelThinkingLevel;
   effortSet?: Effort;
+  canDefer?: boolean;
 }
 
 /** A stretch of a request by the part it is (`call_started.parts`), before its tokens: its part, which one, and its characters. */
@@ -711,7 +827,7 @@ export interface Described {
  * role and by what it made it for. Asked once a message: its answer holds for every request that
  * carries the message.
  */
-export type DescribeMessage = (message: AgentMessage, made: MadePart | undefined) => Described | undefined;
+export type DescribeMessage = (message: Message, made: MadePart | undefined) => Described | undefined;
 
 /**
  * The run's point before each of an agent's requests (§11): it is shown the request as it would go,
@@ -729,6 +845,15 @@ export interface RequestPoint {
   resend: number;
   /** What to put in place before the request goes out: nothing, or spans of `request.messages` with what stands in their place. */
   check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> | readonly RequestSpan[] | undefined;
+  /** What the agent's window kept whole since this was last asked, taken out: what its loop keeps with the next change it writes to its conversation's record, or alone. None: nothing new. */
+  kept?(): KeptHeld | undefined;
+}
+
+/** What a window kept whole (`RequestPoint.kept`): its state, whether only the sizes of answers changed since it was last kept, and the point of the agent's work it was kept at, where its work can be gone back to. */
+export interface KeptHeld {
+  state: JsonObject;
+  sizesOnly: boolean;
+  at?: number;
 }
 
 /**
@@ -759,7 +884,7 @@ export interface PendingRequest {
   /** The agent's call it would be, from 1. */
   call: number;
   /** Its messages as they would go: the opening block, the run's fixed context, then the agent's own work. */
-  messages: readonly AgentMessage[];
+  messages: readonly Message[];
   /** Where the run's fixed context lies in `messages`, from `from` up to `to`: after the opening block (when there is one), before the agent's own work. */
   context: { from: number; to: number };
   window: number | undefined;
@@ -783,7 +908,7 @@ export interface PendingRequest {
 export interface RequestSpan {
   from: number;
   to: number;
-  messages: readonly AgentMessage[];
+  messages: readonly Message[];
 }
 
 /** The limits a user sets for one agent's work (§10.11). Each absent is no limit. */
@@ -835,3 +960,40 @@ export interface AgentOutcome {
   question?: JsonValue;
   usage: Usage;
 }
+
+/**
+ * A model call's key in its run: the run, its agent's handle there and the call's number in that
+ * agent's work (`call_started.call`). The number goes on from the highest its conversation's record
+ * holds when a run is taken up after a restart, so no number is used twice in a run, and each book of
+ * spend counts a call once by its key.
+ */
+export interface CallKey {
+  run: string;
+  agent: string;
+  call: number;
+}
+
+/** A call key as one string, for a set of the keys a book counted. */
+export function callKeyText(key: CallKey): string {
+  return JSON.stringify([key.run, key.agent, key.call]);
+}
+
+/**
+ * A call of a run that a restart cut off, as its conversation's record keeps it (`durable/spent.ts`):
+ * its key, its agent, what its calls were for, the connection and model it went out on, when it was
+ * made (its answer's time), and what it spent, as the books count it. `cutShort`: its answer stopped
+ * before its end (cut by the restart, a stop or a rule), so its count is what its stream last said.
+ */
+export interface RunCall {
+  key: CallKey;
+  agent: AgentRef;
+  operation?: AgentOperation;
+  connection: string;
+  model: string;
+  at: number;
+  usage: Usage;
+  cutShort?: true;
+}
+
+/** The highest call number of each agent's (by its handle) that a book of a run has counted. */
+export type CallsThrough = Readonly<Record<string, number>>;

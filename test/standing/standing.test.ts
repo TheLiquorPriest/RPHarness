@@ -64,7 +64,6 @@ class FakeRecord implements SessionRecord {
     this.kept.push(record);
     return { record, loop: (() => undefined) as never, loops: (() => undefined) as never, first: base === undefined, held: {}, fired: [], ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}) };
   }
-  keepWindow(): void {}
   async handed(): Promise<void> {}
   async fired(): Promise<void> {}
   /** How many times this process let go of it. */

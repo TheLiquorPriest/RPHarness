@@ -127,8 +127,11 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 the agent is no standing session's or it is the session's first stretch. Any name written
 `at-hand:<name>` is that name given at hand: found as any other, never laid whole. It stands in the
 agent's window as one line (`.prompts/window.md`, `at_hand`: its name, its size, its title where it has
-one, and the `window` call that brings it whole), and the agent brings it whole with `bring_back` when
-its work needs it and lets it go again. `at-hand:prompt:kind(style)` gives each slice of that kind as
+one, and the `window` call that brings it whole), and is never a prompt section. When the agent calls
+`bring_back`, that line at the run's start stays untouched (preserving the cached prefix through the work
+so far), `window` answers with `back_after`, and the item is laid whole after the work in
+`.prompts/window-kept.md`'s layout as an `rph.input` entry; letting it go again edits that entry with
+`line` or `note_line` (`rph.window`). `at-hand:prompt:kind(style)` gives each slice of that kind as
 a thing of its own, `prompt:<marker>`, with the line the prompt's map keeps for it as its title. The
 two marks may stand together, `first:at-hand:<name>`. An agent whose definition does not hold
 `window` is handed an at-hand item whole, since it could not bring it. Any other name is a view the
@@ -273,15 +276,32 @@ is put in place at the agent's next request, all of it in one step. Each change 
 measured on the request as the changes before it leave it, and the answer says what it holds of each
 thing, what each later call is spared (the size the trace's `window` record gives) and what the
 change costs once (`limits.cachedWeight`, `limits.cacheWriteWeight`). A trace `window` record tells
-each change. What is let go, and what the window holds in a message of its own making (a handoff's
-fresh window, a thing brought back after the work), is kept whole in `cache/window/<session>.json` in
-the turn's folder (the session's for a run with no turn), so a job that goes on after a restart, and
-a turn's run that goes on with one that ended unfinished, finds it as it was: let go still, a handoff
-it made in place of its work up to the call that asked it with what came after standing as it stood,
-and a thing it brought back after the work where it came back. A turn's lead's file also names the
-point of its work it was written at (`at`, how many whole answers the work held) and the points a
-copy of it was kept at (`points`), each copy in `cache/window/<session>@<point>.json`: a run that goes
-back to a point finds the window as it stood there.
+each change. What a request carries is the agent's conversation in the session's database as it
+stands: before each request goes out, what the window changed is written as stored context edits of
+the entries it changed (`rph.window`), and a handoff is Pi's own reset head (`pi.reset`) carrying
+the fresh window, so nothing before it needs to be edited. Each agent's opening block and its parts live
+as Pi `SystemEntry` prompt sections (`pi.system`, with section key meanings kept in `rph.section-keys`):
+for a lead continuing a session, when files or tool declarations change within `sessions.openingChangedShare`
+(default `0.25`, `0` remaking on every change, `~` remaking only on Apply now), the cached opening stays
+untouched and Pi section updates lay `file_changed`, `file_off`, `skills_changed` or `workflows_changed`
+after the briefing; past the share (or on Apply now), the opening is made afresh and `guidance_changed`
+is told in the briefing. Beside those edits, `rph.window` keeps
+the window's state in `data.kept` (what is let go, and what stands in a message of the window's own
+making, with the point of the work it was kept at), each thing's text written once by its SHA-256
+hash in `data.texts`, and the count of leading fixed-context messages in `data.fixed`. Inputs given
+to a conversation are written as `rph.input` (`data.as` naming `steer`, `follow-up` or `message`,
+`data.fixed` for a fresh run's fixed context, and `data.laid` for messages the gate laid after the
+work); a talk's refused messages are left out of context by `rph.passed` (`data.size`, `data.room`).
+An earlier build's conversation is carried once under a `pi.reset` head and `rph.carried-work`
+without changing any entry it wrote; `rph.view`, `rph.start`, `rph.queued`, `rph.stretch-window`
+and `rph.window-text` are still read from earlier builds and written no more on durable seats. So a
+job that goes on after a restart, and a turn's run that goes on with one that ended unfinished,
+finds the window as it was, let go still, and a run that goes back to a point of its work finds the
+window as it stood there. Durable seats write no files under `cache/window/`; a seat in memory (a
+host without the `durable` port, or a fallback when a database cannot be opened) keeps its window
+state in `cache/window/<session>.json` in the turn's folder (the session's for a run with no turn),
+with copies at points as `cache/window/<session>@<point>.json`, and an earlier build's files there
+are still read once on durable seats and written no more.
 A rule reads the agent's window by the facts `window.tokens` (its whole next request) and
 `window.resultTokens` (the results of its calls in it).
 
@@ -465,7 +485,12 @@ GM's session to write in and a character's session to read with these arguments:
 
 `window:<name>` and `window:<name>/<part>` are names `given:`, `opening:` and `attach` take: the
 window, or one part, as the agent handed it may read it; an agent that is no member is handed nothing
-of it. The turn's reply draft is the turn's window `reply` ([The reply draft](#the-reply-draft)): its
+of it. A window's name may hold `/` (`play/table`, `author/notebook`) and a part's never does, so a
+name with `/` is read first as the part after its last `/` of the window before it
+(`window:author/notebook/course` is the part `course` of `author/notebook`), and where that hands
+nothing, as the window the whole name names (`window:play/table`, `window:play/table/knot`). Under one
+window, then, a part hides a window inside it of the same name: name no two alike. The turn's reply
+draft is the turn's window `reply` ([The reply draft](#the-reply-draft)): its
 owner the lead, its writers the lead's `writer:` and every definition that holds `reply_edit`, its
 readers everyone, its parts where the draft keeps them; the reply tools work on it as before.
 
@@ -539,9 +564,10 @@ malformed `when`, `situations` or phase is a problem at its line, and is left ou
 opening, each workflow in force that has `when`, by name, with that line and its phases' names, laid
 out by `.prompts/workflows.md` (`workflows`, each with `name`, `when`, `phases`, the names joined, and
 `steps`, each phase with `name`, `line` and `skills`). A lead's session holds the index as it opened,
-as it holds the skills: when the workflows in force change, its opening is not made afresh for it, and
-each briefing says so under the files changed (`.prompts/notices.md`'s `workflows_changed`) with the
-index as it stands. A sub-agent whose run goes on past an edit is told the same.
+as it holds the skills: when the workflows in force change within `sessions.openingChangedShare`, its
+opening stays cached and a Pi section update lays `.prompts/notices.md`'s `workflows_changed` with the
+index as it stands after the briefing; past the share (or on Apply now), its opening is made afresh. A
+sub-agent whose run goes on past an edit is told the same after its work so far.
 
 **The tool.** `workflow {"name": "<workflow>"}` gives the workflow's body and its phases, each with its
 line (the lines of `.prompts/workflow.md`), and makes it the one the agent follows for the rest of its
@@ -791,9 +817,17 @@ A standing session is a root session of its own, `st-<key>`, each character of i
 letters, digits, `_` and `-` written `-` (`st-character-c-12`). Its database is where the host's
 `durable` port places that session (on the folder host `sessions/st-<key>/rph.sqlite`), and its lines
 are kept there as any root session's, each stretch an entry under the last line of the stretch it
-goes on from. The database holds the session's work and, beside it, its stretches, its inbox and the
-window each stretch left. Words said to a turn's lead while no run of it works wait in the host's
+goes on from. The database holds the session's work (including each stretch's window in `rph.window`, while still
+reading earlier builds' `rph.stretch-window` and `rph.window-text` documents) and, beside it, its
+stretches and its inbox. Words said to a turn's lead while no run of it works wait in the host's
 store (`standing/<chat>/<key>/`) for its next run, which is handed them in its first request.
+
+Beside a job's record, the host's store keeps RPH's own record of what the job spent,
+`jobs/spent/<job>` (on the folder host `host/user/<hash>/store/jobs/spent/<job>.json`): what its own
+agents spent, what its limits counted, and the highest call of each of its agents those hold, written
+at once as each of its calls ends. It holds numbers and its agents' names, no text. A job that a
+restart cut off goes on from it, its record put right from it where the restart came between the two;
+it goes when the job's record goes, with a forget of the session that started the job.
 
 A shared window is kept as files, by its life: a turn's in the turn's folder (`windows/<name>/`), a
 scene's in the session's folder (`sessions/<session>/windows/<name>/`), and the chat's in the host's

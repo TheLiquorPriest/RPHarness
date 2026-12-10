@@ -6,7 +6,7 @@
 // though its agent had sent the same front before is cold: lapsed when more time passed since its
 // last request than the lifetime asked, else changed. Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { AgentRef, CacheLifetime, CacheMark, Usage } from "../../src/contract";
 import { AgentRunner, type LoopTool, RunTrace } from "../../src/loop";

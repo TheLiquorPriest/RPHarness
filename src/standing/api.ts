@@ -6,7 +6,7 @@
 // (`Standing`), the team that makes a stretch's agent and the harness that puts them together meet
 // here.
 
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
 import type { PictureFit, RoleMark } from "../harness/prompt";
@@ -140,8 +140,6 @@ export interface SessionRecord {
   take(ids: readonly string[], stretch: string): Promise<void>;
   /** Begins a stretch on the line: its start by the line rule, recorded `working`. `about`: what its run is, kept on its seat while it works, for what a host is shown of it should a restart leave it to be taken up. */
   begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined }): Promise<BegunStretch>;
-  /** Keeps the stretch's window as it stands, for its successor and after a restart. */
-  keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
   /** RPH stops in order while the stretch works: the seat it holds is closed under it, its run left parked and its record at work, as a restart leaves them; nothing of its end is written. */
@@ -172,7 +170,7 @@ export interface SessionRecords {
 
 /** Opens a stretch's own window, restored from what its start kept. */
 export interface StretchWindows {
-  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; kept?: KeptWindow; keep(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window>;
+  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; kept?: KeptWindow; rescue?: WindowDeps["rescue"] }): Promise<Window>;
 }
 
 /** What a stretch's agent is made from (`StretchTeam.make`). */
@@ -194,7 +192,7 @@ export interface StretchInput {
   held?: HandedItems;
   /** The rules `repeat: once per session` given to its session over its life (`BegunStretch.fired`), and where one given now is told: such a rule counts for this session alone. */
   rules?: { fired: readonly string[]; fire(key: string): void; older?: boolean };
-  window: { kept?: KeptWindow; keep(kept: KeptWindow): void };
+  window: { kept?: KeptWindow };
   /**
    * Who said the words that woke the stretch, and the shared window they were said into where they
    * were said into one: taken from the item that woke it, the earliest of the items it begins with.
@@ -228,7 +226,7 @@ export interface MadeStretch {
   /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
-  input?(text: string): Promise<AgentMessage>;
+  input?(text: string): Promise<Message>;
   /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
   room?: WorkOptions["room"];
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */

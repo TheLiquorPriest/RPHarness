@@ -63,7 +63,7 @@
 
 import { createHash } from "node:crypto";
 
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "./source";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
@@ -88,6 +88,7 @@ import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, 
 import type { Hold, Throttle, Throttles } from "./throttle";
 import { askedWait, type CallFailure, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait, withFacts, cutToFitOf } from "./failure";
 import { emptyStopFailure } from "./empty-stop";
+import { supportsDeferred } from "./provider";
 import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
@@ -234,6 +235,8 @@ export interface CallAsk {
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
   toolsAs?: ToolsAs;
+  /** Whether the call asks the provider for an async deferred answer (`4.111`); omitted when off or unsupported. */
+  deferred?: SimpleStreamOptions["deferred"];
   /** How many times a call that failed before any piece of its answer came is made again here; absent: the connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, sets 0. */
   retries?: number;
   /** What the loop's options carry to pi-ai as they are. */
@@ -270,6 +273,21 @@ export function retentionOf(settings: ModelSettings, connection: Connection, own
     if (named !== undefined && named !== null) return named;
   }
   return settings.cacheRetention;
+}
+
+/**
+ * Whether an eligible background call asks for a deferred answer (`4.111`): its agent's own
+ * setting (`config.yml` `deferred`), else its connection's (`connections.<connection>.deferred`),
+ * else `calls.deferred`.
+ */
+export function deferredSettingOf(settings: ModelSettings, connection: Pick<Connection, "id" | "name">, own: "on" | "off" | undefined): boolean {
+  if (own !== undefined) return own === "on";
+  const set = settings.deferredConnections;
+  for (const key of [connection.id, connection.name]) {
+    const named = Object.hasOwn(set, key) ? set[key] : undefined;
+    if (named !== undefined && named !== null) return named === "on";
+  }
+  return settings.deferred;
 }
 
 /** What a keyless call carries as its key: pi-ai's OpenAI and Anthropic clients need one, and a server that asks for none ignores it. */
@@ -578,7 +596,7 @@ function changeOpenAI(payload: Record<string, unknown>, uncapped: boolean, seria
 }
 
 /** What a failed call says, in plain words. */
-function failedWith(message: AssistantMessage): string {
+export function failedWith(message: AssistantMessage): string {
   return failureWords(message.errorMessage ?? "The model's answer ended in an error, with no words for it.");
 }
 
@@ -704,7 +722,7 @@ function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEven
  * With `now`, it notes the wait a failed response asked for too, where pi-ai hands its headers over to
  * no hook (Google's API).
  */
-function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
+export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {
@@ -950,8 +968,10 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       }
       return going;
     };
+    const deferred = ask.deferred !== undefined && ask.deferred !== false && supportsDeferred(deps.pi, kind) ? ask.deferred : undefined;
     const options: SimpleStreamOptions = {
       ...ask.carried,
+      ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
       fetch: callFetch(deps.fetch, wire, watching.alive, model.api === "google-generative-ai" ? deps.now : undefined),
       onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
@@ -981,7 +1001,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         const going = await shaped(payload, sent, changes);
         const { soonest, ...asks } = cacheAsked(ask.cacheRetention, going, sentTo, options);
         ask.heard?.(asks);
-        if (soonest !== undefined) warmed(soonest);
+        if (soonest !== undefined && deferred === undefined) warmed(soonest);
         return going;
       },
     };
@@ -1115,7 +1135,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         if (event.type === "done") {
           watching.stop();
           // Tools as text: the calls the answer's text holds are made its calls.
-          const answer = toolsAsText ? withWrittenCalls(event.message, context.messages, deps.id) : event.message;
+          const answer = toolsAsText && event.message.stopReason !== "deferred" ? withWrittenCalls(event.message, context.messages, deps.id) : event.message;
           spending(answer);
           out.push(answer === event.message ? event : { ...event, reason: "toolUse", message: answer });
           return undefined;
@@ -1133,7 +1153,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       receive();
       watching.stop();
       spending(result);
-      out.end(toolsAsText ? withWrittenCalls(result, context.messages, deps.id) : result);
+      out.end(toolsAsText && result.stopReason !== "deferred" ? withWrittenCalls(result, context.messages, deps.id) : result);
       return undefined;
     };
 
@@ -1315,6 +1335,11 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
+    ...(options.deferred !== undefined && options.deferred !== false
+      ? { deferred: options.deferred }
+      : options.deferred !== false && options.deferEligible === true && deferredSettingOf(settings, shape.connection, choice.deferred)
+        ? { deferred: settings.deferredWindow !== null && settings.deferredWindow !== undefined ? { window: settings.deferredWindow } : true }
+        : {}),
     ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
   };

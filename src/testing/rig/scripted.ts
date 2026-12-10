@@ -18,8 +18,8 @@
 // nothing, ends every tool call and every block before an error, and always obeys a stop. faux
 // stays where its whole answers are what a test wants (a Pi `Harness` a test builds itself).
 
-import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, AssistantMessageEventStream, CacheRetention, JsonObject, Message, Model, Models, Provider, SimpleStreamOptions, StreamFunction, TextContent, ThinkingContent, Tool, ToolCall, ToolChoice, TranscriptContext, Usage } from "@earendil-works/pi-ai";
+import type { StreamFn } from "../../model/source";
+import type { Api, AssistantMessage, AssistantMessageEventStream, CacheRetention, JsonObject, Message, Model, Models, Provider, SimpleStreamOptions, StreamFunction, TextContent, ThinkingContent, Tool, ToolCall, ToolChoice, TranscriptContext, Usage, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import { calculateCost, createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
 import type { ModelLimits } from "../../contract";
@@ -176,7 +176,7 @@ export interface ScriptedModel {
   /** A gate a reply can hold at (`{ hold: gate }`). */
   gate(): Gate;
   /** The model as the model layer gives one to an agent. */
-  agentModel(thinkingLevel?: ThinkingLevel): AgentModel;
+  agentModel(thinkingLevel?: ModelThinkingLevel): AgentModel;
 }
 
 const NO_USAGE: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };

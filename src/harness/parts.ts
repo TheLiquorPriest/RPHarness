@@ -9,7 +9,6 @@
 // briefing is one message its template lays out, and the template's own words around the host's
 // blocks are the briefing's; the given part's words and a brief's around the items are the given
 // part's and the brief's.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, type Message } from "@earendil-works/pi-ai";
 import type { RequestPartKind, SentItem } from "../contract";
 import type { Wanted } from "../agents/attachments";
@@ -27,7 +26,7 @@ export interface NamedText {
 /** What the harness placed in an agent's requests, for telling them apart. */
 export interface PartsOf {
   /** The chat's prompt as the requests carry it: each of its messages by its place in the host's prompt, and the turn's prompt, its slices found (none: the prompt's messages are not told apart by kind). */
-  prompt?: { at: ReadonlyMap<AgentMessage, number>; turn: TurnPrompt | undefined };
+  prompt?: { at: ReadonlyMap<Message, number>; turn: TurnPrompt | undefined };
   /** The host's named blocks of the briefing (`TurnRequest.briefing`). */
   briefing?: readonly NamedText[];
   /** Each item handed by name, as it was found: in the message the given part lays out, or in a brief. A sub-agent's grows with the items given again as it is continued. */

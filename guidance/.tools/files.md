@@ -8,8 +8,9 @@ Paths are the files as the agents see them, from the chat's folder; the other le
     file_read {"path": "persistent-workspace/notes.md", "how": "part", "start": 200}
     file_read {"path": "persistent-workspace/notes.md", "question": "Which of these notes are about the harbor, and what does each say?"}
 
-file_write changes one file where agents may write: the notes folder and this turn's own folders. `op` is write, append, edit (`old` is the text to replace exactly as the file has it, `new` what replaces it) or delete. The answer shows what the file now says, so no read is needed after it.
+file_write changes one file where agents may write: the notes folder and this turn's own folders. `op` is write, append, edit (`old` is the text to replace exactly as the file has it and `new` what replaces it, with `all` to replace every match; or `edits`, a list of `{old, new}` replacements made together in one call) or delete. The answer shows what the file now says, so no read is needed after it.
 
     file_write {"path": "persistent-workspace/notes.md", "op": "edit", "old": "dusk", "new": "dawn"}
+    file_write {"path": "persistent-workspace/notes.md", "op": "edit", "edits": [{"old": "dawn", "new": "daybreak"}, {"old": "east pier", "new": "north pier"}]}
 
 A write that waits for the player's answer, because the player set it to Confirm, holds the other calls of its message until the answer comes. Such a write is best sent alone or last.

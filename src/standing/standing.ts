@@ -988,7 +988,7 @@ export class Standing implements StandingApi {
         stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
         held: begun.held,
         rules: { fired: begun.fired, ...(begun.older === true ? { older: true } : {}), fire: (key) => void record.fired(stretch.id, [key]).catch((error: unknown) => this.#d.log.warn("A rule given to a standing session could not be kept with its record; a later stretch may be given it again.", { key: session.key, stretch: stretch.id, error: errorText(error) })) },
-        window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), keep: (kept) => record.keepWindow(stretch.id, kept) },
+        window: { ...(begun.window !== undefined ? { kept: begun.window } : {}) },
         ...(waker !== undefined && !("owner" in waker.from) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
       };
       const made = await this.#make(team, wakerCause, session.key, start);

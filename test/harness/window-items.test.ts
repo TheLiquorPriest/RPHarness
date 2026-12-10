@@ -167,12 +167,15 @@ test("an item given at hand is a line until it is brought back, and let go again
   expect(times(first, `At hand: ${NAME}`)).toBe(1);
   expect(resultText(s.model.requests[2]!, "w-1")).toContain(`${NAME}: an item given by name`);
   expect(resultText(s.model.requests[2]!, "w-1")).toContain("at hand, not laid whole.");
-  // Brought back: whole where its line stood.
+  // Brought back: its at-hand line stays untouched at the run's start (keeping the cached prefix), `back_after` is answered, and the item is laid whole after the work so far.
+  expect(resultText(s.model.requests[3]!, "w-2")).toContain(`${NAME} comes back whole at your next call, after your work so far:`);
   expect(times(s.model.requests[3]!, LEDGER)).toBe(1);
-  expect(times(s.model.requests[3]!, `At hand: ${NAME}`)).toBe(0);
-  // Let go again: the line of any thing let go.
+  expect(times(s.model.requests[3]!, `At hand: ${NAME}`)).toBe(1);
+  expect(s.model.requests[3]!.messages.slice(0, s.model.requests[2]!.messages.length)).toEqual(s.model.requests[2]!.messages);
+  // Let go again: the after-work copy becomes the line of any thing let go, while the at-hand line at the start stays untouched.
   expect(times(s.model.requests[4]!, LEDGER)).toBe(0);
   expect(times(s.model.requests[4]!, `Let go: ${NAME}`)).toBe(1);
+  expect(times(s.model.requests[4]!, `At hand: ${NAME}`)).toBe(1);
 
   // A notes item given at hand on every stretch, changed: at hand again, saying it changed; the copy before it leaves.
   await Bun.write(join(s.dir, "files", PLACE, "notes.md"), `${CHANGED}\n`);
@@ -485,9 +488,9 @@ test("a thing whose kept text cannot be read back from a damaged store stays lis
   ]);
   await play("t1", null);
   await s.restart(true);
-  // The store loses the texts its windows keep.
+  // The store loses the texts its windows keep, where its conversations' records hold them.
   const db = new DatabaseSync(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite"));
-  db.exec(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = 'rph.window-text')`);
+  db.exec(`UPDATE entries SET record = json_remove(record, '$.data.texts') WHERE json_extract(record, '$.kind') = 'rph.window'`);
   db.close();
   await play("t2", "t1");
   const row = `${NAME}: an item given by name, `;
@@ -521,21 +524,21 @@ test("a kept text the store cannot give for one stretch is not lost: read again 
     ...back("3"),
   ]);
   const store = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite");
-  const TEXTS = `SELECT id FROM documents WHERE kind = 'rph.window-text'`;
+  const TEXTS = `json_extract(record, '$.kind') = 'rph.window' AND json_extract(record, '$.data.texts') IS NOT NULL`;
   await play("t1", null);
   await s.restart(true);
   // The store cannot give the texts for a while: their rows are set aside.
   let db = new DatabaseSync(store);
-  const kept = db.prepare(`SELECT document_id, seq, content FROM document_revisions WHERE document_id IN (${TEXTS})`).all() as { document_id: number; seq: number; content: string }[];
+  const kept = db.prepare(`SELECT id, record FROM entries WHERE ${TEXTS}`).all() as { id: number; record: string }[];
   expect(kept.length).toBeGreaterThan(0);
-  db.exec(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (${TEXTS})`);
+  db.exec(`UPDATE entries SET record = json_remove(record, '$.data.texts') WHERE ${TEXTS}`);
   db.close();
   await play("t2", "t1");
   expect(resultText(s.model.requests[7]!, "w-2")).toContain("call:r-1 cannot be brought back: its text could not be read");
   await s.restart(true);
   // Then it can give them again.
   db = new DatabaseSync(store);
-  for (const row of kept) db.prepare("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?").run(row.content, row.document_id, row.seq);
+  for (const row of kept) db.prepare("UPDATE entries SET record = ? WHERE id = ?").run(row.record, row.id);
   db.close();
   await play("t3", "t2");
   expect(resultText(s.model.requests[11]!, "w-3")).toContain("call:r-1 comes back whole");

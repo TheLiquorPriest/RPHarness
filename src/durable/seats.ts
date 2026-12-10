@@ -38,7 +38,7 @@ import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, Durabl
 import type { DataMisfit } from "../loop/check";
 import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
-import { type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
+import { type DeadRun, type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import type { LoopClock, SpentAside } from "../loop/types";
 import type { RetryTerms } from "../model/failure";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
@@ -255,6 +255,10 @@ export class Seats {
 
   /** The host's clock, which every seat opens Pi with (`SeatOptions.clock`): what Pi's waits and wakes run on. None: Pi's own. */
   clock: LoopClock | undefined;
+  /** Default token sizing for estimating cut requests on a user's seats (`charsPerToken`, `pictureTokens`). */
+  tokensOf?: ((user: string) => Promise<{ charsPerToken: number; pictureTokens: number }> | { charsPerToken: number; pictureTokens: number }) | undefined;
+  /** Told whenever a dead run (or a dead job run ended rather than resumed) is made up from Pi's record (`SeatOptions.dead`). */
+  dead?: ((dead: DeadRun, seat: Seat) => Promise<void> | void) | undefined;
   /** The earlier databases these seats tried to carry and could not, since the harness started: each is tried again only where its file or its log changed. */
   readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
@@ -909,6 +913,7 @@ export class Seats {
       stops = await this.records.stopsOf(owner);
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     }
+    const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
     let open = OPEN.get(file);
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
@@ -925,6 +930,9 @@ export class Seats {
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        user: owner.user,
+        ...(tokens !== undefined ? { tokens } : {}),
+        ...(this.dead !== undefined ? { dead: this.dead } : {}),
         retry: this.#retryFor(owner.user),
         synchronous: settings.synchronous,
         ...(pageBytes !== undefined ? { pageBytes } : {}),

@@ -20,7 +20,7 @@ function pieces(file: string): string[] {
     .split(/\{\{[^}]*\}\}/)
     .flatMap((piece) => piece.split("\n"))
     .flatMap((piece) => {
-      const named = /^\s*[\w-]+: (.*)$/.exec(piece);
+      const named = /^\s*[\w.-]+: (.*)$/.exec(piece);
       return named?.[1] !== undefined ? [piece, named[1], piece.trim()] : [piece, piece.trim()];
     })
     .filter((piece) => piece.trim() !== "");

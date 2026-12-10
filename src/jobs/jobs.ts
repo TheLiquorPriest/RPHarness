@@ -29,7 +29,8 @@ import type { JobCount } from "../harness/usage";
 import { Budget, emptyUsage, type LoopToolResult } from "../loop";
 import { answer } from "../tools";
 import { joined, startedRef } from "../agents/attachments";
-import { type JobAsk, type JobCore, type JobHooked, type JobResume, type PreparedJob, prepareJob } from "./run";
+import { type JobAsk, type JobCore, type JobHooked, type JobResume, type PreparedJob, prepareJob, readJobSpent } from "./run";
+import type { CallsThrough } from "../loop/types";
 import { connectionNamed } from "../model/runs-on";
 import { sessionScope } from "../sessions/book";
 import { workPoints } from "../sessions/work";
@@ -512,6 +513,8 @@ export class Jobs implements JobsApi, JobsWork {
     } else {
       const part = lines(await loadGuidance(core.env.files, scope).part(LINES_PART));
       const said = resume === undefined ? part?.line(line, fields) : undefined;
+      // Its calls go on numbered past those its record of its spend holds, which a later take-up counts past.
+      const through = (await readJobSpent(core.env.store, scope.user, view.id))?.through;
       prepared = await prepareJob(
         { ...core, jobs: this },
         {
@@ -522,7 +525,7 @@ export class Jobs implements JobsApi, JobsWork {
           ...this.#starterOf(view.startedBy),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
+          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(through !== undefined ? { through } : {}), ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
         },
       );
     }
@@ -967,7 +970,10 @@ export class Jobs implements JobsApi, JobsWork {
     this.#switches.set(user, switchesOf(await store.get({ user }, SWITCHES)));
     const found = await store.jobs.list({ user }, { states: [...UNDER_WAY] });
     // The oldest first, so the jobs that waited are queued again in the order they were started.
-    for (const view of [...found.jobs].reverse()) {
+    for (const kept of [...found.jobs].reverse()) {
+      // Its record of its spend says what its own agents spent and its limits counted as its last call ended, which a kill between the two writes may have left its record without: the record is put right from it (task 4.87).
+      const spent = kept.state === "running" || kept.state === "asking" ? await readJobSpent(store, user, kept.id) : undefined;
+      const view: JobView = spent !== undefined ? { ...kept, usage: spent.usage, counted: spent.counted } : kept;
       if (this.#made.has(view.id)) continue;
       if (view.scope.user !== user) {
         log.warn("A kept job names another user than the one whose store holds it, and is passed over.", { job: view.id, user, names: view.scope.user });
@@ -978,13 +984,15 @@ export class Jobs implements JobsApi, JobsWork {
       if (again && (view.state === "queued" || view.state === "held") && (await this.#again(view))) continue;
       let unkept: SeatUnkept | undefined;
       if (again && (view.state === "running" || view.state === "asking")) {
-        const went = await this.#resumed(view);
+        const went = await this.#resumed(view, spent?.through);
         if (went.going) continue;
         unkept = went.unkept;
       }
       // Its task in its database is ended, so nothing of it runs: a later Resume starts it afresh.
       await this.#endTask(view);
-      const { asks: _asked, unkept: _was, ...cut } = view;
+      const afterSpent = view.state === "running" || view.state === "asking" ? await readJobSpent(store, user, view.id) : undefined;
+      const settledView: JobView = afterSpent !== undefined ? { ...view, usage: afterSpent.usage, counted: afterSpent.counted } : view;
+      const { asks: _asked, unkept: _was, ...cut } = settledView;
       const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" }, ...(unkept !== undefined ? { unkept } : {}) };
       done.push(this.#keep(interrupted), this.#tell(interrupted));
     }
@@ -1001,7 +1009,7 @@ export class Jobs implements JobsApi, JobsWork {
    * no live task of it there (a job of an earlier build), the setting off, or it could not be made
    * again (logged); where that was because its database could not be opened, with why (`unkept`).
    */
-  async #resumed(view: JobView): Promise<{ going: true } | { going: false; unkept?: SeatUnkept }> {
+  async #resumed(view: JobView, through: CallsThrough | undefined): Promise<{ going: true } | { going: false; unkept?: SeatUnkept }> {
     const core = this.#core;
     const { env } = core;
     if (env.durable === undefined) return { going: false };
@@ -1026,7 +1034,7 @@ export class Jobs implements JobsApi, JobsWork {
           ...this.#starterOf(view.startedBy),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
+          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(through !== undefined ? { through } : {}), ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
           resume: found,
         },
       );

@@ -11,7 +11,6 @@
 // before and after, and whose session. His before-compaction hooks see each piece of material as it
 // is about to be summarized (§5.4 "Hooks", §11 l.1378): a block keeps what is carried as it is, an
 // answer's `summary` stands in place of the summary written, and what a hook adds goes after it.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, Log, SentItem, TraceEvent } from "../contract";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
@@ -51,7 +50,7 @@ export interface EarlierTurns {
    * message of the run's fixed context it stands in place of, and how many turns it keeps as they
    * were.
    */
-  compact(summarize: Summarize, facts: { reason: CompactReason; before: number }): Promise<{ replaces: AgentMessage; message: AgentMessage; keptTurns: number } | undefined>;
+  compact(summarize: Summarize, facts: { reason: CompactReason; before: number }): Promise<{ replaces: Message; message: Message; keptTurns: number } | undefined>;
 }
 
 export interface CompactorDeps {
@@ -120,10 +119,11 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
   const due = await d.rules.beforeCompaction(options.agent);
   if (due.length === 0 || d.stopped()) return;
   for (const fired of due) options.trace.event(options.agent, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: options.agent, action: "call" } });
-  const { channel: _channel, point: _point, runEnd: _runEnd, questions: _questions, changed: _changed, keep: _keep, ...own } = options;
+  const { channel: _channel, point: _point, runEnd: _runEnd, questions: _questions, opening: origOpening, keep: _keep, ...own } = options;
   const loop = await d.loop(options.agent);
   const saver = new AgentRunner({
     ...own,
+    ...(origOpening !== undefined ? { opening: { first: origOpening.first, baseline: origOpening.baseline, ...(origOpening.notices !== undefined ? { notices: origOpening.notices } : {}) } } : {}),
     context: request.messages.slice(request.context.from),
     limits: { ...options.limits, calls: Math.min(d.saveCalls, options.limits?.calls ?? d.saveCalls) },
     stream: d.rules.stream(options.agent),
@@ -144,11 +144,11 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
 }
 
 /** Messages' tokens, by the one count: pi-ai's estimate at `ratio`, each picture at `pictureTokens`. */
-function weigh(messages: readonly AgentMessage[], ratio: number, pictureTokens: number): number {
+function weigh(messages: readonly Message[], ratio: number, pictureTokens: number): number {
   return promptTokens(messages as Message[], ratio, pictureTokens);
 }
 
-function textOf(message: AgentMessage): string {
+function textOf(message: Message): string {
   return messageText(message as Message).trim();
 }
 
@@ -156,7 +156,7 @@ function textOf(message: AgentMessage): string {
  * The run's own work as the carried part lays it out (`run`): what the agent wrote, each call with
  * what came back, and what it was told between them, in order.
  */
-export function workItems(messages: readonly AgentMessage[]): JsonObject[] {
+export function workItems(messages: readonly Message[]): JsonObject[] {
   const results = new Map<string, Message & { role: "toolResult" }>();
   for (const message of messages as readonly Message[]) if (message.role === "toolResult") results.set(message.toolCallId, message);
   return (messages as readonly Message[]).flatMap((message): JsonObject[] => {
@@ -185,7 +185,7 @@ export function workItems(messages: readonly AgentMessage[]): JsonObject[] {
  * newest `keep` tokens, which stay whole; the cut never falls between a call and its result. With
  * `prior`, the summary of the run's own work it begins with. Undefined when nothing older is left.
  */
-export function olderWork(messages: readonly AgentMessage[], start: number, keep: number, ratio: number, pictureTokens: number, summaries: ReadonlyMap<AgentMessage, string>): { from: number; to: number; prior?: string } | undefined {
+export function olderWork(messages: readonly Message[], start: number, keep: number, ratio: number, pictureTokens: number, summaries: ReadonlyMap<Message, string>): { from: number; to: number; prior?: string } | undefined {
   let from = start;
   while (from < messages.length && (messages[from] as Message).role !== "assistant" && !summaries.has(messages[from]!)) from += 1;
   if (from >= messages.length) return undefined;
@@ -220,7 +220,7 @@ export interface SummaryAsk {
 }
 
 /** The run's own work as a summary's material, laid out by the carried part's `run`: its calls and results as `workItems` lays them, after `prior`, a summary of its own written before, which it follows. What the run was started with is not in `work`: it is laid again as it is. */
-export function runMaterial(work: readonly AgentMessage[], prior: string | undefined): Pick<SummaryAsk, "layout" | "summary" | "turns"> {
+export function runMaterial(work: readonly Message[], prior: string | undefined): Pick<SummaryAsk, "layout" | "summary" | "turns"> {
   return { layout: (before, turns) => ({ run: true, compacting: true, ...(before !== undefined ? { summary: before } : {}), turns: [...turns] }), summary: prior, turns: [{ items: workItems(work) }] };
 }
 
@@ -339,7 +339,7 @@ export class Compactor {
   readonly #d: CompactorDeps;
   readonly #summarizer: Summarizer;
   /** The summaries of the run's own work put in place, by the message that holds each. */
-  readonly #summaries = new Map<AgentMessage, string>();
+  readonly #summaries = new Map<Message, string>();
   /** Whether the run's first call is still to be checked for the reasons only it has. */
   #first = true;
   /** The signal of the request being checked: a stop of the work ends the compaction's own calls. */
@@ -417,7 +417,7 @@ export class Compactor {
         const summary = await summarize(material.layout, material.summary, material.turns);
         if (summary !== undefined && !this.#stopped()) {
           const text = parts.carried?.render({ run: true, summary }).text.trim() || summary;
-          const message: AgentMessage = { role: "user", content: text, timestamp: d.trace.clock.now() };
+          const message: Message = { role: "user", content: text, timestamp: d.trace.clock.now() };
           this.#summaries.set(message, summary);
           const before = size;
           size += weigh([message], ratio, pictures) - weigh(messages.slice(work.from, work.to), ratio, pictures);

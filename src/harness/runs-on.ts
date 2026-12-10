@@ -22,7 +22,7 @@
 // under the cache lifetime its connection's and `calls.cacheRetention`, in the model layer.
 // The order of today stays in `settings/profiles.ts`, the comparison's reference alone.
 //
-// Pi has no levels, no sections by run and no profiles (pi-agent-core takes one model and one
+// Pi has no levels, no sections by run and no profiles (a conversation is configured to one model and one
 // thinking level, pi durable's stored choices stand over its host's settings): the order is the
 // product's own. What it resolves is handed to Pi as before, through the model layer.
 
@@ -154,6 +154,7 @@ export function runsOn(o: Order, list: ConnectionList | undefined): RunsOnResolv
     skills[entry.name] = { mode: entry.state as SkillMode, from: { by: "key", source: entry.source, ours: entry.ours } };
   }
   const cache = o.keys.key("config", "cacheRetention");
+  const deferred = o.keys.key("config", "deferred");
   const atOnce = o.keys.key("config", "jobs.atOnce");
   const inForce = typeof o.profile === "string" && o.profiles.has(o.profile) ? o.profile : null;
   return {
@@ -161,6 +162,7 @@ export function runsOn(o: Order, list: ConnectionList | undefined): RunsOnResolv
     model: runModel(o, view),
     effort: runEffort(o, on),
     ...(typeof cache?.value === "string" ? { cacheRetention: { value: cache.value as NonNullable<RunsOnResolved["cacheRetention"]>["value"], from: keyed(cache) } } : {}),
+    ...(deferred !== undefined ? { deferred: { value: (deferred.value === "on" || deferred.value === "off" ? deferred.value : null), from: keyed(deferred) } } : {}),
     sampling,
     limits: runLimits(o),
     ...(typeof atOnce?.value === "number" ? { jobsAtOnce: { value: atOnce.value, from: keyed(atOnce) } } : {}),

@@ -3,7 +3,7 @@
 // (`durable/roots`), its place in the chat's index of its sessions, a talk thread's record (its
 // words), a standing session's place in the chat's list and its lead's inbox, the chat's kept turns
 // that the session played, what the rules remembered at those turns where nothing another session
-// stands on needs it, each job's record (its brief and its report), and the values the chat's prompt
+// stands on needs it, each job's record (its brief and its report) with its record of its spend, and the values the chat's prompt
 // parts were last rendered with by its agents (their briefs, its prompt, the owner's reasons). Spend stays: the day's hours
 // and the kept runs are numbers and names, and what a forgotten session cost was still spent. What the
 // host was told of them (their events, their trace, their streamed text) the host takes out of its
@@ -12,6 +12,7 @@
 // none. Everything here is idempotent, so a forget a kill cut does it again whole at its finish.
 import { fileName } from "../agents/team";
 import type { Environment } from "../contract";
+import { jobSpentKey } from "../jobs/run";
 import { forgetRoots } from "../durable/sessions";
 import { forgetFields, type HelperRan } from "../files/preview";
 import { dropKeptTurns, keptTurns } from "../prompt/memory";
@@ -69,6 +70,11 @@ async function inStore(keeping: Keeping, user: string, chat: string, taken: Take
   count += await forgetFields(store, user, chat, taken.sessions, plan, taken.helpers ?? []);
   count += await keeping.listing.drop(user, chat, taken.sessions, plan);
   for (const job of taken.jobs) {
+    // Its record of its spend first, so a forget cut between the two finds the job by its record again.
+    if ((await store.get({ user }, jobSpentKey(job))) !== undefined) {
+      count += 1;
+      if (!plan) await store.delete({ user }, jobSpentKey(job));
+    }
     if ((await store.jobs.get({ user }, job)) === undefined) continue;
     count += 1;
     if (!plan) await store.jobs.delete({ user }, job);

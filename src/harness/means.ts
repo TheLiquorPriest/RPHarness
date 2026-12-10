@@ -115,7 +115,7 @@ function listed(d: Pick<RunsOnDeps, "connections" | "scope" | "log">) {
 export async function runMeans(d: RunsOnDeps, agent: string, run: RunAs): Promise<RunMeans & { resolved: RunsOnResolved }> {
   const [read, list] = await Promise.all([readOrder(d.guidance, agent, run, d.settings), listed(d)]);
   const resolved = runsOn(read.order, list);
-  const { connection, model, effort, cacheRetention } = resolved;
+  const { connection, model, effort, cacheRetention, deferred } = resolved;
   const id = connection.value?.id ?? connection.named;
   const name = connection.value?.name ?? connection.named;
   const sampling: Record<string, number> = {};
@@ -135,6 +135,7 @@ export async function runMeans(d: RunsOnDeps, agent: string, run: RunAs): Promis
         ...(effort.value !== null && !isConnectionOwn(effort.from) ? { effort: effort.value } : {}),
         ...(toolsAs !== undefined ? { toolsAs } : {}),
         ...(cacheRetention !== undefined ? { cacheRetention: cacheRetention.value } : {}),
+        ...(deferred !== undefined && deferred.value !== null ? { deferred: deferred.value } : {}),
       },
       id,
       name,

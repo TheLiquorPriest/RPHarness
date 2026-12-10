@@ -313,6 +313,8 @@ export interface RunnerOptions {
   resumeParked?: () => Promise<void>;
   /** Called when a parked tool call of this agent is aborted while parked (`ToolRegistration.cancel`). */
   cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
+  /** Shared window whose line woke this piece of work, passed through on every `ToolCtx.wakingWindow`. */
+  wakingWindow?: string;
   /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid`. */
   inboxPart?: PromptPart;
   /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
@@ -3237,6 +3239,7 @@ export class AgentRunner {
       record: (event) => this.#emit(stint, event),
       model: this.#settings.model ?? this.#on.model,
       ...(this.#loads ? { loads: this.#loadedTools() } : {}),
+      ...(this.#o.wakingWindow !== undefined ? { wakingWindow: this.#o.wakingWindow } : {}),
       kept: this.#pi.kept,
     };
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.

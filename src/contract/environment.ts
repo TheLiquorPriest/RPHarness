@@ -137,4 +137,12 @@ export interface NamesPort {
    * nobody. Without it, that answer carries no names.
    */
   near?(scope: Scope, definition: string, name: string): Promise<string[]>;
+  /**
+   * Whether a session that plays a person (`played`, its host id, name and definition) could read
+   * the attachment named by `ref` itself (`4.01-means.md`, section 1.2): asked when words said to
+   * that session carry attachments. `true`: it may be laid whole; `false`: it is not laid (only
+   * its name is given, and the speaker is told); `undefined` (or absent): the harness decides by
+   * its own rules (a shared window it is a member of, or a file inside its own agent folder).
+   */
+  canRead?(scope: Scope, played: { id: string; name: string; definition: string }, ref: string): Promise<boolean | undefined>;
 }

@@ -39,7 +39,7 @@ function who(r: RecordedRequest): Whom {
   return "chief";
 }
 
-test.failing("a person woken at a table through a window by the GM's piece asks the window's owner alone, and the owner's answer, said to the person's own session, is what ask_author answers (fails today: the asker is told there is no one above it to ask)", async () => {
+test("a person woken at a table through a window by the GM's piece asks the window's owner alone, and the owner's answer, said to the person's own session, is what ask_author answers", async () => {
   const asked: Record<Whom, RecordedRequest[]> = { chief: [], gm: [], mara: [], tam: [] };
   const s = await stage({
     files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM, ".agents/character.md": PERSON },

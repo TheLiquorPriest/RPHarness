@@ -650,6 +650,16 @@ export interface SessionAtWork {
 
 // ---------------------------------------------------------------- shared windows
 
+/** One line spoken into a shared window's conversation (`SharedWindowView.conversation`). */
+export interface WindowConversationLine {
+  /** Monotonic id assigned to the line within its window (`l1`, `l2`, …); absent on lines kept by an earlier build. */
+  id?: string;
+  from: string;
+  text: string;
+  at: number;
+  turn: string;
+}
+
 /**
  * A shared window as it stands on the line of the scope's turn (a turn's window: that turn's; at the
  * chat's head where the scope names none). Each `by` and `from` is a session's or a lead's key, a
@@ -658,6 +668,8 @@ export interface SessionAtWork {
 export interface SharedWindowView {
   name: string;
   life: "turn" | "scene" | "chat";
+  /** Made as one where what is done carries much, so that a piece woken through it runs on its purpose's weighty profile (`RunAs.weighty`). */
+  weighty?: true;
   /**
    * Each a session's key written `@<key>`, a definition's name (its every agent), or `*` (every agent
    * of the chat). Words said into the window go to its owner and its writers; a reader sees them as
@@ -674,7 +686,7 @@ export interface SharedWindowView {
     /** Every version, oldest first, each whole; an amendment of a locked part with its owner's reason. */
     versions: { version: number; by: string; at: number; turn: string; text: string; reason?: string }[];
   }[];
-  conversation: { from: string; text: string; at: number; turn: string }[];
+  conversation: WindowConversationLine[];
   /** The windows inside it, by their names. */
   inside: string[];
 }

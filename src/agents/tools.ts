@@ -105,6 +105,8 @@ export interface SayCall {
   to: string;
   text: string;
   attach: string[];
+  /** Into a shared window: the members the line wakes (`owner`, session key / `@<key>`, character name/id, or handle). Empty wakes nobody; omitted wakes owner and every writer. */
+  hear?: string[];
   wait?: boolean;
   wake?: boolean;
   urgent?: boolean;

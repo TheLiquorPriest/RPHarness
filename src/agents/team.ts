@@ -127,7 +127,7 @@ export interface KeptLoop {
 
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
-  env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log">;
+  env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log" | "names">;
   /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
   watches?: Watches;
   /** The turn's trace. Every agent of the turn writes through it, so each is counted and shown under its own name; its scope is where they work. */
@@ -479,7 +479,7 @@ interface Origin {
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
    */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"] };
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -564,6 +564,16 @@ function targetOf(to: string): Target {
 /** A session as an agent is shown it, and as it speaks to it: `@<key>`. */
 function addressOf(key: SessionKey): string {
   return `@${key}`;
+}
+
+/** Normalizes a relative file path (resolving `.` and `..` and stripping leading `/`) for agent-folder containment checks. */
+function plainFilePath(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "..") parts.pop();
+    else if (part !== "" && part !== ".") parts.push(part);
+  }
+  return parts.join("/");
 }
 
 /** Who said words, as the lines name them: a session's or a lead's address, a helper's handle, or the owner. */
@@ -674,9 +684,12 @@ type Reached = { key: SessionKey; plays?: { id: string; name: string } };
 interface Spoken {
   text: string;
   attach: readonly string[];
+  hear?: readonly string[];
   wait: boolean;
   wake: boolean;
   urgent: boolean;
+  askWindow?: string;
+  onBehalfOf?: SessionKey;
   purpose?: string;
   leave?: string[];
 }
@@ -1601,8 +1614,12 @@ export class Team implements TeamWork {
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
     const on = origin.on;
-    // The run it is made for: a standing session's piece its session's, a job's first agent a job's, the agent the user talks with a talk's, any other the general run; a run going on on a connection named for it, on that one outright.
-    const run: RunAs = { ...(origin.standing !== undefined ? { session: origin.standing.key, ways: ["session"] as const } : origin.operation === "job" ? { ways: ["job"] as const } : origin.talk === true ? { ways: ["talk"] as const } : {}), ...(on?.connection !== undefined ? { connection: on.connection } : {}) };
+    // The run it is made for: a standing session's piece its session's (with `weighty` when woken through a weighty window), a job's first agent a job's, the agent the user talks with a talk's, any other the general run; with its purpose where named, and a connection given outright on that one.
+    const run: RunAs = {
+      ...(origin.standing !== undefined ? { session: origin.standing.key, ways: ["session"] as const, ...(origin.standing.weighty === true ? { weighty: true as const } : {}) } : origin.operation === "job" ? { ways: ["job"] as const } : origin.talk === true ? { ways: ["talk"] as const } : {}),
+      ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
+      ...(on?.connection !== undefined ? { connection: on.connection } : {}),
+    };
     const means = await d.means(definition.name, run);
     const { connection } = means;
     let model: AgentModel;
@@ -1795,6 +1812,7 @@ export class Team implements TeamWork {
       ...(stand?.warmBetween !== undefined ? { warmBetween: () => stand.warmBetween?.(ref) === true } : {}),
       ...(stand?.inboxPart !== undefined ? { inboxPart: stand.inboxPart } : {}),
       ...(stand?.onExternalSaid !== undefined ? { onExternalSaid: stand.onExternalSaid } : {}),
+      ...(stand?.wakingWindow !== undefined ? { wakingWindow: stand.wakingWindow } : {}),
       tools,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
       reachable,
@@ -2362,7 +2380,23 @@ export class Team implements TeamWork {
   async stretch(input: StretchInput): Promise<MadeStretch | LoopToolResult> {
     const d = this.#d;
     const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
-    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}), ...(input.rules !== undefined ? { rules: input.rules } : {}), ...(input.fixed !== undefined ? { fixed: input.fixed } : {}), ...(input.channel !== undefined ? { channel: input.channel } : {}), ...(input.warmBetween !== undefined ? { warmBetween: input.warmBetween } : {}), ...(input.inboxPart !== undefined ? { inboxPart: input.inboxPart } : {}), ...(input.onExternalSaid !== undefined ? { onExternalSaid: input.onExternalSaid } : {}) };
+    const standing = {
+      key: input.key,
+      ...(input.plays !== undefined ? { name: input.plays.name } : {}),
+      first: input.stretch.first,
+      ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}),
+      ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}),
+      window: input.window,
+      ...(input.held !== undefined ? { held: input.held } : {}),
+      ...(input.rules !== undefined ? { rules: input.rules } : {}),
+      ...(input.fixed !== undefined ? { fixed: input.fixed } : {}),
+      ...(input.channel !== undefined ? { channel: input.channel } : {}),
+      ...(input.warmBetween !== undefined ? { warmBetween: input.warmBetween } : {}),
+      ...(input.inboxPart !== undefined ? { inboxPart: input.inboxPart } : {}),
+      ...(input.onExternalSaid !== undefined ? { onExternalSaid: input.onExternalSaid } : {}),
+      ...(input.weighty === true ? { weighty: true as const } : {}),
+      ...(input.woke?.window !== undefined ? { wakingWindow: input.woke.window } : {}),
+    };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
     this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
@@ -2407,12 +2441,11 @@ export class Team implements TeamWork {
     const wait = call.wait === true;
     const urgent = call.urgent === true;
     const purpose = { ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) };
+    const onBehalfOf = this.#members.has(ctx.agent.id) ? this.#starterKey(ctx.agent) : undefined;
     if ("window" in target) {
       if (speaker !== undefined && !(await maySpeak(speaker, [target.window]))) return refused(target.window);
-      return this.#intoWindow(target.window, { text: call.text, attach: call.attach, wait, wake: call.wake === true, urgent, ...purpose }, ctx, scope, standing, loaded);
+      return this.#intoWindow(target.window, { text: call.text, attach: call.attach, ...(call.hear !== undefined ? { hear: call.hear } : {}), wait, wake: call.wake !== false, urgent, ...(onBehalfOf !== undefined ? { onBehalfOf } : {}), ...purpose }, ctx, scope, standing, loaded);
     }
-    // A one-off helper speaks only into the windows it is a member of.
-    if (this.#members.has(ctx.agent.id)) return answer(words("said_helper", { to: call.to }), true);
     const resolved = await this.#resolve(standing, scope, target.session.definition, target.session.words, ctx.agent, ctx.callId, true);
     // A name the host finds nobody for reaches no session, and none is made for it.
     if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
@@ -2421,17 +2454,22 @@ export class Team implements TeamWork {
     if (!(await this.#speaks(speaker, call.to, key, scope, standing))) return refused(call.to);
     const to: Reached = { key, ...(resolved?.plays !== undefined ? { plays: resolved.plays } : {}) };
     if (call.for === "owed" && call.wake !== false && d.oweFor !== undefined) {
+      const reader = await this.#sessionRef(to);
+      const { allowedRefs, notLaid } = await this.#checkPlayedAttachments(call.attach, reader, to.plays?.name ?? reader.plays ?? "", ctx.agent, scope);
+      const notLaidNotices = notLaid.length > 0 ? [words("said_not_laid", { to: addressOf(key), refs: listOnce(notLaid), one: notLaid.length === 1 }) ?? ""].filter((l) => l !== "") : [];
       d.trace.event(ctx.agent, undefined, { kind: "spoke", to: key, text: call.text, ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}), wait, wake: true, urgent, callId: ctx.callId });
-      const owed = await d.oweFor({ to: key, ...(resolved?.plays !== undefined ? { plays: resolved.plays.name } : {}), text: call.text, attach: call.attach, ...(call.leave !== undefined ? { leave: call.leave } : {}), ...(wait ? { wait: true } : {}) }, ctx);
+      const owed = await d.oweFor({ to: key, ...(resolved?.plays !== undefined ? { plays: resolved.plays.name } : {}), text: call.text, attach: allowedRefs, ...(call.leave !== undefined ? { leave: call.leave } : {}), ...(wait ? { wait: true } : {}) }, ctx);
       if ("error" in owed) return answer(owed.error, true);
-      if (wait && owed.waitDone !== undefined) return this.#sayAnswer(await owed.waitDone, addressOf(key), [], loaded);
-      return this.#sayAnswer({ kind: "given", item: owed.item, became: owed.became }, addressOf(key), [], loaded);
+      const meta = notLaidNotices.length > 0 ? { notices: notLaidNotices } : undefined;
+      if (wait && owed.waitDone !== undefined) return this.#sayAnswer(await owed.waitDone, addressOf(key), [], loaded, meta);
+      return this.#sayAnswer({ kind: "given", item: owed.item, became: owed.became }, addressOf(key), [], loaded, meta);
     }
+    const spoken: Spoken = { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...(onBehalfOf !== undefined ? { onBehalfOf } : {}), ...purpose };
     if (wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
-      return this.#tellParked(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded, pi, "say");
+      return this.#tellParked(to, await this.#sessionRef(to), spoken, ctx, scope, standing, loaded, pi, "say");
     }
-    const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded);
-    return this.#sayAnswer(back, addressOf(key), reports, loaded);
+    const { answer: back, reports, notices } = await this.#tell(to, await this.#sessionRef(to), spoken, ctx, scope, standing, loaded);
+    return this.#sayAnswer(back, addressOf(key), reports, loaded, notices.length > 0 ? { notices } : undefined);
   }
 
   /**
@@ -2461,6 +2499,13 @@ export class Team implements TeamWork {
       let seq: number;
       if (isParkedListenCheckpoint(pi.api.checkpoint)) {
         const cp = pi.api.checkpoint;
+        const woke = await pi.api.readSignal(HEARD_SIGNAL, `heard:${cp.seq}`, pi.context);
+        if (woke?.kind === "value" && woke.value.asked !== undefined) {
+          await this.#unparkAway(pi.api.taskId);
+          const asked = woke.value.asked;
+          const who = this.#members.has(asked.by) ? asked.by : addressOf(asked.by);
+          return said(joined([words("said_asked", { agent: who, ...(asked.window !== undefined ? { window: asked.window } : {}) }) ?? "", asked.words]), { marks: [QUESTION_MARK] });
+        }
         from = cp.from;
         until = cp.until;
         untilHelpers = cp.untilHelpers ?? [];
@@ -2532,7 +2577,6 @@ export class Team implements TeamWork {
           },
         };
       };
-      if (helpersPending) return parkListen();
       const polled = await standing.pollListen({
         scope,
         who: this.#speaker(ctx.agent),
@@ -2543,7 +2587,8 @@ export class Team implements TeamWork {
         conversation: pi.api.conversationId,
       });
       if (!polled.ready) return parkListen();
-      if (polled.heard.length === 0 && until.length === 0 && untilHelpers.length === 0 && active.length > 0) return parkListen();
+      if (polled.steered !== true && helpersPending) return parkListen();
+      if (polled.steered !== true && polled.heard.length === 0 && until.length === 0 && untilHelpers.length === 0 && active.length > 0) return parkListen();
       await this.#unparkAway(pi.api.taskId);
       const heard = polled.heard;
       if (heard.length === 0) return answer(joined([...unfound, words("listen_none") ?? ""].filter((line) => line !== "")));
@@ -2583,34 +2628,122 @@ export class Team implements TeamWork {
   async ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const pi = (ctx as LoopToolCtx).pi;
     if (pi !== undefined && isParkedSayCheckpoint(pi.api.checkpoint)) return this.#wakeParkedSay(pi.api.checkpoint, ctx, pi);
+    const loaded = await this.#load(ctx.agent.definition);
     const stretch = this.#stretches.get(ctx.agent.id);
-    // A stretch's question is said to whoever woke it, or into the window its waking words were said into, and it waits for the answer.
-    if (stretch !== undefined) return this.#askWaker(call, ctx, stretch);
-    // The run's own first agent has nobody to put a question to: asking would end its run unheard.
-    if (!this.#members.has(ctx.agent.id)) return answer((await this.#load(ctx.agent.definition)).words("nobody_to_ask", fieldsOf(ctx.agent)), true);
-    return { content: [], ask: { question: call.question, searched: call.searched } };
+    const member = this.#members.get(ctx.agent.id);
+    const scope = this.#chat();
+    const standing = this.#d.standing;
+    const callerKey = ctx.agent.key ?? ctx.agent.id;
+
+    // 1. Window owner (referee): if this standing session piece was woken by a line in a shared window,
+    //    ask the owner of that window alone (never writing into the shared window or showing any other member).
+    if (stretch?.woke?.window !== undefined && scope !== undefined && standing !== undefined) {
+      const ownerRaw = await this.#d.sharedWindows?.owner?.(stretch.woke.window);
+      const ownerKey = ownerRaw !== undefined && ownerRaw !== "" && ownerRaw !== "*" ? (ownerRaw.startsWith("@") ? ownerRaw.slice(1) : ownerRaw) : undefined;
+      if (ownerKey !== undefined && ownerKey !== stretch.key) {
+        const asked = await this.#askDirect(ownerKey, call, ctx, scope, standing, loaded, stretch.woke.window);
+        if (asked !== undefined) return asked;
+      }
+    }
+
+    // 2. Starter: for a helper (`delegate` / `task`), if its starter is parked awaiting it, interrupt the starter
+    //    with `QUESTION_MARK` (`agent_message` answers it); if its starter is NOT parked on it (`wait: false` helper),
+    //    deliver the question to its starter's conversation and park until answered via `agent_message` or `say`.
+    if (member !== undefined) {
+      if (member.async !== true) return { content: [], ask: { question: call.question, searched: call.searched } };
+      const starterKey = ctx.agent.parent !== undefined && this.#members.has(ctx.agent.parent) ? ctx.agent.parent : this.#starterKey(ctx.agent);
+      if (starterKey !== undefined && starterKey !== callerKey && scope !== undefined && standing !== undefined) {
+        const asked = await this.#askDirect(starterKey, call, ctx, scope, standing, loaded);
+        if (asked !== undefined) return asked;
+      }
+    }
+
+    // 3. Waking speaker: for a standing session piece woken directly by another session or helper.
+    if (stretch?.woke !== undefined && !("owner" in stretch.woke.from) && scope !== undefined && standing !== undefined) {
+      const wakerKey = "key" in stretch.woke.from ? stretch.woke.from.key : stretch.woke.from.helper.id;
+      if (wakerKey !== stretch.key) {
+        const asked = await this.#askDirect(wakerKey, call, ctx, scope, standing, loaded);
+        if (asked !== undefined) return asked;
+      }
+    }
+
+    // 4. Turn lead: for a head, a piece woken by the owner or work owed, or anyone none of (1)-(3) holds for.
+    const leadKey = scope !== undefined ? standing?.turnLead?.(scope) : undefined;
+    if (leadKey !== undefined && leadKey !== callerKey && leadKey !== ctx.agent.definition && scope !== undefined && standing !== undefined) {
+      const asked = await this.#askDirect(leadKey, call, ctx, scope, standing, loaded);
+      if (asked !== undefined) return asked;
+    }
+
+    // The turn's own lead itself with no one above it: never self-deadlock and never emit `nobody_to_ask`.
+    return answer(loaded.words("said_self", { to: addressOf(ctx.agent.key ?? ctx.agent.definition) }), true);
   }
 
-  /** A stretch's `ask_author`: its question, laid out as a question comes back (`.prompts/question.md`), said with `wait` to whoever woke it, or into the window it was woken in; woken by the owner or by nobody, it has nobody to ask. */
-  async #askWaker(call: AskCall, ctx: ToolCtx, stretch: { key: SessionKey; woke?: StretchInput["woke"] }): Promise<LoopToolResult> {
-    const d = this.#d;
-    const loaded = await this.#load(ctx.agent.definition);
-    const scope = this.#chat();
-    const standing = d.standing;
-    const woke = stretch.woke;
-    const nobody = (): LoopToolResult => answer(loaded.words("nobody_to_ask", fieldsOf(ctx.agent)), true);
-    if (woke === undefined || scope === undefined || standing === undefined || "owner" in woke.from) return nobody();
-    const text = loaded.question?.render({ ...fieldsOf(ctx.agent), agent: addressOf(stretch.key), question: call.question, searched: call.searched }).text ?? joined([call.question, call.searched]);
-    const words = { text, attach: [], wait: true, wake: true, urgent: false };
-    if (woke.window !== undefined) return this.#intoWindow(woke.window, words, ctx, scope, standing, loaded, "ask_author");
-    if (!("key" in woke.from)) return nobody();
-    const to: Reached = { key: woke.from.key };
+  /**
+   * Routes `ask_author` directly to `targetKey` (never into a shared window), returning `undefined`
+   * if `targetKey` is gone (`off: no-session`) so the caller can fall through to the next tier (e.g. turn lead).
+   */
+  async #askDirect(
+    targetKey: SessionKey,
+    call: AskCall,
+    ctx: ToolCtx,
+    scope: Scope,
+    standing: StandingApi,
+    loaded: Loaded,
+    askWindow?: string,
+  ): Promise<LoopToolResult | undefined> {
+    const callerDisplay = ctx.agent.key !== undefined ? addressOf(ctx.agent.key) : ctx.agent.id;
+    const text = loaded.question?.render({ ...fieldsOf(ctx.agent), agent: callerDisplay, question: call.question, searched: call.searched }).text ?? joined([call.question, call.searched]);
+    const words: Spoken = { text, attach: [], wait: true, wake: true, urgent: false, ...(askWindow !== undefined ? { askWindow } : {}) };
+    const to: Reached = { key: targetKey };
     const pi = (ctx as LoopToolCtx).pi;
     if (pi !== undefined && standing.prepareParkedSay !== undefined) {
-      return this.#tellParked(to, await this.#sessionRef(to), words, ctx, scope, standing, loaded, pi, "ask_author");
+      const reader = await this.#sessionRef(to);
+      this.#spoke(ctx, to.key, false, words, []);
+      const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
+      spoken.add(to.key);
+      this.#spoken.set(ctx.agent.id, spoken);
+      const cause = this.#d.cause?.();
+      const requestId = `said:${pi.api.taskId}:${ctx.callId}`;
+      const plan = await standing.prepareParkedSay({
+        scope,
+        ...(cause !== undefined ? { cause } : {}),
+        from: this.#speaker(ctx.agent),
+        to: to.key,
+        text: words.text,
+        attached: [],
+        wait: true,
+        wake: true,
+        urgent: false,
+        ...(askWindow !== undefined ? { askWindow } : {}),
+        callerConversation: pi.api.conversationId,
+        requestId,
+        signal: ctx.signal,
+      });
+      if (plan.kind === "immediate" && plan.answer.kind === "off" && plan.answer.why === "no-session") return undefined;
+      return this.#commitParkedSay(plan, addressOf(to.key), [], "ask_author", ctx, loaded, pi);
     }
-    const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), words, ctx, scope, standing, loaded);
-    return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
+    const { answer: back, reports, notices } = await this.#tell(to, await this.#sessionRef(to), words, ctx, scope, standing, loaded);
+    if (back.kind === "off" && back.why === "no-session") return undefined;
+    return this.#sayAnswer(back, addressOf(to.key), reports, loaded, notices.length > 0 ? { notices } : undefined);
+  }
+
+  /** Finds the standing session or lead key that started a helper (walking up nested helpers). */
+  #starterKey(agent: AgentRef): SessionKey | undefined {
+    let cur: string | undefined = agent.parent;
+    const seen = new Set<string>();
+    while (cur !== undefined && !seen.has(cur)) {
+      seen.add(cur);
+      const stretch = this.#stretches.get(cur);
+      if (stretch !== undefined) return stretch.key;
+      const member = this.#members.get(cur);
+      if (member !== undefined) {
+        if (member.ref.key !== undefined) return member.ref.key;
+        cur = member.ref.parent;
+        continue;
+      }
+      return this.#d.key ?? this.#definitions.get(cur) ?? cur;
+    }
+    return this.#d.key;
   }
 
   /** The chat the run is in, where it is one: standing sessions and shared windows are a chat's. */
@@ -2718,8 +2851,8 @@ export class Team implements TeamWork {
       const words = { text, attach: start.attach, wait: true, wake: true, urgent: false, ...(start.for !== undefined ? { purpose: start.for } : {}), ...(start.leave !== undefined ? { leave: start.leave } : {}) };
       return this.#tellParked(to, reader, words, ctx, scope, standing, loaded, pi, tool);
     }
-    const { answer: back, reports } = await this.#said(to, start, ctx, scope, standing, loaded, away, framed, wait);
-    return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
+    const { answer: back, reports, notices } = await this.#said(to, start, ctx, scope, standing, loaded, away, framed, wait);
+    return this.#sayAnswer(back, addressOf(to.key), reports, loaded, notices.length > 0 ? { notices } : undefined);
   }
 
   /**
@@ -2731,7 +2864,8 @@ export class Team implements TeamWork {
     const scope = this.#chat();
     const standing = this.#d.standing;
     if (scope === undefined || standing === undefined) return { answer: { kind: "off", why: "no-session" }, reports: [] };
-    return this.#said(to, start, ctx, scope, standing, await this.#load(ctx.agent.definition), false, true);
+    const res = await this.#said(to, start, ctx, scope, standing, await this.#load(ctx.agent.definition), false, true);
+    return { answer: res.answer, reports: [...res.reports, ...res.notices] };
   }
 
   /**
@@ -2744,12 +2878,12 @@ export class Team implements TeamWork {
     const scope = this.#chat();
     const standing = this.#d.standing;
     const to: Reached = { key };
-    const { answer: back, reports } = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false }, ctx, scope, standing, loaded);
-    return { answer: back, reports, said: this.#sayAnswer(back, addressOf(key), reports, loaded) };
+    const res = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [], notices: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false }, ctx, scope, standing, loaded);
+    return { answer: res.answer, reports: res.reports, said: this.#sayAnswer(res.answer, addressOf(key), res.reports, loaded, res.notices.length > 0 ? { notices: res.notices } : undefined) };
   }
 
   /** A call's brief said to a session with `wait`, laid out by the frame a start's is (`framed`; a message goes as it is), with its purpose and what it leaves out for the stretch: what came of it. */
-  async #said(to: Reached, start: Start, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away: boolean, framed: boolean, wait = true): Promise<{ answer: SayAnswer; reports: string[] }> {
+  async #said(to: Reached, start: Start, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away: boolean, framed: boolean, wait = true): Promise<{ answer: SayAnswer; reports: string[]; notices: string[] }> {
     const reader = await this.#sessionRef(to);
     const own = await this.#load(reader.definition);
     const fields = { ...fieldsOf(reader), ...(to.plays !== undefined ? { plays: to.plays.name } : {}) };
@@ -2759,8 +2893,8 @@ export class Team implements TeamWork {
   }
 
   /** Words to one session, with what goes with them found for `reader` (the session) as the caller may hand it on: traced on the caller's record, said, and, with `wait`, waited for in no place of the caller's own. */
-  async #tell(to: Reached, reader: AgentRef, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away = true): Promise<{ answer: SayAnswer; reports: string[] }> {
-    const { attached, reports } = await this.#handed(words, reader, ctx, loaded);
+  async #tell(to: Reached, reader: AgentRef, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away = true): Promise<{ answer: SayAnswer; reports: string[]; notices: string[] }> {
+    const { attached, reports, notices } = await this.#handedFor(words, reader, to.plays?.name ?? reader.plays ?? "", ctx, scope, loaded);
     this.#spoke(ctx, to.key, false, words, attached);
     const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
     spoken.add(to.key);
@@ -2768,14 +2902,31 @@ export class Team implements TeamWork {
     const pi = (ctx as LoopToolCtx).pi;
     const cause = this.#d.cause?.();
     const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}:${to.key}` : undefined;
-    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: to.key, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}), ...(requestId !== undefined ? { requestId } : {}), signal: ctx.signal });
+    const saying = standing.say({
+      scope,
+      ...(cause !== undefined ? { cause } : {}),
+      from: this.#speaker(ctx.agent),
+      to: to.key,
+      text: words.text,
+      attached,
+      wait: words.wait,
+      wake: words.wake,
+      urgent: words.urgent,
+      ...(words.askWindow !== undefined ? { askWindow: words.askWindow } : {}),
+      ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
+      ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
+      ...(words.leave !== undefined ? { leave: words.leave } : {}),
+      ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}),
+      ...(requestId !== undefined ? { requestId } : {}),
+      signal: ctx.signal,
+    });
     const answered = words.wait && away ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
-    return { answer: answered, reports };
+    return { answer: answered, reports, notices };
   }
 
   /** Parked `say`/`ask_author`/`delegate`/`agent_message` to one session: admits `rph.said` with `SAID_REPORTER` inside the caller's commit and sleeps on `SAID_SIGNAL`. */
   async #tellParked(to: Reached, reader: AgentRef, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, pi: NonNullable<LoopToolCtx["pi"]>, tool: ParkedSayCheckpoint["tool"]): Promise<LoopToolResult> {
-    const { attached, reports } = await this.#handed(words, reader, ctx, loaded);
+    const { attached, reports, notices } = await this.#handedFor(words, reader, to.plays?.name ?? reader.plays ?? "", ctx, scope, loaded);
     this.#spoke(ctx, to.key, false, words, attached);
     const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
     spoken.add(to.key);
@@ -2792,18 +2943,29 @@ export class Team implements TeamWork {
       wait: true,
       wake: words.wake,
       urgent: words.urgent,
+      ...(words.askWindow !== undefined ? { askWindow: words.askWindow } : {}),
+      ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
       ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
       ...(words.leave !== undefined ? { leave: words.leave } : {}),
       callerConversation: pi.api.conversationId,
       requestId,
       signal: ctx.signal,
     });
-    return this.#commitParkedSay(plan, addressOf(to.key), reports, tool, ctx, loaded, pi);
+    return this.#commitParkedSay(plan, addressOf(to.key), reports, tool, ctx, loaded, pi, notices.length > 0 ? { notices } : undefined);
   }
 
   /** Commits `SAID_REPORTER` + target `rph.said` admissions inside the caller's tool invocation and parks on `SAID_SIGNAL`, yielding the caller's chat place. */
-  async #commitParkedSay(plan: ParkedSayPlan, to: string, reports: readonly string[], tool: ParkedSayCheckpoint["tool"], ctx: ToolCtx, loaded: Loaded, pi: NonNullable<LoopToolCtx["pi"]>): Promise<LoopToolResult> {
-    if (plan.kind === "immediate") return this.#sayAnswer(plan.answer, to, reports, loaded);
+  async #commitParkedSay(
+    plan: ParkedSayPlan,
+    to: string,
+    reports: readonly string[],
+    tool: ParkedSayCheckpoint["tool"],
+    ctx: ToolCtx,
+    loaded: Loaded,
+    pi: NonNullable<LoopToolCtx["pi"]>,
+    meta?: { line?: string; notices?: readonly string[] },
+  ): Promise<LoopToolResult> {
+    if (plan.kind === "immediate") return this.#sayAnswer(plan.answer, to, reports, loaded, meta);
     let reporterTaskId: TaskId | undefined;
     if (plan.targets.length > 0) {
       reporterTaskId = await pi.api.createTask(
@@ -2842,10 +3004,12 @@ export class Team implements TeamWork {
       callerKey: plan.callerKey,
       to,
       ...(plan.window !== undefined ? { window: plan.window } : {}),
+      ...(meta?.line !== undefined ? { line: meta.line } : {}),
       waitingOn: plan.waitingOn,
       ...(plan.targets.length === 0 && plan.directTargets.length > 0 ? { direct: true as const } : {}),
       ...(reporterTaskId !== undefined ? { reporterTaskId: reporterTaskId as number } : {}),
       reports: [...reports],
+      ...(meta?.notices !== undefined && meta.notices.length > 0 ? { notices: [...meta.notices] } : {}),
       ...(plan.nobody !== undefined ? { nobody: plan.nobody } : {}),
     };
     return {
@@ -2864,27 +3028,71 @@ export class Team implements TeamWork {
     const loaded = await this.#load(ctx.agent.definition);
     const sig = await pi.api.readSignal(SAID_SIGNAL, "said", pi.context);
     const unfound = cp.nobody !== undefined ? { nobody: cp.nobody } : {};
-    if (sig?.kind !== "value") return this.#sayAnswer({ kind: "off", why: "stopped", ...unfound }, cp.to, cp.reports, loaded);
+    const meta = cp.line !== undefined || (cp.notices !== undefined && cp.notices.length > 0) ? { ...(cp.line !== undefined ? { line: cp.line } : {}), ...(cp.notices !== undefined ? { notices: cp.notices } : {}) } : undefined;
+    if (sig?.kind !== "value") return this.#sayAnswer({ kind: "off", why: "stopped", ...unfound }, cp.to, cp.reports, loaded, meta);
     const val = sig.value;
     let back: SayAnswer;
-    if (val.kind === "answered") back = { kind: "answered", by: val.by, stretch: val.stretch, status: val.status as SaidStatus, words: val.words, ...unfound };
-    else if (val.kind === "window") back = { kind: "window", window: val.window, answers: val.answers.map((one) => ({ ...one, status: one.status as SaidStatus })), ...unfound };
-    else if (val.kind === "asked") back = { kind: "asked", by: val.by, words: val.words, ...(val.window !== undefined ? { window: val.window } : {}), ...unfound };
-    else back = { kind: "off", why: val.why, ...unfound };
-    return this.#sayAnswer(back, cp.to, cp.reports, loaded);
+    if (val.kind === "answered") {
+      back = {
+        kind: "answered",
+        by: val.by,
+        stretch: val.stretch,
+        status: val.status as SaidStatus,
+        words: val.words,
+        ...(val.why !== undefined && val.why !== "" ? { why: val.why } : {}),
+        ...(val.back === true ? { back: true as const } : {}),
+        ...unfound,
+      };
+    } else if (val.kind === "window") {
+      back = {
+        kind: "window",
+        window: val.window,
+        answers: val.answers.map((one) => ({
+          by: one.by,
+          stretch: one.stretch,
+          status: one.status as SaidStatus,
+          words: one.words,
+          ...(one.why !== undefined && one.why !== "" ? { why: one.why } : {}),
+          ...(one.back === true ? { back: true as const } : {}),
+        })),
+        ...unfound,
+      };
+    } else if (val.kind === "asked") {
+      back = { kind: "asked", by: val.by, words: val.words, ...(val.window !== undefined ? { window: val.window } : {}), ...unfound };
+    } else {
+      back = { kind: "off", why: val.why, ...unfound };
+    }
+    return this.#sayAnswer(back, cp.to, cp.reports, loaded, meta);
   }
 
-  /** Words into a shared window: a line of its conversation, then to its owner and its writers that are sessions (never a reader, never the speaker) as `say` puts them. A window that refuses them is answered with why. */
+  /** Words into a shared window: a line of its conversation (with monotonic id), then to the resolved wakeable members (`hear`, or owner + writers when omitted; never a reader, never the speaker). */
   async #intoWindow(name: string, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, tool: ParkedSayCheckpoint["tool"] = "say"): Promise<LoopToolResult> {
     const windows = this.#d.sharedWindows;
     const lines = loaded.words;
     if (windows === undefined) return answer(lines("said_refused", { window: name, no_window: true }), true);
-    const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
     const into = await windows.say(ctx.agent, name, words.text);
     if ("refused" in into) return answer(lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) }), true);
-    // A speaker is never woken by its own words.
-    const hear = "hear" in into ? into.hear.filter((key) => key !== ctx.agent.key) : [];
+    if (!("hear" in into)) return answer(lines("said_refused", { window: name, no_window: true }), true);
+    const { line, members, weighty } = into;
+    const { hear, notices: hearNotices } = await this.#resolveWindowHear(name, words.hear, words.wake, into.hear, members, ctx.agent, scope, standing, loaded);
+    const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
+    const notices = [...hearNotices];
+    const attachedBy = new Map<SessionKey, { name: string; text: string }[]>();
+    if (words.attach.length > 0 && hear.length > 0) {
+      for (const key of hear) {
+        const reader = await this.#sessionRef({ key });
+        if (reader.plays === undefined) continue;
+        const playedName = this.#d.shared?.names?.get(reader.plays) ?? reader.plays;
+        const filtered = await this.#handedFor(words, reader, playedName, ctx, scope, loaded);
+        attachedBy.set(key, filtered.attached);
+        notices.push(...filtered.notices);
+      }
+    }
     this.#spoke(ctx, name, true, words, attached);
+    const meta = { line, ...(notices.length > 0 ? { notices } : {}) };
+    if (hear.length === 0) {
+      return this.#sayAnswer({ kind: "window", window: name, answers: [] }, name, reports, loaded, meta);
+    }
     const pi = (ctx as LoopToolCtx).pi;
     const cause = this.#d.cause?.();
     const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
@@ -2896,20 +3104,231 @@ export class Team implements TeamWork {
         to: { window: name, hear },
         text: words.text,
         attached,
+        ...(attachedBy.size > 0 ? { attachedBy } : {}),
         wait: true,
         wake: words.wake,
         urgent: words.urgent,
+        ...(weighty === true ? { weighty: true as const } : {}),
+        ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
         ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
         ...(words.leave !== undefined ? { leave: words.leave } : {}),
         callerConversation: pi.api.conversationId,
         requestId: requestId!,
         signal: ctx.signal,
       });
-      return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi);
+      return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi, meta);
     }
-    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: { window: name, hear }, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}), ...(requestId !== undefined ? { requestId } : {}), signal: ctx.signal });
+    const saying = standing.say({
+      scope,
+      ...(cause !== undefined ? { cause } : {}),
+      from: this.#speaker(ctx.agent),
+      to: { window: name, hear },
+      text: words.text,
+      attached,
+      ...(attachedBy.size > 0 ? { attachedBy } : {}),
+      wait: words.wait,
+      wake: words.wake,
+      urgent: words.urgent,
+      ...(weighty === true ? { weighty: true as const } : {}),
+      ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
+      ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
+      ...(words.leave !== undefined ? { leave: words.leave } : {}),
+      ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}),
+      ...(requestId !== undefined ? { requestId } : {}),
+      signal: ctx.signal,
+    });
     const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
-    return this.#sayAnswer(answered, name, reports, loaded);
+    return this.#sayAnswer(answered, name, reports, loaded, meta);
+  }
+
+  /**
+   * Resolves `say`'s `hear` list against a shared window's wakeable members (owner + writers, never
+   * readers and never the speaker itself). Unmatched entries produce `hear_nobody` notices while
+   * valid entries still wake.
+   */
+  async #resolveWindowHear(
+    windowName: string,
+    asked: readonly string[] | undefined,
+    wake: boolean,
+    defaultHear: readonly SessionKey[],
+    members: { owner: string; writers: string[]; readers: string[] },
+    speaker: AgentRef,
+    scope: Scope,
+    standing: StandingApi,
+    loaded: Loaded,
+  ): Promise<{ hear: SessionKey[]; notices: string[] }> {
+    const selfKeys = new Set([speaker.key, speaker.id].filter((k): k is string => k !== undefined));
+    const wakeableRaw = [members.owner, ...members.writers].filter((w) => w !== "" && w !== "*");
+    const keyOfMember = (w: string): SessionKey => (w.startsWith("@") ? w.slice(1) : w);
+    const ownerKey = members.owner !== "" && members.owner !== "*" ? keyOfMember(members.owner) : undefined;
+    const allWakeableKeys = [...new Set(wakeableRaw.map(keyOfMember))];
+    const wakeableKeys = allWakeableKeys.filter((k) => !selfKeys.has(k));
+
+    if (asked === undefined) {
+      if (!wake) return { hear: [], notices: [] };
+      const keys = [...new Set([...defaultHear, ...allWakeableKeys])].filter((k) => !selfKeys.has(k));
+      return { hear: keys, notices: [] };
+    }
+    if (asked.length === 0) return { hear: [], notices: [] };
+
+    const moves = await this.#d.guidance.moved();
+    const playedDefs = [...new Set(allWakeableKeys.flatMap((k) => { const c = k.indexOf(":"); return c > 0 ? [k.slice(0, c)] : []; }))];
+    const handles = this.#d.shared?.handles;
+    const matchOne = async (entry: string): Promise<{ key: SessionKey } | undefined> => {
+      const trimmed = entry.trim();
+      if (trimmed === "") return undefined;
+      if (trimmed.toLowerCase() === "owner") {
+        return ownerKey !== undefined ? { key: ownerKey } : undefined;
+      }
+      const moved = moves.address(trimmed);
+      const bare = moved.startsWith("@") ? moved.slice(1).trim() : moved;
+      // Direct session key match (with or without `@`).
+      if (allWakeableKeys.includes(bare)) return { key: bare };
+      // Match `<definition>:<name|id>` via `standing.resolve`.
+      const colon = bare.indexOf(":");
+      if (colon > 0) {
+        const def = bare.slice(0, colon).trim();
+        const plays = bare.slice(colon + 1).trim();
+        const res = await standing.resolve(scope, def, plays);
+        if (res !== undefined && "key" in res && allWakeableKeys.includes(res.key)) return { key: res.key };
+      } else {
+        // Match bare character id or character name across played wakeable members.
+        for (const k of allWakeableKeys) {
+          const c = k.indexOf(":");
+          if (c > 0 && k.slice(c + 1) === bare) return { key: k };
+        }
+        for (const def of playedDefs) {
+          const res = await standing.resolve(scope, def, bare);
+          if (res !== undefined && "key" in res && allWakeableKeys.includes(res.key)) return { key: res.key };
+        }
+        // Match agent handle in this run.
+        if (handles !== undefined) {
+          for (const k of allWakeableKeys) {
+            if (handles.get(k)?.includes(bare)) return { key: k };
+          }
+        }
+      }
+      return undefined;
+    };
+
+    const nearList = wakeableKeys.map(addressOf);
+    const near = nearList.length > 0 ? listOnce(nearList) : undefined;
+    const selected: SessionKey[] = [];
+    const seen = new Set<SessionKey>();
+    const notices: string[] = [];
+    for (const entry of asked) {
+      const matched = await matchOne(entry);
+      if (matched === undefined) {
+        const line = loaded.words("hear_nobody", { who: entry, window: windowName, ...(near !== undefined ? { near } : {}) });
+        if (line !== undefined && line !== "") notices.push(line);
+        continue;
+      }
+      if (selfKeys.has(matched.key) || seen.has(matched.key)) continue;
+      seen.add(matched.key);
+      if (wake) selected.push(matched.key);
+    }
+    return { hear: selected, notices };
+  }
+
+  /**
+   * Checks each attachment ref against what a played person (`reader.plays !== undefined`) could
+   * read themselves (`4.01-means.md`, section 1.2): asks `NamesPort.canRead` when provided, then
+   * applies the harness's built-in rules (shared window membership, file inside the person's own
+   * agent folder, or caller already playing the same person).
+   */
+  async #checkPlayedAttachments(
+    refs: readonly string[],
+    reader: AgentRef,
+    playedName: string,
+    caller: AgentRef,
+    scope: Scope,
+  ): Promise<{ allowedRefs: string[]; notLaid: string[] }> {
+    if (reader.plays === undefined || refs.length === 0) return { allowedRefs: [...refs], notLaid: [] };
+    if (caller.plays !== undefined && caller.plays === reader.plays) return { allowedRefs: [...refs], notLaid: [] };
+    const d = this.#d;
+    const played = { id: reader.plays, name: playedName, definition: reader.definition };
+    let ownFolder: string | undefined | null = null;
+    const getOwnFolder = async (): Promise<string | undefined> => {
+      if (ownFolder !== null) return ownFolder;
+      const places = await d.env.files.places(scope, reader).catch(() => undefined);
+      const raw = places?.own;
+      ownFolder = raw !== undefined && raw !== "" ? `${plainFilePath(raw).replace(/\/+$/, "")}/` : undefined;
+      return ownFolder;
+    };
+    const allowedRefs: string[] = [];
+    const notLaid: string[] = [];
+    for (const rawRef of refs) {
+      const hostAllowed = await d.env.names?.canRead?.(scope, played, rawRef);
+      if (hostAllowed === true) {
+        allowedRefs.push(rawRef);
+        continue;
+      }
+      if (hostAllowed === false) {
+        notLaid.push(rawRef);
+        continue;
+      }
+      const ref = marksOff(rawRef);
+      if (ref.startsWith("window:")) {
+        const path = ref.slice("window:".length);
+        const shared = d.sharedWindows;
+        if (shared === undefined) {
+          notLaid.push(rawRef);
+          continue;
+        }
+        const cut = path.lastIndexOf("/");
+        const firstCheck = cut > 0 ? await shared.read(reader, path.slice(0, cut)) : await shared.read(reader, path);
+        const check = "refused" in firstCheck && firstCheck.refused === "no_window" && cut > 0 ? await shared.read(reader, path) : firstCheck;
+        if ("ok" in check) allowedRefs.push(rawRef);
+        else if (check.refused === "no_window") allowedRefs.push(rawRef);
+        else notLaid.push(rawRef);
+        continue;
+      }
+      if (ref.startsWith("file:")) {
+        const filePath = plainFilePath(ref.slice("file:".length));
+        const own = await getOwnFolder();
+        if (own !== undefined && (filePath.startsWith(own) || `${filePath}/` === own)) allowedRefs.push(rawRef);
+        else notLaid.push(rawRef);
+        continue;
+      }
+      notLaid.push(rawRef);
+    }
+    return { allowedRefs, notLaid };
+  }
+
+  /** Resolves attachments for `reader`, enforcing played-person bounds (`said_not_laid`) where `reader.plays !== undefined`. */
+  async #handedFor(
+    words: Spoken,
+    reader: AgentRef,
+    playedName: string,
+    ctx: ToolCtx,
+    scope: Scope,
+    loaded: Loaded,
+  ): Promise<{ attached: { name: string; text: string }[]; reports: string[]; notices: string[] }> {
+    if (words.attach.length === 0) return { attached: [], reports: [], notices: [] };
+    if (reader.plays === undefined) {
+      const { attached, reports } = await this.#handed(words, reader, ctx, loaded);
+      return { attached, reports, notices: [] };
+    }
+    const { allowedRefs, notLaid } = await this.#checkPlayedAttachments(words.attach, reader, playedName, ctx.agent, scope);
+    const resolved = allowedRefs.length > 0 ? await this.#handed({ ...words, attach: allowedRefs }, reader, ctx, loaded) : { attached: [], reports: [] };
+    const byName = new Map(resolved.attached.map((item) => [item.name, item]));
+    const notLaidSet = new Set(notLaid);
+    const attached: { name: string; text: string }[] = [];
+    for (const rawRef of words.attach) {
+      if (notLaidSet.has(rawRef)) {
+        // Lay only its name and zero content before the played person.
+        attached.push({ name: rawRef, text: "" });
+      } else {
+        const hit = byName.get(rawRef);
+        if (hit !== undefined) attached.push(hit);
+      }
+    }
+    const notices: string[] = [];
+    if (notLaid.length > 0) {
+      const line = loaded.words("said_not_laid", { to: addressOf(reader.key ?? reader.id), refs: listOnce(notLaid), one: notLaid.length === 1 });
+      if (line !== undefined && line !== "") notices.push(line);
+    }
+    return { attached, reports: resolved.reports, notices };
   }
 
   /** What goes with words, found when they are said, as `delegate` finds what it attaches: for `reader`, against the caller's own window and the host, handed on only as the caller may (`hands`). The texts, and the lines for what was not handed over. */
@@ -2935,32 +3354,44 @@ export class Team implements TeamWork {
     return this.#hold(work.finally(back));
   }
 
-  /** What came of words said, as the caller is given it: a session's answer, each woken member's of a window, a question back (marked), where they wait, or that they reached nobody; after it, for each member's name of a window that found nobody, the line a `say` to that name alone is answered with; then what was not handed over with them. */
-  #sayAnswer(back: SayAnswer, to: string, reports: readonly string[], loaded: Loaded): LoopToolResult {
+  /** What came of words said, as the caller is given it: a session's answer, each woken member's of a window, a question back (marked), where they wait, or that they reached nobody; after it, any `hear_nobody` / `said_not_laid` notices and unfound window member lines; then what was not handed over with them. */
+  #sayAnswer(back: SayAnswer, to: string, reports: readonly string[], loaded: Loaded, meta?: { line?: string; notices?: readonly string[] }): LoopToolResult {
     const { words } = loaded;
-    const extra = { details: { said: to, answer: back.kind }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
+    const line = meta?.line;
+    const extra = { details: { said: to, answer: back.kind, ...(line !== undefined ? { line } : {}) }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
     const unfound = (back.nobody ?? []).map((one) => words("said_off", { to: addressOf(one.who), no_session: true, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "");
-    const withUnfound = (text: string): string => joined([text, ...unfound]);
+    const notices = meta?.notices ?? [];
+    const withUnfound = (text: string): string => joined([text, ...notices, ...unfound]);
     switch (back.kind) {
       case "answered":
         return said(withUnfound(this.#stretchText(back, loaded)), { ...(back.status !== "done" ? { error: true } : {}), ...extra });
       case "window":
-        return said(withUnfound(joined([words("said_window", { window: back.window, count: back.answers.length, ...(back.answers.length === 0 ? { none: true } : {}) }) ?? "", ...back.answers.map((one) => this.#stretchText(one, loaded))])), extra);
+        return said(withUnfound(joined([words("said_window", { window: back.window, ...(line !== undefined ? { line } : {}), count: back.answers.length, ...(back.answers.length === 0 ? { none: true } : {}) }) ?? "", ...back.answers.map((one) => this.#stretchText(one, loaded))])), extra);
       case "asked":
         return said(withUnfound(joined([words("said_asked", { agent: addressOf(back.by), ...(back.window !== undefined ? { window: back.window } : {}) }) ?? "", back.words])), { marks: [QUESTION_MARK], ...extra });
       case "given":
-        return said(withUnfound(words("said_given", { to, [back.became === "at-work" ? "at_work" : back.became]: true }) ?? ""), extra);
+        return said(withUnfound(words("said_given", { to, ...(line !== undefined ? { line } : {}), [back.became === "at-work" ? "at_work" : back.became]: true }) ?? ""), extra);
       case "off":
         // Words into a window whose every name found nobody: those lines alone.
         return said(withUnfound(back.why === "no-session" && back.nobody !== undefined ? "" : (words("said_off", { to, [back.why === "no-session" ? "no_session" : back.why]: true }) ?? "")), { error: true, ...extra });
     }
   }
 
-  /** How one session's stretch came back: its last words under the `answered` line, or why it ended as it did, with what it last said. */
-  #stretchText(one: { by: SessionKey; status: string; words: string }, loaded: Loaded): string {
+  /** How one session's stretch came back: its last words under the `answered` line, or why it ended as it did (with `why` and `back` where set), with what it last said. */
+  #stretchText(one: { by: SessionKey; status: string; words: string; why?: string; back?: true }, loaded: Loaded): string {
     const agent = addressOf(one.by);
     if (one.status === "done") return joined([loaded.words("answered", { agent }) ?? "", one.words]);
-    return joined([loaded.words("said_ended", { agent, status: one.status, [one.status]: true, ...(one.words.trim() !== "" ? { said: true } : {}) }) ?? "", one.words]);
+    return joined([
+      loaded.words("said_ended", {
+        agent,
+        status: one.status,
+        [one.status]: true,
+        ...(one.why !== undefined && one.why !== "" ? { why: one.why } : {}),
+        ...(one.back === true ? { back: true } : {}),
+        ...(one.words.trim() !== "" ? { said: true } : {}),
+      }) ?? "",
+      one.words,
+    ]);
   }
 
   async message(call: MessageCall, ctx: ToolCtx): Promise<LoopToolResult> {
@@ -3018,6 +3449,15 @@ export class Team implements TeamWork {
       }
       if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
       return answer(loaded.words("busy", fieldsOf(member.ref)));
+    }
+    // If an async (`wait: false`) helper is currently parked on `ask_author` waiting for this caller, deliver the message as its answer.
+    if (d.standing?.answerParked !== undefined) {
+      const chatScope = this.#chat();
+      const callerKey = ctx.agent.key ?? ctx.agent.definition;
+      if (chatScope !== undefined && (await d.standing.answerParked(chatScope, { target: member.ref.id, from: callerKey, words: call.message }))) {
+        if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
+        return answer(loaded.words("said_given", { to: member.ref.id, at_work: true }));
+      }
     }
     // Nothing is awaited between this and its place in line, so two messages to one agent cannot both begin.
     if (member.runner.working || member.waiting) return answer(loaded.words("busy", fieldsOf(member.ref)), true);

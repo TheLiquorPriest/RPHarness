@@ -344,7 +344,7 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async interruptParkedSay(user: string, chat: string, match: { target?: SessionKey; window?: string; from: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
+  async interruptParkedSay(user: string, chat: string, match: { target?: SessionKey; window?: string; askWindow?: string; from: SessionKey; onBehalfOf?: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
     if (!(await this.#seats.stored(owner))) return [];
     const held = await this.#seats.hold(owner, this.#settings());
@@ -355,24 +355,35 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async answerDirectParkedSay(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string } | { by: SessionKey; off: "left" | "stopped" }): Promise<void> {
+  async answerDirectParkedSay(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: boolean } | { by: SessionKey; off: "left" | "stopped" }): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
+    if (!(await this.#seats.stored(owner))) return [];
     const held = await this.#seats.hold(owner, this.#settings());
     try {
-      await held.seat.answerDirectParkedSay(answer);
+      return await held.seat.answerDirectParkedSay(answer);
     } finally {
       held.release();
     }
   }
 
-  async signalRunStatus(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words = "", stretch?: string): Promise<void> {
+  async parkedWaitersOf(user: string, chat: string, by: SessionKey): Promise<SessionKey[]> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      return await held.seat.parkedWaitersOf(by);
+    } finally {
+      held.release();
+    }
+  }
+
+  async signalRunStatus(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words = "", stretch?: string, why?: string, back?: boolean): Promise<void> {
     const owner = this.#owner(user, chat, key);
     if (!(await this.#seats.stored(owner))) return;
     const held = await this.#seats.hold(owner, this.#settings());
     try {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
-      if (conv !== undefined) await held.seat.signalRunStatus(conv, status, words, stretch);
+      if (conv !== undefined) await held.seat.signalRunStatus(conv, status, words, stretch, why, back);
     } finally {
       held.release();
     }
@@ -753,7 +764,7 @@ class StandingRecord implements SessionRecord {
     });
   }
 
-  async giveBackSaid(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string }): Promise<void> {
+  async giveBackSaid(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string; why?: string; back?: boolean }): Promise<void> {
     await this.#use(async (seat) => {
       const conv = await this.#ensureConversation(seat);
       const live = await seat.liveGeneration(conv, seat.own);
@@ -771,7 +782,20 @@ class StandingRecord implements SessionRecord {
             retryNotifies.set(one.data.id, { taskId: sub.notify.taskId, key: nextKey });
             await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
           } else if (end !== undefined && (end.status === "failed" || end.status === "limit" || end.status === "stopped")) {
-            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "status", status: end.status, words: end.words, stretch: end.stretch }, seat.own);
+            await seat.harness.signal(
+              sub.notify.taskId,
+              SAID_UPDATE,
+              sub.notify.key,
+              {
+                action: "status",
+                status: end.status,
+                words: end.words,
+                stretch: end.stretch,
+                ...(end.why !== undefined && end.why !== "" ? { why: end.why } : {}),
+                ...(end.back === true ? { back: true } : {}),
+              },
+              seat.own,
+            );
           }
         }
         await seat.harness.abortTask(live.taskId, seat.own);

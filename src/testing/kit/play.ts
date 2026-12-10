@@ -139,6 +139,8 @@ export interface KitPlay {
   played: { plays: string; definition?: string }[];
   /** A turn answered, led by `lead`; `parent`: the turn it follows (none for the first); `signal`: its stop. */
   turn(turn: string, lead: string, parent?: string, signal?: AbortSignal): Promise<TurnOutcome>;
+  /** A turn resumed after a restart or unfinished run, led by `lead`. */
+  resume(turn: string, lead: string, parent?: string, signal?: AbortSignal): Promise<TurnOutcome>;
   /** A turn swiped away: the host told, then the harness. */
   left(turn: string): Promise<void>;
   /** The harness closed and the host ended, then both made again over the same folder, as a process started again finds them. */
@@ -247,6 +249,10 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
       const at = { ...scope, turn };
       await host.plays?.turn(at, PROMPT, parent);
       return harness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [] }, SINK, signal ?? new AbortController().signal);
+    },
+    async resume(turn, lead, parent, signal) {
+      const at = { ...scope, turn };
+      return harness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [], resume: {} }, SINK, signal ?? new AbortController().signal);
     },
     async left(turn) {
       const at = { ...scope, turn };

@@ -174,12 +174,10 @@ An agent's answer to `delegate` or `agent_message` longer than `tools.answerRece
 the same way: a receipt (`.prompts/delegation.md`'s `receipt` line) with the start of the answer, and
 the whole in `cache/answers/<call>.md` of the turn's folder (the session's, for a run with no turn).
 Where the caller cannot read that file, or the setting is `~`, the answer comes whole.
-While an agent waits for the agents it started, by `task`, `delegate` or `agent_message`, its place
-among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
-wait ends. Each piece's answer is kept as it ends, until its call is answered: on the session's seat,
-or, for a turn with no seat, in `cache/batches.json` of the turn's folder, so that a run that goes on
-with a stopped turn answers again only the pieces that had not ended. A lead with no seat also keeps
-its thinking there, a line for each of its messages in `cache/thinking.jsonl`, which that run puts
+While an agent waits for the agents it started, by `task`, `delegate`, a reader or `agent_message`, its place
+among the agents at once (`limits.turn.agentsAtOnce` and `limits.chat.agentsAtOnce`) is another's; it takes one again, in line, as the
+wait ends. On a session's seat, each awaited helper runs as a Pi Durable child conversation owned by the calling tool task, and the caller sleeps durably on `SubmissionSettled` signals while keeping each piece's outcome on its conversation, so a run that goes on after a restart answers without re-running pieces that had already ended. A lead with no seat keeps
+its thinking in `cache/thinking.jsonl` of the turn's folder, which a resume puts
 back. Each sub-agent the lead starts by `delegate` is named in `cache/delegated.jsonl` (the call, its
 handle and its session): a run that goes on with a turn a break cut off while one worked makes it
 again under its handle, from its own work as its session's file kept it, and the lead's call is
@@ -415,21 +413,22 @@ window. `to` is `@<key>` (`@gm`, and the turn's lead as `@<its definition>` whil
 `@<definition>:<words>` (`@character:Mara`, found as `delegate`'s `plays` is), or a shared window's
 name. `attach` takes what `delegate`'s does, read when the words are said.
 
-- To a session: its words go into the session's inbox and wake it, unless `wake: false` makes them a
-  payload, which waits for its next stretch and wakes nothing. A session at work takes ordinary words
-  at its next stretch, and `urgent: true` words at its next request. With `wait: true` the call waits
+- To a session: its words are submitted as Pi `rph.said` inputs and wake the session, unless `wake: false` makes them a
+  payload (`startsRun: false`), which waits for its next stretch and wakes nothing. A session at work takes ordinary words
+  at its next stretch, and `urgent: true` words at its next request. With `wait: true` the call parks durably on `rph.said`
   for the session's answer, the words its stretch ends with; it ends early where the session says
-  something back with `wait` (a question), and the answer after that comes as before. Without `wait`
+  something back with `wait` (a question), and the answer after that comes as before. If the speaker stops while waiting,
+  the target's late answer is delivered back to the speaker as passive `rph.said` words (`waited_before`). Without `wait`
   the answer comes back as words said to the speaker.
 - Into a window: the words are a line of its conversation and go to its owner and its writers, the
-  speaker never among them, as payloads unless `wake: true`. With `wait` the call answers once each
+  speaker never among them, as payloads unless `wake: true`. With `wait` the call parks durably and answers once each
   member it woke has ended its stretch, with their words, or early on a member's question into the
   window. A reader of the window is never handed them and never woken: it sees them in the window,
   with what else changed since it last looked.
 
 `listen {from?, until?}` gives the words said to the caller, and into the windows it owns or writes,
-that it has not heard. `from` names whose; `until` waits until the sessions it names are idle; with
-neither, it waits for the next words while what the caller woke is at work, and answers at once when
+that it has not heard (omitting any already-placed `rph.said` entries it consumes so they are never laid twice). `from` names whose; `until` waits until the sessions it names are idle; with
+neither, it parks durably on `rph.heard` for the next words while what the caller woke is at work, and answers at once when
 nothing waits and nothing it woke is at work.
 
 `speaks:` narrows whom a definition's agents speak to: `@`-patterns of sessions (`"@character:*"`,
@@ -814,13 +813,14 @@ the turn's prompt does not hold, each with where it is and its size in tokens (`
 an entry the prompt holds is named, with its size, by the prompt map.
 
 A standing session is a root session of its own, `st-<key>`, each character of its key outside
-letters, digits, `_` and `-` written `-` (`st-character-c-12`). Its database is where the host's
-`durable` port places that session (on the folder host `sessions/st-<key>/rph.sqlite`), and its lines
+letters, digits, `_` and `-` written `-` (`st-character-c-12`). Its database is the chat's database where the host's
+`durable` port places it, and its lines
 are kept there as any root session's, each stretch an entry under the last line of the stretch it
 goes on from. The database holds the session's work (including each stretch's window in `rph.window`, while still
-reading earlier builds' `rph.stretch-window` and `rph.window-text` documents) and, beside it, its
-stretches and its inbox. Words said to a turn's lead while no run of it works wait in the host's
-store (`standing/<chat>/<key>/`) for its next run, which is handed them in its first request.
+reading earlier builds' `rph.stretch-window` and `rph.window-text` documents), its stretches, and queued words said to it
+or to a turn's lead between runs as Pi `rph.said` input submissions (untaken items left by an earlier build in `rph.inbox`
+or the host store's `standing/<chat>/<key>/` are submitted once idempotently; words of a swiped turn are held in an
+`rph.said` document on `turnLeft` and re-submitted passively on `turnShown`).
 
 Beside a job's record, the host's store keeps RPH's own record of what the job spent,
 `jobs/spent/<job>` (on the folder host `host/user/<hash>/store/jobs/spent/<job>.json`): what its own

@@ -1,20 +1,14 @@
-// A restart in the middle of each kind of wait, written before the change that makes every wait a
-// call parked in Pi's record (the patch's design, 4.01-pi.md section 6.2, E; task 4.89, its design's
-// section 7). The process is killed while it waits (this file run again as that process,
-// `WAITS_CHILD`, the case in `WAITS_CASE`); over the folder it left, the wait is to end as it would
-// have: a lead's `say` that waits is answered by the GM's piece, a wait into a window by every member
-// it woke, a `task` by both its pieces with the one that had ended not run again, a person's
-// question by the GM's words, the owner's approval asked again and the call run, a `listen` by what
-// it waited for; a session the owner paused stays held. Today a restart leaves a turn's or a piece's
-// run parked to be taken up, but answers each call it cut as cut off; each such case is marked as
-// failing, with that fault in its name. The person's question fails today for a second fault, task
-// 4.47's (the asker is told there is nobody above it to ask), and turns plain only with both. The
-// approval is asked of the approvals port as it stands; 4.84 changes that port's shape and this case
-// with it. The owner's pause of a session is kept past a restart, and a piece waiting for a place goes
-// on with its words at the next words to it: both hold today. A piece's helper cut by a restart is
-// `pieces-restart.test.ts`'s marked case, not repeated here. And a
-// speaker stopped while it waits on a window is given each member's late answer as words, which today
-// reach nobody. Every name and text is invented.
+// A restart in the middle of each kind of wait, with every wait parked as a call in Pi's record
+// (the patch's design, 4.01-pi.md section 6.2, E; task 4.89, its design's section 7). The process is
+// killed while it waits (this file run again as that process, `WAITS_CHILD`, the case in
+// `WAITS_CASE`); over the folder it left, each wait ends as it would have: a lead's `say` that waits
+// is answered by the GM's piece, a wait into a window by every member it woke, a `task` by both its
+// pieces with the one that had ended not run again, a person's question by the GM's words, the
+// owner's approval asked again and the call run once, a `listen` by what it waited for, a paused
+// session stays held, a piece waiting for a place takes its words at the next words to it, and a
+// speaker stopped while waiting on a window receives each member's late answer as words before its
+// next piece. A piece's helper cut by a restart is in `pieces-restart.test.ts`. Every name and text
+// is invented.
 import { expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";

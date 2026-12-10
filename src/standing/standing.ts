@@ -74,8 +74,10 @@ export interface OwnerRun extends CauseRun {
 
 /** What the standing sessions of a process are made with (RPH 3.6 gives each). */
 export interface StandingDeps {
-  /** The chat port: the line a stretch follows (`line`), the chat a branch was made from (`source`). */
-  chat: Pick<ChatPort, "line" | "source">;
+  /** The chat port: the line a stretch follows (`line`), the chat a branch was made from (`source`), and the scene a piece belongs to (`scene`). */
+  chat: Pick<ChatPort, "line" | "source" | "scene">;
+  /** Optional scene explicitly set on an active turn (`TurnRequest.scene`). */
+  turnScene?(scope: Scope): string | undefined;
   /** What a call's `plays` names (`played`), and the names nearest one it finds nobody for (`near`); without `played`, no call that names one reaches a standing session. */
   names?: Pick<NamesPort, "played" | "near">;
   /** The host store: the chat's standing keys (`standing/<chat>/keys`), and the words said to a lead while no run of it works (`standing/<chat>/<key>/inbox`). */
@@ -1729,8 +1731,13 @@ export class Standing implements StandingApi {
     const ranAt: { session: string; turn?: string } = job !== undefined ? wakerCause!.run.scope : where;
     // What its run is, once its agent is made, for what a host is shown of it should a restart leave it to be taken up: a run of its own's, or the job's whose agent stands, which goes on with it; without it, the open ends the run as one no work of this build began.
     let about: (() => RunAbout | undefined) | undefined;
+    const resolvedScene =
+      this.#d.turnScene?.(where) ??
+      (await this.#d.chat.scene?.(where).catch(() => undefined)) ??
+      (where.session !== "" ? where.session : undefined);
     const begun = await record.begin({
       turn,
+      ...(resolvedScene !== undefined ? { scene: resolvedScene } : {}),
       cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids,
       line,
       took: items.map((item) => item.id),
@@ -1821,6 +1828,10 @@ export class Standing implements StandingApi {
         }
         this.#pulse();
       };
+      const chatClosed = await this.#closedScenes(chat.user, chat.chat);
+      const shownClosed = new Set(begun.shownClosedScenes ?? []);
+      const livedScenes = new Set((begun.pieces ?? []).flatMap((piece) => (piece.scene !== undefined ? [piece.scene] : [])));
+      const pendingClosedScenes = chatClosed.filter((scene) => livedScenes.has(scene) && !shownClosed.has(scene));
       const start: StretchInput = {
         definition,
         key: session.key,
@@ -1834,7 +1845,9 @@ export class Standing implements StandingApi {
         stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
         held: begun.held,
         rules: { fired: begun.fired, ...(begun.older === true ? { older: true } : {}), fire: (key) => void record.fired(stretch.id, [key]).catch((error: unknown) => this.#d.log.warn("A rule given to a standing session could not be kept with its record; a later stretch may be given it again.", { key: session.key, stretch: stretch.id, error: errorText(error) })) },
-        window: { ...(begun.window !== undefined ? { kept: begun.window } : {}) },
+        window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), ...(begun.pieces !== undefined ? { pieces: begun.pieces } : {}) },
+        ...(resolvedScene !== undefined ? { scene: resolvedScene } : {}),
+        ...(pendingClosedScenes.length > 0 ? { closedScenes: pendingClosedScenes } : {}),
         ...(waker !== undefined && (!("owner" in waker.from) || waker.window !== undefined) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
         ...(weighty ? { weighty: true as const } : {}),
         ...(inboxPart !== undefined ? { inboxPart } : {}),
@@ -1885,10 +1898,24 @@ export class Standing implements StandingApi {
         }
       } else {
         // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
-        const input = stretch.stopped ? undefined : joined([made.handed, inboxText(inboxPart, items.map((item) => entryOf(item, item.waits === true || this.#waited(chat, item.id))))]);
-        // Its input is its first message, what it is handed in it things of its window.
-        const first = input === undefined ? undefined : made.input !== undefined ? { messages: [await made.input(input)] } : { message: input };
-        if (first !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
+        const inboxEntries = items.map((item) => entryOf(item, item.waits === true || this.#waited(chat, item.id)));
+        let shownClosedNow: string[] | undefined;
+        let first: { messages: import("@earendil-works/pi-ai").Message[] } | { message: string } | undefined;
+        if (!stretch.stopped) {
+          if (made.input !== undefined) {
+            const built = await made.input(made.handed, inboxEntries);
+            first = { messages: [built.message] };
+            shownClosedNow = built.shownClosedScenes;
+          } else {
+            first = { message: joined([made.handed, inboxText(inboxPart, inboxEntries)]) };
+          }
+        }
+        if (first !== undefined && !stretch.stopped) {
+          await record.handed(stretch.id, made.items);
+          if (shownClosedNow !== undefined && shownClosedNow.length > 0) {
+            await record.markScenesClosedShown?.(stretch.id, shownClosedNow);
+          }
+        }
         if (first === undefined || stretch.stopped) status = "stopped";
         else {
           // Begun and heard where its input is laid, in the same step: a stretch stopped before it is never shown to have heard the words it gives back.
@@ -1919,6 +1946,9 @@ export class Standing implements StandingApi {
           }
           if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
         }
+      }
+      if (status === "done" && !givenBack && !stretch.stopped && stretch.left !== true && made.compactAtClose !== undefined) {
+        await made.compactAtClose();
       }
       const tokens = made.runner.windowSize().tokens;
       await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null }, ...(givenBack ? { givenBack: true as const } : {}), ...(piRun !== undefined && (stretch.work === undefined || givenBack) ? { keepLive: true as const } : {}) });
@@ -3097,6 +3127,19 @@ export class Standing implements StandingApi {
     void going.then(() => this.#going.delete(going));
   }
 
+  async sceneClosed(user: string, chat: string, scene: string): Promise<void> {
+    if (scene === "") return;
+    await this.#d.store.update({ user }, closedScenesKey(chat), (current) => {
+      const list = Array.isArray(current) ? current.filter((one): one is string => typeof one === "string") : [];
+      return (list.includes(scene) ? list : [...list, scene]) as unknown as JsonValue;
+    });
+  }
+
+  async #closedScenes(user: string, chat: string): Promise<string[]> {
+    const raw = await this.#d.store.get({ user }, closedScenesKey(chat));
+    return Array.isArray(raw) ? raw.filter((one): one is string => typeof one === "string") : [];
+  }
+
   async #until(changed: Promise<void>, signal: AbortSignal): Promise<void> {
     if (signal.aborted) return;
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -3125,6 +3168,10 @@ function chatKeys(chat: string): string {
 
 function leadInbox(chat: string, key: SessionKey): string {
   return `standing/${chatSegment(chat)}/${keySegment(key)}/inbox`;
+}
+
+function closedScenesKey(chat: string): string {
+  return `standing/${chatSegment(chat)}/closed-scenes`;
 }
 
 /**
@@ -3165,7 +3212,7 @@ function storedWords(value: JsonValue | undefined): StoredWord[] {
 }
 
 function heardOf(item: InboxItem): Heard {
-  return { item: item.id, from: item.from, text: item.text, turn: item.turn, ...(item.window !== undefined ? { window: item.window } : {}), urgent: item.urgent, at: item.at };
+  return { item: item.id, from: item.from, text: item.text, ...(item.attached.length > 0 ? { attached: item.attached.map((one) => ({ ...one })) } : {}), turn: item.turn, ...(item.window !== undefined ? { window: item.window } : {}), urgent: item.urgent, at: item.at };
 }
 
 function heardEvent(heard: Heard, wake: boolean, taken: "start" | "request" | "listen"): TraceEvent {

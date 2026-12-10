@@ -290,7 +290,7 @@ const TAG_TURNS = "---\ndescription: Fixture turns of a tag check.\nformat: line
 const LONG_NOTE = "Fixture note: the harbour wall has a crack below the third bollard, the tide gauge reads high, the keeper wants a mason. ".repeat(40);
 const NOTED: Step = { call: "todo", args: { items: [{ text: LONG_NOTE, done: false }] } };
 const CHIEF_SAVE = SAVE.replace("agents: [lead]", "agents: [chief]");
-const SUMMARY_SAYS: StepClass = { marker: "Write what the lead must still have", steps: [{ text: "Fixture summary: three notes on the harbour wall were made." }] };
+const SUMMARY_SAYS: StepClass = { marker: "Write what this session must still have", steps: [{ text: "Fixture summary: three notes on the harbour wall were made." }] };
 
 /** The runs' cases, each played on every kind of `RUN_KINDS` it does not leave out. */
 const RUN_CASES: { name: string; run: Omit<Case, "name" | "connection" | "key">; without?: readonly string[] }[] = [

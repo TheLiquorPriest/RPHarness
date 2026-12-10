@@ -216,7 +216,7 @@ const CHECKS: Readonly<Record<string, (requests: readonly Wired[]) => void>> = {
   // The run's own older calls at a refusal (4.86): summarized, and the request made again with the summary in their place.
   "too-long-run": (requests) => {
     const [refused, summary, again] = requests.slice(-3);
-    expect(holds(summary, "Write what the lead must still have")).toBe(true);
+    expect(holds(summary, "Write what this session must still have")).toBe(true);
     expect(holds(refused, "Fixture summary: three lines on the wall were noted.")).toBe(false);
     expect(holds(again, "Fixture summary: three lines on the wall were noted.")).toBe(true);
   },

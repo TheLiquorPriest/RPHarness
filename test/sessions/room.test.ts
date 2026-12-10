@@ -27,7 +27,7 @@ afterEach(async () => {
 const NOTE = "Fixture note: the harbour wall has a crack below the third bollard, the keeper wants a mason. ".repeat(30);
 const noted = (n: number): Reply => call("todo", { items: [{ text: `${NOTE}n${n}`, done: false }] }, `c-${n}`);
 const SUMMARY = "Fixture summary: two lines on the harbour wall were noted.";
-const COMPACTION_WORDS = "Write what the lead must still have after the detail is gone";
+const COMPACTION_WORDS = "Write what this session must still have after the detail is gone";
 /** The carried part's heading of a summary of a run's own work, as the request after it lays it. */
 const RUN_SUMMARY_HEADING = "# Your earlier work in this run, in short";
 /** Every text a request carried, joined. */

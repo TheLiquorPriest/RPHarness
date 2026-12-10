@@ -48,6 +48,7 @@ import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { PromptPart } from "../files/api";
 import type { SaidData } from "../durable/said";
+import type { InboxEntry } from "../standing/inbox";
 import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -60,7 +61,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, NetCompactPlan, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 import { sentOf } from "../durable/edits";
 import type { RunCompactor } from "../sessions/compact";
@@ -315,6 +316,10 @@ export interface RunnerOptions {
   cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
   /** Shared window whose line woke this piece of work, passed through on every `ToolCtx.wakingWindow`. */
   wakingWindow?: string;
+  /** The net (`4.51 (e)`): mid-work threshold (`compactAtWorkTokens`) and planner over active pieces. */
+  net?: { work?: number | null; plan(threshold: number, mode: "work" | "close", heldTokens: number): Promise<NetCompactPlan | undefined> };
+  /** Passes attachments on externally steered `rph.said` entries through the recipient's attachment door (`4.51`). */
+  doorSaid?(entries: readonly InboxEntry[], inboxPart: PromptPart | undefined, timestamp: number): Promise<Message | undefined>;
   /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid`. */
   inboxPart?: PromptPart;
   /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
@@ -705,6 +710,8 @@ export class AgentRunner {
           }
         : {}),
       gate: () => this.#gate(),
+      checkNet: () => this.#checkNet(),
+      ...(options.doorSaid !== undefined ? { doorSaid: options.doorSaid } : {}),
       laid: () => ({ fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
       laidOpening: (opening) => {
         if (this.#loopOpening.first) this.#opening = opening;
@@ -1400,20 +1407,6 @@ export class AgentRunner {
       }
       const point = this.#o.point;
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
-      // A start that goes on from earlier work, weighed as its first request is about to go, the point's work done: past its room it is not sent, and the work ends refused with its size.
-      const room = stint?.room;
-      if (stint !== undefined && room !== undefined && stint.halt === undefined) {
-        stint.room = undefined;
-        const start = requestTokens(this.#prefilled(stint, this.#request()), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
-        if (start > room.tokens) {
-          stint.tooLarge = { start, room: room.tokens };
-          // The work as it stood before the start: what the start was to add is taken out; what the point did before it stands.
-          const added = room.added;
-          if (added === "start") this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.from);
-          else if (added !== undefined && added.length > 0) this.#pi.state.messages = this.#pi.state.messages.filter((message) => !added.includes(message));
-          throw new Error(room.refused(start));
-        }
-      }
       // The tools loaded by search that its model is offered now are what its work declares: one loaded or brought back since its last request, or one a handoff or a summary left out, is declared after its work so far; one let go is taken away there; one whose declaration is no longer what the work declares (its host changed it) is taken away and declared again as it stands now.
       if (this.#loads) {
         const declared = this.#declaredInWork();
@@ -1446,6 +1439,19 @@ export class AgentRunner {
       await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
+      // A start that goes on from earlier work, weighed as its first request is about to go, after Pi Durable's threshold compaction and the run's point did what they do: past its room it is not sent, and the work ends refused with its size.
+      const room = stint?.room;
+      if (stint !== undefined && room !== undefined && stint.halt === undefined) {
+        stint.room = undefined;
+        const start = requestTokens(this.#prefilled(stint, this.#request()), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+        if (start > room.tokens) {
+          stint.tooLarge = { start, room: room.tokens };
+          const added = room.added;
+          if (added === "start") this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.from);
+          else if (added !== undefined && added.length > 0) this.#pi.state.messages = this.#pi.state.messages.filter((message) => !added.includes(message));
+          throw new Error(room.refused(start));
+        }
+      }
       return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
       if (!(error instanceof ProviderRefused) && stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
@@ -1746,6 +1752,29 @@ export class AgentRunner {
     this.#o.point?.replaceFixed?.(prev, message);
   }
 
+  /** Call number at which mid-work net compaction was last checked/armed, preventing repeat triggers on the same call if declined. */
+  #netCheckedCall = -1;
+
+  /** Mid-work net check (`4.51 (e)`): if `sizes.compactAtWorkTokens` is set and held tokens pass it, arm Pi Durable blocking compaction over the oldest active pieces. */
+  async #checkNet(): Promise<boolean> {
+    const net = this.#o.net;
+    const threshold = net?.work;
+    const stint = this.#stint;
+    if (net === undefined || typeof threshold !== "number" || threshold <= 0 || stint === undefined || stint.halt !== undefined) return false;
+    if (this.#netCheckedCall === this.#calls) return false;
+    const heldTokens = this.windowSize().tokens;
+    if (heldTokens <= threshold) return false;
+    this.#netCheckedCall = this.#calls;
+    const plan = await net.plan(threshold, "work", heldTokens);
+    if (plan === undefined) return false;
+    return (await this.#pi.armNet?.(plan)) === true;
+  }
+
+  /** Runs an idle net compaction on Pi Durable (`4.51 (e)`, at close). */
+  async compactNet(plan: NetCompactPlan): Promise<boolean> {
+    return (await this.#pi.compactNet?.(plan)) ?? false;
+  }
+
   /**
    * Pi Durable's `CompactionTask.beforeCompact` handler: rescue-first on blocking threshold (`Q13`),
    * then fork-based save, earlier turns, and `Summarizer` via `RunCompactor`. Never returns
@@ -1755,8 +1784,8 @@ export class AgentRunner {
     const compaction = this.#o.compaction;
     const stint = this.#stint;
     if (compaction === undefined) return { kind: "decline" };
-    // Rescue first on blocking threshold compaction if rescuable tool results bring the request within room (`Q13`).
-    if (input.blocking && input.piReason === "threshold" && this.#o.point?.rescue !== undefined && stint !== undefined && stint.halt === undefined) {
+      // Rescue first on blocking threshold compaction if rescuable tool results bring the request within room (`Q13`), except for net compactions (`4.51 (e)`).
+      if (input.blocking && input.piReason === "threshold" && input.net === undefined && this.#o.point?.rescue !== undefined && stint !== undefined && stint.halt === undefined) {
       const rescued = await this.#rescuePoint(stint, this.#o.point, undefined, input.before);
       if (stint.halt !== undefined) return { kind: "decline" };
       if (rescued?.fits === true) {
@@ -1769,7 +1798,7 @@ export class AgentRunner {
       const live = this.#context[i];
       return live !== undefined && sentOf(live) === sentOf(msg) ? live : msg;
     });
-    const decision = await compaction.beforeCompact({ ...input, start });
+    const decision = await compaction.beforeCompact({ ...input, start, ...(stint?.room !== undefined ? { roomTokens: stint.room.tokens } : {}) });
     if (decision.earlierUpdated !== undefined) this.#replaceFixed(decision.earlierUpdated.replaces, decision.earlierUpdated.message);
     if (stint !== undefined && (decision.kind === "summary" || decision.madeRoom === true)) stint.overflowMadeRoom = true;
     return decision;

@@ -176,8 +176,8 @@ function rowFields(row: LedgerRow): JsonObject {
     name: row.name,
     tokens: row.tokens,
     age: row.age,
-    ...row.what,
     [row.kind]: true,
+    ...row.what,
     [row.state]: true,
     ...(row.note !== undefined ? { note: row.note } : {}),
     ...(row.left !== undefined ? { [row.left]: true } : {}),
@@ -283,9 +283,18 @@ const LIST_DATA = {
   ],
 };
 
+/** The ledger line name for a row's kind: `piece_item`, `scene_item`, `thinking_item`, else `item`. */
+function itemLine(row: LedgerRow, lines: Words): string | undefined {
+  const fields = rowFields(row);
+  if (row.kind === "piece") return lines("piece_item", fields) ?? lines("item", fields);
+  if (row.kind === "scene") return lines("scene_item", fields) ?? lines("item", fields);
+  if (row.kind === "thinking") return lines("thinking_item", fields) ?? lines("item", fields);
+  return lines("item", fields);
+}
+
 /** The window's list as a value: its items' fields as their lines name them, loaded tools last. */
 function listOf(window: Window | undefined, loads: LoadedTools | undefined): JsonValue {
-  const { rows, tokens } = window?.ledger() ?? { rows: [], tokens: 0 };
+  const { rows, tokens } = window?.ledger() ?? { rows: [], tokens: 0, underWay: { words: 0, thinking: 0, args: 0, answers: 0 } };
   return { tokens, items: [...rows.map(rowFields), ...(loads?.list() ?? []).map(toolRow)] };
 }
 
@@ -345,10 +354,16 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       if (shared.asked && !own && toolAsks.length === 0) return { ...answer(shared.lines.join("\n"), shared.refused), data: { lines: told } };
       if (window === undefined) return answer([...shared.lines, words("no_window")].filter((line) => line !== undefined && line !== "").join("\n"), true);
       if (!own && toolAsks.length === 0) {
-        const { rows, tokens } = window.ledger();
+        const { rows, tokens, underWay } = window.ledger();
         const tools = ctx.loads?.list() ?? [];
-        if (rows.length === 0 && tools.length === 0) return { ...answer(lines("nothing")), data: listOf(window, ctx.loads) };
-        const listed = [lines("ledger", { count: rows.length + tools.length, tokens }), ...rows.map((row) => lines("item", rowFields(row))), ...tools.map((tool) => lines("item", toolRow(tool)))];
+        const hasUnderWay = underWay.words + underWay.thinking + underWay.args + underWay.answers > 0 || rows.some((row) => row.kind === "piece");
+        if (rows.length === 0 && tools.length === 0 && !hasUnderWay) return { ...answer(lines("nothing")), data: listOf(window, ctx.loads) };
+        const listed = [
+          lines("ledger", { count: rows.length + tools.length, tokens }),
+          ...rows.map((row) => itemLine(row, lines)),
+          ...tools.map((tool) => lines("item", toolRow(tool))),
+          ...(hasUnderWay ? [lines("under_way", { ...underWay })] : []),
+        ];
         return { ...answer(listed.filter((line): line is string => line !== undefined && line !== "").join("\n")), data: listOf(window, ctx.loads) };
       }
       const outcome = own ? await window.ask(asked, ctx.callId) : undefined;

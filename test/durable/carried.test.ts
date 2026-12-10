@@ -24,7 +24,7 @@ afterEach(async () => {
 
 /** A reserve as large as the scripted model's window less one: every first call is past it. */
 const TIGHT = "compaction:\n  reserveTokens: 63999\n  keepTurns: 2\n";
-const COMPACTION_WORDS = "Write what the lead must still have after the detail is gone";
+const COMPACTION_WORDS = "Write what this session must still have after the detail is gone";
 
 test("a session on the seat compacts: the rule's call first, then the summary in the older turns' place, and the run goes on; started again, the next turn carries the newest summary", async () => {
   const s = (open = await stage({

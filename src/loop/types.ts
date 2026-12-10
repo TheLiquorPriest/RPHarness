@@ -11,6 +11,7 @@ import type { Fired } from "./rules";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { OpeningKey } from "../durable/context";
 import type { SaidData } from "../durable/said";
+import type { InboxEntry } from "../standing/inbox";
 import type { PromptPart } from "../files/api";
 import type { KeptWindow } from "./window";
 import type { AgentSpan } from "./telemetry";
@@ -118,6 +119,10 @@ export interface AgentWork {
   inboxPart?: PromptPart;
   /** Called when Pi places externally admitted `rph.said` entries during a busy run (urgent steers at `postTools`). */
   onExternalSaid?: (items: readonly SaidData[]) => void;
+  /** Arms a blocking net compaction on Pi Durable for the next `GenerationTask.prepare` (`4.51 (e)`, mid-work). */
+  armNet?(plan: NetCompactPlan): Promise<boolean>;
+  /** Runs an idle net compaction on Pi Durable (`4.51 (e)`, at close) via `handle.compact("net")`. */
+  compactNet?(plan: NetCompactPlan): Promise<boolean>;
 }
 
 /** Submission options for an awaited helper's run: idempotent request id, parent notification, and admission signal. */
@@ -221,6 +226,10 @@ export interface LoopOptions {
   prepareRequest?(request: { context: { messages: Message[] }; model: Model<Api>; thinkingLevel: ModelThinkingLevel }): Promise<AgentRequestUpdate | undefined>;
   /** At the gate before each request (a seat's `beforeTurn`), before the request is laid: the runner's steps that change what it carries (the owner's hold and words, a change told, what is handed again, the run's point, the room of a start, the tools offered now). */
   gate?(): Promise<void>;
+  /** Mid-work net check run right after `Seat.sync` finishes before returning from `beforeTurn` (`4.51 (e)`). Returns true when net compaction was armed so the gate yields once and `GenerationTask.prepare` re-resolves `AgentDoc.compaction`. */
+  checkNet?(): Promise<boolean>;
+  /** Passes attachments on externally steered `rph.said` entries through the recipient's attachment door (`4.51`), returning the formatted message when any attachment was doored. */
+  doorSaid?(entries: readonly InboxEntry[], inboxPart: PromptPart | undefined, timestamp: number): Promise<Message | undefined>;
   /** The run's fixed context, the agent's own work, and what follows them for this request alone (a prefilled start); the opening comes from Pi's baseline `SystemEntry`. */
   laid?(): { fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] };
   /** Told the baseline opening `SystemMessage` Pi laid for the request about to go out (`first: true`), so the runner measures and keeps it. */
@@ -914,6 +923,25 @@ export interface CompactionMemo {
   set(name: string, value: JsonValue): Promise<void>;
 }
 
+/** Metadata for a net compaction (`4.51 (e)`): threshold passed, piece names being summarized, their combined tokens, and the `net_before` / `net_done` words. */
+export interface NetCompactInfo {
+  at: number;
+  names: readonly string[];
+  tokens: number;
+  netBefore: string;
+  formatDone(summaryTokens: number): string;
+}
+
+/** Plan for a net compaction (`4.51 (e)`), either mid-work (blocking before next call) or at close (idle after stretch ends). */
+export interface NetCompactPlan {
+  /** Entry ID of the first kept entry (the boundary where Pi Durable cuts). */
+  firstKeptEntryId?: number;
+  /** Latest entry ID of the last summarized piece, used when summarizing all earlier pieces so the cut lands on the first candidate after it. */
+  afterEntryId?: number;
+  mode: "work" | "close";
+  info: NetCompactInfo;
+}
+
 /** What a seat's `beforeCompact` hook hands the runner's compaction handler (`4.86`). */
 export interface BeforeCompactInput {
   /** RPH's reason mapped from Pi's trigger and whether the compaction blocks the run. */
@@ -938,6 +966,10 @@ export interface BeforeCompactInput {
   memo: CompactionMemo;
   /** Aborts if the compaction task or run is stopped/closed. */
   signal?: AbortSignal;
+  /** Present when this compaction was triggered by the net (`sizes.compactAtWorkTokens` / `sizes.compactAtCloseTokens`). */
+  net?: NetCompactInfo;
+  /** Room ceiling (`WorkOptions.room.tokens`) when weighing a start that goes on from earlier work: if the uncompacted tail alone already exceeds it, summarizing older work cannot make the start fit. */
+  roomTokens?: number;
 }
 
 /** What the runner's compaction handler answers to `beforeCompact`: decline, or a summary with RPH's model messages and metadata. */

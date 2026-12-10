@@ -6,7 +6,7 @@
 // refused under its provider's policy.
 import { joined } from "../agents/attachments";
 import type { DefinitionRun, Log, ModelsApi, RunAs, RunScope, RunsOnResolved, Sampling } from "../contract";
-import type { DefinitionLimits, Guidance, LinesPart, PromptPart, SkillChoices, TemplatePart } from "../files/api";
+import type { DefinitionLimits, DefinitionSizes, Guidance, LinesPart, PromptPart, SkillChoices, TemplatePart } from "../files/api";
 import type { RunnerTexts, RunsOn } from "../loop";
 import { connectionNamed } from "../model/runs-on";
 import type { ModelSource, UserChoice } from "../model/source";
@@ -90,6 +90,8 @@ export interface RunMeans {
   skills: SkillChoices | undefined;
   /** How many jobs whose first agent it is run at once; none where nothing sets it: no limit of its own. */
   jobsAtOnce: number | undefined;
+  /** Its window sizing keys from `context.yml` (`sizes.*`, 4.51), where any are set. */
+  sizes?: DefinitionSizes;
 }
 
 /** Each sampling key as an agent's files write it (`topP`), with the name providers take it by (`top_p`). */
@@ -145,6 +147,7 @@ export async function runMeans(d: RunsOnDeps, agent: string, run: RunAs): Promis
     sampling: Object.keys(sampling).length > 0 ? (sampling as Sampling) : undefined,
     skills: read.definition?.skills,
     jobsAtOnce: resolved.jobsAtOnce?.value,
+    ...(read.definition?.sizes !== undefined ? { sizes: read.definition.sizes } : {}),
     resolved,
   };
 }

@@ -72,6 +72,7 @@ import { AssistantEntry, CompactionEntry, CompactionTask, ConversationIdle, Inbo
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { contentText, createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
+import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type SubmissionNotify, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -85,7 +86,7 @@ import type { AgentSpan } from "../loop/telemetry";
 import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
-import { isEmptyAnswer, type BeforeCompactDecision, type CompactionMemo, type CompactionTerms, type HelperSubmit, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type OpeningSection, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { isEmptyAnswer, type BeforeCompactDecision, type CompactionMemo, type CompactionTerms, type HelperSubmit, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type NetCompactPlan, type OpeningSection, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
 import { madeAs } from "../loop/runner";
 import { placed } from "../harness/requests";
 import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
@@ -1038,11 +1039,13 @@ export class Seat {
     let initialCompactionHead: number | undefined;
     if (start.fresh) {
       const raw = [...(start.view ?? [])];
-      if (start.view !== undefined && earlier(await (await this.#conversation(conversation, context)).context(context))) {
+      const now = start.view !== undefined ? await (await this.#conversation(conversation, context)).context(context) : undefined;
+      if (now !== undefined && earlier(now)) {
         view = everyResult(raw);
         begin = { from: "carry-view", work: raw };
       } else {
         view = raw;
+        if (now?.head?.kind === CompactionEntry.kind) initialCompactionHead = now.head.id as number;
         begin = start.view !== undefined ? { from: "view" } : { from: "fresh" };
       }
     } else {
@@ -1672,6 +1675,151 @@ export class Seat {
     const rawData = view.head.data;
     const data: JsonObject = typeof rawData === "object" && rawData !== null && !Array.isArray(rawData) ? (rawData as JsonObject) : {};
     loop.adoptCompaction({ headId, fixed, work, data });
+  }
+
+  /** Computes the exact Pi `keepRecentTokens` and current Pi `estimateContext` for a net compaction cut (`4.51 (e)`). */
+  #netCut(view: ContextView, plan: NetCompactPlan, loop: SeatWork): { keepRecentTokens: number; piEstimate: number } | undefined {
+    const start = view.head === undefined ? 0 : 1;
+    const isCandidate = (idx: number): boolean => {
+      const first = view.contributions[idx]?.[0];
+      return first !== undefined && (first.role === "user" || first.role === "assistant");
+    };
+    let cutIndex: number | undefined;
+    for (let i = start; i < view.entries.length; i += 1) {
+      const id = view.entries[i]!.id as number;
+      if (!isCandidate(i)) continue;
+      if (plan.firstKeptEntryId !== undefined) {
+        if (id >= plan.firstKeptEntryId) {
+          cutIndex = i;
+          break;
+        }
+      } else if (plan.afterEntryId !== undefined) {
+        if (id > plan.afterEntryId) {
+          cutIndex = i;
+          break;
+        }
+      }
+    }
+    if (cutIndex === undefined) {
+      // Mid-work before `placeAfterGate` appends the current stretch's input: keep the incoming tail entry (`keepRecentTokens: 1`) so all entries currently in `view` up to `afterEntryId` are summarized.
+      if (plan.mode !== "work" || plan.afterEntryId === undefined) return undefined;
+      let hasAny = false;
+      for (let i = start; i < view.entries.length; i += 1) {
+        if ((view.contributions[i]?.length ?? 0) > 0) {
+          hasAny = true;
+          break;
+        }
+      }
+      if (!hasAny) return undefined;
+      const estimate = loop.estimate();
+      let measured: Message | undefined;
+      const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
+      for (let i = view.entries.length - 1; i >= 0 && measured === undefined; i -= 1) {
+        if (view.entries[i]!.id <= after) continue;
+        measured = (view.contributions[i] ?? []).findLast((m) => m.role === "assistant" && calculateContextTokens(m.usage) > 0);
+      }
+      const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
+      let piEstimate = measured !== undefined && measured.role === "assistant" ? calculateContextTokens(measured.usage) : 0;
+      for (const m of view.messages.slice(from)) piEstimate += estimateMessageTokens(m, estimate);
+      return { keepRecentTokens: 1, piEstimate: Math.max(1, piEstimate) };
+    }
+    if (cutIndex <= start) return undefined;
+    let hasPrefix = false;
+    for (let i = start; i < cutIndex; i += 1) {
+      if ((view.contributions[i]?.length ?? 0) > 0) {
+        hasPrefix = true;
+        break;
+      }
+    }
+    if (!hasPrefix) return undefined;
+    const estimate = loop.estimate();
+    const lastWork = plan.mode === "work" ? loop.laidNow().work.at(-1) : undefined;
+    let lastUserIdx = -1;
+    if (lastWork?.role === "user") {
+      for (let i = view.contributions.length - 1; i > cutIndex; i -= 1) {
+        if (view.contributions[i]?.[0]?.role === "user") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+    }
+    let keepRecentTokens = 0;
+    for (let i = cutIndex; i < view.contributions.length; i += 1) {
+      let entryTokens = 0;
+      for (const m of view.contributions[i] ?? []) entryTokens += estimateMessageTokens(m, estimate);
+      if (i === lastUserIdx && lastWork !== undefined) {
+        entryTokens = Math.max(entryTokens, estimateMessageTokens(lastWork, estimate));
+      }
+      keepRecentTokens += entryTokens;
+    }
+    // Mirror Pi Durable's `estimateContext(view, [], estimate)` so our temporary blocking threshold always triggers regardless of provider usage reporting.
+    let measured: Message | undefined;
+    const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
+    for (let i = view.entries.length - 1; i >= 0 && measured === undefined; i -= 1) {
+      if (view.entries[i]!.id <= after) continue;
+      measured = (view.contributions[i] ?? []).findLast((m) => m.role === "assistant" && calculateContextTokens(m.usage) > 0);
+    }
+    const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
+    let piEstimate = measured !== undefined && measured.role === "assistant" ? calculateContextTokens(measured.usage) : 0;
+    for (const m of view.messages.slice(from)) piEstimate += estimateMessageTokens(m, estimate);
+    return { keepRecentTokens: Math.max(1, keepRecentTokens), piEstimate: Math.max(1, piEstimate) };
+  }
+
+  /** Arms a blocking net compaction on Pi Durable for the next `GenerationTask.prepare` (`4.51 (e)`, mid-work). */
+  async armNet(loop: SeatWork, plan: NetCompactPlan): Promise<boolean> {
+    if (!loop.hasCompaction) return false;
+    await this.#ready.get(loop);
+    const handle = await this.#conversation(loop.conversation, this.own);
+    const view = await handle.context(this.own);
+    const cut = this.#netCut(view, plan, loop);
+    if (cut === undefined) return false;
+    const model = loop.configuredModel;
+    if (model.contextWindow <= 0) return false;
+    const agent = await handle.agent(this.own);
+    const modelKey = agent.model !== undefined ? `${agent.model.provider}/${agent.model.modelId}` : `${model.provider}/${model.id}`;
+    // Setting `reserveTokens = model.contextWindow` makes `blocking = 0` so Pi Durable's `thresholdCompaction` triggers blocking compaction immediately on this prepare, while `RunCompactor` still uses RPH's own reserve setting and `beforeCompact` restores the normal policy in `finally`.
+    const reserveTokens = model.contextWindow;
+    const policy: CompactionSettings = {
+      enabled: true,
+      reserveTokens,
+      keepRecentTokens: cut.keepRecentTokens,
+      backgroundTokens: 0,
+      modelOverrides: { [modelKey]: { enabled: true, reserveTokens, keepRecentTokens: cut.keepRecentTokens, backgroundTokens: 0 } },
+    };
+    loop.setPendingNet(plan.info);
+    await handle.configure({ compaction: policy }, this.own);
+    return true;
+  }
+
+  /** Runs an idle net compaction on Pi Durable (`4.51 (e)`, at close) via `handle.compact("net")` and adopts the resulting `CompactionEntry`. */
+  async compactNet(loop: SeatWork, plan: NetCompactPlan): Promise<boolean> {
+    if (!loop.hasCompaction) return false;
+    await this.#ready.get(loop);
+    const handle = await this.#conversation(loop.conversation, this.own);
+    const view = await handle.context(this.own);
+    const cut = this.#netCut(view, plan, loop);
+    if (cut === undefined) return false;
+    const model = loop.configuredModel;
+    const modelKey = `${model.provider}/${model.id}`;
+    const normal = loop.compactionPolicy(model);
+    const policy: CompactionSettings = {
+      ...normal,
+      enabled: true,
+      keepRecentTokens: cut.keepRecentTokens,
+      backgroundTokens: 0,
+      modelOverrides: { [modelKey]: { enabled: true, keepRecentTokens: cut.keepRecentTokens, backgroundTokens: 0 } },
+    };
+    loop.setPendingNet(plan.info);
+    await handle.configure({ compaction: policy }, this.own);
+    try {
+      const taskId = await handle.compact("net", this.own);
+      await this.harness.waitForTask(taskId, this.own);
+      await this.adoptCompaction(loop);
+      return true;
+    } finally {
+      loop.setPendingNet(undefined);
+      await handle.configure({ compaction: loop.compactionPolicy() }, this.own).catch(() => undefined);
+    }
   }
 
   /** Watches a non-blocking (background) compaction task's write submission and emits `compaction_unplaced` if Pi drops it stale (`Q5`). */
@@ -3625,6 +3773,7 @@ export class Seat {
                   await api.memo(name, value as never, hookContext);
                 },
               };
+              const pendingNet = loop.pendingNet;
               let decision: BeforeCompactDecision;
               try {
                 decision = await awaitWithContext(
@@ -3639,6 +3788,7 @@ export class Seat {
                     ...(window !== undefined ? { window } : {}),
                     forkSave,
                     memo,
+                    ...(pendingNet !== undefined ? { net: pendingNet } : {}),
                     ...(hookContext.abortSignal !== undefined ? { signal: hookContext.abortSignal } : {}),
                   }),
                   hookContext,
@@ -3647,6 +3797,11 @@ export class Seat {
                 if (hookContext.abortSignal?.aborted === true) throw error;
                 this.#report({ kind: "extension_error", error });
                 return { kind: "decline" };
+              } finally {
+                if (pendingNet !== undefined) {
+                  loop.setPendingNet(undefined);
+                  await handle.configure({ compaction: loop.compactionPolicy() }, this.own).catch(() => undefined);
+                }
               }
               if (decision.kind === "decline") return { kind: "decline" };
               if (!blocking && reason === "background") this.#watchBackgroundCompaction(api.taskId, loop, decision.before);
@@ -3898,7 +4053,7 @@ function givenAs(entry: { data?: unknown } | undefined): unknown {
  * words (`CUT_RESULTS`). A result Pi made up for a call whose task still works (`under`) is none:
  * the call's own comes, at its round's end.
  */
-function workLaid(view: ContextView, under: ReadonlySet<string>, inbox?: PromptPart): { message: Message; source: LaidRequest["sources"][number] }[] {
+export function workLaid(view: ContextView, under: ReadonlySet<string>, inbox?: PromptPart): { message: Message; source: LaidRequest["sources"][number] }[] {
   const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
   const laid = requestLaid(view, { first: true, keyOf: () => undefined, notices: undefined, ...(inbox !== undefined ? { inbox } : {}), words: {}, cut: (message) => CUT_RESULTS.add(message) });
   const nonSystem = laid.messages.flatMap((message, at) => {

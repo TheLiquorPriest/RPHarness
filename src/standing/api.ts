@@ -22,7 +22,7 @@ import type { TextChannel } from "../loop/channel";
 import type { AgentRunner, WorkOptions } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { WorkMaker, LoopToolResult } from "../loop/types";
-import type { KeptWindow, Window, WindowDeps } from "../loop/window";
+import type { KeptWindow, PastPiece, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { RunAbout } from "../durable/seat";
 
@@ -86,6 +86,8 @@ export interface StretchRecord extends Partial<StretchEnd> {
   id: string;
   /** The turn it is recorded under. */
   turn: string;
+  /** The scene this piece belongs to (4.51 / 4.55 (c)), told by the host or falling back to its session. */
+  scene?: string;
   cause: CauseIds | { owner: true };
   /** The stretch whose end it starts from; absent for the session's first. */
   base?: string;
@@ -134,6 +136,10 @@ export interface BegunStretch {
   fired: string[];
   /** Some stretch of that work was recorded by a build before rules were kept with the record: what the run's rule memory notes as given counts too. */
   older?: true;
+  /** Earlier pieces of this standing session on the active path (4.51 (a)), oldest first, derived from Pi's entry log. */
+  pieces?: PastPiece[];
+  /** Scenes for which this session has already been shown `scene_closed` (`sizes.tellAtSceneEnd`, 4.51 (d)). */
+  shownClosedScenes?: string[];
 }
 
 /** Result of admitting words as a Pi `input` submission (`rph.said`). */
@@ -186,7 +192,9 @@ export interface SessionRecord {
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
   take(ids: readonly string[], stretch: string): Promise<void>;
   /** Begins a stretch on the line: its start by the line rule, recorded `working`. `about`: what its run is, kept on its seat while it works, for what a host is shown of it should a restart leave it to be taken up. */
-  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined; inbox?: PromptPart; resume?: boolean }): Promise<BegunStretch>;
+  begin(start: { turn: string; scene?: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined; inbox?: PromptPart; resume?: boolean }): Promise<BegunStretch>;
+  /** Records that `scene_closed` was shown to this session for `scenes` (`sizes.tellAtSceneEnd`, 4.51 (d)). */
+  markScenesClosedShown?(stretch: string, scenes: readonly string[]): Promise<void>;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
   /** RPH stops in order while the stretch works: the seat it holds is closed under it, its run left parked and its record at work, as a restart leaves them; nothing of its end is written. */
@@ -267,7 +275,7 @@ export interface SessionRecords {
 
 /** Opens a stretch's own window, restored from what its start kept. */
 export interface StretchWindows {
-  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; kept?: KeptWindow; rescue?: WindowDeps["rescue"] }): Promise<Window>;
+  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; kept?: KeptWindow; rescue?: WindowDeps["rescue"]; pieces?: readonly PastPiece[]; plays?: boolean; thinkingCrosses?: boolean }): Promise<Window>;
 }
 
 /** What a stretch's agent is made from (`StretchTeam.make`). */
@@ -289,7 +297,11 @@ export interface StretchInput {
   held?: HandedItems;
   /** The rules `repeat: once per session` given to its session over its life (`BegunStretch.fired`), and where one given now is told: such a rule counts for this session alone. */
   rules?: { fired: readonly string[]; fire(key: string): void; older?: boolean };
-  window: { kept?: KeptWindow };
+  window: { kept?: KeptWindow; pieces?: PastPiece[] };
+  /** The scene this stretch belongs to (4.51 (a), (d)). */
+  scene?: string;
+  /** Unshown closed scenes this session lived work in (4.51 (d)): if `sizes.tellAtSceneEnd` is true, `scene_closed` is laid once at this piece's first input. */
+  closedScenes?: string[];
   /**
    * Who said the words that woke the stretch, and the shared window they were said into where they
    * were said into one: taken from the item that woke it, the earliest of the items it begins with.
@@ -345,7 +357,9 @@ export interface MadeStretch {
   /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
-  input?(text: string): Promise<Message>;
+  input?(text: string, inbox?: readonly import("./inbox").InboxEntry[]): Promise<{ message: Message; shownClosedScenes?: string[] }>;
+  /** Runs the net at a piece's close when `sizes.compactAtCloseTokens` is exceeded (4.51 (e)). */
+  compactAtClose?(): Promise<void>;
   /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
   room?: WorkOptions["room"];
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */
@@ -506,6 +520,8 @@ export interface Heard {
   item: string;
   from: Speaker;
   text: string;
+  /** Attachments carried with the words, where any were attached (`say` / `ask_author`). */
+  attached?: { name: string; text: string }[];
   turn: string;
   window?: string;
   urgent: boolean;
@@ -587,4 +603,6 @@ export interface StandingApi {
   turnLead?(scope: Scope): SessionKey | undefined;
   /** Answers a live parked `ask_author` / `say(wait: true)` task directly (e.g. `agent_message` answering an async helper's parked `ask_author`). */
   answerParked?(scope: Scope, match: { target: SessionKey; from: SessionKey; onBehalfOf?: SessionKey; words: string }): Promise<boolean>;
+  /** Records that `scene` has closed in `(user, chat)` (4.51 (d) / 4.55 (c)): sessions with `sizes.tellAtSceneEnd` that lived work in `scene` receive `scene_closed` once at their next piece. */
+  sceneClosed?(user: string, chat: string, scene: string): Promise<void>;
 }

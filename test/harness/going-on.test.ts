@@ -127,11 +127,12 @@ const SCOUT = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\nto
 async function goneOn(answers: readonly string[]): Promise<Stage> {
   const held = gate();
   let looks = 0;
+  let asks = 0;
   const route: Answer = (r) => {
     if (summarizing(r)) return SUMMARY;
     if (whose(r).includes("Fixture scout:")) {
-      const told = r.messages.filter((message) => message.role === "toolResult").length;
-      return told < answers.length ? { pieces: [{ text: answers[told]! }, { call: "world_query", args: {}, id: `q-${told + 1}` }] } : { pieces: [{ text: "The hall is north." }] };
+      const n = asks++;
+      return n < answers.length ? { pieces: [{ text: answers[n]! }, { call: "world_query", args: {}, id: `q-${n + 1}` }] } : { pieces: [{ text: "The hall is north." }] };
     }
     return r.messages.some((message) => message.role === "toolResult") ? { pieces: [{ text: "<reply>The hall is north.</reply>" }] } : { pieces: [{ call: "delegate", args: { agent: "scout", brief: "Find the hall." }, id: "d-1" }] };
   };
@@ -151,6 +152,8 @@ test("a helper gone on with from work its run will sum up starts again, and its 
   const s = await goneOn([words(26_000), words(26_000)]);
   expect(asked(s, "scout")).toHaveLength(3);
   summedUp(s, "scout");
+  expect(sent(s)).toContain("The hall is north.");
+  expect(sent(s)).not.toContain("could not go on");
   expect(sent(s)).not.toContain("scout was not started");
 });
 

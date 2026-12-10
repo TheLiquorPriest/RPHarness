@@ -526,6 +526,13 @@ export interface SessionsApi {
   beginAt(scope: Scope & { turn: string }, target: { lead: true } | { standing: string }, point: SessionBeginPoint): Promise<BeginAtResult>;
   /** Reads the release point recorded when `scope.turn`'s reply went out; undefined if no release was recorded for `scope.turn`. */
   releasePoint(scope: Scope & { turn: string }): Promise<TurnReleasePoint | undefined>;
+  /**
+   * Word from the host that a scene has closed (4.51 (d) / 4.55 (c)): for every standing session of
+   * the chat with `sizes.tellAtSceneEnd` that lived work in `scene` (defaulting to `ChatPort.scene`
+   * or `scope.session`) and has not yet been shown `scene_closed` for it, `scene_closed` is laid once
+   * at its next piece.
+   */
+  sceneClosed(scope: Scope, scene?: string): Promise<void>;
 }
 
 /** Entry cursors and turn-window watermarks recorded when a turn's reply went out (`SessionsApi.releasePoint`, task 4.90). */

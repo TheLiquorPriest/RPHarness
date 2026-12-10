@@ -653,7 +653,7 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
       say("5"), ...end("5"),
     ];
     // A summary is asked of the model by its own opening; every other request takes the next answer.
-    const pick = (asked: RecordedRequest) => (textOf(asked.messages[0]!).startsWith("Write what the lead must still have") ? { pieces: [{ text: "Fixture summary." }] } : (queue.shift() ?? { pieces: [{ text: "<reply>Fixture spare.</reply>" }] }));
+    const pick = (asked: RecordedRequest) => (textOf(asked.messages[0]!).startsWith("Write what this session must still have") ? { pieces: [{ text: "Fixture summary." }] } : (queue.shift() ?? { pieces: [{ text: "<reply>Fixture spare.</reply>" }] }));
     // A door wider than either ledger: each is read whole, and neither is a large answer the rescue would turn into its line, so what does not fit is summarized.
     const DOOR = "results:\n  doorTokens: 20000\n";
     const { s, play } = await wardenStage(WARDEN, { "config.yml": DOOR, [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}notes.md`]: `${N1}\n` }, Array.from({ length: 60 }, () => pick));

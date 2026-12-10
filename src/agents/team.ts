@@ -43,7 +43,7 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type HelperSubmit, type KeepRequest, type LoopToolCtx, type WorkMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type HelperSubmit, type KeepRequest, type LoopToolCtx, type WorkMaker, type LoopToolResult, type NetCompactPlan, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, type CompactionSettingsTerms, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
@@ -59,10 +59,11 @@ import { layAgain, pinsAgain } from "../harness/pins";
 import { desiredSections, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
-import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
+import { briefPlaced, doorInboxEntries, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
 import type { KeptWindow, PlacedHome } from "../loop/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
 import type { CauseHandle, HandedItems, Heard, MadeStretch, ParkedSayPlan, Resolved, SaidStatus, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
+import { type InboxEntry, inboxText } from "../standing/inbox";
 import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
 
@@ -195,7 +196,7 @@ export interface TeamDeps {
   /** The characters to a token a session's start was laid at, as its opening names it (`SessionHeader.laidAt`); `standing` for a standing session's. Undefined where it names none. */
   laidAt?(session: string, standing: boolean): Promise<number | undefined>;
   /** A `delegate` call started a sub-agent: the call, its handle and its session, which a run that goes on with the turn makes it again from (`Team.goOn`). */
-  delegated?(parent: ParentCall, started: { call: DelegateCall; id: string; session: string }): void;
+  delegated?(parent: ParentCall, started: { call: DelegateCall; id: string; session: string; conversation?: number }): void;
   /** A summary of such an agent's own older calls (§11), kept in its session's file as its run's compaction. */
   compacted?(agent: AgentRef, summary: string, facts: CompactFacts): void;
   /** The job this team's run is, when it is one: every agent the team makes carries it (`AgentRef.job`), so the host keeps their writes as the job's. */
@@ -436,8 +437,10 @@ interface Made {
   cacheSession?: string;
   /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
   handed?: { text: string; items: HandedItems };
-  /** A stretch's: its input as its first message, what it is handed in it things of its window (`MadeStretch.input`). */
-  input?: (text: string) => Promise<Message>;
+  /** A stretch's: its input as its first message, what it is handed and any doored inbox attachments in it things of its window (`MadeStretch.input`), plus any `scene_closed` notices shown. */
+  input?: (text: string, inbox?: readonly InboxEntry[]) => Promise<{ message: Message; shownClosedScenes?: string[] }>;
+  /** At-close net compaction (`sizes.compactAtCloseTokens`), run after the stretch finishes (`4.51 (e)`). */
+  compactAtClose?: () => Promise<void>;
   /** Durable `rph.helper` reporter task id for `wait: false` helpers. */
   reporterTaskId?: TaskId;
 }
@@ -479,7 +482,7 @@ interface Origin {
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
    */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string };
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string; closedScenes?: string[] };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -952,7 +955,7 @@ export class Team implements TeamWork {
       }
       const member = this.#member(made, level, parent, call.brief, call.keep === true, call.for);
       member.async = true;
-      this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
+      this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session, ...(made.runner.conversation !== undefined ? { conversation: made.runner.conversation as number } : {}) });
       await this.#saveMember(pi.api.conversationId, member, "sub", false);
       this.#working(1);
       const requestId = `async:${pi.api.taskId}:${ctx.callId}:0`;
@@ -972,7 +975,7 @@ export class Team implements TeamWork {
         return said("");
       }
       const member = this.#member(made, level, parent, call.brief, call.keep === true, call.for);
-      this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
+      this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session, ...(made.runner.conversation !== undefined ? { conversation: made.runner.conversation as number } : {}) });
       await this.#saveMember(pi.api.conversationId, member, "sub", false);
       this.#parkAway(pi.api.taskId, ctx, "delegate");
       this.#working(1);
@@ -1011,7 +1014,7 @@ export class Team implements TeamWork {
       return said("");
     }
     const member = this.#member(made, level, parent, call.brief, call.keep === true, call.for);
-    this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
+    this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session, ...(made.runner.conversation !== undefined ? { conversation: made.runner.conversation as number } : {}) });
     this.#working(1);
     const work = this.#begin(member, { messages: [] }, { parent: member.parent, given: made.given, sent: made.sent }, ctx.signal, free);
     return this.#hold(this.#end(member, work, ctx.signal, made.reports, loaded, { agent: ctx.agent, callId: ctx.callId }).then((res) => withNotice(res, notice)).finally(back));
@@ -1047,7 +1050,7 @@ export class Team implements TeamWork {
       return undefined;
     }
     const member = this.#member(made, 1, parent, call.brief, call.keep === true, call.for);
-    this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
+    this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session, ...(made.runner.conversation !== undefined ? { conversation: made.runner.conversation as number } : {}) });
     this.#working(1);
     const room = this.#room(made.ref, made.ref.definition, made.limits, [], () => made.door?.ratio() ?? this.#ratioOf(made.ref), loaded);
     const begun = this.#begin(member, { messages }, { parent, given: made.given, sent: made.sent, resumed: true, ...(room !== undefined ? { room } : {}) }, signal, free);
@@ -1734,7 +1737,22 @@ export class Team implements TeamWork {
     let loop: WorkMaker | undefined = origin.async !== undefined ? undefined : (origin.loop ?? anchor?.loop ?? (await d.loops.child(origin.slot)) ?? (await d.loops.own(ref)));
     const placeHolder: { gate?: () => { until: Promise<void> } | undefined } = {};
     // One that goes on in its conversation is made again from what its window kept there (`WorkMaker.window`).
-    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}) }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined, ...(loop?.window !== undefined ? { kept: loop.window } : {}), ...(loop?.inMemory === true ? { files: true } : {}) });
+    const sizes = means.sizes ?? definition.sizes;
+    const isPlaying = stand?.name !== undefined || call.plays !== undefined;
+    const agentWindow =
+      stand !== undefined && d.stretchWindows !== undefined
+        ? await d.stretchWindows.open(ref, {
+            session,
+            placed: placedBrief,
+            ratio,
+            laidAt,
+            rescue,
+            ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}),
+            ...(stand.window.pieces !== undefined ? { pieces: stand.window.pieces } : {}),
+            ...(isPlaying ? { plays: true as const } : {}),
+            ...(sizes?.thinkingCrosses !== undefined ? { thinkingCrosses: sizes.thinkingCrosses } : {}),
+          })
+        : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined, ...(loop?.window !== undefined ? { kept: loop.window } : {}), ...(loop?.inMemory === true ? { files: true } : {}) });
     // Its brief as it is laid: each item given at hand a line in it.
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
@@ -1813,6 +1831,7 @@ export class Team implements TeamWork {
       ...(stand?.inboxPart !== undefined ? { inboxPart: stand.inboxPart } : {}),
       ...(stand?.onExternalSaid !== undefined ? { onExternalSaid: stand.onExternalSaid } : {}),
       ...(stand?.wakingWindow !== undefined ? { wakingWindow: stand.wakingWindow } : {}),
+      doorSaid: (entries, inboxPart, timestamp) => doorInboxEntries({ entries, inboxPart, gate, window: agentWindow, holds, laidAt, timestamp, onlyIfDoored: true }),
       tools,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
       reachable,
@@ -1860,15 +1879,62 @@ export class Team implements TeamWork {
     const room = compactor !== undefined ? { ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: compactor.terms.reserveTokens } : undefined;
     const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
     const conversation = loop.conversation;
+    // The net (`4.51 (e)`): picks the oldest active pieces whose removal brings held tokens under `threshold`, with `net_before` and `net_done` from `.prompts/window.md`.
+    const planNet = async (threshold: number, mode: "work" | "close", heldTokens: number): Promise<NetCompactPlan | undefined> => {
+      if (agentWindow === undefined) return undefined;
+      const active = agentWindow.activePieces();
+      if (active.length === 0) return undefined;
+      const chosen: typeof active = [];
+      let sum = 0;
+      for (const piece of active) {
+        chosen.push(piece);
+        sum += piece.tokens;
+        if (heldTokens - sum <= threshold) break;
+      }
+      if (chosen.length === 0) return undefined;
+      const nextKept = active[chosen.length];
+      const lastChosen = chosen.at(-1)!;
+      const firstKeptEntryId = nextKept?.firstEntryId;
+      const afterEntryId = firstKeptEntryId === undefined ? lastChosen.lastEntryId : undefined;
+      if (firstKeptEntryId === undefined && afterEntryId === undefined) return undefined;
+      const windowLines = lines(await d.guidance.as(definition.name).part("window"));
+      const names = chosen.map((p) => p.name);
+      const nameList = names.join(", ");
+      const netBefore = windowLines?.line("net_before", { at: threshold, names: nameList }) ?? "";
+      return {
+        ...(firstKeptEntryId !== undefined ? { firstKeptEntryId } : {}),
+        ...(afterEntryId !== undefined ? { afterEntryId } : {}),
+        mode,
+        info: {
+          at: threshold,
+          names,
+          tokens: sum,
+          netBefore,
+          formatDone: (summaryTokens) => windowLines?.line("net_done", { names: nameList, tokens: sum, summary: summaryTokens }) ?? "",
+        },
+      };
+    };
+    const netWork = sizes?.compactAtWorkTokens;
+    const netClose = sizes?.compactAtCloseTokens;
     const runner = new AgentRunner({
       ...options,
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
+      ...(stand !== undefined && typeof netWork === "number" && netWork > 0 ? { net: { work: netWork, plan: planNet } } : {}),
       loop,
       placeAt: () => placeHolder.gate?.(),
       ...(conversation !== undefined ? { resumeParked: () => this.resumeParked(conversation) } : {}),
       cancelParked: (callId, tool, taskId, cp) => this.cancelParked(callId, tool, taskId, cp),
     });
+    const compactAtClose =
+      stand !== undefined && typeof netClose === "number" && netClose > 0
+        ? async (): Promise<void> => {
+            const heldTokens = runner.windowSize().tokens;
+            if (heldTokens <= netClose) return;
+            const plan = await planNet(netClose, "close", heldTokens);
+            if (plan !== undefined) await runner.compactNet(plan);
+          }
+        : undefined;
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // Its start record names only what it was handed, each with its size and who chose it.
@@ -1879,15 +1945,50 @@ export class Team implements TeamWork {
     // A writer's prompt, by the names its definition gives it, sized with its prefilled start.
     const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, ratio(), terms.pictureTokens) + tokensOf(fixed?.prefill ?? "", ratio()), from: "definition" }));
     const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ thing, hash }) => [thing, hash])) } } : {};
-    // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line.
-    const input = async (text: string): Promise<Message> => {
-      const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: d.trace.clock.now() } as Message, "brief");
-      if (agentWindow === undefined || blocks.length === 0) return message;
+    // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line; attachments on words said to it pass the door (`4.51`); and `scene_closed` is laid once when `sizes.tellAtSceneEnd` is set.
+    const input = async (handedStr: string, inboxEntries?: readonly InboxEntry[]): Promise<{ message: Message; shownClosedScenes?: string[] }> => {
+      const inboxDoored: HandedText[] = [];
+      let formattedInbox = "";
+      if (inboxEntries !== undefined && inboxEntries.length > 0) {
+        const processed: InboxEntry[] = await Promise.all(
+          inboxEntries.map(async (entry) => {
+            if (entry.attached.length === 0) return entry;
+            const nextAttached = await Promise.all(
+              entry.attached.map(async (att) => {
+                const thingName = `given:${marksOff(att.name)}`;
+                const line = await gate.attached?.(thingName, att.text, holds && agentWindow !== undefined, laidAt);
+                if (line === undefined) return att;
+                if (holds && agentWindow !== undefined) {
+                  inboxDoored.push({ name: att.name, text: att.text, thing: thingName, atHand: {}, line });
+                  return att;
+                }
+                return { ...att, text: line };
+              }),
+            );
+            return { ...entry, attached: nextAttached };
+          }),
+        );
+        formattedInbox = inboxText(stand?.inboxPart, processed);
+      }
+      let shownClosedScenes: string[] | undefined;
+      let closedNotice = "";
+      if (sizes?.tellAtSceneEnd === true && stand?.closedScenes !== undefined && stand.closedScenes.length > 0 && agentWindow !== undefined) {
+        const windowLines = lines(await d.guidance.as(definition.name).part("window"));
+        const notice = windowLines?.line("scene_closed", { things: agentWindow.heldSummary() });
+        if (notice !== undefined && notice.trim() !== "") {
+          closedNotice = notice.trim();
+          shownClosedScenes = [...stand.closedScenes];
+        }
+      }
+      const combined = joined([closedNotice, handedStr, formattedInbox]);
+      const message = madeAs({ role: "user", content: [{ type: "text", text: combined.trimEnd() }], timestamp: d.trace.clock.now() } as Message, "brief");
+      const allWindowItems = [...blocks, ...inboxDoored];
+      if (agentWindow === undefined || allWindowItems.length === 0) return { message, ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
       const homes: PlacedHome[] = [];
-      agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
-      return await agentWindow.lay(message);
+      agentWindow.place(homes, givenThings(message, allWindowItems, homes, "brief"));
+      return { message: await agentWindow.lay(message), ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
     };
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}) };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}), ...(compactAtClose !== undefined ? { compactAtClose } : {}) };
   }
 
   /**
@@ -2396,6 +2497,7 @@ export class Team implements TeamWork {
       ...(input.onExternalSaid !== undefined ? { onExternalSaid: input.onExternalSaid } : {}),
       ...(input.weighty === true ? { weighty: true as const } : {}),
       ...(input.woke?.window !== undefined ? { wakingWindow: input.woke.window } : {}),
+      ...(input.closedScenes !== undefined ? { closedScenes: input.closedScenes } : {}),
     };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
@@ -2410,7 +2512,7 @@ export class Team implements TeamWork {
     d.session?.(made.ref, "standing", input.parent, made.laidAt, made.runner.conversation);
     // Its first request, the work its conversation goes on from and its input among it, is weighed as it is about to go, once its run's point did what it does; refused there, its input is taken out of its work, and its words go back to its inbox.
     const room = this.#room(made.ref, made.ref.definition, made.limits, [], () => this.#ratioOf(made.ref), await this.#load());
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(made.compactAtClose !== undefined ? { compactAtClose: made.compactAtClose } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) };
   }
 
   /**

@@ -11,11 +11,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
-import { ResetEntry } from "@earendil-works/pi-durable";
+import { ResetEntry, SystemEntry } from "@earendil-works/pi-durable";
 import type { JsonObject } from "../../src/contract";
 import { WINDOW } from "../../src/durable/edits";
 import { Seat } from "../../src/durable/seat";
-import { entriesOf } from "../../src/durable/view";
+import { entriesOf, INPUT } from "../../src/durable/view";
 import { type WorkMaker, type LoopTool, RunTrace } from "../../src/loop";
 import { type KeptWindow, Window, type WindowAsk, type WindowWords } from "../../src/loop/window";
 import { type Answer, FakeClock, rigAgent, said, scope, terms, textOf, TraceRecorder, user } from "../loop/support";
@@ -259,6 +259,97 @@ if (process.env.WINDOW_CHILD !== undefined) {
     } finally {
       await s.harness.close();
       await s.host.close();
+    }
+  });
+
+  test("an at-hand item is not a prompt section: bring_back answers back_after, keeps the at-hand line untouched at start (preserving the cached prefix), lays the item whole after work as rph.input, and let_go edits that entry with rph.window and survives a restart", async () => {
+    const place = "chats/wren-hale/lighthouse/persistent-workspace/";
+    const CHART = `Fixture chart: ${"the reef lies a cable east of the rock; ".repeat(24)}`.trim();
+    const NAME = "given:file:persistent-workspace/chart.md";
+    const files: Record<string, string> = {
+      ".agents/talker.md": "---\nname: talker\ndescription: Fixture talker.\nmodel: default\ntools: [window]\ngiven: [\"at-hand:file:persistent-workspace/chart.md\"]\n---\nFixture talker: keep the chart at hand.\n",
+      [`${place}chart.md`]: `${CHART}\n`,
+    };
+    const thread = { user: USER, chat: CHAT, session: "talk-at-hand" };
+    const s1 = await stage({
+      durable: true,
+      files,
+      answers: [
+        call("window", "w1", { bring_back: [NAME] }),
+        call("window", "w2", { let_go: [{ name: NAME, note: "reef noted" }] }),
+        { pieces: [{ text: "Noted the reef." }] },
+      ],
+    });
+    dir = s1.dir;
+    try {
+      const sink1 = new WatchedSink();
+      await s1.harness.talk!(thread, "talker", "Check the chart, then let it go.", sink1);
+      expect(sink1.text).toBe("Noted the reef.");
+
+      const [r1, r2, r3] = s1.model.requests;
+      // Start: at-hand line in fixed user context, NOT in system message.
+      expect(textOf(r1!.messages[0]!)).not.toContain("chart.md");
+      expect(r1!.messages.map(textOf).join("\n")).toContain(`At hand: ${NAME}`);
+      expect(r1!.messages.map(textOf).join("\n")).not.toContain(CHART);
+
+      // After bring_back: at-hand line untouched at start (entire prefix before tool_result holds byte-for-byte), tool answered with `back_after`, item laid whole after work in window-kept.md layout.
+      expect(r2!.messages.slice(0, r1!.messages.length)).toEqual(r1!.messages);
+      const w1Result = r2!.messages.find((m) => m.role === "toolResult" && m.toolCallId === "w1");
+      expect(textOf(w1Result!)).toContain(`${NAME} comes back whole at your next call, after your work so far:`);
+      expect(textOf(r2!.messages.at(-1)!)).toContain(`## ${NAME}\n\n${CHART}`);
+
+      // After let_go with note: after-work rph.input replaced by note_line, while at-hand line at start stays untouched.
+      expect(r3!.messages.map(textOf).join("\n")).not.toContain(CHART);
+      expect(r3!.messages.map(textOf).join("\n")).toContain(`At hand: ${NAME}`);
+      expect(r3!.messages.map(textOf).join("\n")).toContain(`Let go: ${NAME}`);
+      expect(r3!.messages.map(textOf).join("\n")).toContain("reef noted");
+      await s1.harness.close();
+    } finally {
+      await s1.harness.close();
+      await s1.host.close();
+    }
+
+    // Verify durable Pi records: no chart section in SystemEntry, after-work copy stored as rph.input, let_go stored as rph.window edit targeting that rph.input.
+    const dbFile = join(dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite");
+    seat = await open(dbFile);
+    const talkId = await seat.find("talk:talk-at-hand:talker", BACKGROUND_CONTEXT);
+    expect(talkId).toBeDefined();
+    const handle = await seat.harness.conversation(talkId!, BACKGROUND_CONTEXT);
+    const entries = await entriesOf(handle!, BACKGROUND_CONTEXT);
+    for (const sys of entries.filter((e) => e.kind === SystemEntry.kind)) {
+      expect(JSON.stringify(sys)).not.toContain("chart.md");
+    }
+    const backEntry = entries.find((e) => e.kind === INPUT && e.model?.some((m) => textOf(m).includes(`## ${NAME}`) && textOf(m).includes(CHART)) === true);
+    expect(backEntry).toBeDefined();
+    const letGoEdit = entries.flatMap((e) => (e.kind === WINDOW ? (e.edits ?? []) : [])).find((edit) => edit.target === backEntry?.id && edit.action === "replace");
+    expect(letGoEdit).toBeDefined();
+    if (letGoEdit?.action === "replace") {
+      const editedText = letGoEdit.messages.map(textOf).join("");
+      expect(editedText).toContain(`Let go: ${NAME}`);
+      expect(editedText).toContain("reef noted");
+    }
+    await seat.close();
+    seat = undefined;
+
+    // After restart: bringing it back again restores that after-work rph.input cleanly while the at-hand line at start remains untouched.
+    const s2 = await stageAt(dir, {
+      durable: true,
+      files,
+      answers: [call("window", "w3", { bring_back: [NAME] }), { pieces: [{ text: "Reef verified again." }] }],
+    });
+    try {
+      const sink2 = new WatchedSink();
+      await s2.harness.talk!(thread, "talker", "Bring the chart back once more.", sink2);
+      expect(sink2.text).toBe("Reef verified again.");
+      const [afterRestart, restored] = s2.model.requests;
+      expect(afterRestart!.messages.map(textOf).join("\n")).not.toContain(CHART);
+      expect(afterRestart!.messages.map(textOf).join("\n")).toContain("reef noted");
+      expect(restored!.messages.map(textOf).join("\n")).toContain(CHART);
+      expect(restored!.messages.map(textOf).join("\n")).toContain(`At hand: ${NAME}`);
+      await s2.harness.close();
+    } finally {
+      await s2.harness.close();
+      await s2.host.close();
     }
   });
 }

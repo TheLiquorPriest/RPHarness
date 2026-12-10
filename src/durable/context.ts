@@ -179,8 +179,6 @@ export interface LayOptions {
   first: boolean;
   /** The opening's text where it is not the text of Pi's baseline; absent: the baseline's. */
   opening?: string;
-  /** The runner's own opening block, laid as it is in the baseline's place (null: the runner lays none, as the writer's runner does); over `opening`. */
-  openingMessage?: SystemMessage | null;
   /** What a key of the opening's sections stands for, for the words of an update. */
   keyOf(key: string): OpeningKey | undefined;
   notices: PromptPart | undefined;
@@ -204,10 +202,10 @@ export interface LayOptions {
  */
 export function requestLaid(view: ContextView, options: LayOptions): LaidRequest {
   const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
-  const { messages: inOrder, sources } = whereWritten(view, sourcesOf(view));
-  // The baseline: the first system entry Pi wrote in the range, after its head marker where it has one.
+  const { messages: inOrder, sources } = whereWritten(view, sourcesOf(view), options.first);
+  // The baseline: the first active (non-omitted) system entry Pi wrote in the range, after its head marker where it has one.
   const head = view.head?.id;
-  const at = view.entries.findIndex((entry) => entry.kind === SystemEntry.kind && (head === undefined || entry.id > head));
+  const at = view.entries.findIndex((entry, idx) => entry.kind === SystemEntry.kind && (head === undefined || entry.id > head) && view.contributions[idx]?.some((message) => message.role === "system") === true);
   const baseline = at < 0 ? undefined : view.contributions[at]?.find((message): message is SystemMessage => message.role === "system");
   const baselineAt = baseline === undefined ? -1 : inOrder.indexOf(baseline);
   const messages: Message[] = [];
@@ -220,8 +218,6 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
       openingAt = messages.length;
       return;
     }
-    // Under the runner's own opening, every system entry of Pi's (its baseline, and what it declares of the tools later) is Pi's alone: the runner declares the tools its work loads in messages of its own.
-    if (options.openingMessage !== undefined && source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
     if (message.role === "assistant") stopped = message.stopReason;
     let laid: Message | undefined = message;
     if (baselineAt >= 0 && i > baselineAt && sectioned(message)) laid = updateWorded(message, inOrder.slice(i + 1), options.keyOf, options.notices);
@@ -243,7 +239,7 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
     from.push(source);
   });
   const text = options.opening ?? (baseline !== undefined ? getSystemMessageText(baseline) : "");
-  const opening = options.openingMessage !== undefined ? (options.openingMessage ?? undefined) : createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
+  const opening = createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
   if (opening !== undefined) {
     const place = options.first ? 0 : openingAt;
     messages.splice(place, 0, opening);
@@ -255,16 +251,17 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
 /**
  * Pi's context's messages in the order their entries stand, with their sources: a system message of
  * an entry of the harness's that Pi moved to the front (its `leadWithSystem`, where only user
- * messages came before it) goes back after the messages of the entries before its own. Pi's own
- * system entries stay where Pi lays them.
+ * messages came before it), or a baseline system entry moved ahead of a prompt that has no leading
+ * system message when the agent's opening follows its prompt (`first: false`), goes back after the
+ * messages of the entries before its own.
  */
-function whereWritten(view: Pick<ContextView, "entries" | "messages">, sources: readonly Source[]): { messages: readonly Message[]; sources: readonly Source[] } {
-  const first = view.messages[0];
+function whereWritten(view: Pick<ContextView, "entries" | "messages">, sources: readonly Source[], first: boolean): { messages: readonly Message[]; sources: readonly Source[] } {
+  const lead = view.messages[0];
   const source = sources[0];
-  if (first?.role !== "system" || source === undefined || !("entry" in source)) return { messages: view.messages, sources };
+  if (lead?.role !== "system" || source === undefined || !("entry" in source)) return { messages: view.messages, sources };
   const place = new Map(view.entries.map((entry, at) => [entry.id, at]));
   const own = place.get(source.entry);
-  if (own === undefined || view.entries[own]?.kind === SystemEntry.kind) return { messages: view.messages, sources };
+  if (own === undefined || (first && view.entries[own]?.kind === SystemEntry.kind)) return { messages: view.messages, sources };
   let before = 1;
   while (before < sources.length) {
     const next = sources[before];
@@ -273,5 +270,5 @@ function whereWritten(view: Pick<ContextView, "entries" | "messages">, sources: 
     before += 1;
   }
   if (before === 1) return { messages: view.messages, sources };
-  return { messages: [...view.messages.slice(1, before), first, ...view.messages.slice(before)], sources: [...sources.slice(1, before), source, ...sources.slice(before)] };
+  return { messages: [...view.messages.slice(1, before), lead, ...view.messages.slice(before)], sources: [...sources.slice(1, before), source, ...sources.slice(before)] };
 }

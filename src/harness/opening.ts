@@ -11,13 +11,17 @@
 // session opened; and then what the briefing is handed, with the situations that add it. A pinned
 // file is no part of it: a run's start hands it, read whole then (R-174).
 import { createHash } from "node:crypto";
+import { createInitialSystemMessage, toToolDeclaration, type Tool } from "@earendil-works/pi-ai";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
 import type { AgentRef, Environment, FilesPort, Log, RunScope, Scope, StackPart } from "../contract";
+import type { OpeningKey } from "../durable/context";
 import type { AgentDefinition, Fields, FrontPart, Guidance, LinesPart, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart, ToolStates } from "../files/api";
 import { skillStanding } from "../files/definitions";
 import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
+import type { OpeningSection } from "../loop/types";
+import { promptTokens, tokensOf } from "../model/tokens";
 import type { ReplyTags } from "../reply/tags";
 import { SKILLS_PART } from "../files/skills";
 import { SKILL_LOAD, skillsIndex } from "../tools/base/other";
@@ -100,6 +104,8 @@ export async function ownFolderOf(files: Pick<FilesPort, "places">, scope: RunSc
 export interface OpeningBlock {
   /** Its text: every part in the opening, in order, but the tools' descriptions, which their declarations carry. */
   text: string;
+  /** Its sections in order, as Pi's baseline `SystemEntry` stores them: joining their texts equals `text`. */
+  sections: OpeningSection[];
   /** Every part, given or left out: the opening's, then the briefing's (`definitions.stack`). */
   parts: StackPart[];
   /** The stack as it was read: its briefing's parts for the turn's situations. */
@@ -149,6 +155,13 @@ function filePart(kind: StackPart["kind"], part: string, source: { path: string;
   return { kind, part, path: source.path, level: source.level, hash: source.hash, where: "opening", text: text.trimEnd() };
 }
 
+/** Encodes an opening part identifier into a Pi-valid section key (`/^[a-z][a-z0-9_-]*$/`, never `"instructions"`). */
+function sectionKey(prefix: "part" | "desc" | "given", raw: string): string {
+  const slug = raw.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 24);
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 8);
+  return `${prefix}_${slug !== "" ? `${slug}_` : ""}${hash}`;
+}
+
 /** The one builder of an agent's opening block and of its list of parts: its parts as its definition words them (`Guidance.as`), where it has its own wording of one. */
 export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   const { definition, log } = o;
@@ -157,10 +170,25 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   for (const problem of stack.problems) log?.warn("A file of an agent's stack cannot be used.", { agent: o.agent, path: problem.path, problem: problem.message });
   const parts: StackPart[] = [];
   const front: FrontPart[] = [];
+  const sections: OpeningSection[] = [];
+  const usedKeys = new Set<string>();
+  const addSection = (baseKey: string, text: string | undefined, of?: OpeningKey): void => {
+    if (text === undefined) return;
+    const trimmed = text.trimEnd();
+    if (trimmed.trim() === "") return;
+    let key = baseKey;
+    for (let n = 2; usedKeys.has(key); n += 1) key = `${baseKey}_${n}`;
+    usedKeys.add(key);
+    sections.push({ key, text: trimmed, ...(of !== undefined ? { of } : {}) });
+  };
   /** A part of the opening, which a later block is compared with. */
   const fronted = (part: StackPart, layered?: true): void => {
     parts.push(part);
     front.push({ part: part.part, path: part.path, level: part.level, ...(layered !== undefined ? { layered } : {}), ...(part.text !== undefined ? { text: part.text } : {}), ...(part.left !== undefined ? { left: part.left } : {}) });
+    if (part.where === "opening" && part.kind !== "description" && part.left === undefined && part.text !== undefined) {
+      const key = sectionKey("part", layered === true ? `${part.level}\n${part.part}` : part.part);
+      addSection(key, part.text, { kind: "part", path: part.path, part: part.part, level: part.level });
+    }
   };
   for (const entry of stack.entries) {
     if (entry.where !== "opening") continue;
@@ -207,11 +235,17 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   }
   const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? [], definition?.toolStates), (skill) => skillStanding(skill, o.skills).mode);
   const skillsPart = skills === "" ? undefined : await guidance.part(SKILLS_PART);
-  if (skillsPart !== undefined) parts.push(filePart("skills", `prompts/${SKILLS_PART}`, skillsPart.source, skills));
+  if (skillsPart !== undefined) {
+    parts.push(filePart("skills", `prompts/${SKILLS_PART}`, skillsPart.source, skills));
+    addSection("skills", skills, { kind: "skills" });
+  }
   // The workflows that say when they fit, for an agent whose fixed list holds the tool that loads one: after the skills, as the session opens.
   const workflows = o.tools.some((tool) => tool.name === WORKFLOW) ? await workflowsIndex(guidance) : "";
   const workflowsPart = workflows === "" ? undefined : await guidance.part(WORKFLOWS_PART);
-  if (workflowsPart !== undefined) parts.push(filePart("workflows", `prompts/${WORKFLOWS_PART}`, workflowsPart.source, workflows));
+  if (workflowsPart !== undefined) {
+    parts.push(filePart("workflows", `prompts/${WORKFLOWS_PART}`, workflowsPart.source, workflows));
+    addSection("workflows", workflows, { kind: "workflows" });
+  }
   // What its definition's `opening:` names: given once, as the session opens (§8.2, R-163).
   for (const ref of definition?.opening ?? []) {
     const at = { kind: "given" as const, part: ref, path: definition?.source.path ?? "", level: definition?.source.level ?? "chat", where: "opening" as const };
@@ -226,10 +260,11 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
     }
     const text = o.items.layout === undefined ? found.text : joined([o.items.layout.render({ attachments: [{ name: found.name, text: found.text }] }).text]);
     parts.push({ ...at, hash: createHash("sha256").update(text).digest("hex"), text });
+    addSection(sectionKey("given", ref), text);
   }
   for (const entry of stack.entries) if (entry.where === "briefing") parts.push(partOf(entry, entry.text));
   const text = joined(parts.flatMap((part) => (part.where === "opening" && part.kind !== "description" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
-  return { text, parts, stack, front, snapshot: snapshot(o.agent, front), skills, workflows, ...(contract !== undefined ? { contract } : {}) };
+  return { text, sections, parts, stack, front, snapshot: snapshot(o.agent, front), skills, workflows, ...(contract !== undefined ? { contract } : {}) };
 }
 
 /**
@@ -284,6 +319,110 @@ export function guidanceChange(made: OpeningMark, now: OpeningBlock): GuidanceCh
   const off = new Set<string>();
   for (const file of files) (file.change === "off" ? off : changed).add(file.path);
   return { changed: [...changed], off: [...off], ...(skills ? { skills: true as const } : {}) };
+}
+
+/** The baseline sections of a kept `Opening`, falling back to one section for openings written by an earlier build without per-part sections. */
+export function openingSectionsOf(opening: Pick<Opening, "text" | "sections">): OpeningSection[] {
+  if (opening.sections !== undefined) return [...opening.sections];
+  const trimmed = opening.text.trimEnd();
+  return trimmed.trim() === "" ? [] : [{ key: "opening", text: trimmed }];
+}
+
+/**
+ * The desired Pi prompt sections for an ongoing run or continuing session whose baseline is `made`
+ * and whose current block from the files is `now`: preserves `opening:` given items (read once when
+ * opened), includes any changed tool description file as an update section, and orders keys already
+ * in `made` first in their baseline order so Pi emits one minimal patch instead of a reorder pair.
+ * For an earlier-build `Opening` with no per-part sections, keeps the single baseline section and
+ * appends only the parts that changed since `made.snapshot`.
+ */
+export function desiredSections(made: { text?: string; snapshot: StackSnapshot; sections?: readonly OpeningSection[]; skills?: string; workflows?: string }, now: OpeningBlock): OpeningSection[] {
+  if (made.sections === undefined) {
+    const out: OpeningSection[] = [];
+    const base = (made.text ?? "").trimEnd();
+    if (base.trim() !== "") out.push({ key: "opening", text: base });
+    for (const c of changes(made.snapshot, now.front)) {
+      if (c.change === "off" || c.text === undefined) continue;
+      out.push({ key: sectionKey("part", `${c.level}\n${c.part}`), text: c.text.trimEnd(), of: { kind: "part", path: c.path, part: c.part, level: c.level } });
+    }
+    if (now.skills !== (made.skills ?? "") && now.skills.trim() !== "") out.push({ key: "skills", text: now.skills.trimEnd(), of: { kind: "skills" } });
+    if (now.workflows !== (made.workflows ?? "") && now.workflows.trim() !== "") out.push({ key: "workflows", text: now.workflows.trimEnd(), of: { kind: "workflows" } });
+    return out;
+  }
+  const byKey = new Map<string, OpeningSection>();
+  for (const s of now.sections) byKey.set(s.key, s);
+  // Preserve `opening:` given items (read once at session open, never re-read on updates).
+  for (const s of made.sections) if (s.key.startsWith("given_") && !byKey.has(s.key)) byKey.set(s.key, s);
+  // Changed tool description files (declared on tools, not in baseline text) become update sections when they differ from `made.snapshot`.
+  const descriptions = new Set(now.parts.filter((p) => p.kind === "description").map((p) => p.part));
+  for (const c of changes(made.snapshot, now.front)) {
+    if (!descriptions.has(c.part) || c.change === "off" || c.text === undefined) continue;
+    const key = sectionKey("desc", c.part);
+    byKey.set(key, { key, text: c.text.trimEnd(), of: { kind: "part", path: c.path, part: c.part, level: c.level } });
+  }
+  // Keep keys already in `made.sections` in their baseline order, then append any newly added keys.
+  const ordered: OpeningSection[] = [];
+  const seen = new Set<string>();
+  for (const s of made.sections) {
+    const cur = byKey.get(s.key);
+    if (cur !== undefined) {
+      ordered.push(cur);
+      seen.add(s.key);
+    }
+  }
+  for (const [key, s] of byKey) if (!seen.has(key)) ordered.push(s);
+  return ordered;
+}
+
+/** What changed between a session's kept opening `made` and the current files `now` + declared tools `nowTools`, weighed at `ratio` for `sessions.openingChangedShare`. */
+export interface OpeningChangeShare {
+  hasChange: boolean;
+  changed: number;
+  whole: number;
+  change: GuidanceChange | undefined;
+}
+
+/**
+ * Compares a lead's kept opening `made` against the current block `now` and current declared tools
+ * `nowTools`, weighing changed/new opening parts and changed/new tool declarations at pi-ai's
+ * estimate (`ratio`) over the whole new opening (`now` text + `nowTools`). Parts switched off and
+ * removed tools count 0 in `changed`.
+ */
+export function openingChangedShare(made: Opening, now: OpeningBlock, nowTools: readonly Tool[], ratio: number): OpeningChangeShare {
+  const files = changes(made.snapshot, now.front);
+  const descriptions = new Set(now.parts.filter((p) => p.kind === "description").map((p) => p.part));
+  let changed = 0;
+  for (const c of files) {
+    if (c.change === "off" || descriptions.has(c.part) || c.text === undefined) continue;
+    changed += tokensOf(c.text, ratio);
+  }
+  const skillsChanged = now.skills !== (made.skills ?? "");
+  if (skillsChanged && now.skills !== "") changed += tokensOf(now.skills, ratio);
+  const workflowsChanged = now.workflows !== (made.workflows ?? "");
+  if (workflowsChanged && now.workflows !== "") changed += tokensOf(now.workflows, ratio);
+  const changedTools: Tool[] = [];
+  for (const tool of nowTools) {
+    const prev = made.declared[tool.name];
+    const decl = toToolDeclaration(tool);
+    if (prev === undefined || JSON.stringify(decl) !== JSON.stringify(toToolDeclaration({ name: tool.name, description: prev.description, parameters: prev.parameters }))) {
+      changedTools.push(decl);
+    }
+  }
+  if (changedTools.length > 0) changed += promptTokens([{ role: "system", content: "", toolsAdded: changedTools, timestamp: 0 }], ratio, 0);
+  const nowNames = nowTools.map((t) => t.name);
+  const toolsChanged = changedTools.length > 0 || made.tools.length !== nowNames.length || made.tools.some((name, at) => nowNames[at] !== name);
+  const wholeMessage = createInitialSystemMessage(now.text === "" ? undefined : now.text, nowTools.map(toToolDeclaration));
+  let whole = wholeMessage === undefined ? 0 : promptTokens([wholeMessage], ratio, 0);
+  for (const s of made.sections ?? []) if (s.key.startsWith("given_") && !now.sections.some((n) => n.key === s.key)) whole += tokensOf(s.text, ratio);
+  const hasChange = files.length > 0 || skillsChanged || workflowsChanged || toolsChanged;
+  return { hasChange, changed, whole, change: guidanceChange(made, now) };
+}
+
+/** Whether a lead's opening should be remade afresh under `sessions.openingChangedShare` (`share`; undefined = `none`, only at Apply now). */
+export function shouldRemakeOpening(share: number | undefined, measured: Pick<OpeningChangeShare, "hasChange" | "changed" | "whole">): boolean {
+  if (!measured.hasChange || share === undefined) return false;
+  if (share === 0) return true;
+  return measured.whole === 0 ? measured.changed > 0 : measured.changed / measured.whole > share;
 }
 
 /** The `notices` part's `guidance_changed` line, for an agent whose opening was made afresh after a change: what changed, by name. Empty where the part words none. */
@@ -359,6 +498,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {
     text: block.text,
+    sections: block.sections,
     snapshot: block.snapshot,
     ...(block.skills !== "" ? { skills: block.skills } : {}),
     ...(block.workflows !== "" ? { workflows: block.workflows } : {}),

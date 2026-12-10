@@ -51,12 +51,12 @@ import { codemodeAllowed } from "../tools/codemode";
 import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
+import { desiredSections, DELEGATION_PART, GIVEN_PART, guidanceChangedLine, leadOpening, type OpeningBlock, openingChangedShare, openingOf, openingSectionsOf, ownFolderOf, pinsOf, shouldRemakeOpening } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
+import { toToolDeclaration } from "@earendil-works/pi-ai";
 import type { WorkflowEvent } from "../tools/base/workflow";
-import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
 import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptSlices, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
@@ -1252,16 +1252,41 @@ export class Turn {
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
-    // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    // Where a file or tool declaration it was made from changed since, weigh the changed share against `sessions.openingChangedShare`: past it (or at 0), remake the opening afresh and emit `guidance_changed`; otherwise keep the cached opening K and let Pi's prompt sections lay per-part updates after the briefing.
     this.#opensAt = ratioOn(callTerms(settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), connection.label);
-    const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
-    if (opening === undefined || change !== undefined) {
+    let openingUpdated = false;
+    let currentLeadBlock: OpeningBlock | undefined;
+    if (opening === undefined) {
       const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
+    } else {
+      const nowTools = await worded(registry.hold(definition.tools).tools, guidance.as(definition.name));
+      const nowOwn = await ownFolderOf(this.#env.files, this.scope, this.#lead, nowTools);
+      const nowBlock = await openingOf({
+        guidance,
+        agent: req.lead,
+        definition,
+        tools: nowTools,
+        ratio: this.#opensAt,
+        isTool: (name) => registry.has(name),
+        skills: definition.skills,
+        ...(contract !== undefined ? { contract: { part: template(contract)!, form: opening.form } } : {}),
+        ...(nowOwn !== undefined ? { own: nowOwn } : {}),
+      });
+      const measured = openingChangedShare(opening, nowBlock, nowTools.map(toToolDeclaration), this.#opensAt);
+      if (shouldRemakeOpening(settings.sessions.openingChangedShare, measured)) {
+        const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
+        if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
+        opening = opened;
+        file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
+        this.#guidanceChanged = guidanceChangedLine(measured.change ?? { changed: [], off: [] }, lines(notices));
+      } else if (measured.hasChange) {
+        openingUpdated = true;
+        currentLeadBlock = nowBlock;
+      }
     }
-    if (change !== undefined) this.#guidanceChanged = guidanceChangedLine(change, lines(notices));
     session.openings.set(req.lead, opening);
     this.#opening = opening;
     this.#texts = await this.#textsOf(req.lead);
@@ -1553,6 +1578,25 @@ export class Turn {
             find: async (names) => await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice),
             lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
           });
+    const initialLeadBlock = currentLeadBlock;
+    let firstOpeningCheck = true;
+    const leadOpeningConfig = {
+      first: true,
+      baseline: openingSectionsOf(opening),
+      ...(notices !== undefined ? { notices } : {}),
+      ...(openingUpdated ? { checkFirst: true } : {}),
+      current: async () => {
+        if (firstOpeningCheck && initialLeadBlock !== undefined) {
+          firstOpeningCheck = false;
+          return { sections: desiredSections(opening, initialLeadBlock), ...(notices !== undefined ? { notices } : {}) };
+        }
+        firstOpeningCheck = false;
+        const fresh = loadGuidance(env.files, scope);
+        const [curDef, curContract, curNotices] = await Promise.all([fresh.definition(req.lead), fresh.as(req.lead).part("reply-contract"), fresh.as(req.lead).part("notices")]);
+        const curBlock = await this.#leadBlock(fresh, curDef ?? definition, template(curContract), opening);
+        return { sections: desiredSections(opening, curBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
+      },
+    };
     const leadOptions: Omit<RunnerOptions, "loop"> = {
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: this.#lead,
@@ -1565,7 +1609,7 @@ export class Turn {
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: leadTerms,
-      instructions: opening.text,
+      opening: leadOpeningConfig,
       context: messages,
       tools: declared,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
@@ -1660,7 +1704,7 @@ export class Turn {
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
     this.#handedWorkflows(block);
-    const changed = joined([this.#guidanceChanged, workflowsChangedText(opening.workflows, block.workflows, await guidance.part("notices"))]);
+    const changed = this.#guidanceChanged;
     const rulesDue = joined(due);
     const noticesText = this.#prompt === undefined ? [] : noticeLines(this.#prompt, await noticeWords(guidance));
     // The host's parts by name, and by the same name with "-" as "_", as a template names a field.
@@ -2743,6 +2787,7 @@ export class Turn {
     const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<Message, number>();
+    const promptContext: Message[] = [];
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
     const prefilled = givesPrompt && req.prefill !== undefined && req.prefill !== "";
     if (givesPrompt) {
@@ -2753,7 +2798,7 @@ export class Turn {
       const converted = { ...made, messages: await this.#fitPictures(made.messages, model.model) };
       this.#picturesLeft(ref, parent, converted.pictures);
       converted.messages.forEach((message, index) => promptAt.set(message, index));
-      messages.push(...converted.messages.map((message) => placed(message, "prompt")));
+      promptContext.push(...converted.messages.map((message) => placed(message, "prompt")));
       if (req.prompt.length > 0) {
         const refs = definition.given.filter((item) => item.startsWith("prompt:*"));
         given.push(...refs);
@@ -2761,7 +2806,7 @@ export class Turn {
         sent.push(...refs.map((ref_) => ({ name: ref_, tokens, from: "definition" as const })));
       }
     }
-    if (block.text !== "") messages.push(placed(systemMessage(block.text, at), "opening"));
+    const writerOpening = { first: !givesPrompt || promptContext.length === 0, baseline: block.sections };
     // Everything else its definition's `given:` names but its own blocks (the prompt, the brief), and
     // each file pinned for it, read whole now, as a sub-agent's run is handed them (R-174).
     const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item, from: "definition" as const })), ...(await pinsOf(guidance, name, env.log))];
@@ -2783,7 +2828,7 @@ export class Turn {
     // Never cut, never silent (§10.5): its first request (the prompt, its block, what it is given, its brief and the prefilled start), as its runner will count it, against its model's window less the reserve for its reply; past it, it is not made and its caller is told the sizes, to decide.
     const contextWindow = model.limits.contextWindow?.tokens;
     if (contextWindow !== undefined && contextWindow > 0) {
-      const size = firstRequestTokens({ tools, terms }, messages, ratio);
+      const size = firstRequestTokens({ opening: writerOpening, context: promptContext, tools, terms }, messages, ratio);
       const room = contextWindow - this.#settings.compaction.reserveTokens;
       if (size > room) return { tooLarge: { size, room, ratio } };
     }
@@ -2822,6 +2867,8 @@ export class Turn {
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms,
+      opening: writerOpening,
+      ...(promptContext.length > 0 ? { context: promptContext } : {}),
       tools,
       texts: await this.#textsOf(name),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),

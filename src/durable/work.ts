@@ -31,17 +31,18 @@
 // request) and a judge's answer and the reply's hooks before release (the end of a round or an
 // answer) are 4.89's; the run's point, which may make room in the request hook and after a request
 // refused as too long, is 4.86's.
-import type { AgentEvent, AgentToolResult, AgentTurnDecision } from "../loop/types";
+import type { AgentEvent, AgentToolResult, AgentTurnDecision, LoopOpening, OpeningSection } from "../loop/types";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type DeferredFetchOptions, type DeferredHandle, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import { CUT_RESULTS, resultOf } from "./view";
 import type { JsonValue, ToolContent } from "../contract";
+import type { PromptPart } from "../files/api";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentSpan } from "../loop/telemetry";
 import type { Seat } from "./seat";
-import type { NoResultWords } from "./context";
+import type { NoResultWords, OpeningKey } from "./context";
 
 /** One call of the round under way, as it ended: its result message, and whether it asked to end the work. */
 interface Ended {
@@ -82,6 +83,18 @@ export class SeatWork implements AgentWork {
   readonly #given: Given[] = [];
   /** The write the gate submitted last, which Pi places as the gate next lets the request go (`gate`). */
   #synced = false;
+  /** How many requests this loop has laid so far, so `opening.current` runs on Call 2+ (or Call 1 when `checkFirst` is set). */
+  #requests = 0;
+  /** The opening's configuration, desired sections, section keys' meanings and notices part for Pi's `SystemEntry` sections. */
+  readonly #opening: LoopOpening;
+  #desired: Map<string, string>;
+  #desiredOrder: string[];
+  readonly #keys = new Map<string, OpeningKey>();
+  readonly #persistedKeys = new Set<string>();
+  #notices: PromptPart | undefined;
+  /** Memoized baseline opening message and section update messages so object identity holds across calls. */
+  #laidOpening: { key: string; message: SystemMessage } | undefined;
+  readonly #laidUpdates = new Map<number, { key: string; message: SystemMessage }>();
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
   /** The calls of the round under way that have begun (`tool_execution_start` given), and when each one's tool began to run. */
@@ -132,6 +145,109 @@ export class SeatWork implements AgentWork {
     this.#model = options.model;
     this.configuredModel = options.model;
     this.#thinkingLevel = options.thinkingLevel ?? "off";
+    this.#opening = options.opening ?? { first: true, baseline: [] };
+    this.#desired = new Map(this.#opening.baseline.map((s) => [s.key, s.text]));
+    this.#desiredOrder = this.#opening.baseline.map((s) => s.key);
+    for (const s of this.#opening.baseline) if (s.of !== undefined) this.#keys.set(s.key, s.of);
+    this.#notices = this.#opening.notices;
+  }
+
+  /** Whether this agent's opening comes first in its requests (false for a writer whose prompt precedes its opening). */
+  get openingFirst(): boolean {
+    return this.#opening.first;
+  }
+
+  /** Whether a continuing conversation's existing baseline `SystemEntry` should be replaced (a talk whose opening was made afresh). */
+  get replaceBaseline(): boolean {
+    return this.#opening.replaceBaseline === true;
+  }
+
+  /** The baseline sections that open a fresh context for this agent. */
+  openingBaseline(): readonly OpeningSection[] {
+    return this.#opening.baseline;
+  }
+
+  /** Current ordered keys of the desired opening sections registered as Pi `PromptSection`s. */
+  openingKeys(): readonly string[] {
+    return this.#desiredOrder;
+  }
+
+  /** Current desired text of opening section `key`, or `undefined` when switched off. */
+  sectionText(key: string): string | undefined {
+    return this.#desired.get(key);
+  }
+
+  /** What opening section `key` stands for, for wording updates (`file_changed`, `file_off`, `skills_changed`, `workflows_changed`). */
+  keyOf(key: string): OpeningKey | undefined {
+    return this.#keys.get(key);
+  }
+
+  /** Seeds section key meanings persisted in the conversation's record (survives restarts and forks even for sections later switched off). */
+  seedOpeningKeys(keys: Readonly<Record<string, OpeningKey>>): void {
+    for (const [key, value] of Object.entries(keys)) {
+      this.#persistedKeys.add(key);
+      if (!this.#keys.has(key)) this.#keys.set(key, value);
+    }
+  }
+
+  /** Section key meanings not yet written to the conversation's record, or `undefined` when all are persisted. */
+  unpersistedOpeningKeys(): Record<string, OpeningKey> | undefined {
+    const missing: Record<string, OpeningKey> = {};
+    let any = false;
+    for (const [key, value] of this.#keys) {
+      if (this.#persistedKeys.has(key)) continue;
+      missing[key] = value;
+      any = true;
+    }
+    return any ? missing : undefined;
+  }
+
+  /** Marks `keys` as persisted in the conversation's record. */
+  markOpeningKeysPersisted(keys: readonly string[]): void {
+    for (const key of keys) this.#persistedKeys.add(key);
+  }
+
+  /** Current notices part for wording updates of the opening. */
+  openingNotices(): PromptPart | undefined {
+    return this.#notices;
+  }
+
+  /** Refreshes desired opening sections from the files when due (Call 2+, or Call 1 if `checkFirst`), returning the current section key order. */
+  async refreshOpening(): Promise<readonly string[]> {
+    const current = this.#opening.current;
+    if (current !== undefined && (this.#requests > 0 || this.#opening.checkFirst === true)) {
+      const next = await current();
+      this.#desired = new Map(next.sections.map((s) => [s.key, s.text]));
+      this.#desiredOrder = next.sections.map((s) => s.key);
+      for (const s of next.sections) if (s.of !== undefined) this.#keys.set(s.key, s.of);
+      if (next.notices !== undefined) this.#notices = next.notices;
+    }
+    return this.#desiredOrder;
+  }
+
+  /** Stable object reference for the baseline opening message laid from Pi's `SystemEntry`, telling the runner too. */
+  memoOpening(message: SystemMessage | undefined, mark?: (message: SystemMessage) => void): SystemMessage | undefined {
+    if (message === undefined) {
+      this.#o.laidOpening?.(undefined);
+      return undefined;
+    }
+    const key = JSON.stringify([message.content, message.toolsAdded ?? null]);
+    if (this.#laidOpening?.key !== key) {
+      mark?.(message);
+      this.#laidOpening = { key, message };
+    }
+    this.#o.laidOpening?.(this.#opening.first ? this.#laidOpening.message : undefined);
+    return this.#laidOpening.message;
+  }
+
+  /** Stable object reference for a worded section update laid from a later Pi `SystemEntry`. */
+  memoUpdate(entryId: number, message: SystemMessage, mark?: (message: SystemMessage) => void): SystemMessage {
+    const key = JSON.stringify([message.content, message.toolsAdded ?? null, message.toolsRemoved ?? null]);
+    const prev = this.#laidUpdates.get(entryId);
+    if (prev?.key === key) return prev.message;
+    mark?.(message);
+    this.#laidUpdates.set(entryId, { key, message });
+    return message;
   }
 
   /** The count its agent's requests are made at, as its runner has it now: what the seat gives Pi Durable with the model its conversation is configured to. None where its runner gave none. */
@@ -518,8 +634,8 @@ export class SeatWork implements AgentWork {
   }
 
   /** The run's fixed context and the agent's work as the runner lays them now, without the opening and what follows them for one request alone: what the record must hold. */
-  laidNow(): { opening: SystemMessage | undefined; fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] } {
-    return this.#o.laid?.() ?? { opening: undefined, fixed: [], work: this.#messages, after: [] };
+  laidNow(): { fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] } {
+    return this.#o.laid?.() ?? { fixed: [], work: this.#messages, after: [] };
   }
 
   /**
@@ -606,6 +722,7 @@ export class SeatWork implements AgentWork {
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;
     const context = [...(await this.#seat.laid(this)), ...this.laidNow().after];
+    this.#requests += 1;
     this.#prepared = { context: normalizeContext({ messages: context }), model: this.#model, thinkingLevel: this.#thinkingLevel };
     return [...this.#prepared.context.messages];
   }

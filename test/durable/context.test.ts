@@ -5,15 +5,20 @@
 // off, laid in the runner's words, and no block of Pi Durable's diagnostics laid at all; each message
 // of the request with the entry it came from. The notices are the shipped file's. Every other text
 // is invented.
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createInitialSystemMessage, getSystemMessageText, type Message, type SystemMessage, type Tool } from "@earendil-works/pi-ai";
-import type { ContextView, EntryRecord } from "@earendil-works/pi-durable";
+import { type ContextView, type EntryRecord, SystemEntry } from "@earendil-works/pi-durable";
 import type { JsonValue } from "../../src/contract";
 import { joined } from "../../src/agents/attachments";
 import { baselineLaid, madeUpWorded, type OpeningKey, requestLaid, updatesWorded } from "../../src/durable/context";
+import { Seat } from "../../src/durable/seat";
+import { entriesOf } from "../../src/durable/view";
 import { parsePart } from "../../src/files/parts";
+import { request, type Stage, stage, textOf } from "../harness/support";
 
 const NOTICES_TEXT = readFileSync(join(import.meta.dir, "..", "..", "guidance", ".prompts", "notices.md"), "utf8");
 const NOTICES = parsePart({ status: "read", path: ".prompts/notices.md", level: "shipped", kind: "yours", text: NOTICES_TEXT, start: 1, end: 1, lines: 1, bytes: NOTICES_TEXT.length, hash: "", modified: 0 }, "notices", "prompts", []).part;
@@ -135,4 +140,160 @@ test("the writer's opening, which follows its prompt, is laid where Pi's baselin
   expect<unknown>(messages[2]).toEqual(createInitialSystemMessage(getSystemMessageText(system(PARTS)), undefined));
   const lines = NOTICES?.format === "lines" ? NOTICES : undefined;
   expect(messages[3]).toMatchObject({ content: lines?.line("file_off", { path: ".prompts/reply-contract.md", part: "reply-contract" }) });
+});
+
+const openedStages: Stage[] = [];
+afterEach(async () => {
+  for (const s of openedStages.splice(0)) await s.close();
+});
+
+const KEEPER_DEF = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [todo, workflow]\nreads: [WRITING]\ngiven:\n  - prompt:*\n  - briefing\n---\nFixture keeper: you keep the lighthouse's log and answer between <reply> and </reply>.\n";
+const WRITING_BASE = "# Writing notes\n\nFixture writing: keep sentences crisp and plain.\n";
+
+test("sessions.openingChangedShare: below threshold keeps the cached opening and lays file_changed via Pi's SystemEntry after the briefing; above threshold remakes the opening with guidance_changed", async () => {
+  const s = await stage({
+    durable: true,
+    files: { ".agents/keeper.md": KEEPER_DEF, "WRITING.md": WRITING_BASE },
+    answers: [
+      { pieces: [{ text: "<reply>Turn one.</reply>" }] },
+      { pieces: [{ text: "<reply>Turn two.</reply>" }] },
+      { pieces: [{ text: "<reply>Turn three.</reply>" }] },
+    ],
+  });
+  openedStages.push(s);
+
+  expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+  const open1 = textOf(s.model.requests[0]!.messages[0]!);
+
+  // Small edit (well below default 0.25 share): cached opening K holds byte-for-byte, no guidance_changed, Pi section update lays file_changed after the briefing.
+  await writeFile(join(s.dir, "files", "WRITING.md"), `${WRITING_BASE}\nFixture small edit: name the tide.\n`);
+  expect((await s.turn(request("t2", { lead: "keeper", parent: "t1" }))).outcome.status).toBe("released");
+  const req2 = s.model.requests[1]!;
+  expect(textOf(req2.messages[0]!)).toBe(open1);
+  const all2 = req2.messages.map(textOf).join("\n");
+  expect(all2).toContain("@global/WRITING.md was changed since this session opened.");
+  expect(all2).toContain("Fixture small edit: name the tide.");
+  expect(all2).not.toContain("Changed: @global/WRITING.md");
+  expect(all2).not.toContain("Updated system prompt section");
+  expect(all2).not.toContain("Removed system prompt section");
+
+  // Large edit (> 0.25 of the new opening + declared tools): opening K is remade afresh and briefing emits guidance_changed.
+  const large = `${WRITING_BASE}\n${"Fixture large addition: record every lantern wick and every ship's bell in full detail. ".repeat(140)}\n`;
+  await writeFile(join(s.dir, "files", "WRITING.md"), large);
+  expect((await s.turn(request("t3", { lead: "keeper", parent: "t2" }))).outcome.status).toBe("released");
+  const req3 = s.model.requests[2]!;
+  expect(textOf(req3.messages[0]!)).toContain("Fixture large addition:");
+  const all3 = req3.messages.map(textOf).join("\n");
+  expect(all3).toContain("Changed: @global/WRITING.md.");
+  expect(all3).not.toContain("@global/WRITING.md was changed since this session opened.");
+});
+
+test("sessions.openingChangedShare: 0 remakes on every change including off parts; none (~) keeps K even on large changes until Apply now", async () => {
+  // Share = 0: even switching a part off remakes K afresh.
+  const s0 = await stage({
+    durable: true,
+    config: "sessions:\n  openingChangedShare: 0\n",
+    files: { ".agents/keeper.md": KEEPER_DEF, "WRITING.md": WRITING_BASE },
+    answers: [{ pieces: [{ text: "<reply>One.</reply>" }] }, { pieces: [{ text: "<reply>Two.</reply>" }] }],
+  });
+  openedStages.push(s0);
+  expect((await s0.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+  await writeFile(join(s0.dir, "files", "config.yml"), "sessions:\n  openingChangedShare: 0\nstack:\n  off: [WRITING]\n");
+  expect((await s0.turn(request("t2", { lead: "keeper", parent: "t1" }))).outcome.status).toBe("released");
+  expect(textOf(s0.model.requests[1]!.messages[0]!)).not.toContain("Fixture writing:");
+  expect(s0.model.requests[1]!.messages.map(textOf).join("\n")).toContain("Switched off: @global/WRITING.md.");
+
+  // Share = none (~): even a huge change keeps K cached until Apply now.
+  const sNone = await stage({
+    durable: true,
+    config: "sessions:\n  openingChangedShare: ~\n",
+    files: { ".agents/keeper.md": KEEPER_DEF, "WRITING.md": WRITING_BASE },
+    answers: [
+      { pieces: [{ text: "<reply>One.</reply>" }] },
+      { pieces: [{ text: "<reply>Two.</reply>" }] },
+      { pieces: [{ text: "<reply>Three.</reply>" }] },
+    ],
+  });
+  openedStages.push(sNone);
+  const first = request("t1", { lead: "keeper" });
+  expect((await sNone.turn(first)).outcome.status).toBe("released");
+  const open1 = textOf(sNone.model.requests[0]!.messages[0]!);
+  const huge = `${WRITING_BASE}\n${"Fixture huge rewrite: keep the watch logs in triplicate across every season. ".repeat(140)}\n`;
+  await writeFile(join(sNone.dir, "files", "WRITING.md"), huge);
+  expect((await sNone.turn(request("t2", { lead: "keeper", parent: "t1" }))).outcome.status).toBe("released");
+  expect(textOf(sNone.model.requests[1]!.messages[0]!)).toBe(open1);
+  expect(sNone.model.requests[1]!.messages.map(textOf).join("\n")).toContain("@global/WRITING.md was changed since this session opened.");
+
+  // Apply now remakes K = N afresh.
+  await sNone.harness.definitions.apply(first.scope);
+  expect((await sNone.turn(request("t3", { lead: "keeper", parent: "t2" }))).outcome.status).toBe("released");
+  expect(textOf(sNone.model.requests[2]!.messages[0]!)).toContain("Fixture huge rewrite:");
+  expect(sNone.model.requests[2]!.messages.map(textOf).join("\n")).not.toContain("@global/WRITING.md was changed since this session opened.");
+});
+
+test("sessions.openingChangedShare: switched-off parts count 0 in changed (laying file_off), workflows lay workflows_changed via Pi section update, and mid-run edits lay file_changed after work so far", async () => {
+  let stageRef: Stage | undefined;
+  const poke = {
+    tier: "read" as const,
+    description: "Fixture: edits WRITING.md mid-run.",
+    run: async () => {
+      await writeFile(join(stageRef!.dir, "files", "WRITING.md"), `${WRITING_BASE}\nFixture mid-run note: watch the barometer.\n`);
+      return { content: [{ type: "text" as const, text: "Edited." }] };
+    },
+  };
+  const midDef = KEEPER_DEF.replace("tools: [todo, workflow]", "tools: [todo, workflow, poke_file]");
+  const wf1 = "---\ndescription: Fixture workflow one.\nwhen: when checking the lamp\n---\nCheck the lamp.\n";
+  const wf2 = "---\ndescription: Fixture workflow two.\nwhen: when checking the foghorn\n---\nCheck the foghorn.\n";
+  const s = await stage({
+    durable: true,
+    tools: { poke_file: poke },
+    files: { ".agents/keeper.md": midDef, "WRITING.md": `${WRITING_BASE}\n${"Fixture long guide text. ".repeat(120)}\n`, ".workflows/lamp.md": wf1 },
+    answers: [
+      { pieces: [{ call: "poke_file", args: {}, id: "p-1" }] },
+      { pieces: [{ text: "<reply>Turn one done.</reply>" }] },
+      { pieces: [{ text: "<reply>Turn two done.</reply>" }] },
+    ],
+  });
+  stageRef = s;
+  openedStages.push(s);
+
+  // Turn 1: Call 1 edits WRITING.md mid-run; Call 2 keeps the cached opening and gets file_changed after the work so far.
+  expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+  const [call1, call2] = s.model.requests;
+  const open1 = textOf(call1!.messages[0]!);
+  expect(textOf(call2!.messages[0]!)).toBe(open1);
+  expect(call2!.messages.slice(0, call1!.messages.length)).toEqual(call1!.messages);
+  const afterWork = textOf(call2!.messages.at(-1)!);
+  expect(afterWork).toContain("@global/WRITING.md was changed since this session opened.");
+  expect(afterWork).toContain("Fixture mid-run note: watch the barometer.");
+  expect(afterWork).not.toContain("Updated system prompt section");
+
+  // Between Turn 1 and Turn 2: switch off WRITING (counts 0 in changed!) and add a workflow -> cached opening K holds, Pi section updates emit file_off + workflows_changed after the briefing (no duplicate workflow notice in the briefing).
+  await writeFile(join(s.dir, "files", "config.yml"), "stack:\n  off: [WRITING]\n");
+  await writeFile(join(s.dir, "files", ".workflows", "foghorn.md"), wf2);
+  expect((await s.turn(request("t2", { lead: "keeper", parent: "t1" }))).outcome.status).toBe("released");
+  const req3 = s.model.requests[2]!;
+  expect(textOf(req3.messages[0]!)).toBe(open1);
+  const all3 = req3.messages.map(textOf).join("\n");
+  expect(all3).toContain("@global/WRITING.md has been switched off since this session opened.");
+  expect(all3).toContain("The list of workflows in the opening block no longer stands.");
+  expect(all3).toContain("foghorn");
+  expect(all3.split("The list of workflows in the opening block no longer stands.").length - 1).toBe(1);
+  expect(all3).not.toContain("Switched off:");
+  expect(all3).not.toContain("Removed system prompt section");
+
+  // Confirm Pi Durable stored SystemEntry records (baseline + update) in the conversation database.
+  await s.harness.close();
+  const dbFile = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite");
+  const seat = await Seat.open({ file: dbFile, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const convId = await seat.find("s1", BACKGROUND_CONTEXT);
+    expect(convId).toBeDefined();
+    const handle = await seat.harness.conversation(convId!, BACKGROUND_CONTEXT);
+    const entries = await entriesOf(handle!, BACKGROUND_CONTEXT);
+    const sysEntries = entries.filter((e) => e.kind === SystemEntry.kind);
+    expect(sysEntries.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    await seat.close();
+  }
 });

@@ -119,10 +119,11 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
   const due = await d.rules.beforeCompaction(options.agent);
   if (due.length === 0 || d.stopped()) return;
   for (const fired of due) options.trace.event(options.agent, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: options.agent, action: "call" } });
-  const { channel: _channel, point: _point, runEnd: _runEnd, questions: _questions, changed: _changed, keep: _keep, ...own } = options;
+  const { channel: _channel, point: _point, runEnd: _runEnd, questions: _questions, opening: origOpening, keep: _keep, ...own } = options;
   const loop = await d.loop(options.agent);
   const saver = new AgentRunner({
     ...own,
+    ...(origOpening !== undefined ? { opening: { first: origOpening.first, baseline: origOpening.baseline, ...(origOpening.notices !== undefined ? { notices: origOpening.notices } : {}) } } : {}),
     context: request.messages.slice(request.context.from),
     limits: { ...options.limits, calls: Math.min(d.saveCalls, options.limits?.calls ?? d.saveCalls) },
     stream: d.rules.stream(options.agent),

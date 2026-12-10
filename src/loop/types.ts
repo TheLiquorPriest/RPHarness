@@ -9,6 +9,8 @@ import type { NextModel, StreamFn } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { OpeningKey } from "../durable/context";
+import type { PromptPart } from "../files/api";
 import type { KeptWindow } from "./window";
 import type { AgentSpan } from "./telemetry";
 import type { ParentCall } from "./trace";
@@ -149,6 +151,35 @@ export interface AgentRequestUpdate {
  * (`failedAttempt`), which a seat gives Pi Durable as its `onFailedAttempt`, with the tries before it
  * in the row, oldest first, as Pi's record of the run keeps them.
  */
+/** One section of an agent's opening block, kept in Pi's `SystemEntry` `sections`. */
+export interface OpeningSection {
+  readonly key: string;
+  readonly text: string;
+  readonly of?: OpeningKey;
+}
+
+/** Current opening sections and notices part, returned when files are checked for updates. */
+export interface OpeningState {
+  readonly sections: readonly OpeningSection[];
+  readonly notices?: PromptPart;
+}
+
+/** How an agent's opening block lives in Pi's `SystemEntry` `sections`. */
+export interface LoopOpening {
+  /** Whether the opening stands first in requests (true for every agent except a writer whose prompt precedes its opening). */
+  readonly first: boolean;
+  /** Baseline sections that open a fresh context (the session's kept opening K for a lead). */
+  readonly baseline: readonly OpeningSection[];
+  /** Notices part used to word updates of the opening (`file_changed`, `file_off`, `skills_changed`, `workflows_changed`). */
+  readonly notices?: PromptPart;
+  /** Current sections as the files stand now, checked at the gate so Pi computes section updates. */
+  current?(): Promise<OpeningState>;
+  /** Check `current()` even before the first call of this run (a lead continuing a session whose cached opening K differs from current files). */
+  readonly checkFirst?: boolean;
+  /** Replace an existing baseline `SystemEntry` on a continuing conversation (a talk whose opening was made afresh between messages). */
+  readonly replaceBaseline?: boolean;
+}
+
 export interface LoopOptions {
   model: Model<Api>;
   /** Absent: its calls are sent with no level of thinking asked. */
@@ -156,11 +187,15 @@ export interface LoopOptions {
   streamFn: StreamFn;
   sessionId?: string;
   identity?: SimpleStreamOptions["identity"];
+  /** The agent's opening block as Pi `SystemEntry` sections. */
+  opening?: LoopOpening;
   prepareRequest?(request: { context: { messages: Message[] }; model: Model<Api>; thinkingLevel: ModelThinkingLevel }): Promise<AgentRequestUpdate | undefined>;
   /** At the gate before each request (a seat's `beforeTurn`), before the request is laid: the runner's steps that change what it carries (the owner's hold and words, a change told, what is handed again, the run's point, the room of a start, the tools offered now). */
   gate?(): Promise<void>;
-  /** The request as the runner lays it now: its opening block (none where it lays none), the run's fixed context, the agent's own work, and what follows them for this request alone (a prefilled start). */
-  laid?(): { opening: SystemMessage | undefined; fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] };
+  /** The run's fixed context, the agent's own work, and what follows them for this request alone (a prefilled start); the opening comes from Pi's baseline `SystemEntry`. */
+  laid?(): { fixed: readonly Message[]; work: readonly Message[]; after: readonly Message[] };
+  /** Told the baseline opening `SystemMessage` Pi laid for the request about to go out (`first: true`), so the runner measures and keeps it. */
+  laidOpening?(opening: SystemMessage | undefined): void;
   /** What its window kept whole since this was last asked, taken out (`RequestPoint.kept`): what a seat keeps in its conversation's record, with the gate's next write or alone. */
   kept?(): KeptHeld | undefined;
   finishTurn?(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined>;

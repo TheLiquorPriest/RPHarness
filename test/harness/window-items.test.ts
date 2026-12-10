@@ -167,12 +167,15 @@ test("an item given at hand is a line until it is brought back, and let go again
   expect(times(first, `At hand: ${NAME}`)).toBe(1);
   expect(resultText(s.model.requests[2]!, "w-1")).toContain(`${NAME}: an item given by name`);
   expect(resultText(s.model.requests[2]!, "w-1")).toContain("at hand, not laid whole.");
-  // Brought back: whole where its line stood.
+  // Brought back: its at-hand line stays untouched at the run's start (keeping the cached prefix), `back_after` is answered, and the item is laid whole after the work so far.
+  expect(resultText(s.model.requests[3]!, "w-2")).toContain(`${NAME} comes back whole at your next call, after your work so far:`);
   expect(times(s.model.requests[3]!, LEDGER)).toBe(1);
-  expect(times(s.model.requests[3]!, `At hand: ${NAME}`)).toBe(0);
-  // Let go again: the line of any thing let go.
+  expect(times(s.model.requests[3]!, `At hand: ${NAME}`)).toBe(1);
+  expect(s.model.requests[3]!.messages.slice(0, s.model.requests[2]!.messages.length)).toEqual(s.model.requests[2]!.messages);
+  // Let go again: the after-work copy becomes the line of any thing let go, while the at-hand line at the start stays untouched.
   expect(times(s.model.requests[4]!, LEDGER)).toBe(0);
   expect(times(s.model.requests[4]!, `Let go: ${NAME}`)).toBe(1);
+  expect(times(s.model.requests[4]!, `At hand: ${NAME}`)).toBe(1);
 
   // A notes item given at hand on every stretch, changed: at hand again, saying it changed; the copy before it leaves.
   await Bun.write(join(s.dir, "files", PLACE, "notes.md"), `${CHANGED}\n`);

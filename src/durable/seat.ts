@@ -67,7 +67,7 @@ import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, DeferredCancelOptions, DeferredFetchOptions, DeferredHandle, Message, Model, Models, SimpleStreamOptions, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
 import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, UserEntry, type ContextView, type Cursor, type EntryDraft, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
@@ -624,8 +624,20 @@ export class Seat {
     // Pi's own fitting of an answer's pictures comes first, so that RPH's steps after a call see them fitted.
     const fitting = options.pictures === undefined ? undefined : createFitImagesExtension(options.pictures);
     if (fitting !== undefined) registry.install(fitting);
-    const holder: { dropped?: (task: TaskId) => boolean; loops?: () => Iterable<SeatWork>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
-    const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
+    const holder: {
+      dropped?: (task: TaskId) => boolean;
+      loops?: () => Iterable<SeatWork>;
+      stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry" | "deferred"> | undefined) => AssistantMessageEventStream;
+      fetchDeferred?: (models: Models, model: Model<Api>, handle: DeferredHandle, options: DeferredFetchOptions | undefined) => AssistantMessageEventStream;
+      cancelDeferred?: (models: Models, model: Model<Api>, handle: DeferredHandle, options: DeferredCancelOptions | undefined) => Promise<void>;
+    } = {};
+    const models = seatModels(
+      options.models,
+      () => holder.loops?.() ?? [],
+      (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model),
+      (inner, model, handle, fetchOptions) => holder.fetchDeferred?.(inner, model, handle, fetchOptions) ?? unclaimed(model),
+      (inner, model, handle, cancelOptions) => holder.cancelDeferred?.(inner, model, handle, cancelOptions) ?? Promise.resolve(),
+    );
     const harness = await Harness.open(
       storage,
       {
@@ -673,6 +685,8 @@ export class Seat {
     seat.#dead = options.dead;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
+    holder.fetchDeferred = (inner, model, handle, fetchOptions) => seat.#fetchDeferred(inner, model, handle, fetchOptions);
+    holder.cancelDeferred = (inner, model, handle, cancelOptions) => seat.#cancelDeferred(inner, model, handle, cancelOptions);
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
@@ -2258,7 +2272,7 @@ export class Seat {
         hooks: [
           hook(GenerationTask, {
             // The gate before each request: a run no run of this process works on (one a restart left) parks here until one takes it up (`run`). The count is read before the run is, so a take-up between them still wakes the park.
-            beforeTurn: async (_turn, api, hookContext) => {
+            beforeTurn: async (turn, api, hookContext) => {
               const conversation = api.conversationId;
               const key = this.#gateKey(conversation);
               if (!this.#taken.has(conversation)) {
@@ -2269,6 +2283,7 @@ export class Seat {
               const held = this.#loops.get(conversation)?.heldAt?.();
               if (held === undefined) {
                 this.#unheld(conversation);
+                if (turn.poll === true) return undefined;
                 // The runner's steps before the request, and what they put in place written to the record: the gate waits for Pi to place it, and passes when asked again.
                 const loop = this.#loops.get(conversation);
                 const wrote = loop !== undefined ? await awaitWithContext(loop.gate(), hookContext) : false;
@@ -2279,6 +2294,8 @@ export class Seat {
               void held.until.then(() => this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own)).catch(() => undefined);
               return { sleep: { signals: [HOLD.key(holdKey)] } };
             },
+            deferredPolicy: async (_info, api) => this.#loops.get(api.conversationId)?.deferredPolicy(),
+            onDeferredFallback: async ({ waitedMs, reason }, api) => this.#loops.get(api.conversationId)?.deferredFallback({ waitedMs, reason }),
             beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
@@ -2448,10 +2465,23 @@ export class Seat {
   }
 
   /** A request pi durable makes on a conversation's model: the work of the conversation whose provider session it names gives it the connection's stream with what its run asks of the call; one no work of this process makes ends unmade. */
-  #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined): AssistantMessageEventStream {
+  #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry" | "deferred"> | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
     for (const loop of this.#loops.values()) if (loop.provider === session) return loop.stream(options);
     return unclaimed(model);
+  }
+
+  /** A poll of a deferred response for a conversation: routes through the conversation's `SeatWork` so the runner receives completion/error events (`4.111`). */
+  #fetchDeferred(inner: Models, model: Model<Api>, handle: DeferredHandle, options: DeferredFetchOptions | undefined): AssistantMessageEventStream {
+    const session = options?.sessionId;
+    for (const loop of this.#loops.values()) if (loop.provider === session) return loop.fetchDeferred(model, handle, options, (cleaned) => inner.streamDeferred(model, handle, cleaned));
+    return unclaimed(model);
+  }
+
+  /** Best-effort cancellation of a deferred response when aborted, expired, or cut off (`4.111`). */
+  #cancelDeferred(inner: Models, model: Model<Api>, handle: DeferredHandle, options: DeferredCancelOptions | undefined): Promise<void> {
+    const cleaned = options?.sessionId !== undefined ? (({ sessionId: _ignored, ...rest }) => rest)(options) : options;
+    return inner.cancelDeferred(model, handle, cleaned);
   }
 }
 
@@ -2658,7 +2688,13 @@ export function unclaimedAnswer(message: { role: string; stopReason?: string; er
  * A model a loop is configured to carries that loop's count (`Model.estimate`) as it stands when pi
  * durable asks for it, so that its threshold and its cut count as the harness does.
  */
-export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<SeatWork, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
+export function seatModels(
+  user: (() => Models) | undefined,
+  loops: () => Iterable<Pick<SeatWork, "configuredModel" | "estimate">>,
+  stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry" | "deferred"> | undefined) => AssistantMessageEventStream,
+  fetchDeferred?: (inner: Models, model: Model<Api>, handle: DeferredHandle, options: DeferredFetchOptions | undefined) => AssistantMessageEventStream,
+  cancelDeferred?: (inner: Models, model: Model<Api>, handle: DeferredHandle, options: DeferredCancelOptions | undefined) => Promise<void>,
+): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {
@@ -2679,13 +2715,17 @@ export function seatModels(user: (() => Models) | undefined, loops: () => Iterab
     return model;
   };
   // Of a request's options, the loop reads its provider session, its signal and the span Pi makes it in (its phase's, for pi-ai's span of the call) alone: everything else of the call is its runner's.
-  const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry">): AssistantMessageEventStream => stream(model, options);
+  const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry" | "deferred">): AssistantMessageEventStream => stream(model, options);
+  const polled = (model: Model<Api>, handle: DeferredHandle, options?: DeferredFetchOptions): AssistantMessageEventStream =>
+    fetchDeferred !== undefined ? fetchDeferred(inner(), model, handle, options) : inner().streamDeferred(model, handle, options);
   const own: Partial<Models> = {
     getModel: (provider, id) => counted(inner().getModel(provider, id) ?? held(provider, id)),
     stream: handed,
     streamSimple: handed,
     complete: (model, context, options) => handed(model, context, options).result(),
     completeSimple: (model, context, options) => handed(model, context, options).result(),
+    ...(fetchDeferred !== undefined ? { streamDeferred: polled, fetchDeferred: (model, handle, options) => polled(model, handle, options).result() } : {}),
+    ...(cancelDeferred !== undefined ? { cancelDeferred: (model, handle, options) => cancelDeferred(inner(), model, handle, options) } : {}),
   };
   return new Proxy(none, {
     get: (_target, key) => {

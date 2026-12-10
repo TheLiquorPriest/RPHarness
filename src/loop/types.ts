@@ -170,6 +170,13 @@ export interface LoopOptions {
   restarted?(partial: AssistantMessage | undefined): void;
   /** Run, scope, agent, operation, connection and opening size of this work: kept once per run so a crash before any piece of a call is stored still knows its key. */
   stamp?: { run: string; scope: RunScope; agent: AgentRef; operation?: AgentOperation; connection: string; openingTokens?: number };
+  /** Deferred polling lifecycle hooks between `SeatWork` and `AgentRunner` (`4.111`). */
+  deferred?: {
+    policy?(): { maxWaitMs?: number; pollIntervalMs?: number };
+    onDeferred?(message: AssistantMessage): void | Promise<void>;
+    onResolved?(message: AssistantMessage): void | Promise<void>;
+    onFallback?(info: { waitedMs: number; reason: "wait" | "expired" }): void | Promise<void>;
+  };
 }
 
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentWork.spent`). */
@@ -709,6 +716,14 @@ export interface CallTerms {
   sampling?: Sampling;
   /** How a call that failed is made again (`calls.retries` and the settings beside it); absent, never. */
   retry?: RetryTerms;
+  /** Deferred execution policy from settings (`calls.deferred*`), read for background runs (`4.111`). */
+  deferred?: {
+    enabled: boolean;
+    connections: Readonly<Record<string, "on" | "off" | null>>;
+    window?: "15m" | "1h" | "24h";
+    waitMs: number;
+    pollMs?: number;
+  };
 }
 
 /** Which call is about to be made, for deciding its settings. */
@@ -747,6 +762,7 @@ export interface RunsOn {
   connection: string;
   thinkingLevel?: ModelThinkingLevel;
   effortSet?: Effort;
+  canDefer?: boolean;
 }
 
 /** A stretch of a request by the part it is (`call_started.parts`), before its tokens: its part, which one, and its characters. */

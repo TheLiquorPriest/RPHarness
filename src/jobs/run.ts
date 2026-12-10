@@ -333,9 +333,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const runOf = (agent: AgentRef): RunAs => (agent.key !== undefined ? (agent.key === firstAt.key ? firstRun() : { session: agent.key, ways: ["session"] }) : agent.id === firstAt.id ? firstRun() : team.runOf(agent.id));
   /** The place the job's first agent holds in the chat's line while it works (`limits.chat.agentsAtOnce`), once it has one. */
   let firstPlace: HeldPlace | undefined;
-  /** While its run waits for a place in the chat's line, its time does not run: what holds its clock, once its run runs. */
+  /** While its run waits for a place in the chat's line, or for a deferred provider answer, its time does not run: what holds its clock, once its run runs. */
   let pauseClock: (() => () => void) | undefined;
   const lined = (): (() => void) => pauseClock?.() ?? (() => undefined);
+  /** Whether runs here may ask for deferred lower-price answers: detached background jobs and work owed with no open turn waiting; never a talk with the owner. */
+  const canDefer = (): boolean => ask.talk === undefined && ask.owner?.turn?.() === undefined;
   /** Its run is under way: what binds a piece its words wake (`CauseRun.bond`) holds while it is. */
   let running = false;
   /** The limit its time reached, once it has. */
@@ -644,6 +646,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     keep: (agent, kind) => runs.keep(agent, kind),
     // A job's agents are compacted at any call that would not fit, as a turn's are (§11).
     compaction: () => settings.compaction,
+    deferred: canDefer,
+    pauseClock: lined,
     ...(ask.talk === undefined && ask.owner === undefined ? { job: ask.id } : {}),
     slice: promptSlice(prompt, guidance),
     slices: promptSlices(prompt, guidance),

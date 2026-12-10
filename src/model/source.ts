@@ -29,6 +29,8 @@ export interface AgentChoice {
   effort?: ModelEffort;
   toolsAs?: ToolsAs;
   cacheRetention?: CacheSetting;
+  /** Per-definition deferred override (`config.yml` `deferred`), resolved for this run (`4.111`). */
+  deferred?: "on" | "off";
 }
 
 /**
@@ -47,6 +49,8 @@ export interface NextModel {
   model: Model<Api>;
   thinkingLevel: ModelThinkingLevel;
   asked?: ModelThinkingLevel;
+  /** Whether the underlying Pi provider implements `fetchDeferred` (`4.111 (a)`). */
+  canDefer?: boolean;
 }
 
 /** A model call as an agent's calls are made: on a model, with a request's messages and tools, its answer streamed as it comes (settled first where the call waits before it is made). */
@@ -70,6 +74,8 @@ export interface AgentModel {
   limits: ModelLimits;
   /** How long its provider keeps a prompt it is asked to keep for the long lifetime, in milliseconds, where the layer knows it: what a chat is judged to be in play by (series 1.2's plan, its section 5.1). */
   cacheLong?: number;
+  /** Whether the underlying Pi provider implements `fetchDeferred` (`4.111 (a)`). */
+  canDefer?: boolean;
 }
 
 /**
@@ -122,6 +128,8 @@ export interface LayerOptions {
   /** Absent: its connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, says 0. */
   retries?: number;
   cache?: CacheShape;
+  /** Whether the active run is eligible for async deferred answers (`4.111 (b)`: background jobs and work owed, never waited-on runs). */
+  deferEligible?: boolean;
   /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`), read as the call is shaped, after the layer said which connection carries it (`connection_stand_in`): what the call's throttle estimate and reply room are made at. Absent: its connection's own reports', else `tokens.charsPerToken`. */
   ratio?(): number;
 }

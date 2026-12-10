@@ -270,6 +270,14 @@ export interface RunnerOptions {
    * Asked once in the agent's life: from then on every call of its goes there. None: a refused call
    * whose retries are spent ends the work.
    */
+  /** Whether this run's calls may ask for a lower-price deferred answer when nothing waits right away (`4.111`). */
+  deferred?: boolean;
+  /** Per-agent definition deferred override (`config.yml` `deferred`), resolved for this run (`4.111`). */
+  agentDeferred?: "on" | "off";
+  /** Whether the initial underlying model/provider supports `fetchDeferred` (`AgentModel.canDefer`). */
+  canDefer?: boolean;
+  /** Optional job clock pause callback (`pauseClock`), paused while a deferred call waits in `poll` (`4.111 (d)`). */
+  pauseClock?: () => () => void;
   fallback?(): Promise<RunsOn | { error: string }>;
 }
 
@@ -495,6 +503,18 @@ interface Stint {
    */
   failure?: string;
   asked?: { call: string; question: JsonValue };
+  /** Remaining run time ceiling (`limits.seconds`), active milliseconds elapsed, and when the active timer last resumed (`4.111`). */
+  timeBudget?: number;
+  timeActiveMs: number;
+  timerStartedAt: number;
+  /** Releases the outer job clock pause while waiting on a deferred poll (`4.111 (d)`). */
+  resumeClock?: () => void;
+  /** Set while the current call is queued asynchronously with the provider (`call_deferred` -> terminal poll or fallback). */
+  deferring?: { since: number };
+  /** Set once a deferred poll resolved terminally, for `call_ended.deferred` (`4.111`). */
+  deferredResolved?: { waitedMs: number; billed: boolean };
+  /** Set once a timed-out deferred call fell back to an immediate request, for `call_ended.deferred` (`4.111 (c)`). */
+  deferredFallback?: { waitedMs: number };
   last?: AssistantMessage;
   timer?: unknown;
 }
@@ -579,7 +599,7 @@ export class AgentRunner {
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
-    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
+    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}), ...(options.canDefer !== undefined ? { canDefer: options.canDefer } : {}) };
     this.#clock = options.trace.clock;
     this.#count = { terms: options.terms, connection: options.connection };
     options.trace.counts(options.agent.id, this.#count);
@@ -629,6 +649,12 @@ export class AgentRunner {
         ...(options.operation !== undefined ? { operation: options.operation } : {}),
         connection: options.connection,
         ...(this.#opening !== undefined ? { openingTokens: requestTokens([this.#opening], options.terms.charsPerToken, options.terms.pictureTokens) } : {}),
+      },
+      deferred: {
+        policy: () => this.#deferredPolicy(),
+        onDeferred: (message) => this.#onDeferred(message),
+        onResolved: (message) => this.#onDeferredResolved(message),
+        onFallback: (info) => this.#onDeferredFallback(info),
       },
     };
     const calls: LoopCalls = {
@@ -827,8 +853,12 @@ export class AgentRunner {
       hooked: false,
       estimated: false,
       unreported: undefined,
+      timeActiveMs: 0,
+      timerStartedAt: 0,
       ...(options.room !== undefined ? { room: options.room } : {}),
     };
+    if (this.#o.limits?.time !== undefined) stint.timeBudget = this.#o.limits.time;
+    stint.timerStartedAt = stint.startedAt;
     this.#stint = stint;
     this.#begun.resolve();
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
@@ -854,12 +884,7 @@ export class AgentRunner {
       // Its work goes on where its database kept it, after RPH started again (build 2), or where a run the host went on with left it.
       ...("resume" in input || options.resumed === true ? { resumed: true as const } : {}),
     });
-    const time = this.#o.limits?.time;
-    if (time !== undefined) {
-      stint.timer = this.#clock.setTimeout(() => {
-        this.#halt(stint, { status: "limit", hit: { limit: "time", per: "agent", max: time, value: this.#clock.now() - stint.startedAt, agent: this.agent } });
-      }, time);
-    }
+    if (stint.timeBudget !== undefined) this.#resumeRunTimer(stint);
     void this.#drive(stint, first);
     return { done: promise, stop: () => this.#halt(stint, { status: "stopped" }) };
   }
@@ -1019,6 +1044,8 @@ export class AgentRunner {
   #finish(stint: Stint, failure: string | undefined): void {
     if (stint.timer !== undefined) this.#clock.clearTimeout(stint.timer);
     if (stint.callTimer !== undefined) this.#clock.clearTimeout(stint.callTimer);
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
     // pi's own words for calls the work ended before their step finished: recorded as they are.
     for (const [id, { tool, made, ms }] of stint.reworded) this.#ended(stint, id, tool, made, true, ms);
     stint.reworded.clear();
@@ -1529,6 +1556,7 @@ export class AgentRunner {
       }
       model = next?.model ?? on.model;
       if (next !== undefined && setting?.effort === undefined) level = levelOf(next.thinkingLevel, next.asked);
+      if (next?.canDefer !== undefined) this.#on = { ...on, canDefer: next.canDefer };
     }
     await this.#configure(model, level);
   }
@@ -1625,16 +1653,159 @@ export class AgentRunner {
     return this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
   }
 
+  #pauseRunTimer(stint: Stint): void {
+    if (stint.timer === undefined) return;
+    this.#clock.clearTimeout(stint.timer);
+    stint.timer = undefined;
+    stint.timeActiveMs += Math.max(0, this.#clock.now() - stint.timerStartedAt);
+  }
+
+  #resumeRunTimer(stint: Stint): void {
+    if (stint.timeBudget === undefined || stint.timer !== undefined || stint.halt !== undefined) return;
+    const max = stint.timeBudget;
+    const left = Math.max(0, max - stint.timeActiveMs);
+    stint.timerStartedAt = this.#clock.now();
+    stint.timer = this.#clock.setTimeout(() => {
+      this.#halt(stint, { status: "limit", hit: { limit: "time", per: "agent", max, value: max, agent: this.agent } });
+    }, left);
+  }
+
+  #deferredPolicy(): { maxWaitMs?: number; pollIntervalMs?: number } {
+    const d = this.#o.terms.deferred;
+    return {
+      ...(d?.waitMs !== undefined ? { maxWaitMs: d.waitMs } : {}),
+      ...(d?.pollMs !== undefined ? { pollIntervalMs: d.pollMs } : {}),
+    };
+  }
+
+  #deferAsk(): true | "15m" | "1h" | "24h" | undefined {
+    if (this.#o.deferred !== true || this.#on.canDefer !== true) return undefined;
+    const own = this.#o.agentDeferred;
+    let enabled: boolean;
+    if (own !== undefined) enabled = own === "on";
+    else {
+      const conn = this.#o.terms.deferred?.connections[this.#on.connection];
+      enabled = conn !== undefined && conn !== null ? conn === "on" : (this.#o.terms.deferred?.enabled === true);
+    }
+    if (!enabled) return undefined;
+    return this.#o.terms.deferred?.window ?? true;
+  }
+
+  #onDeferred(message: AssistantMessage): void {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined) return;
+    if (stint.callTimer !== undefined) {
+      this.#clock.clearTimeout(stint.callTimer);
+      stint.callTimer = undefined;
+    }
+    this.#pauseRunTimer(stint);
+    stint.resumeClock ??= this.#o.pauseClock?.();
+    const at = this.#clock.now();
+    stint.deferring = { since: at };
+    const pollMs = this.#o.terms.deferred?.pollMs ?? message.deferred?.pollAfterMs ?? 5000;
+    this.#emit(stint, {
+      kind: "call_deferred",
+      call: this.#calls,
+      model: message.model,
+      pollAt: at + pollMs,
+      ...(message.deferred?.expiresAt !== undefined ? { expiresAt: message.deferred.expiresAt } : {}),
+    });
+  }
+
+  #onDeferredResolved(message: AssistantMessage): void {
+    const stint = this.#stint;
+    if (stint === undefined) return;
+    const at = this.#clock.now();
+    if (!stint.calling) {
+      this.#calls += 1;
+      stint.usage.calls += 1;
+      stint.countedIn = this.#budget.begin();
+      stint.callText = "";
+      stint.callThinking = "";
+      stint.callStartedAt = at;
+      stint.callSent = this.#pi.state.messages;
+      stint.facts = undefined;
+      stint.shownAt = this.#o.channel?.shown.length ?? 0;
+      stint.unmade = false;
+      stint.price = undefined;
+      stint.estimated = false;
+      stint.unreported = undefined;
+      stint.callCache = undefined;
+      stint.callLayout = undefined;
+      stint.callFront = `${this.#on.model.id}\n${this.#fixed}`;
+      stint.callFrontSent = this.#fronts.has(stint.callFront);
+      stint.callFrom = this.#pi.state.messages.length;
+      stint.calling = true;
+      stint.writing.clear();
+      stint.sent.clear();
+      this.#emit(stint, {
+        kind: "call_started",
+        call: this.#calls,
+        connection: this.#on.connection,
+        model: this.#on.model.id,
+        deferred: this.#deferAsk() ?? true,
+        messages: this.#pi.state.messages.length,
+        tools: this.#tools.size,
+      });
+    }
+    const waitedMs = stint.deferring !== undefined ? Math.max(0, at - stint.deferring.since) : 0;
+    stint.deferring = undefined;
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
+    this.#resumeRunTimer(stint);
+    stint.callStartedAt = at;
+    const billed = message.usage.cost.totalFromProvider === true;
+    stint.deferredResolved = { waitedMs, billed };
+    if (!billed) {
+      stint.price = undefined;
+      message.usage = {
+        ...message.usage,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+      };
+    }
+    this.#complete(stint, this.#on.model, message);
+    if (!billed) {
+      message.usage = {
+        ...message.usage,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+      };
+    }
+  }
+
+  #onDeferredFallback(info: { waitedMs: number; reason: "wait" | "expired" }): void {
+    const stint = this.#stint;
+    if (stint === undefined) return;
+    const waitedMs = stint.deferring !== undefined ? Math.max(0, this.#clock.now() - stint.deferring.since) : info.waitedMs;
+    stint.deferring = undefined;
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
+    this.#resumeRunTimer(stint);
+    stint.deferredFallback = { waitedMs };
+    this.#emit(stint, {
+      kind: "call_deferred_fallback",
+      call: stint.calling ? this.#calls : this.#calls + 1,
+      waitedMs,
+      reason: info.reason,
+    });
+  }
+
   /** The model call pi's loop makes, wrapped: limits first, then the settings decided for its request, then a stream that ends the moment the work stops. */
   #call(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined): AssistantMessageEventStream {
     const out = createAssistantMessageEventStream();
     const stint = this.#stint;
     const signal = options?.signal;
+    const isFallback = stint !== undefined && stint.calling && stint.deferredFallback !== undefined && options?.deferred === false;
     let room: number | undefined;
-    if (stint !== undefined && stint.halt === undefined) {
+    if (stint !== undefined && stint.halt === undefined && !isFallback) {
       const before = this.#limitsBefore(model, context.messages);
       if ("hit" in before) this.#halt(stint, { status: "limit", hit: before.hit });
       else room = before.room;
+    } else if (stint !== undefined && stint.halt === undefined && isFallback) {
+      const limits = this.#o.limits ?? {};
+      const prompt = requestTokens(context.messages, this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+      const checked = this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
+      if ("hit" in checked) this.#halt(stint, { status: "limit", hit: checked.hit });
+      else room = checked.room;
     }
     const now = (): number => this.#clock.now();
     if (stint === undefined || stint.halt !== undefined || signal?.aborted === true) {
@@ -1642,10 +1813,12 @@ export class AgentRunner {
       endAborted(out, emptyAnswer(model, now()), () => {});
       return out;
     }
-    this.#calls += 1;
-    // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
-    stint.usage.calls += 1;
-    stint.countedIn = this.#budget.begin();
+    if (!isFallback) {
+      this.#calls += 1;
+      // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
+      stint.usage.calls += 1;
+      stint.countedIn = this.#budget.begin();
+    }
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1669,32 +1842,36 @@ export class AgentRunner {
     stint.calling = true;
     stint.writing.clear();
     stint.sent.clear();
-    this.#o.channel?.begin();
-    // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
-    try {
-      const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
-      const tools = getCurrentTools(context.messages);
-      const declared = JSON.stringify(tools);
-      stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
-      this.#emit(stint, {
-        kind: "call_started",
-        call: this.#calls,
-        connection: this.#on.connection,
-        model: model.id,
-        ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
-        ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
-        messages: context.messages.length,
-        tools: this.#tools.size,
-        ...(request !== undefined ? { request } : {}),
-        // The model layer's own estimate, so these weigh as its counts of a whole request do.
-        toolTokens: tokensOf(declared, this.#ratio()),
-        openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
-        parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
-        ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
-      });
-    } catch (error) {
-      stint.failure = error instanceof Error ? error.message : String(error);
-      throw error;
+    if (!isFallback) {
+      this.#o.channel?.begin();
+      // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
+      try {
+        const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
+        const tools = getCurrentTools(context.messages);
+        const declared = JSON.stringify(tools);
+        stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
+        const deferredAsk = options?.deferred === false ? undefined : this.#deferAsk();
+        this.#emit(stint, {
+          kind: "call_started",
+          call: this.#calls,
+          connection: this.#on.connection,
+          model: model.id,
+          ...(deferredAsk !== undefined ? { deferred: deferredAsk } : {}),
+          ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
+          ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
+          messages: context.messages.length,
+          tools: this.#tools.size,
+          ...(request !== undefined ? { request } : {}),
+          // The model layer's own estimate, so these weigh as its counts of a whole request do.
+          toolTokens: tokensOf(declared, this.#ratio()),
+          openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
+          parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
+          ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
+        });
+      } catch (error) {
+        stint.failure = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
     }
     let stampedDetails: Record<string, unknown> | undefined;
     const stampCall = (message: AssistantMessage): void => {
@@ -1704,9 +1881,12 @@ export class AgentRunner {
     const callNo = this.#calls;
     let source: Promise<AssistantMessageEventStream>;
     try {
+      const deferEligible = this.#o.deferred === true && options?.deferred !== false;
       const layered: SimpleStreamOptions & LayerOptions = {
         ...options,
         ...streamSettings(settings),
+        ...(deferEligible ? { deferEligible: true } : {}),
+        ...(options?.deferred === false ? { deferred: false } : {}),
         heard: (event) => {
           if (event.kind === "call_unmade") stint.unmade = true;
           else if (event.kind === "priced") {
@@ -1941,6 +2121,14 @@ export class AgentRunner {
           if (message.stopReason === "error" || message.stopReason === "aborted" || cutToFit) this.#o.channel?.cut();
           else this.#o.channel?.end(message);
         }
+        const deferredInfo =
+          stint.deferredResolved !== undefined
+            ? { waitedMs: stint.deferredResolved.waitedMs, ...(stint.deferredResolved.billed ? { billed: true as const } : {}) }
+            : stint.deferredFallback !== undefined
+              ? { waitedMs: stint.deferredFallback.waitedMs, ...(message.usage.cost.totalFromProvider === true ? { billed: true as const } : {}), fallback: true as const }
+              : undefined;
+        stint.deferredResolved = undefined;
+        stint.deferredFallback = undefined;
         const thinking = thinkingOf(message);
         this.#emit(stint, {
           kind: "call_ended",
@@ -1956,6 +2144,7 @@ export class AgentRunner {
           stop: stint.cut !== undefined ? "cut" : cutToFit ? "length" : message.stopReason,
           usage: used,
           ms: this.#clock.now() - stint.callStartedAt,
+          ...(deferredInfo !== undefined ? { deferred: deferredInfo } : {}),
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
           ...(parts !== undefined ? { parts } : {}),
@@ -3176,7 +3365,7 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
       if (event.type === "done" || event.type === "error") {
         open = false;
         const message = event.type === "done" ? event.message : event.error;
-        complete(message);
+        if (message.stopReason !== "deferred") complete(message);
         out.push(event);
         out.end(message);
         return;
@@ -3188,9 +3377,9 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
     if (!open) return;
     const message = await inner.result();
     open = false;
-    complete(message);
+    if (message.stopReason !== "deferred") complete(message);
     if (message.stopReason === "error" || message.stopReason === "aborted") out.push({ type: "error", reason: message.stopReason, error: message });
-    else out.push({ type: "done", reason: message.stopReason === "pending" ? "stop" : message.stopReason, message });
+    else out.push({ type: "done", reason: message.stopReason === "pending" || message.stopReason === "deferred" ? "stop" : message.stopReason, message });
     out.end(message);
   } catch (error) {
     if (!open) return;

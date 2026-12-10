@@ -16,19 +16,19 @@
 // chat models (none for a provider of classifiers alone, which writes nothing) and its kind's image and
 // classifier models as pi's catalogue lists them; it draws (`generateImages`) and classifies
 // (`classify`) on pi-ai's own provider of its kind, as it streams (draw.ts, classify.ts).
-import type { Api, AssistantMessageEventStream, AuthContext, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, AuthContext, AuthResult, DeferredCancelOptions, DeferredFetchOptions, DeferredHandle, Model, MutableModels, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
 import type { BareConnection, Connection, Signing } from "./book";
 import type { CallDeps, ConnectionCall, Given } from "./call";
 import { providerIdOf } from "./book";
-import { CONNECTION_CALL, NO_KEY, askOf, endWith, makeCall, modelOn, shapeOf, termsOf, thrownAnswer } from "./call";
+import { CONNECTION_CALL, NO_KEY, askOf, callFetch, endWith, failedWith, makeCall, modelOn, shapeOf, termsOf, thrownAnswer } from "./call";
 import type { ProviderKind } from "./kinds";
 import { classifiesOn } from "./classify";
 import { drawsOn } from "./draw";
 import { keyWayOf } from "./kinds";
-import { unmadeAuth, unmadeIn } from "./unmade";
-import { errorWords } from "./words";
+import { unmadeAuth, unmadeIn, UnmadeCall } from "./unmade";
+import { errorWords, redact } from "./words";
 
 /** A model a compatible server listed, with what it said of its limits. */
 export interface Listed {
@@ -121,6 +121,11 @@ async function callOf(deps: CallDeps, connection: Connection, model: Model<Api>,
   return { shape, ask: askOf(options ?? {}, choice, shape, terms.settings, () => deps.settings({ user: deps.user })), terms };
 }
 
+/** Whether pi-ai's underlying provider for `kind` supports deferred async responses (`4.111 (a)`). */
+export function supportsDeferred(pi: Pick<MutableModels, "getProvider">, kind: ProviderKind): boolean {
+  return pi.getProvider(kind.id)?.fetchDeferred !== undefined;
+}
+
 /** A connection of a kind pi-ai offers, as one of pi-ai's providers (see the head of this file). */
 export function connectionProvider(deps: CallDeps, connection: BareConnection, kind: ProviderKind, list: ListModels, named: Set<string>): ConnectionProvider {
   const id = providerIdOf(connection.id);
@@ -164,6 +169,75 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     })();
     return out;
   };
+  const deferredModel = async (model: Model<Api>): Promise<Model<Api>> => {
+    const current = (await deps.book.connection(connection.id)) ?? connection;
+    const resolved = modelOn(deps.pi, kind, current, model.id).model;
+    return model.baseUrl !== resolved.baseUrl && given.has(model.baseUrl) ? { ...resolved, baseUrl: model.baseUrl } : resolved;
+  };
+  const pollProvider = (): Provider | undefined => deps.pi.getProvider(kind.id);
+  const pollOptions = (options: DeferredFetchOptions | DeferredCancelOptions | undefined, signed: Given): DeferredCancelOptions => ({
+    ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options?.telemetry !== undefined ? { telemetry: options.telemetry } : {}),
+    ...(options?.onPayload !== undefined ? { onPayload: options.onPayload } : {}),
+    ...(options?.onResponse !== undefined ? { onResponse: options.onResponse } : {}),
+    ...(signed.apiKey !== undefined ? { apiKey: signed.apiKey } : {}),
+    ...(signed.headers !== undefined ? { headers: signed.headers } : {}),
+    ...(signed.env !== undefined ? { env: signed.env } : {}),
+    ...(signed.identity !== undefined ? { identity: signed.identity } : {}),
+    fetch: callFetch(deps.fetch, {}, () => undefined),
+  });
+  const fetchDeferred = (model: Model<Api>, handle: DeferredHandle, options?: DeferredFetchOptions): AssistantMessageEventStream => {
+    const out = createAssistantMessageEventStream();
+    void (async () => {
+      const signed = givenOf(options);
+      try {
+        if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
+        const underlying = pollProvider();
+        if (underlying?.fetchDeferred === undefined) throw new Error(`The connection "${connection.name}" does not support deferred responses.`);
+        const target = await deferredModel(model);
+        const terms = await termsOf(deps, { user: deps.user });
+        deps.unsteer();
+        const forwarded: DeferredFetchOptions = {
+          ...(options?.wait !== undefined ? { wait: options.wait } : {}),
+          ...pollOptions(options, signed),
+        };
+        const stream = underlying.fetchDeferred(target, handle, forwarded);
+        const redactError = async (answer: AssistantMessage): Promise<AssistantMessage> => {
+          if (answer.stopReason !== "error") return answer;
+          const secrets = await deps.book.secretValues().catch(() => [] as string[]);
+          return { ...answer, errorMessage: redact(failedWith(answer), secrets, terms.settings) };
+        };
+        for await (const event of stream) {
+          if (event.type === "error") {
+            out.push({ ...event, error: await redactError(event.error) });
+            out.end();
+            return;
+          }
+          if (event.type === "done") {
+            const ended = await redactError(event.message);
+            if (ended.stopReason === "error") out.push({ type: "error", reason: "error", error: ended });
+            else out.push({ ...event, message: ended });
+            out.end();
+            return;
+          }
+          out.push(event);
+        }
+        out.end(await redactError(await stream.result()));
+      } catch (error) {
+        endWith(out, thrownAnswer(model, error, options?.signal?.aborted === true, deps.now()));
+      }
+    })();
+    return out;
+  };
+  const cancelDeferred = async (model: Model<Api>, handle: DeferredHandle, options?: DeferredCancelOptions): Promise<void> => {
+    const signed = givenOf(options);
+    if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
+    const underlying = pollProvider();
+    if (underlying?.cancelDeferred === undefined) return;
+    const target = await deferredModel(model);
+    deps.unsteer();
+    await underlying.cancelDeferred(target, handle, pollOptions(options, signed));
+  };
   return {
     id,
     name: connection.name,
@@ -173,6 +247,7 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     getAllModels: () => [...modelsOf(), ...(["image", "classifier"] as const).flatMap((type) => deps.pi.getModelsOfType(type, kind.id).map((m) => ({ ...m, provider: id, baseUrl: kind.takesAddress ? (connection.baseUrl ?? m.baseUrl) : m.baseUrl })))],
     generateImages: drawsOn(deps, connection, kind, given),
     classify: classifiesOn(deps, connection, kind, given),
+    ...(supportsDeferred(deps.pi, kind) ? { fetchDeferred, cancelDeferred } : {}),
     ...(kind.compatible !== undefined
       ? {
           refreshModelsAuth: "configured" as const,

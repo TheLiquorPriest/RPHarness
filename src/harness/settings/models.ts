@@ -68,6 +68,12 @@ export const MODELS = worded(
     cacheRetention: { key: "calls.cacheRetention", takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: "auto", perConnection: false, levels: SHARED, at: "model.cacheRetention" },
     // A connection's own, by its name or id, over `calls.cacheRetention`; an agent's definition's own stands over both (`agents.ts`).
     connectionCache: { key: "connections.<connection>.cacheRetention", takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: null, orNone: true, none: "as calls.cacheRetention says", perConnection: true, levels: SHARED, at: "model.cacheRetentions.<connection>" },
+    // 4.111: deferred lower-price execution for calls nobody waits on right away (off as shipped); wait bound before falling back to immediate.
+    deferred: { key: "calls.deferred", takes: { type: "yesNo" }, default: false, perConnection: false, levels: SHARED, at: "model.deferred" },
+    connectionDeferred: { key: "connections.<connection>.deferred", takes: { type: "oneOf", values: ["on", "off"] }, default: null, orNone: true, none: "as calls.deferred says", perConnection: true, levels: SHARED, at: "model.deferredConnections.<connection>" },
+    deferredWait: { key: "calls.deferredWaitSeconds", takes: { type: "whole", least: 1 }, default: 1800, perConnection: false, levels: SHARED, at: "model.deferredWait", ms: true },
+    deferredWindow: { key: "calls.deferredWindow", takes: { type: "oneOf", values: ["15m", "1h", "24h"] }, default: null, orNone: true, none: "the provider's own", perConnection: false, levels: SHARED, at: "model.deferredWindow" },
+    deferredPoll: { key: "calls.deferredPollSeconds", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "as the provider asks, or five seconds", perConnection: false, levels: SHARED, at: "model.deferredPoll", ms: true },
     // The owner's ruling (4.83): none set, nothing changes; a number set is given to pi-ai as set, the connection's own over the general one (call.ts `budgetsOf`). Unset, pi-ai's own number for the model holds.
     thinkingBudgetMinimal: { key: "calls.thinkingBudgets.minimal", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "the number built in for the model", perConnection: false, levels: SHARED, at: "model.thinkingBudgets.minimal" },
     thinkingBudgetLow: { key: "calls.thinkingBudgets.low", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "the number built in for the model", perConnection: false, levels: SHARED, at: "model.thinkingBudgets.low" },

@@ -68,7 +68,7 @@ import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTel
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, DeferredCancelOptions, DeferredFetchOptions, DeferredHandle, Message, Model, Models, SimpleStreamOptions, SystemMessage, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
-import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, section, SystemEntry, UserEntry, type ContextView, type Cursor, type EntryDraft, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, CompactionEntry, CompactionTask, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, section, SystemEntry, UserEntry, type CompactionSettings, type ContextView, type Cursor, type EntryDraft, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
@@ -85,7 +85,7 @@ import type { AgentSpan } from "../loop/telemetry";
 import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
-import { isEmptyAnswer, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type OpeningSection, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { isEmptyAnswer, type BeforeCompactDecision, type CompactionMemo, type CompactionTerms, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type OpeningSection, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
 import { madeAs } from "../loop/runner";
 import { placed } from "../harness/requests";
 import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
@@ -133,6 +133,8 @@ interface SeatRunOptions {
   clock?: LoopClock;
   /** The user's terms for making a failed call again (`calls.*`) as they stand when Pi reads its settings, which its retries are given. None: the shipped ones. */
   retry?: () => RetryTerms | undefined;
+  /** The user's compaction settings (`compaction.*`) as they stand when Pi reads its settings (`4.86`). Absent: disabled at the harness level (per-conversation settings still apply). */
+  compaction?: () => CompactionTerms | undefined;
   /**
    * Told of each run the open ended because nothing can take it up: its conversation and the kind of
    * the task that owns it (none for one nobody owns). Every other run the open finds under way is left
@@ -667,7 +669,8 @@ export class Seat {
         settings: () => ({
           // Pi's retries, their numbers the user's (`calls.*`): every failed try of a run of this process is decided by its runner (`onFailedAttempt`), so these say what a try is made under where no hook answers.
           retry: retryPolicy(options.retry?.()),
-          compaction: { enabled: false },
+          // Pi Durable compaction (`4.86`): per-conversation `AgentDoc.compaction` enables it with `keepRecentShare` overrides for compacted runs and sets `{ enabled: false }` on uncompacted runs (`Q9`).
+          compaction: compactionPolicyOf(options.compaction?.()),
           restartLimit: options.restartLimit,
           progress: { partialIntervalMs: options.progressMs, outputIntervalMs: options.progressMs, persistWithinMs: options.persistWithinMs },
           steeringMode: "all",
@@ -907,6 +910,7 @@ export class Seat {
     let left: Message[] = [];
     let begin: Begin;
     let window: KeptWindow | undefined;
+    let initialCompactionHead: number | undefined;
     if (start.fresh) {
       const raw = [...(start.view ?? [])];
       if (start.view !== undefined && earlier(await (await this.#conversation(conversation, context)).context(context))) {
@@ -927,6 +931,7 @@ export class Seat {
       } else {
         view = laidWork(now, await this.callsUnderWay(conversation, context));
         window = await this.windowKept(conversation, undefined, context);
+        if (now.head?.kind === CompactionEntry.kind) initialCompactionHead = now.head.id as number;
         begin = { from: "on" };
       }
     }
@@ -943,6 +948,7 @@ export class Seat {
         message.isError = true;
       }
       const loop = new SeatWork(this, conversation, options, tools, view, calls, kept, left, queued, span);
+      if (initialCompactionHead !== undefined) loop.adoptedHead = initialCompactionHead;
       this.#loops.set(conversation, loop);
       this.#made.get(conversation)?.resolve(loop);
       this.#made.delete(conversation);
@@ -1115,6 +1121,57 @@ export class Seat {
       return message.role === "user";
     }
     return false;
+  }
+
+  /**
+   * Adopts a newly placed `pi.compaction` head entry into `loop`'s runner and window before `#gate`
+   * and `sync`, so the runner's `#context` and `#pi.state.messages` match Pi's compacted context and
+   * `compacted` is queued for the first request actually carrying it (`Q3`, `Q11`).
+   */
+  async adoptCompaction(loop: SeatWork): Promise<void> {
+    const handle = await this.#conversation(loop.conversation, this.own);
+    const view = await handle.context(this.own);
+    if (view.head?.kind !== CompactionEntry.kind) return;
+    const headId = view.head.id as number;
+    if (loop.adoptedHead === headId) return;
+    const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+    const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), words: loop.words() });
+    const messages: Message[] = [];
+    const sources: Source[] = [];
+    laid.messages.forEach((message, i) => {
+      const source = laid.sources[i];
+      if (source === undefined && message.role === "system") return;
+      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
+      messages.push(message);
+      sources.push(source);
+    });
+    const startCount = fixedCount(view, { messages, sources });
+    const fixed = messages.slice(0, startCount);
+    const work = messages.slice(startCount);
+    const rawData = view.head.data;
+    const data: JsonObject = typeof rawData === "object" && rawData !== null && !Array.isArray(rawData) ? (rawData as JsonObject) : {};
+    loop.adoptCompaction({ headId, fixed, work, data });
+  }
+
+  /** Watches a non-blocking (background) compaction task's write submission and emits `compaction_unplaced` if Pi drops it stale (`Q5`). */
+  #watchBackgroundCompaction(taskId: TaskId, loop: SeatWork, before: number): void {
+    void (async () => {
+      try {
+        const settledTask = await this.harness.waitForTask(taskId, this.own);
+        const outcome = settledTask.state.outcome;
+        if (outcome.status !== "completed") return;
+        const result = outcome.result as { submissionId?: SubmissionId } | undefined;
+        if (result?.submissionId === undefined) return;
+        const sub = await this.harness.submission(result.submissionId, this.own);
+        if (sub === undefined) return;
+        const settled = await sub.wait(this.own);
+        if (settled.status === "unanswered" && settled.reason === "stale") {
+          loop.compactionUnplaced({ reason: "background", of: "run", before });
+        }
+      } catch {
+        // Seat closed or cancelled while watching: nothing to emit.
+      }
+    })();
   }
 
   /**
@@ -2072,7 +2129,7 @@ export class Seat {
     const sectionsExt = this.#sectionsOf(loop.openingKeys());
     this.#wrapExt.set(loop, wraps);
     this.#sectionExt.set(loop, sectionsExt.name);
-    await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps, sectionsExt] } }, context);
+    await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps, sectionsExt] }, compaction: loop.compactionPolicy() }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
   }
 
@@ -2502,9 +2559,9 @@ export class Seat {
               if (!this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
               const work = this.#loops.get(conversation);
               if (work === undefined) return { retry: false };
-              // What the decision waits on (the run's point making room, 4.86's) ends with its invocation, so a close of the seat is not held up by it: the try is then made again at once by the run that takes it up.
+              // What the decision waits on (rescue / follow-model) ends with its invocation, so a close of the seat is not held up by it: the try is then made again at once by the run that takes it up.
               try {
-                return await awaitWithContext(work.failed(await rowOf(api, hookContext)), hookContext);
+                return await awaitWithContext(work.failed(await rowOf(api, hookContext), failure.compactable), hookContext);
               } catch (error) {
                 if (hookContext.abortSignal?.aborted === true) return { retry: true, delayMs: 0 };
                 throw error;
@@ -2515,6 +2572,103 @@ export class Seat {
               if (loop === undefined) return undefined;
               const content = await loop.onYield(answer);
               return content !== undefined ? { kind: "continue", continue: content } : undefined;
+            },
+          }),
+          hook(CompactionTask, {
+            beforeCompact: async (compaction, api, hookContext) => {
+              const loop = this.#loops.get(api.conversationId);
+              // Always return an explicit decision (`decline` or `summary`), NEVER `undefined` (which would invoke Pi's built-in `PI_WORDS` summarizer).
+              if (loop === undefined || !loop.hasCompaction) return { kind: "decline" };
+              const handle = await this.#conversation(api.conversationId, hookContext);
+              const view = await handle.context(hookContext);
+              const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+              const status = live?.compactions?.find((c) => c.taskId === api.taskId);
+              const blocking = status?.blocking ?? true;
+              const reason: "would-not-fit" | "background" | "refused" | "asked" =
+                compaction.reason === "overflow"
+                  ? "refused"
+                  : compaction.reason === "manual"
+                    ? "asked"
+                    : blocking
+                      ? "would-not-fit"
+                      : "background";
+              const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+              const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), words: loop.words() });
+              const nonSystem: { message: Message; source: Source }[] = [];
+              laid.messages.forEach((message, i) => {
+                const source = laid.sources[i];
+                if (source === undefined && message.role === "system") return;
+                if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
+                nonSystem.push({ message, source });
+              });
+              const startCount = fixedCount(view, { messages: nonSystem.map((x) => x.message), sources: nonSystem.map((x) => x.source) });
+              const cutIds = new Set(compaction.entries.map((entry) => entry.id));
+              const prefix = nonSystem
+                .filter(({ source }) => {
+                  const id = source === undefined ? undefined : "entry" in source ? source.entry : source.of;
+                  return id !== undefined && cutIds.has(id);
+                })
+                .map((x) => x.message);
+              const start = nonSystem.slice(0, startCount).map((x) => x.message);
+              // Fixed context and opening are never compacted (`Q13`): summarize only entries strictly past `startCount`.
+              let work = prefix.length > startCount ? prefix.slice(startCount) : [];
+              let prior: string | undefined;
+              if (view.head?.kind === CompactionEntry.kind && work.length > 0) {
+                const headData = view.head.data;
+                if (typeof headData === "object" && headData !== null && !Array.isArray(headData) && typeof headData["summary"] === "string") {
+                  prior = headData["summary"];
+                  work = work.slice(1);
+                }
+              }
+              work = work.filter(sent);
+              const est = loop.estimate();
+              const ratio = est?.charsPerToken ?? this.#tokens.charsPerToken;
+              const pictureTokens = est?.imageTokens ?? this.#tokens.pictureTokens;
+              const before = requestTokens(laid.messages, ratio, pictureTokens);
+              const window = loop.configuredModel.contextWindow > 0 ? loop.configuredModel.contextWindow : undefined;
+              const forkSave = async (): Promise<WorkMaker | undefined> => {
+                const latestPage = await handle.entries({ order: "descending" }, 1, undefined, this.own);
+                const newest = latestPage.items[0]?.id ?? view.entries.at(-1)?.id;
+                if (newest === undefined) return undefined;
+                const forkedConv = await this.harness.commit(
+                  async (tx) => (await tx.forkConversation(api.conversationId, newest, { ownership: { kind: "task", taskId: api.taskId } })).id,
+                  this.own,
+                );
+                const forkWork = nonSystem.slice(startCount).map((x) => x.message).filter(sent);
+                return this.loop(forkedConv, { fresh: true, view: forkWork }, this.own);
+              };
+              const memo: CompactionMemo = {
+                get: <T extends JsonValue>(name: string) => api.memo<T>(name, hookContext),
+                set: async (name: string, value: JsonValue) => {
+                  await api.memo(name, value as never, hookContext);
+                },
+              };
+              let decision: BeforeCompactDecision;
+              try {
+                decision = await awaitWithContext(
+                  loop.beforeCompact({
+                    reason,
+                    piReason: compaction.reason,
+                    blocking,
+                    start,
+                    ...(prior !== undefined ? { prior } : {}),
+                    work,
+                    before,
+                    ...(window !== undefined ? { window } : {}),
+                    forkSave,
+                    memo,
+                    ...(hookContext.abortSignal !== undefined ? { signal: hookContext.abortSignal } : {}),
+                  }),
+                  hookContext,
+                );
+              } catch (error) {
+                if (hookContext.abortSignal?.aborted === true) throw error;
+                this.#report({ kind: "extension_error", error });
+                return { kind: "decline" };
+              }
+              if (decision.kind === "decline") return { kind: "decline" };
+              if (!blocking && reason === "background") this.#watchBackgroundCompaction(api.taskId, loop, decision.before);
+              return { kind: "summary", summary: decision.summary, model: decision.model, data: decision.data };
             },
           }),
           hook(ToolTask, {
@@ -2607,7 +2761,7 @@ export class Seat {
    * Configures a loop's conversation to the model its agent runs on and the level its calls are sent at
    * (null: the provider's own default), once its tools are offered: a change applies from its next request.
    */
-  async configure(loop: SeatWork, change: Pick<AgentChange, "model" | "thinkingLevel">): Promise<void> {
+  async configure(loop: SeatWork, change: Pick<AgentChange, "model" | "thinkingLevel" | "compaction">): Promise<void> {
     await this.#ready.get(loop);
     const handle = await this.#conversation(loop.conversation, this.own);
     await handle.configure(change, this.own);
@@ -2723,9 +2877,15 @@ function sent(message: Message): boolean {
  * entries a fresh agent's first run writes them in (`data.fixed`).
  */
 function fixedCount(view: ContextView, laid: LaidRequest): number {
+  const headId = view.head?.id;
   for (const entry of view.entries.toReversed()) {
+    if (headId !== undefined && entry.id <= headId) break;
     const data = entry.kind === WINDOW ? entry.data : undefined;
     if (typeof data === "object" && data !== null && !Array.isArray(data) && typeof data.fixed === "number") return data.fixed;
+  }
+  if (view.head?.kind === CompactionEntry.kind) {
+    const data = view.head.data;
+    if (typeof data === "object" && data !== null && !Array.isArray(data) && typeof data["startCount"] === "number") return data["startCount"];
   }
   const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
   let count = 0;
@@ -2973,6 +3133,17 @@ const ROW_PAGE = 16;
 /** Pi's retry policy from the user's terms for making a failed call again, the shipped ones where none are given (`SeatOptions.retry`). */
 function retryPolicy(terms: RetryTerms = retryTermsOf(DEFAULT_SETTINGS.model)): { enabled: true; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
   return { enabled: true, maxRetries: terms.retries, baseDelayMs: terms.wait, maxAgentDelayMs: terms.most };
+}
+
+/** Harness-wide Pi Durable compaction policy from the user's compaction settings (`SeatOptions.compaction`). */
+function compactionPolicyOf(terms: CompactionTerms | undefined): CompactionSettings {
+  if (terms === undefined) return { enabled: false };
+  return {
+    enabled: true,
+    reserveTokens: Math.max(0, Math.floor(terms.reserveTokens)),
+    keepRecentTokens: Math.max(0, Math.floor(terms.keepRecentTokens)),
+    backgroundTokens: Math.max(0, Math.floor(terms.backgroundTokens)),
+  };
 }
 
 /**

@@ -43,7 +43,7 @@ import { isPartName, type PartEdit, RELEASED_FILE, readDraft, WHOLE_PART } from 
 import { SwitchedReply } from "../reply/switched";
 import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, type Unreadable } from "../sessions/book";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
-import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
+import { type EarlierTurns, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
@@ -1507,7 +1507,7 @@ export class Turn {
             },
           };
     const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => this.#track(entry);
-    const compactor = new Compactor({
+    const compactor = new RunCompactor({
       agent: this.#lead,
       trace: this.#trace,
       model,
@@ -1525,7 +1525,7 @@ export class Turn {
       loop: (agent) => this.#own(agent),
       track,
       stopped: () => this.#ended(),
-      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), loop: (agent) => this.#own(agent), track, stopped: () => this.#ended(), given: handed, sent }),
+      before: (ctx) => saveBeforeCompaction(ctx, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), loop: (agent) => this.#own(agent), track, stopped: () => this.#ended(), given: handed, sent }),
       ...(earlierTurns !== undefined ? { earlier: earlierTurns } : {}),
       // A summary of the lead's own older calls is the turn's compaction too; it stands for those entries, which the file keeps.
       written: (summary, facts) => void file.add({ type: "compacted", parent: file.log.tip(scope.turn) ?? begun.id, turn: scope.turn, summary, kept: begun.id, of: "run", ...facts }),
@@ -1638,13 +1638,19 @@ export class Turn {
       // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.
       describe: windowed(leadWindow, partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound })),
     };
-    // What it asks of its window first at the point before each request, then compaction where it asks nothing.
-    const point = leadWindow.point(compactor.point(model.limits.contextWindow?.tokens));
+    // Window changes and rescue at the point before each request; Pi Durable handles run compaction (`4.86`).
+    const modelWindow = model.limits.contextWindow?.tokens;
+    const point = leadWindow.point({ ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: settings.compaction.reserveTokens });
     if (earlierTurns?.left() === true) {
       const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio, settings.tokens.pictureTokens);
-      const window = model.limits.contextWindow?.tokens;
-      const spans = await point.check({ agent: this.#lead, call: 1, messages, context: { from: 0, to: messages.length }, window, reserve: settings.compaction.reserveTokens, tokens, signal: new AbortController().signal });
-      for (const span of spans ?? []) messages.splice(span.from, span.to - span.from, ...span.messages);
+      const compacted = await compactor.compactStart({ messages, tokens, ...(modelWindow !== undefined ? { window: modelWindow } : {}), signal: new AbortController().signal });
+      if (compacted !== undefined) {
+        const at = messages.indexOf(compacted.replaces);
+        if (at >= 0) {
+          messages[at] = compacted.message;
+          leadWindow.replaceFixed(compacted.replaces, compacted.message);
+        }
+      }
     }
     // What the Author was told, as sent: what the session carried into the turn and the briefing (§5.3 l.489).
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
@@ -1662,7 +1668,7 @@ export class Turn {
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
-    const runner = new AgentRunner({ ...leadOptions, point, loop });
+    const runner = new AgentRunner({ ...leadOptions, point, compaction: compactor, loop });
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
     const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);

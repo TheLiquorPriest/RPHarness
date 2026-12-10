@@ -214,6 +214,16 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   seats.clock = env.clock;
   // Pi's retries on a user's seats are given his terms for making a failed call again, read as each opens.
   seats.retryOf = async (user) => retryTermsOf(await readModelSettings(env.files, { user }, env.log));
+  seats.compactionOf = async (user) => {
+    const s = await readSettings(loadGuidance(env.files, { user }), env, { user });
+    return {
+      reserveTokens: s.compaction.reserveTokens,
+      keepRecentTokens: s.compaction.keepRecentTokens,
+      keepRecentShare: s.compaction.keepRecentShare,
+      backgroundTokens: s.compaction.backgroundTokens,
+      overflowTries: s.compaction.overflowTries,
+    };
+  };
   seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
   seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;

@@ -200,7 +200,9 @@ export interface LoopOptions {
   kept?(): KeptHeld | undefined;
   finishTurn?(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined>;
   estimate?(): EstimateOptions;
-  failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision>;
+  failedAttempt?(earlier: readonly AssistantMessage[], compactable: boolean): Promise<RetryDecision>;
+  /** Pi Durable compaction configuration and hooks when this agent's run compacts on Pi (`4.86`). Absent on uncompacted runs (`Q9`). */
+  compaction?: LoopCompaction;
   /** The request about to be made makes again one a restart cut (a seat's run taken up after the restart), with what Pi kept of that request's answer, where anything of it had come. */
   restarted?(partial: AssistantMessage | undefined): void;
   /** Run, scope, agent, operation, connection and opening size of this work: kept once per run so a crash before any piece of a call is stored still knows its key. */
@@ -830,23 +832,80 @@ export interface Described {
 export type DescribeMessage = (message: Message, made: MadePart | undefined) => Described | undefined;
 
 /**
- * The run's point before each of an agent's requests (§11): it is shown the request as it would go,
- * and what it weighs against the model's window, and may put something in place of part of it. It
- * may await model calls of its own before it answers, which the run makes on its own trace and
- * limits and ends at `PendingRequest.signal`. It is asked again when the provider refuses a call as
- * too long, and the call goes out again on what it put in place.
+ * The run's point before each of an agent's requests: the agent's window changes and rescue before
+ * each request, and rescue on a refusal as too long.
  */
 export interface RequestPoint {
   /** The model's window, in tokens; absent where nobody knows it. */
   window?: number;
   /** The tokens kept free for the answer: the reserve's setting. */
   reserve: number;
-  /** How many times in a row a call the provider refused as too long goes out again on what `check` put in place: the run's setting. */
-  resend: number;
   /** What to put in place before the request goes out: nothing, or spans of `request.messages` with what stands in their place. */
   check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> | readonly RequestSpan[] | undefined;
+  /** Rescue on a refusal as too long: turns large answers into their lines and says whether the rescued request now fits its room. */
+  rescue?(request: PendingRequest): Promise<{ spans: readonly RequestSpan[]; fits: boolean } | undefined>;
+  /** Notifies the window when Pi Durable's compaction replaced older work with a summary. */
+  adopted?(fixed: readonly Message[], work: readonly Message[]): void;
+  /** Notifies the window when a message of fixed context (e.g. `session:carry`) was replaced. */
+  replaceFixed?(replaces: Message, message: Message): void;
   /** What the agent's window kept whole since this was last asked, taken out: what its loop keeps with the next change it writes to its conversation's record, or alone. None: nothing new. */
   kept?(): KeptHeld | undefined;
+}
+
+/** The user's compaction settings for an agent's conversation (`compaction.*`). */
+export interface CompactionTerms {
+  reserveTokens: number;
+  keepRecentTokens: number;
+  keepRecentShare: number;
+  backgroundTokens: number;
+  overflowTries: number;
+}
+
+/** Durable task-scoped key/value memo across restarts (`HookApi.memo`, `Q12`). */
+export interface CompactionMemo {
+  get<T extends JsonValue>(name: string): Promise<T | undefined>;
+  set(name: string, value: JsonValue): Promise<void>;
+}
+
+/** What a seat's `beforeCompact` hook hands the runner's compaction handler (`4.86`). */
+export interface BeforeCompactInput {
+  /** RPH's reason mapped from Pi's trigger and whether the compaction blocks the run. */
+  reason: "would-not-fit" | "background" | "refused" | "asked";
+  /** Pi's own trigger reason. */
+  piReason: "manual" | "threshold" | "overflow";
+  /** True when the generation waits for this compaction; false for a background compaction. */
+  blocking: boolean;
+  /** The run's fixed context at the front (re-laid verbatim in `model` before `carriedRun(summary)`). */
+  start: readonly Message[];
+  /** Prior summary text when compacting on top of an earlier `pi.compaction` entry. */
+  prior?: string;
+  /** The run's own older work entries being summarized (after `start` and any prior summary, before `firstKept`). */
+  work: readonly Message[];
+  /** Current total request size in tokens before compaction. */
+  before: number;
+  /** The model's context window (0 or undefined if unknown). */
+  window?: number;
+  /** Fork the conversation at its newest entry for a save call (`Q10`). */
+  forkSave(): Promise<WorkMaker | undefined>;
+  /** Durable task-scoped memo across restarts (`Q12`). */
+  memo: CompactionMemo;
+  /** Aborts if the compaction task or run is stopped/closed. */
+  signal?: AbortSignal;
+}
+
+/** What the runner's compaction handler answers to `beforeCompact`: decline, or a summary with RPH's model messages and metadata. */
+export type BeforeCompactDecision =
+  | { kind: "decline"; madeRoom?: boolean; earlierUpdated?: { replaces: Message; message: Message } }
+  | { kind: "summary"; summary: string; model: Message[]; data: JsonObject; before: number; reason: "would-not-fit" | "background" | "refused" | "asked"; earlierUpdated?: { replaces: Message; message: Message } };
+
+/** Compaction hooks wired onto a conversation's `LoopOptions` when the agent's run compacts on Pi. */
+export interface LoopCompaction {
+  terms: CompactionTerms;
+  beforeCompact(input: BeforeCompactInput): Promise<BeforeCompactDecision>;
+  /** Called at the gate when Pi's `CompactionEntry` becomes the conversation's active head. */
+  adopted(info: { headId: number; fixed: Message[]; work: Message[]; data: JsonObject }): void;
+  /** Called when a background compaction's summary write was dropped stale without being placed. */
+  unplaced(info: { reason: "background"; of: "turns" | "run"; before: number }): void;
 }
 
 /** What a window kept whole (`RequestPoint.kept`): its state, whether only the sizes of answers changed since it was last kept, and the point of the agent's work it was kept at, where its work can be gone back to. */

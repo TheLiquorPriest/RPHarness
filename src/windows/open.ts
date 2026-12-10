@@ -25,7 +25,7 @@ import type { Moves } from "../files/moved";
 import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft, readReleased } from "../reply/draft";
 import type { LineOf } from "../standing/api";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
-import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
+import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isCarryableTurnWindow, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
 /** Where a window is kept: its life and its folder, ending in "/"; `kept`, the name it bore before where its folder is kept under that one. */
 interface Where {
@@ -113,6 +113,13 @@ export class ProcessWindows {
     this.#states.set(key, new WeakRef(made));
     this.#gone.register(made, key);
     return made;
+  }
+
+  /** Re-indexes any open `WindowsState` for `scope` and `turnFolder` (e.g. after `WindowsApi.carry` copies turn windows mid-turn). */
+  async refresh(scope: Scope, turnFolder?: string): Promise<void> {
+    const key = JSON.stringify([scope.user, scope.chat, scope.session, turnFolder ?? null]);
+    const held = this.#states.get(key)?.deref();
+    if (held !== undefined) await held.index();
   }
 }
 
@@ -307,12 +314,35 @@ class Opened implements SharedWindows {
     return undefined;
   }
 
+  /**
+   * Read-only locator (`read`, `text`, `since`): checks the current turn, scene, and chat first,
+   * and falls back to earlier turns on the same line (newest first) for carryable turn windows
+   * (`outline`, `play`, `play/*`, `sandbox`, `told`; never `reply`, 4.51). Never cached into
+   * `this.#s.where`, so the current turn can still create its own window of the same name.
+   */
+  async #locateForRead(name: string): Promise<{ where: Where; scope: Scope; earlier?: true } | undefined> {
+    const own = await this.#locate(name);
+    if (own !== undefined) return { where: own, scope: this.#d.scope };
+    if (!isCarryableTurnWindow(name) || this.#d.earlierTurns === undefined) return undefined;
+    const earlier = await this.#d.earlierTurns();
+    for (const prev of earlier) {
+      for (const under of [name, ...(this.#moves?.windowFormerly(name) ?? [])]) {
+        const folder = `${prev.folder}windows/${under}/`;
+        const raw = await standing(await load(this.#d.files, prev.scope, folder), this.#d.line);
+        const made = raw.records.find((record) => record.op === "made");
+        if (made?.op === "made") return { where: { life: made.life, folder, ...(under !== name ? { kept: under } : {}) }, scope: prev.scope, earlier: true };
+      }
+    }
+    return undefined;
+  }
+
   /** A window read as it stands now, with the windows inside it where `inside`; none where there is no such window on the line. */
-  async #fresh(name: string, inside = false): Promise<Fresh | undefined> {
+  async #fresh(name: string, inside = false, forRead = false): Promise<Fresh | undefined> {
     if (name !== REPLY && !isWindowName(name)) return undefined;
-    const where = await this.#locate(name);
-    if (where === undefined) return undefined;
-    const { files, scope, line } = this.#d;
+    const found = forRead ? await this.#locateForRead(name) : await this.#locate(name).then((where) => (where === undefined ? undefined : { where, scope: this.#d.scope }));
+    if (found === undefined) return undefined;
+    const { where, scope } = found;
+    const { files, line } = this.#d;
     // The turn's one draft, read back from its folder where no run that shares these windows has it now.
     const draft = name === REPLY ? await this.#draftNow() : undefined;
     const raw = await load(files, scope, where.folder);
@@ -321,8 +351,10 @@ class Opened implements SharedWindows {
     if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0) return undefined;
     const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, where.kept ?? name, line) : [], reply, this.#now);
     if (view === undefined) return undefined;
-    this.#s.where.set(name, where);
-    this.#s.members.set(name, view.members);
+    if (!("earlier" in found && found.earlier === true)) {
+      this.#s.where.set(name, where);
+      this.#s.members.set(name, view.members);
+    }
     return { where, raw, view };
   }
 
@@ -393,13 +425,13 @@ class Opened implements SharedWindows {
   }
 
   async read(by: AgentRef, name: string): Promise<WindowAnswer> {
-    const fresh = await this.#fresh(name, true);
+    const fresh = await this.#fresh(name, true, true);
     if (fresh === undefined) return { refused: "no_window", window: name };
     return roleIn(fresh.view.members, by, this.#now) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
   }
 
   async text(reader: AgentRef, name: string, part?: string): Promise<string | undefined> {
-    const fresh = await this.#fresh(name, part === undefined);
+    const fresh = await this.#fresh(name, part === undefined, true);
     const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader, this.#now);
     if (fresh === undefined || role === undefined || (part !== undefined && partText(fresh.view, part) === undefined)) return undefined;
     return laidOut(fresh.view, role, await this.#layout?.(), part).text;
@@ -539,10 +571,10 @@ class Opened implements SharedWindows {
   }
 
   async since(name: string, seen: number): Promise<WindowChange[]> {
-    const where = await this.#locate(name);
-    if (where === undefined) return [];
-    await this.#p.settled(this.#d.scope, where.folder);
-    return changesSince(name, await standing(await load(this.#d.files, this.#d.scope, where.folder), this.#d.line), seen);
+    const found = await this.#locateForRead(name);
+    if (found === undefined) return [];
+    await this.#p.settled(found.scope, found.where.folder);
+    return changesSince(name, await standing(await load(this.#d.files, found.scope, found.where.folder), this.#d.line), seen);
   }
 
   reply(): ReplyWindow {

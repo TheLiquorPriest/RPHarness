@@ -3546,7 +3546,7 @@ function workLaid(view: ContextView, under: ReadonlySet<string>, inbox?: PromptP
   return nonSystem.flatMap(({ message, source }, at) => (at >= fixed && (source === undefined || !("of" in source) || message.role !== "toolResult" || !under.has(message.toolCallId)) ? [{ message, source }] : []));
 }
 
-function laidWork(view: ContextView, under: ReadonlySet<string> = new Set(), inbox?: PromptPart): Message[] {
+export function laidWork(view: ContextView, under: ReadonlySet<string> = new Set(), inbox?: PromptPart): Message[] {
   return workLaid(view, under, inbox).map(({ message }) => message);
 }
 

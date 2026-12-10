@@ -12,7 +12,7 @@
 // the highest any line of the folder holds, on the line of the reading or not, so no two changes
 // share one. A scene's or the chat's window reads as the line of the reading's turn stands: a line
 // whose turn is off it is not there, its making, members, locks, versions and words alike.
-import type { AgentRef, FilesPort, JsonObject, Scope, SharedWindowView } from "../contract/index";
+import type { AgentRef, CarriedWindowsView, CarryWindowsOptions, FilesPort, JsonObject, Scope, SharedWindowView } from "../contract/index";
 import { mend, type PartEdit } from "../reply/draft";
 import type { LineOf } from "../standing/api";
 import type { MemberRole, SaidLine, WindowChange, WindowLife, WindowMember } from "./api";
@@ -30,6 +30,15 @@ const NAME = /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/;
 
 export function isWindowName(name: string): boolean {
   return NAME.test(name);
+}
+
+/**
+ * Whether `name` is a turn-owned shared window eligible for cross-turn reading (4.51) and
+ * cross-turn carry (`WindowsApi.carry`, RPE 4.75): `outline`, `play` and anything nested under
+ * `play/`, `sandbox`, and `told`. Explicitly NEVER `reply` (nor anything under `reply/`).
+ */
+export function isCarryableTurnWindow(name: string): boolean {
+  return name === "outline" || name === "sandbox" || name === "told" || name === "play" || name.startsWith("play/");
 }
 
 /** Who did a thing, as a window's lines and views name them: a session's or a lead's key, else a helper's handle. */
@@ -339,4 +348,137 @@ export async function insideOf(files: Pick<FilesPort, "find" | "read">, scope: S
     if (raw.records.some((record) => record.op === "made")) inside.push(`${name}/${child}`);
   }
   return inside.sort();
+}
+
+/**
+ * Captures the newest change number (`n`) of every carryable turn-owned shared window (`outline`,
+ * `play`, `play/<name>` + nested, `sandbox`, `told`; never `reply`) currently standing in
+ * `turnFolder` at reply release, so `WindowsApi.carry(..., { asOf: "release" })` excludes
+ * post-reply writes even on a frozen clock.
+ */
+export async function snapshotTurnWindows(files: Pick<FilesPort, "find" | "read">, scope: Scope, turnFolder: string): Promise<Record<string, number>> {
+  const base = `${turnFolder}windows/`;
+  const found = await files.find(scope, { by: "glob", pattern: `**/${RECORD}`, path: base, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
+  if (found?.status !== "found") return {};
+  const watermarks: Record<string, number> = {};
+  for (const hit of found.hits) {
+    if (!hit.path.startsWith(base)) continue;
+    const name = hit.path.slice(base.length, -`/${RECORD}`.length);
+    if (!isWindowName(name) || !isCarryableTurnWindow(name)) continue;
+    const raw = await load(files, scope, `${base}${name}/`);
+    if (raw.records.some((record) => record.op === "made")) watermarks[name] = newest(raw);
+  }
+  return watermarks;
+}
+
+/** Whether `name` matches an optional `CarryWindowsOptions.names` filter (exact match or nested child under a named prefix such as `"play"` or `"play/table"`). */
+function matchesCarryFilter(name: string, filter: readonly string[] | undefined): boolean {
+  if (filter === undefined) return true;
+  return filter.some((wanted) => name === wanted || name.startsWith(`${wanted}/`));
+}
+
+/**
+ * Carries turn-owned shared windows (`outline`, `play/<name>` with everything inside it,
+ * `sandbox`, `told`; never `reply`) from `from.turn` onto `to.turn` as they stood at
+ * `options.asOf` (default `"release"` using `releaseWindows` watermarks captured when
+ * `from.turn`'s reply went out), rewriting `turn` on copied lines to `to.turn` so they remain
+ * on-line even if `from.turn` is later swiped, while leaving `from.turn`'s own copies intact.
+ */
+export async function carryTurnWindows(
+  files: Pick<FilesPort, "find" | "read" | "write" | "places">,
+  from: Scope & { turn: string },
+  to: Scope & { turn: string },
+  options: CarryWindowsOptions = {},
+  release?: { at: number; windows?: Record<string, number> },
+  onCarried?: (toTurnFolder: string) => Promise<void>,
+): Promise<CarriedWindowsView> {
+  const carried: string[] = [];
+  const skipped: string[] = [];
+  const [fromPlaces, toPlaces] = await Promise.all([files.places(from), files.places(to)]);
+  if (fromPlaces.turn === undefined || toPlaces.turn === undefined) return { carried, skipped };
+
+  const filter = options.names;
+  if (filter !== undefined) {
+    for (const wanted of filter) {
+      if (!isCarryableTurnWindow(wanted) && !skipped.includes(wanted)) skipped.push(wanted);
+    }
+  }
+
+  const fromBase = `${fromPlaces.turn}windows/`;
+  const toBase = `${toPlaces.turn}windows/`;
+  const found = await files.find(from, { by: "glob", pattern: `**/${RECORD}`, path: fromBase, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
+  if (found?.status !== "found") return { carried, skipped };
+
+  const names = found.hits
+    .flatMap((hit) => {
+      if (!hit.path.startsWith(fromBase)) return [];
+      const name = hit.path.slice(fromBase.length, -`/${RECORD}`.length);
+      return isWindowName(name) ? [name] : [];
+    })
+    .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+
+  const asOf = options.asOf ?? "release";
+  const rewrite = <T extends Line>(line: T): T => ({ ...line, turn: to.turn });
+
+  for (const name of names) {
+    if (!isCarryableTurnWindow(name)) {
+      if (filter === undefined && name === REPLY) continue;
+      if (!skipped.includes(name)) skipped.push(name);
+      continue;
+    }
+    if (!matchesCarryFilter(name, filter)) continue;
+
+    const toFolder = `${toBase}${name}/`;
+    const existing = await load(files, to, toFolder);
+    if (existing.records.some((record) => record.op === "made")) {
+      if (!skipped.includes(name)) skipped.push(name);
+      continue;
+    }
+
+    const fromFolder = `${fromBase}${name}/`;
+    const raw = await load(files, from, fromFolder);
+    let keepLine: (line: Line) => boolean;
+    if (asOf === "latest") {
+      keepLine = () => true;
+    } else if (typeof asOf === "object") {
+      const cutoff = asOf.at;
+      keepLine = (line) => line.at <= cutoff;
+    } else if (release?.windows !== undefined) {
+      const watermark = release.windows[name] ?? 0;
+      keepLine = (line) => line.n <= watermark;
+    } else if (release !== undefined) {
+      const cutoff = release.at;
+      keepLine = (line) => line.at <= cutoff;
+    } else {
+      keepLine = () => true;
+    }
+
+    const filtered: Raw = {
+      records: raw.records.filter(keepLine).map(rewrite),
+      versions: raw.versions.filter(keepLine).map(rewrite),
+      said: raw.said.filter(keepLine).map(rewrite),
+    };
+    if (!filtered.records.some((record) => record.op === "made")) {
+      if (!skipped.includes(name)) skipped.push(name);
+      continue;
+    }
+
+    const serialize = (lines: readonly object[]): string => `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
+    await files.write(to, `${toFolder}${RECORD}`, { op: "write", text: serialize(filtered.records) }, "harness");
+    if (filtered.versions.length > 0) await files.write(to, `${toFolder}${VERSIONS}`, { op: "write", text: serialize(filtered.versions) }, "harness");
+    if (filtered.said.length > 0) await files.write(to, `${toFolder}${SAID}`, { op: "write", text: serialize(filtered.said) }, "harness");
+
+    const view = viewOf(name, filtered, []);
+    if (view !== undefined) {
+      for (const part of view.parts) {
+        const text = part.versions.at(-1)?.text ?? "";
+        const path = `${toFolder}${PARTS}${String(part.order).padStart(2, "0")}-${part.name}.md`;
+        await files.write(to, path, { op: "write", text }, "harness");
+      }
+    }
+    carried.push(name);
+  }
+
+  if (carried.length > 0 && onCarried !== undefined) await onCarried(toPlaces.turn);
+  return { carried, skipped };
 }

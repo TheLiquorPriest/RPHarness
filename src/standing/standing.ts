@@ -32,7 +32,7 @@
 // writes after the close.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, EntryId, SubmissionId, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
+import type { AgentRef, BeginAtResult, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent, TurnReleasePoint } from "../contract";
 import { heardOfSaid, inboxItemOf, type SaidData } from "../durable/said";
 import { outsideCall } from "../durable/seat";
 import type { RunTrace } from "../loop/trace";
@@ -2313,6 +2313,20 @@ export class Standing implements StandingApi {
     if (turn === undefined) return;
     await this.#d.records?.showTurn?.(scope.user, scope.chat, turn);
     this.#pulse();
+  }
+
+  /** Sets a sub-turn begin/fork point for one standing session (`SessionsApi.beginAt`, RPE 4.75). */
+  async beginStandingAt(scope: Scope & { turn: string }, key: SessionKey, point: { turn: string; at: "release" | number }, release?: TurnReleasePoint): Promise<BeginAtResult> {
+    const fn = this.#d.records?.beginStandingAt;
+    if (fn === undefined) return { target: key, applied: false, cutWords: 0 };
+    return fn.call(this.#d.records, scope, key, point, release);
+  }
+
+  /** Snapshots latest entry cursors and queued `rph.said` IDs for all standing sessions of a chat on the already-held seat (at reply release). */
+  async snapshotCursors(user: string, chat: string, seat: import("../durable/seat").Seat): Promise<{ standing: NonNullable<TurnReleasePoint["standing"]>; queuedSaid: Record<string, string[]> }> {
+    const fn = this.#d.records?.snapshotCursors;
+    if (fn === undefined) return { standing: {}, queuedSaid: {} };
+    return fn.call(this.#d.records, user, chat, seat);
   }
 
   /** Whether a key is a session this process has met or a lead it holds. */

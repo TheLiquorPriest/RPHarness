@@ -88,8 +88,9 @@ import { usageSince } from "../loop/budget";
 import type { CauseHandle, SessionKey, StretchInput } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
-import type { ReplyWindow, SharedWindows } from "../windows/api";
+import type { EarlierTurnFolder, ReplyWindow, SharedWindows } from "../windows/api";
 import { openWindows, type ProcessWindows } from "../windows/open";
+import { snapshotTurnWindows } from "../windows/kept";
 
 /** What the lead was told at its run's start, in the turn's folder (§5.3). */
 const BRIEFING_FILE = "briefing.md";
@@ -980,8 +981,22 @@ export class Turn {
     this.#roleMark = roleMark(roleNote);
     this.#places = places;
     // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with). Through the process's windows, which the pieces tagged with it reach too: one draft of its reply.
+    // Earlier turns on the same line are passed for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51).
     const sharedWindows = openWindows(
-      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn), ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}), moves },
+      {
+        files: env.files,
+        scope,
+        ...(places.turn !== undefined ? { turn: places.turn } : {}),
+        places: async () => places,
+        line: this.#c.standing.line(scope),
+        trace: this.#trace,
+        track: (write) => void this.#tell(write),
+        log: env.log,
+        draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn),
+        ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}),
+        moves,
+        earlierTurns: () => this.#earlierTurns(),
+      },
       async () => {
         const layout = template(await guidance.part("window-kept"));
         return layout === undefined ? undefined : (fields) => layout.render(fields).text;
@@ -2568,6 +2583,8 @@ export class Turn {
     this.#tell(env.events.released(this.scope, release));
     const turn = this.#places?.turn;
     if (turn !== undefined) this.#tell(env.files.write(this.scope, `${turn}${RELEASED_FILE}`, { op: "write", text }, "harness"));
+    // Capture the turn's release mark (window watermarks + lead/standing entry cursors + queued `rph.said` IDs) for `WindowsApi.carry` and sub-turn `SessionsApi.beginAt` (RPE 4.75).
+    this.#tell(this.#recordRelease());
     for (const answer of this.#judges?.released(by, text) ?? []) {
       void answer.then(
         (judged) => {
@@ -2589,6 +2606,60 @@ export class Turn {
         }),
       );
     }
+  }
+
+  /** Earlier turns on this turn's line (newest first) for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51). */
+  async #earlierTurns(): Promise<EarlierTurnFolder[]> {
+    const log = this.#loaded?.log;
+    if (log === undefined) return [];
+    const tip = log.tip(this.scope.turn) ?? log.leaf;
+    const onPath = pathTurns(log, tip)
+      .filter((t) => t.entry.turn !== this.scope.turn)
+      .reverse();
+    const out: EarlierTurnFolder[] = [];
+    for (const t of onPath) {
+      const turnScope: TurnRequest["scope"] = {
+        user: this.scope.user,
+        chat: t.entry.played?.chat ?? this.scope.chat,
+        session: t.entry.played?.session ?? this.scope.session,
+        turn: t.entry.turn,
+      };
+      const turnPlaces = await this.#c.env.files.places(turnScope).catch(() => undefined);
+      if (turnPlaces?.turn !== undefined) out.push({ turn: t.entry.turn, folder: turnPlaces.turn, scope: turnScope });
+    }
+    return out;
+  }
+
+  /** Records the turn's release mark (window watermarks + lead/standing entry cursors + queued `rph.said` IDs) on Pi's `rph.session` document (RPE 4.75). */
+  async #recordRelease(): Promise<void> {
+    const seat = this.#seat?.seat;
+    const conv = this.#conversation;
+    if (seat === undefined || this.#left) return;
+    const at = this.#c.env.clock.now();
+    const turnFolder = this.#places?.turn;
+    const windows = turnFolder !== undefined ? await snapshotTurnWindows(this.#c.env.files, this.scope, turnFolder) : {};
+    let lead: { conversation: number; entry: number } | undefined;
+    const queuedSaid: Record<string, string[]> = {};
+    if (conv !== undefined) {
+      const handle = await seat.harness.conversation(conv, seat.own);
+      if (handle !== undefined) {
+        const page = await handle.entries({ order: "descending" }, 1, undefined, seat.own);
+        const latest = page.items[0]?.id as number | undefined;
+        if (latest !== undefined && latest > 0) lead = { conversation: conv as number, entry: latest };
+      }
+      const queued = await seat.queuedSaid(conv, seat.own);
+      queuedSaid[String(conv)] = queued.map((q) => q.data.id);
+    }
+    const standingSnap = await this.#c.standing.snapshotCursors(this.scope.user, this.scope.chat, seat);
+    Object.assign(queuedSaid, standingSnap.queuedSaid);
+    await this.#c.sessionStore.recordRelease(seat, this.scope, {
+      turn: this.scope.turn,
+      at,
+      ...(lead !== undefined ? { lead } : {}),
+      standing: standingSnap.standing,
+      windows,
+      ...(Object.keys(queuedSaid).length > 0 ? { queuedSaid } : {}),
+    });
   }
 
   /**

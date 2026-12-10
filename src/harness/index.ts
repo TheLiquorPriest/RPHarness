@@ -65,7 +65,7 @@ import { problemAt } from "../files/header";
 import { emitDeadTrace, flushTurnDead, UsageBook } from "./usage";
 import { StandingRecords, standingSession } from "../durable/standing";
 import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
-import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
+import { carryTurnWindows, type EarlierTurnFolder, openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
@@ -331,6 +331,27 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   };
   // Every run's shared windows in this process: one line of each window, numbered once in the order its changes land, and one draft of each turn's reply.
   const inProcess = new ProcessWindows();
+  // Earlier turns on `where`'s line (newest first), for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51).
+  const earlierTurnsOf = async (where: Scope): Promise<EarlierTurnFolder[]> => {
+    const loaded = await sessionStore.read(where).catch(() => undefined);
+    if (loaded === undefined) return [];
+    const tip = where.turn !== undefined ? (loaded.log.tip(where.turn) ?? loaded.log.leaf) : loaded.log.leaf;
+    const onPath = pathTurns(loaded.log, tip)
+      .filter((t) => t.entry.turn !== where.turn)
+      .reverse();
+    const out: EarlierTurnFolder[] = [];
+    for (const t of onPath) {
+      const turnScope: Scope = {
+        user: where.user,
+        chat: t.entry.played?.chat ?? where.chat,
+        session: t.entry.played?.session ?? where.session,
+        turn: t.entry.turn,
+      };
+      const turnPlaces = await env.files.places(turnScope).catch(() => undefined);
+      if (turnPlaces?.turn !== undefined) out.push({ turn: t.entry.turn, folder: turnPlaces.turn, scope: turnScope });
+    }
+    return out;
+  };
   // The chat's shared windows in `where`'s session, on the line of its turn; those its turn keeps too, where `turn` names their folder.
   const windowsIn = async (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string): Promise<SharedWindows> => {
     // What `text` lays a window out by: the window-kept part, as the files for the scope stand.
@@ -339,7 +360,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
     // The names that moved, read before the windows open, so a call that names a window by an old name finds the new from the first.
-    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess, moves: await readMoves(env.files, where) }, layout);
+    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess, moves: await readMoves(env.files, where), earlierTurns: () => earlierTurnsOf(where) }, layout);
   };
   // A job's shared windows as they stand at the chat's head (its scenes' and its own), on the line of `scope`'s turn where it names one; a stretch's (`ofTurn`), in the session its waking words were said in, with those the turn it is tagged with keeps.
   const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn = false): Promise<SharedWindows> => {
@@ -356,8 +377,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     const turn = at.turn ?? known?.turn;
     return session === "" ? undefined : { user, chat, session, ...(turn !== undefined ? { turn } : {}) };
   };
-  // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands.
-  const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope) });
+  // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands, falling back to earlier turns on the same line for carryable turn windows (4.51).
+  const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope), earlierTurns: earlierTurnsOf });
   // Each stretch of a standing session is a run of its own, stopped when the harness closes.
   const owners = new AbortController();
   const standing: Standing = new Standing({
@@ -775,7 +796,17 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     live: shut(hub, "live", ["tell"]),
     windows: {
       read: readWindow,
-      carry: async () => ({ carried: [], skipped: [] }),
+      carry: async (from, to, options) => {
+        const release = await sessionStore.releasePoint(from);
+        return carryTurnWindows(
+          env.files,
+          from,
+          to,
+          options,
+          release !== undefined ? { at: release.at, ...(release.windows !== undefined ? { windows: release.windows } : {}) } : undefined,
+          async (toTurnFolder) => inProcess.refresh(to, toTurnFolder),
+        );
+      },
     },
     usage,
     // A job's start, and each press that sets a job to work again, starts none once the close has begun.

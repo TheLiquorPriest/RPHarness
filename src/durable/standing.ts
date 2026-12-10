@@ -51,6 +51,8 @@ import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
 import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
+import type { HelperReporterInput } from "./helpers";
+import type { TeamLoops } from "../agents/team";
 import { itemsOf, keptState, type RunAbout, type Seat, textsIn, workItems } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
@@ -207,6 +209,7 @@ export class StandingRecords implements SessionRecords {
   readonly #log: Log;
   readonly #clock: Clock;
   readonly #wakeListeners = new Set<(user: string, chat: string, key: SessionKey, runKey: SubmissionId) => void>();
+  readonly #helperListeners = new Set<(user: string, chat: string, helper: { taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }) => void>();
 
   constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.#seats = seats;
@@ -221,7 +224,12 @@ export class StandingRecords implements SessionRecords {
     return () => this.#wakeListeners.delete(listener);
   }
 
-  /** Attaches the unclaimed-run watcher for `user`/`chat` to `seat` once. */
+  onSurvivingHelper(listener: (user: string, chat: string, helper: { taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }) => void): () => void {
+    this.#helperListeners.add(listener);
+    return () => this.#helperListeners.delete(listener);
+  }
+
+  /** Attaches the unclaimed-run watcher for `user`/`chat` to `seat` once, and notifies surviving `wait: false` helpers of resting standing sessions. */
   watchSeat(seat: Seat, user: string, chat: string): void {
     const state = stateOf(seat);
     state.watched ??= new WeakSet();
@@ -242,6 +250,19 @@ export class StandingRecords implements SessionRecords {
         for (const listener of [...this.#wakeListeners]) listener(user, chat, key, runKey);
       })().catch(() => undefined);
     });
+    if (this.#helperListeners.size > 0) {
+      void (async () => {
+        const active = await seat.activeHelpers(undefined, seat.own);
+        for (const helper of active) {
+          if (!helper.input.wakeStarter) continue;
+          if (seat.isTaken(helper.helperConversation)) continue;
+          if (!(await seat.isLive(helper.helperConversation, seat.own))) continue;
+          // If the starter standing session itself has a surviving `#fromRestart` generation, let its own `resumeParked` take up the helper when it resumes.
+          if ((await seat.fromRestart(helper.input.callerConversation, seat.own)) !== undefined) continue;
+          for (const listener of [...this.#helperListeners]) listener(user, chat, helper);
+        }
+      })().catch(() => undefined);
+    }
   }
 
   async admitOn(
@@ -267,6 +288,7 @@ export class StandingRecords implements SessionRecords {
     if (typeof target === "string" && !(await this.#seats.stored(owner))) return [];
     const held = await this.#seats.hold(owner, this.#settings());
     try {
+      this.watchSeat(held.seat, user, chat);
       const conv = typeof target === "string" ? await held.seat.find(target, held.seat.own) : target;
       if (conv === undefined) return [];
       return (await held.seat.queuedSaid(conv, held.seat.own)).map(({ submissionId, data }) => ({ submissionId, data }));
@@ -402,6 +424,42 @@ export class StandingRecords implements SessionRecords {
     } finally {
       held.release();
     }
+  }
+
+  async abortSessionHelpers(user: string, chat: string, key: SessionKey): Promise<void> {
+    if (this.#seats.ended) return;
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv !== undefined) await held.seat.abortHelpers({ conversation: conv }, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  async abortTurnHelpers(user: string, chat: string, turn: string): Promise<void> {
+    if (this.#seats.ended) return;
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.abortHelpers({ turn }, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  async holdWork(user: string, chat: string, key: SessionKey): Promise<{ loops: TeamLoops; release(): void; close(): Promise<void> }> {
+    const owner = this.#owner(user, chat, key);
+    const held = await this.#seats.hold(owner, this.#settings(), "work");
+    this.watchSeat(held.seat, user, chat);
+    return {
+      loops: held.seat.teamLoops(standingSession(key)),
+      release: () => held.release(),
+      close: () => held.close(),
+    };
   }
 
   sessionOf(key: SessionKey): string {

@@ -34,6 +34,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, EntryId, SubmissionId, TaskId } from "@earendil-works/pi-durable";
 import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import { heardOfSaid, inboxItemOf, type SaidData } from "../durable/said";
+import type { HelperReporterInput } from "../durable/helpers";
 import { outsideCall } from "../durable/seat";
 import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
@@ -261,6 +262,17 @@ interface WindowLine {
   readonly heardBy: Set<string>;
 }
 
+/** An active `wait: false` helper of a standing session that may outlast the piece that started it. */
+interface TrackedAsyncHelper {
+  readonly key: SessionKey;
+  readonly turn: string;
+  readonly conversation: ConversationId;
+  readonly stop: () => void;
+  readonly done: Promise<unknown>;
+  held?: { release(): void; close(): Promise<void> };
+  left?: boolean;
+}
+
 /** One chat's standing sessions, leads and helpers at work, and what waits between them. */
 interface ChatState {
   readonly user: string;
@@ -269,6 +281,10 @@ interface ChatState {
   readonly leads: Map<SessionKey, Lead>;
   /** One-off helpers that spoke or listened in this process, mapped to their Pi Durable conversation id (if on a seat). */
   readonly helperConversations: Map<string, ConversationId | undefined>;
+  /** Active `wait: false` helpers of standing sessions that may outlast their starting piece. */
+  readonly asyncHelpers: Set<TrackedAsyncHelper>;
+  /** Surviving helper conversation ids already scheduled for recovery in this process. */
+  readonly resumedHelpers: Set<ConversationId>;
   readonly waiters: Set<Waiter>;
   readonly windows: Map<string, WindowLine[]>;
   /** What `plays` each routed key names. */
@@ -327,6 +343,7 @@ export class Standing implements StandingApi {
   constructor(deps: StandingDeps) {
     this.#d = deps;
     this.#d.records?.onWake?.((user, chat, key, taskId) => this.#onGeneration(user, chat, key, taskId));
+    this.#d.records?.onSurvivingHelper?.((user, chat, helper) => this.#onSurvivingHelper(user, chat, helper));
   }
 
   // ---------------------------------------------------------------- routing
@@ -1990,7 +2007,15 @@ export class Standing implements StandingApi {
     for (const stretch of state.stretches) if (stretch.cause === state) this.#stopStretch(stretch);
     // A turn's stop reaches every stretch tagged with its turn, whoever woke it.
     const { scope } = state.run;
-    if (state.run.tags === true && scope.chat !== undefined) for (const stretch of this.#tagged({ user: scope.user, chat: scope.chat, ...(state.run.ids.turn !== undefined ? { turn: state.run.ids.turn } : {}) })) this.#stopStretch(stretch);
+    if (state.run.tags === true && scope.chat !== undefined) {
+      const turn = state.run.ids.turn;
+      for (const stretch of this.#tagged({ user: scope.user, chat: scope.chat, ...(turn !== undefined ? { turn } : {}) })) this.#stopStretch(stretch);
+      if (turn !== undefined) {
+        const chat = this.#chats.get(chatKey(scope.user, scope.chat));
+        for (const helper of chat?.asyncHelpers ?? []) if (helper.turn === turn) helper.stop();
+        if (this.#d.records?.abortTurnHelpers !== undefined) this.#hold(this.#d.records.abortTurnHelpers(scope.user, scope.chat, turn).catch(() => undefined));
+      }
+    }
     for (const item of [...state.pending]) {
       for (const chat of this.#chats.values()) {
         for (const session of [...chat.sessions.values()]) {
@@ -2181,8 +2206,8 @@ export class Standing implements StandingApi {
     try {
       return await read(record);
     } finally {
-      // Unless words reached it meanwhile and it is held now.
-      if (!state.sessions.has(key)) await record.letGo();
+      // Unless words reached it meanwhile and it is held now, or an async helper is running/resuming on its seat.
+      if (!state.sessions.has(key) && state.asyncHelpers.size === 0 && state.resumedHelpers.size === 0) await record.letGo();
     }
   }
 
@@ -2279,7 +2304,15 @@ export class Standing implements StandingApi {
   }
 
   async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
-    const session = this.#chats.get(chatKey(user, chat))?.sessions.get(key);
+    const chatState = this.#chats.get(chatKey(user, chat));
+    let stoppedAsync = false;
+    for (const helper of chatState?.asyncHelpers ?? []) {
+      if (helper.key !== key) continue;
+      helper.stop();
+      stoppedAsync = true;
+    }
+    await this.#d.records?.abortSessionHelpers?.(user, chat, key);
+    const session = chatState?.sessions.get(key);
     const stretch = session?.stretch;
     if (session !== undefined && stretch !== undefined) {
       // One RPH's close is leaving, or left, parked: his stop is kept for the next open, which ends its run before anything can take it up. One the close is done with is stopped in its database, below.
@@ -2288,7 +2321,65 @@ export class Standing implements StandingApi {
       if (kept) return true;
     }
     // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
-    return (await this.#d.records?.stopParked(user, chat, key)) ?? false;
+    return ((await this.#d.records?.stopParked(user, chat, key)) ?? false) || stoppedAsync;
+  }
+
+  trackAsyncHelper(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void {
+    const chat = this.#chat(entry.scope.user, entry.scope.chat);
+    const tracked: TrackedAsyncHelper = { key: entry.key, turn: entry.turn, conversation: entry.conversation, stop: entry.stop, done: entry.done };
+    chat.asyncHelpers.add(tracked);
+    const holdPromise = this.#d.records?.holdWork?.(chat.user, chat.chat, entry.key);
+    const finish = (async () => {
+      try {
+        if (holdPromise !== undefined) {
+          tracked.held = await holdPromise.catch(() => undefined);
+          if (this.#closed && tracked.held !== undefined && tracked.left !== true) {
+            tracked.left = true;
+            await tracked.held.close().catch(() => undefined);
+          }
+        }
+        await entry.done.catch(() => undefined);
+      } finally {
+        chat.asyncHelpers.delete(tracked);
+        if (tracked.left !== true) tracked.held?.release();
+        this.#pulse();
+        this.#notifyHeard(chat);
+      }
+    })();
+    NO_RUN(() => this.#hold(finish));
+  }
+
+  /** Takes up a surviving `wait: false` helper (`rph.helper` with `wakeStarter: true`) found on a newly opened chat seat when its starter standing session is at rest. */
+  #onSurvivingHelper(user: string, chatId: string, helper: { taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }): void {
+    if (this.#closed) return;
+    const chat = this.#chat(user, chatId);
+    if (chat.resumedHelpers.has(helper.helperConversation)) return;
+    chat.resumedHelpers.add(helper.helperConversation);
+    const work = NO_RUN(() =>
+      (async () => {
+        if (this.#closed) return;
+        const hold = await this.#d.records?.holdWork?.(user, chatId, helper.input.callerKey);
+        if (hold === undefined) return;
+        let own: OwnerRun | undefined;
+        try {
+          const { input } = helper;
+          const turn = input.turn || BEFORE_ANY;
+          const where: Scope & { turn: string } = { user, chat: chatId, session: input.session || this.#d.records!.sessionOf(input.callerKey), turn };
+          const { definition } = splitKey(input.callerKey);
+          const ownId = this.#d.ids();
+          const cause = this.#ownCause(ownId, where);
+          own = await this.#d.ownerRun(where, input.callerKey, await this.#runsAs(where, definition), { id: ownId, cause: () => cause.handle });
+          const team = own.team(input.callerKey);
+          await team.resumeHelper?.({ conversation: helper.helperConversation, input, loops: hold.loops });
+        } catch (error) {
+          this.#d.log.warn("A surviving async helper could not be resumed after restart.", { user, chat: chatId, key: helper.input.callerKey, helper: helper.input.agent.id, error: errorText(error) });
+        } finally {
+          hold.release();
+          if (own !== undefined) await own.end().catch(() => undefined);
+        }
+      })(),
+    );
+    this.#hold(work);
   }
 
   async turnLeft(scope: Scope): Promise<void> {
@@ -2299,6 +2390,8 @@ export class Standing implements StandingApi {
       if (at.user === scope.user && at.chat === scope.chat && cause.run.ids.turn === turn) this.#stopCause(cause);
     }
     const chat = this.#chats.get(chatKey(scope.user, scope.chat));
+    for (const helper of chat?.asyncHelpers ?? []) if (helper.turn === turn) helper.stop();
+    await this.#d.records?.abortTurnHelpers?.(scope.user, scope.chat, turn);
     for (const session of [...(chat?.sessions.values() ?? [])]) {
       if (session.stretch?.turn === turn) this.#stopStretch(session.stretch);
       for (const [id, waking] of [...session.waking]) if (waking.turn === turn) this.#unwake(session, id);
@@ -2340,7 +2433,7 @@ export class Standing implements StandingApi {
     const key = chatKey(user, chat);
     let state = this.#chats.get(key);
     if (state === undefined) {
-      state = { user, chat, sessions: new Map(), leads: new Map(), helperConversations: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set(), over: new Map() };
+      state = { user, chat, sessions: new Map(), leads: new Map(), helperConversations: new Map(), asyncHelpers: new Set(), resumedHelpers: new Set(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set(), over: new Map() };
       this.#chats.set(key, state);
     }
     return state;
@@ -2443,6 +2536,12 @@ export class Standing implements StandingApi {
         if (stretch === undefined) continue;
         if (stretch.work !== undefined && !stretch.stopped) this.#leave(session, stretch);
         else this.#stopStretch(stretch);
+      }
+      for (const helper of chat.asyncHelpers) {
+        if (helper.left === true) continue;
+        helper.left = true;
+        if (helper.held !== undefined) this.#hold(helper.held.close());
+        else helper.stop();
       }
       for (const waiter of chat.waiters) this.#finish(waiter, { kind: "off", why: "stopped" });
     }

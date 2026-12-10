@@ -68,10 +68,10 @@ import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTel
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
-import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, UserEntry, type ContextView, type Cursor, type EntryDraft, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, UsageDoc, UserEntry, type ContextView, type Cursor, type EntryDraft, type HarnessInspection, type SettledSubmissionRecord, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
-import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -83,7 +83,7 @@ import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
-import { isEmptyAnswer, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { isEmptyAnswer, type HelperSubmit, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
 import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
@@ -350,6 +350,31 @@ const TAKEN_UP = defineSignal({ name: "rph.taken-up", version: 1, schema: obj({}
 /** Raised to a run's gate when the owner lets go of what held it (his pause, every job held, a job's ask): it asks again. */
 const HOLD = defineSignal({ name: "rph.hold", version: 1, schema: obj({}) });
 
+/** Raised to a helper's gate when its place among the agents at once (`limits.turn.agentsAtOnce` / `limits.chat.agentsAtOnce`) is granted. */
+const PLACE = defineSignal({ name: "rph.place", version: 1, schema: obj({}) });
+
+/** The last settled outcome of a helper stretch on its conversation, for a parked caller waking after a restart. */
+const HELPER_OUTCOME = defineDoc<{ requestId?: string; outcome?: JsonObject }>({
+  kind: "rph.helper-outcome",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  checkpointWhen: () => true,
+});
+
+/** Started sub-agent members of a caller's conversation, by handle, so a restart keeps handles reachable for `agent_message` and `agent_drop`. */
+const MEMBERS = defineDoc<{ members: Record<string, JsonObject> }>({
+  kind: "rph.members",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ members: {} }),
+  checkpointWhen: () => true,
+});
+
 /** Ends a round's run (the runner's `finishTurn` said "end": a question, a limit), as pi durable ends a run that a hook's task asks to. */
 const END = defineTask<null, { phase: "end" }, AfterToolsDecision>({
   name: "rph.end",
@@ -488,6 +513,8 @@ export class Seat {
   #holds = 0;
   /** The runs of the seat at work or waiting, of the work that said what each is (`loop`'s `about`), by their conversations. */
   readonly #entries = new Map<ConversationId, RunEntry>();
+  /** Model keys (`provider/modelId`) of surviving conversations whose generation was cleanly closed mid-request (`phase: "request"`), so Pi routes them through `unclaimed` to park at `beforeTurn` even if the model is not yet in the catalog. */
+  readonly #waitingModels = new Set<string>();
   /** The conversations whose run parked at its gate in this open and was not taken up since; and who waits for a park. */
   readonly #parks = new Set<ConversationId>();
   readonly #parked = new Map<ConversationId, PromiseWithResolvers<void>>();
@@ -556,8 +583,8 @@ export class Seat {
     // Pi's own fitting of an answer's pictures comes first, so that RPH's steps after a call see them fitted.
     const fitting = options.pictures === undefined ? undefined : createFitImagesExtension(options.pictures);
     if (fitting !== undefined) registry.install(fitting);
-    const holder: { dropped?: (task: TaskId) => boolean; loops?: () => Iterable<SeatWork>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
-    const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
+    const holder: { dropped?: (task: TaskId) => boolean; loops?: () => Iterable<SeatWork>; waiting?: (provider: string, id: string) => boolean; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
+    const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model), (provider, id) => holder.waiting?.(provider, id) === true);
     const harness = await Harness.open(
       storage,
       {
@@ -600,6 +627,7 @@ export class Seat {
     seat.#owner = options.owner;
     seat.#settled = options.settled;
     holder.loops = () => seat.#loops.values();
+    holder.waiting = (provider, id) => seat.#waitingModels.has(`${provider}/${id}`);
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
@@ -622,7 +650,8 @@ export class Seat {
   async #recover(storage: Storage, options: Pick<SeatOptions, "ended" | "cutOff" | "stopsAtOpen" | "stopped">): Promise<void> {
     const { ended, cutOff, stopsAtOpen, stopped } = options;
     const context = this.own;
-    const tasks = (await this.harness.inspect(context)).tasks;
+    const inspection = await this.harness.inspect(context);
+    const { tasks, submissions } = inspection;
     const generations = tasks.filter((task) => task.record.kind === "pi.generation");
     if (generations.length === 0) {
       if (this.kept) await this.#changed();
@@ -638,7 +667,23 @@ export class Seat {
     }
     const named = await this.#named(storage);
     const aborted: TaskId[] = [];
+    const surviving = new Set<ConversationId>();
+    const deferred: { generation: (typeof generations)[number]; owner: TaskId | undefined; kind: string | undefined }[] = [];
     const now = Date.now();
+    // First pass: classify root/top-level conversations (turns, jobs, talks, standing stretches); defer potential helper conversations owned or awaited by parked tool tasks.
+    const parkedTools = new Map<TaskId, (typeof tasks)[number]>();
+    for (const task of tasks) {
+      if (task.record.kind !== "pi.tool") continue;
+      const status = task.record.state.status;
+      if (status === "terminal" || status === "completing") continue;
+      const checkpoint = task.record.state.checkpoint as { phase?: unknown } | undefined;
+      if (checkpoint?.phase === "parked") parkedTools.set(task.record.id, task);
+    }
+    const awaitedByParked = (conversation: ConversationId): boolean => {
+      const owner = owners.get(conversation);
+      if (owner !== undefined && parkedTools.has(owner)) return true;
+      return submissions.some((sub) => sub.conversationId === conversation && sub.notify !== undefined && parkedTools.has(sub.notify.taskId));
+    };
     for (const generation of generations) {
       const conversation = generation.record.conversationId;
       const owner = owners.get(conversation);
@@ -664,6 +709,7 @@ export class Seat {
         const times = cut ? await this.#counted(conversation, generation.record.id, context) : 0;
         if (times < this.#restartLimit) {
           this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
+          surviving.add(conversation);
           continue;
         }
         await this.harness.abortTask(generation.record.id, context);
@@ -671,10 +717,49 @@ export class Seat {
         cutOff?.(conversation, about as unknown as RunAbout, times);
         continue;
       }
+      if (!earlier && awaitedByParked(conversation)) {
+        deferred.push({ generation, owner, kind });
+        continue;
+      }
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
       // One with no record of what it is was begun by no work of this build (a build before it wrote none): it is ended as an earlier build's is, and what it was part of goes on from its own record.
       ended?.(conversation, kind, earlier || takeable);
+    }
+    // Second pass: propagate survival from surviving parent conversations to helper conversations awaited by their parked tool tasks (transitively for nested helpers).
+    let added = true;
+    while (added) {
+      added = false;
+      for (const item of deferred) {
+        const conversation = item.generation.record.conversationId;
+        if (surviving.has(conversation)) continue;
+        const owner = item.owner;
+        const ownerParked = owner !== undefined ? parkedTools.get(owner) : undefined;
+        const keptByOwner = ownerParked !== undefined && surviving.has(ownerParked.record.conversationId);
+        const keptByNotify = submissions.some((sub) => {
+          if (sub.conversationId !== conversation || sub.notify === undefined) return false;
+          const waiting = parkedTools.get(sub.notify.taskId);
+          return waiting !== undefined && surviving.has(waiting.record.conversationId);
+        });
+        if (keptByOwner || keptByNotify) {
+          surviving.add(conversation);
+          added = true;
+        }
+      }
+    }
+    for (const item of deferred) {
+      const conversation = item.generation.record.conversationId;
+      if (surviving.has(conversation)) continue;
+      await this.harness.abortTask(item.generation.record.id, context);
+      aborted.push(item.generation.record.id);
+      ended?.(conversation, item.kind, false);
+    }
+    for (const generation of generations) {
+      if (!surviving.has(generation.record.conversationId)) continue;
+      const cp = generation.record.state.checkpoint as { phase?: unknown; model?: { provider?: unknown; modelId?: unknown } } | undefined;
+      if (cp?.phase === "request" && typeof cp.model?.provider === "string" && typeof cp.model.modelId === "string" && cp.model.provider !== "rph") {
+        this.#waitingModels.add(`${cp.model.provider}/${cp.model.modelId}`);
+      }
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
     this.harness.resume();
@@ -823,7 +908,7 @@ export class Seat {
       this.#ready.set(loop, ready);
       return loop;
     };
-    return Object.assign(make, { held, ...(window !== undefined ? { window } : {}), ...(this.kept ? {} : { inMemory: true as const }) });
+    return Object.assign(make, { conversation, held, ...(window !== undefined ? { window } : {}), ...(this.kept ? {} : { inMemory: true as const }) });
   }
 
   /**
@@ -1102,19 +1187,26 @@ export class Seat {
     return calls;
   }
 
-  /** What a call of the tool being run starts beneath itself: a conversation of its own, owned by the call, so that a stop of the caller reaches it. None outside a seat's tool call. */
-  async child(): Promise<ConversationId | undefined> {
+  /** What a call of the tool being run starts beneath itself: a conversation of its own, owned by the call, so that a stop of the caller reaches it. With `slot`, reuses the conversation recorded for that slot so parallel slots never collide and replays stay idempotent. None outside a seat's tool call. */
+  async child(slot?: number): Promise<ConversationId | undefined> {
     const call = this.#call();
     if (call === undefined) return undefined;
-    return call.api.commit(async (tx) => (await tx.createConversation({ ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
+    if (slot !== undefined) {
+      const known = await call.api.memo<number>(`rph.child.${slot}`, call.context);
+      if (known !== undefined) return known as ConversationId;
+    }
+    const id = await call.api.commit(async (tx) => (await tx.createConversation({ ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
+    if (slot !== undefined) return (await call.api.memo<number>(`rph.child.${slot}`, id as number, call.context)) as ConversationId;
+    return id;
   }
 
   /**
    * A fork of the caller of the tool being run, at the answer that made the call `callId`, owned by
    * that call: it sees the caller's entries up to that answer without a copy of them. With the
-   * caller's work up to and with that answer, which it starts from. None outside a seat's tool call.
+   * caller's work up to and with that answer, which it starts from. With `slot`, reuses the
+   * conversation recorded for that slot. None outside a seat's tool call.
    */
-  async fork(callId: string): Promise<{ conversation: ConversationId; work: Message[] } | undefined> {
+  async fork(callId: string, slot?: number): Promise<{ conversation: ConversationId; work: Message[] } | undefined> {
     const call = this.#call();
     if (call === undefined) return undefined;
     const caller = call.loop;
@@ -1124,8 +1216,89 @@ export class Seat {
     const work = caller.state.messages.filter((message) => !isEmptyAnswer(message));
     const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
     if (at < 0) return undefined;
+    if (slot !== undefined) {
+      const known = await call.api.memo<number>(`rph.child.${slot}`, call.context);
+      if (known !== undefined) return { conversation: known as ConversationId, work: work.slice(0, at + 1) };
+    }
     const conversation = await call.api.commit(async (tx) => (await tx.forkConversation(caller.conversation, answer.id, { ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
-    return { conversation, work: work.slice(0, at + 1) };
+    const kept = slot !== undefined ? ((await call.api.memo<number>(`rph.child.${slot}`, conversation as number, call.context)) as ConversationId) : conversation;
+    return { conversation: kept, work: work.slice(0, at + 1) };
+  }
+
+  /** The leading fixed-context messages of `conversation` as Pi's context holds them (a helper's brief or a fork's inherited fixed context), for reconstructing a resumed helper's runner after a restart. */
+  async fixedContext(conversation: ConversationId, context: Context): Promise<Message[]> {
+    const handle = await this.#conversation(conversation, context);
+    const view = await handle.context(context);
+    const laid = requestLaid(view, { first: true, openingMessage: null, keyOf: () => undefined, notices: undefined, words: {} });
+    return laid.messages.slice(0, fixedCount(view, laid));
+  }
+
+  /** Whether `conversation` has a live generation run under way (`pi.live.run`). */
+  async isLive(conversation: ConversationId, context: Context): Promise<boolean> {
+    return (await this.harness.snapshot(LiveDoc, conversation, context))?.run !== undefined;
+  }
+
+  /** Live tool tasks of `conversation` that are parked (`phase: "parked"`, sleeping or waking) with a JSON checkpoint. */
+  async parkedTasks(conversation: ConversationId, context: Context): Promise<{ taskId: TaskId; callId: string; checkpoint: JsonObject }[]> {
+    const inspection = await this.harness.inspect(context);
+    const out: { taskId: TaskId; callId: string; checkpoint: JsonObject }[] = [];
+    for (const task of inspection.tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.conversationId !== conversation) continue;
+      const status = task.record.state.status;
+      if (status === "terminal" || status === "completing") continue;
+      const cp = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+      if (cp?.phase !== "parked" || typeof cp.checkpoint !== "object" || cp.checkpoint === null || Array.isArray(cp.checkpoint)) continue;
+      const input = task.record.input as { kind?: unknown; callId?: unknown; call?: { id?: unknown } };
+      const callId = input.kind === "nested" ? (typeof input.call?.id === "string" ? input.call.id : "") : typeof input.callId === "string" ? input.callId : "";
+      out.push({ taskId: task.record.id, callId, checkpoint: cp.checkpoint as JsonObject });
+    }
+    return out;
+  }
+
+  /** Stores a helper stretch's final outcome on its conversation so a parked caller waking after a restart reads it without re-running the helper. */
+  async saveOutcome(conversation: ConversationId, requestId: string, outcome: JsonObject): Promise<void> {
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(HELPER_OUTCOME, conversation);
+      doc.requestId = requestId;
+      doc.outcome = JSON.parse(JSON.stringify(outcome)) as JsonObject;
+    }, this.own);
+  }
+
+  /** Reads a helper stretch's outcome from its conversation, falling back to Pi's settled submission answer entry and `pi.usage` if a crash happened right after Pi settled the submission. */
+  async readOutcome(conversation: ConversationId, requestId: string, settled?: SettledSubmissionRecord): Promise<JsonObject | undefined> {
+    const doc = await this.harness.snapshot(HELPER_OUTCOME, conversation, this.own);
+    if (doc?.requestId === requestId && doc.outcome !== undefined) return doc.outcome;
+    if (settled === undefined) return undefined;
+    const usageDoc = await this.harness.snapshot(UsageDoc, conversation, this.own);
+    const usage = { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    for (const one of [...Object.values(usageDoc?.models ?? {}), ...Object.values(usageDoc?.tools ?? {})]) {
+      usage.input += one.input;
+      usage.output += one.output;
+      usage.cacheRead += one.cacheRead;
+      usage.cacheWrite += one.cacheWrite;
+    }
+    if (settled.status === "done" && "answer" in settled && settled.answer !== undefined) {
+      const entry = await this.harness.commit((tx) => tx.entry(settled.answer!), this.own);
+      const message = entry?.model?.[0];
+      const text = message?.role === "assistant" ? contentText(message.content) : "";
+      return { status: "done", text, usage } as unknown as JsonObject;
+    }
+    const reason = settled.status === "unanswered" ? settled.reason : undefined;
+    return { status: reason === "aborted" ? "stopped" : "failed", text: "", usage, ...(reason !== "aborted" ? { failure: "harness" } : {}) } as unknown as JsonObject;
+  }
+
+  /** Records a sub-agent member on its caller's conversation so handles survive restarts for `agent_message` and `agent_drop`. */
+  async saveMember(parentConversation: ConversationId, id: string, data: JsonObject): Promise<void> {
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(MEMBERS, parentConversation);
+      doc.members[id] = JSON.parse(JSON.stringify(data)) as JsonObject;
+    }, this.own);
+  }
+
+  /** Reads all sub-agent member records stored on a caller's conversation. */
+  async readMembers(parentConversation: ConversationId): Promise<Record<string, JsonObject>> {
+    const doc = await this.harness.snapshot(MEMBERS, parentConversation, this.own);
+    return doc?.members ?? {};
   }
 
   /** Installs tasks of RPH's own (`defineTask`) for the seat to run: a job's, a kept agent's anchor. One of a name already installed is replaced. */
@@ -1259,8 +1432,10 @@ export class Seat {
     for (;;) {
       if (this.#taken.has(conversation)) return false;
       if (this.#parks.has(conversation)) return true;
-      const runs = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+      const inspection = await this.harness.inspect(context);
+      const runs = inspection.tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
       if (runs.length === 0) return false;
+      if (this.#isConversationParked(conversation, inspection, new Set())) return true;
       let parked = this.#parked.get(conversation);
       if (parked === undefined) {
         parked = Promise.withResolvers<void>();
@@ -1268,6 +1443,32 @@ export class Seat {
       }
       await awaitWithContext(Promise.race([parked.promise, ...runs.map((run) => this.harness.waitForTask(run.record.id, context))]), context);
     }
+  }
+
+  /** Whether `conversation` has settled at a park (at its gate, at a tool's gate, or waiting on parked helper calls whose awaited child conversations are all parked or idle). */
+  #isConversationParked(conversation: ConversationId, inspection: HarnessInspection, visited: Set<ConversationId>): boolean {
+    if (visited.has(conversation)) return true;
+    visited.add(conversation);
+    if (this.#parks.has(conversation)) return true;
+    const hasGen = inspection.tasks.some((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+    if (!hasGen) return true;
+    const tools = inspection.tasks.filter((task) => task.record.kind === "pi.tool" && task.record.conversationId === conversation);
+    if (tools.length === 0) return false;
+    for (const tool of tools) {
+      if (tool.record.state.status !== "sleeping") return false;
+      const cp = tool.record.state.checkpoint as { phase?: unknown } | undefined;
+      if (cp?.phase === "call") continue;
+      if (cp?.phase !== "parked") return false;
+      // Every live helper conversation awaited by this parked tool task must also be parked or idle.
+      const awaited = new Set<ConversationId>();
+      for (const sub of inspection.submissions) {
+        if (sub.notify?.taskId === tool.record.id) awaited.add(sub.conversationId);
+      }
+      for (const child of awaited) {
+        if (!this.#isConversationParked(child, inspection, visited)) return false;
+      }
+    }
+    return true;
   }
 
   /** The runs of the seat at work or waiting, as the work that ran each said what it is: after the open has ended what nothing can take up. */
@@ -1295,7 +1496,7 @@ export class Seat {
    * seat's own context, whole: the runner that asked never waits on it past a stop (its stretch ends
    * at the stop).
    */
-  async run(loop: SeatWork, messages: Message[] | undefined): Promise<void> {
+  async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
     await this.#ready.get(loop);
@@ -1318,14 +1519,38 @@ export class Seat {
         for (const message of written) this.#written.add(message);
         await loop.steerQueued();
         await this.#takeUp(conversation, context);
+        // Any parked helper tool calls of this conversation wake and take up their live child conversations now.
+        await loop.resumeParked?.();
+        submit?.onAdmitted?.();
         await handle.waitForIdle(context);
-        // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
-        if (loop.state.messages.at(-1)?.role === "assistant") return;
-      } else held = await this.#begin(loop, handle, begin, written, context);
+        // The run a reopen found answered or terminated (a question, a limit, a stop): done. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
+        if (loop.state.messages.at(-1)?.role === "assistant" || loop.ended) {
+          await this.#keepWindow(loop);
+          return;
+        }
+      } else {
+        if (submit !== undefined) {
+          // Idempotent admission: if this helper requestId was already admitted before a crash, attach to it without re-writing its start entries.
+          const existing = await this.harness.commit((tx) => tx.submissionByRequest(conversation, submit.requestId), context);
+          if (existing !== undefined) {
+            submit.onAdmitted?.();
+            if (existing.status === "queued" || existing.status === "placed") {
+              const found = await this.harness.submission(existing.id, context);
+              if (found !== undefined) await found.wait(context);
+              await handle.waitForIdle(context);
+            }
+            await this.#keepWindow(loop);
+            return;
+          }
+        }
+        held = await this.#begin(loop, handle, begin, written, context);
+      }
       // The run is made in its agent's span where the seat keeps telemetry: Pi's trace of it is linked to that span.
       const go = async (submitIn: Context): Promise<void> => {
-        const submitted = await handle.submit({ type: "continue" }, submitIn);
+        const draft = submit !== undefined ? { type: "continue" as const, requestId: submit.requestId, notify: submit.notify } : { type: "continue" as const };
+        const submitted = await handle.submit(draft, submitIn);
         loop.requeue(held);
+        submit?.onAdmitted?.();
         await submitted.wait(context);
         await handle.waitForIdle(context);
       };
@@ -1438,11 +1663,14 @@ export class Seat {
     void this.#changed();
   }
 
-  /** A run of the conversation parked at its gate: listed as waiting to be taken up, and whoever waits for its park is told. */
+  /** A run of the conversation parked at its gate: listed as waiting to be taken up, and whoever waits for a park is told. */
   #parkedAt(conversation: ConversationId): void {
     this.#parks.add(conversation);
-    this.#parked.get(conversation)?.resolve();
-    this.#parked.delete(conversation);
+    // Resolve every waiter: a parent conversation whose parked tool task awaits this child may now be parked too.
+    for (const [waiting, resolver] of [...this.#parked]) {
+      this.#parked.delete(waiting);
+      resolver.resolve();
+    }
     const entry = this.#entries.get(conversation);
     if (entry !== undefined && entry.wait?.on !== "taken-up") {
       entry.wait = { on: "taken-up" };
@@ -1489,18 +1717,29 @@ export class Seat {
   /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`); `session`, the root session the work is for, which its runs apart from any call are keyed by. */
   teamLoops(session: string): TeamLoops {
     return {
-      child: async () => {
-        const conversation = await this.child();
+      child: async (slot) => {
+        const conversation = await this.child(slot);
         return conversation !== undefined ? this.loop(conversation, { fresh: true }, this.own) : undefined;
       },
-      fork: async (callId) => {
-        const forked = await this.fork(callId);
+      fork: async (callId, slot) => {
+        const forked = await this.fork(callId, slot);
         return forked !== undefined ? this.loop(forked.conversation, { fresh: true, view: forked.work }, this.own) : undefined;
       },
       // A kept agent's conversation is owned by a background task of its own, which ends with its turn's or job's work.
       kept: () => keptLoop(this),
       // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the root session it is for and the agent's id, which a forget of that session finds it by.
       own: async (agent) => this.loop(await this.side(sideKey(session, agent.id)), { fresh: true }, this.own),
+      resume: async (conversation) => {
+        const [loop, fixed] = await Promise.all([this.loop(conversation, { fresh: false }, this.own), this.fixedContext(conversation, this.own)]);
+        return { loop, fixed };
+      },
+      parkedTasks: (conversation) => this.parkedTasks(conversation, this.own),
+      isLive: (conversation) => this.isLive(conversation, this.own),
+      saveOutcome: (conversation, requestId, outcome) => this.saveOutcome(conversation, requestId, outcome),
+      readOutcome: (conversation, requestId, settled) => this.readOutcome(conversation, requestId, settled),
+      saveMember: (parentConversation, id, data) => this.saveMember(parentConversation, id, data),
+      readMembers: (parentConversation) => this.readMembers(parentConversation),
+      abort: (conversation) => this.abort(conversation),
     };
   }
 
@@ -1693,12 +1932,13 @@ export class Seat {
     return rest;
   }
 
-  /** A script's call's answer as Pi is to judge it: the data of a tool Pi is given no schema for is left out, so the script gets the tool's words, as from a tool that gives no data. */
-  #scriptData(tool: string, result: ToolExecutionResult): ToolExecutionResult {
+  /** A script's call's answer as Pi is to judge it: the data of a tool Pi is given no schema for is left out, so the script gets the tool's words, as from a tool that gives no data. A park passes through untouched. */
+  #scriptData<T extends ToolExecutionResult | ToolPark>(tool: string, result: T): T {
+    if ("kind" in result) return result;
     const schema = this.#dataSchemas.get(tool);
     if (result.structuredOutput === undefined || (schema !== undefined && unreadSchema(schema) === undefined)) return result;
     const { structuredOutput: _dropped, ...rest } = result;
-    return rest;
+    return rest as T;
   }
 
   /** Where the data of a call of `tool` that ran (no `code`) does not fit the tool's schema, or is missing from an answer not marked an error; none for a tool that gives no data. */
@@ -1871,18 +2111,25 @@ export class Seat {
                 return { sleep: { signals: [TAKEN_UP.key(key)] } };
               }
               // Held by the owner: the run parks until he lets it go, its runner telling it paused and resumed. Each park has a key of its own, so a letting go that came before the park still wakes it.
-              const held = this.#loops.get(conversation)?.heldAt?.();
-              if (held === undefined) {
-                this.#unheld(conversation);
-                // The runner's steps before the request, and what they put in place written to the record: the gate waits for Pi to place it, and passes when asked again.
-                const loop = this.#loops.get(conversation);
-                const wrote = loop !== undefined ? await awaitWithContext(loop.gate(), hookContext) : false;
-                return wrote ? { sleep: { until: api.now() } } : undefined;
+              const loop = this.#loops.get(conversation);
+              const held = loop?.heldAt?.();
+              if (held !== undefined) {
+                const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
+                this.#heldAt(conversation, held.reason);
+                void held.until.then(() => this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own)).catch(() => undefined);
+                return { sleep: { signals: [HOLD.key(holdKey)] } };
               }
-              const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
-              this.#heldAt(conversation, held.reason);
-              void held.until.then(() => this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own)).catch(() => undefined);
-              return { sleep: { signals: [HOLD.key(holdKey)] } };
+              this.#unheld(conversation);
+              // Held at the child's concurrency gate (`limits.turn.agentsAtOnce` / `limits.chat.agentsAtOnce`): parks on `PLACE` until a place is granted.
+              const place = loop?.placeAt?.();
+              if (place !== undefined) {
+                const placeKey = `${this.#openId}:${conversation}:place:${(this.#holds += 1)}`;
+                void place.until.then(() => this.harness.signal(api.taskId, PLACE, placeKey, {}, this.own)).catch(() => undefined);
+                return { sleep: { signals: [PLACE.key(placeKey)] } };
+              }
+              // The runner's steps before the request, and what they put in place written to the record: the gate waits for Pi to place it, and passes when asked again.
+              const wrote = loop !== undefined ? await awaitWithContext(loop.gate(), hookContext) : false;
+              return wrote ? { sleep: { until: api.now() } } : undefined;
             },
             beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
@@ -2027,6 +2274,10 @@ export class Seat {
         // By Pi's record of the call's parent and key, never its id's look: a found tool's call nested under its carrier's runs in the carrier's place; a call a script of code mode made runs as itself.
         const parent = api.parent;
         return this.inCall(api, loop, callContext, () => (parent?.key === FOUND ? loop.executeFound(parent.callId, held.name, argumentsOf(args), callContext.abortSignal) : parent !== undefined ? loop.executeScript(api.callId, parent.callId, held.name, argumentsOf(args), callContext.abortSignal).then((result) => this.#scriptData(held.name, result)) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
+      },
+      cancel: async (_args, api) => {
+        const loop = this.#loops.get(api.conversationId);
+        if (loop?.cancelParked !== undefined) await loop.cancelParked(api.callId, held.name, api.taskId, api.checkpoint);
       },
     });
   }
@@ -2252,7 +2503,7 @@ export function unclaimedAnswer(message: { role: string; stopReason?: string; er
  * A model a loop is configured to carries that loop's count (`Model.estimate`) as it stands when pi
  * durable asks for it, so that its threshold and its cut count as the harness does.
  */
-export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<SeatWork, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
+export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<SeatWork, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream, waiting?: (provider: string, id: string) => boolean): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {
@@ -2261,6 +2512,10 @@ export function seatModels(user: (() => Models) | undefined, loops: () => Iterab
       if (model.provider === provider && model.id === id) return model;
     }
     return undefined;
+  };
+  const placeholder = (provider: string, id: string): Model<Api> | undefined => {
+    if (waiting?.(provider, id) !== true) return undefined;
+    return { id, name: id, api: "openai-completions", provider, baseUrl: "", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 4096 };
   };
   const counted = (model: Model<Api> | undefined): Model<Api> | undefined => {
     if (model === undefined) return undefined;
@@ -2275,7 +2530,7 @@ export function seatModels(user: (() => Models) | undefined, loops: () => Iterab
   // Of a request's options, the loop reads its provider session, its signal and the span Pi makes it in (its phase's, for pi-ai's span of the call) alone: everything else of the call is its runner's.
   const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry">): AssistantMessageEventStream => stream(model, options);
   const own: Partial<Models> = {
-    getModel: (provider, id) => counted(inner().getModel(provider, id) ?? held(provider, id)),
+    getModel: (provider, id) => counted(inner().getModel(provider, id) ?? held(provider, id) ?? placeholder(provider, id)),
     stream: handed,
     streamSimple: handed,
     complete: (model, context, options) => handed(model, context, options).result(),

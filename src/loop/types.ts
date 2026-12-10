@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { Api, AssistantMessage, AssistantMessageEvent, ImageContent, Message, Model, ModelThinkingLevel, SimpleStreamOptions, SystemMessage, TextContent, Tool, ToolResultMessage, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
-import type { RetryDecision, ToolExecutionApi } from "@earendil-works/pi-durable";
+import type { ConversationId, RetryDecision, SubmissionNotify, TaskId, ToolExecutionApi, ToolPark } from "@earendil-works/pi-durable";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import type { AgentOperation, AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
@@ -37,7 +37,7 @@ export interface AgentWork {
   };
   subscribe(listener: (event: AgentEvent) => void): () => void;
   /** One run of its conversation for a stretch of work, Pi's: `messages` written first where given; settled once the run has ended, every try of its calls made inside it. */
-  run(messages?: Message[]): Promise<void>;
+  run(messages?: Message[], submit?: HelperSubmit): Promise<void>;
   steer(message: Message): void;
   followUp(message: Message): void;
   /** Stops the run under way, and the call in flight with it. */
@@ -93,6 +93,30 @@ export interface AgentWork {
    * already told and `resumed` told at the end; none where nothing holds it.
    */
   heldAt?: () => GateHold | undefined;
+  /**
+   * The child's place gate (`limits.turn.agentsAtOnce` and `limits.chat.agentsAtOnce`), asked by the
+   * gate before each of its requests (a seat's `beforeTurn`): takes a place synchronously where one is
+   * free (returning undefined), else queues and returns a promise settling once a place is granted.
+   */
+  placeAt?: () => { until: Promise<void> } | undefined;
+  /**
+   * Called when a run left parked by a restart is taken up (`Seat.run`), so any parked helper tool
+   * calls of this conversation can reconstruct and take up their live child conversations.
+   */
+  resumeParked?: () => Promise<void>;
+  /**
+   * Called when a parked tool call of this conversation is aborted while parked (`ToolRegistration.cancel`),
+   * so the caller can release any away place and abort helper conversations not owned by the tool task.
+   */
+  cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
+}
+
+/** Submission options for an awaited helper's run: idempotent request id, parent notification, and admission signal. */
+export interface HelperSubmit {
+  requestId: string;
+  notify: SubmissionNotify;
+  /** Called once the submission is durably admitted in Pi Durable (before waiting for the helper's run to settle). */
+  onAdmitted?: () => void;
 }
 
 /** A hold the gate before a request found: why, and what settles once it is let go, or the work stopped. */
@@ -181,7 +205,7 @@ export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { o
  * kept in the conversation's record there, which its window is made again from; `inMemory`: its
  * seat keeps nothing past its close, so its window keeps its state in files of its own.
  */
-export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly held?: readonly Message[]; readonly window?: KeptWindow; readonly inMemory?: true };
+export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly conversation?: ConversationId; readonly held?: readonly Message[]; readonly window?: KeptWindow; readonly inMemory?: true };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -523,6 +547,8 @@ export interface RepeatsKept {
 export interface LoopToolResult extends ToolResult {
   /** The call waits on this task of its engine's (a found tool's call it started) and is run again once that has ended: it has no answer yet. */
   parked?: number;
+  /** The call parks on Pi Durable signals/tasks (`ToolPark`) and runs again once woken: it has no answer yet. */
+  park?: ToolPark;
   /** The tools a search found to load for its agent (`tool_search`, on a model that loads them): from its next call each is one of its own. */
   load?: readonly LoopTool[];
   /** A handoff the call asked (`window`): the text of the message its agent's work goes on from, which its engine puts in place of its whole context at the round's end (a seat's: Pi's `ToolControl.handoff`, a new context of the conversation). */

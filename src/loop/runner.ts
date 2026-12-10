@@ -43,7 +43,7 @@ import type { AgentEvent, AgentRequestUpdate, AgentToolResult, AgentTurnContext,
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
-import type { RetryDecision } from "@earendil-works/pi-durable";
+import type { ConversationId, RetryDecision, TaskId, ToolPark } from "@earendil-works/pi-durable";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
@@ -57,7 +57,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
@@ -229,7 +229,7 @@ export interface RunnerOptions {
    * each of its tool calls is given as `ToolCtx.reader`. None: its tools are given no reader; and a
    * reader's own calls are given none, since a reader hands no question on.
    */
-  reader?(ctx: ToolCtx, question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
+  reader?(ctx: ToolCtx, question: string, sources: readonly ReaderSource[]): Promise<LoopToolResult>;
   /**
    * What the run knows of this agent's requests that the model layer places its cache marks by
    * (plan 3.2 §5.1), asked at each call: whether the chat is in play, and the texts a mark at the
@@ -270,6 +270,12 @@ export interface RunnerOptions {
    * whose retries are spent ends the work.
    */
   fallback?(): Promise<RunsOn | { error: string }>;
+  /** The child's place gate (`limits.turn.agentsAtOnce` and `limits.chat.agentsAtOnce`) asked at `beforeTurn`. */
+  placeAt?: () => { until: Promise<void> } | undefined;
+  /** Called when a run left parked by a restart is taken up (`Seat.run`) to resume live parked helpers. */
+  resumeParked?: () => Promise<void>;
+  /** Called when a parked tool call of this agent is aborted while parked (`ToolRegistration.cancel`). */
+  cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
 }
 
 /** What a fork of an agent starts from (series 1.2's plan, its section 7.3). */
@@ -312,6 +318,8 @@ export interface WorkOptions {
    * work is left as it stood before the start: what the start was to add (`added`) is taken out.
    */
   room?: StartRoom;
+  /** Durable submission options for an awaited helper (`requestId`, `notify`, `onAdmitted`). */
+  submit?: HelperSubmit;
 }
 
 /** The room a start that goes on is weighed against at its first request (`WorkOptions.room`). */
@@ -633,6 +641,9 @@ export class AgentRunner {
     this.#pi = options.loop(made, [...this.#tools.values(), ...alongside], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
     this.#pi.subscribe((event) => this.#onEvent(event));
     this.#pi.heldAt = () => this.#heldAt();
+    if (options.placeAt !== undefined) this.#pi.placeAt = options.placeAt;
+    if (options.resumeParked !== undefined) this.#pi.resumeParked = options.resumeParked;
+    if (options.cancelParked !== undefined) this.#pi.cancelParked = options.cancelParked;
     // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
     // A configuration that failed fails the run that waits on it, with its cause.
     this.#configure(options.model, levelOf(this.#on.thinkingLevel, this.#on.effortSet)).catch(() => undefined);
@@ -729,6 +740,11 @@ export class AgentRunner {
     return !this.#pi.state.isStreaming && this.#pi.state.pendingToolCalls.size === 0;
   }
 
+  /** Its loop's conversation id on a seat, where it has one. */
+  get conversation(): ConversationId | undefined {
+    return this.#o.loop.conversation;
+  }
+
   /** Starts a stretch of work. One at a time: an agent that is working cannot be started again. */
   start(input: WorkInput, options: WorkOptions = {}): Work {
     if (this.#stint !== undefined) throw new Error(`Agent ${this.agent.id} is already working.`);
@@ -737,16 +753,16 @@ export class AgentRunner {
       const asked = this.#asked;
       if (asked !== undefined) {
         this.#answer(asked, input.message);
-        first = () => this.#pi.run();
+        first = () => this.#pi.run(undefined, options.submit);
       } else {
         const message = this.#message([input.message], "brief");
-        first = () => this.#open(stint, [message]);
+        first = () => this.#open(stint, [message], options.submit);
       }
     } else if ("resume" in input) {
-      first = () => this.#pi.run();
+      first = () => this.#pi.run(undefined, options.submit);
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
-      first = () => this.#open(stint, input.messages);
+      first = () => this.#open(stint, input.messages, options.submit);
     }
     // The tools its work holds as loaded are its own again before its first request in this process, where its model loads them.
     if (this.#loads && !this.#reloaded) {
@@ -816,7 +832,7 @@ export class AgentRunner {
     this.#stint = stint;
     this.#begun.resolve();
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
-    if ("resume" in input) this.#takeUp(stint);
+    if ("resume" in input || options.resumed === true || this.#pi.state.messages.at(-1)?.role === "assistant") this.#takeUp(stint);
     const effort = this.#on.thinkingLevel ?? this.#pi.state.thinkingLevel;
     const model = this.#on.model;
     const purpose = options.for ?? this.#o.purpose;
@@ -859,11 +875,11 @@ export class AgentRunner {
   }
 
   /** A stretch's first call: what starts it, then the text of each rule due at a run's start (`at: run-start`), each as a rule's message. */
-  async #open(stint: Stint, messages: Message[]): Promise<void> {
+  async #open(stint: Stint, messages: Message[], submit?: HelperSubmit): Promise<void> {
     const due = (await this.#o.runStart?.due({ agent: this.agent, call: this.#calls })) ?? [];
     if (stint.halt !== undefined) return;
     for (const fired of due) this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "remind" } });
-    await this.#pi.run([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
+    await this.#pi.run([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))], submit);
   }
 
   /** A fresh count of its own limits, counted into the run's budget too. */
@@ -2688,7 +2704,14 @@ export class AgentRunner {
     if (lanes !== undefined) ctx.permissions = Object.fromEntries(lanes.map((one) => [one.lane, one]));
     // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
     const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
-    if (reader !== undefined) ctx.reader = (question, sources) => reader(ctx, question, sources);
+    let readerPark: ToolPark | undefined;
+    if (reader !== undefined) {
+      ctx.reader = async (question, sources) => {
+        const res = await reader(ctx, question, sources);
+        if (res.park !== undefined) readerPark = res.park;
+        return res;
+      };
+    }
     // Calls of its answer that name what it names take effect in the answer's order: it waits for the earlier ones to end. A carrier waits in its found tool's place, which names what the carrier does.
     if (!this.#carriers.has(tool.name)) await this.#inTurn(stint, callId, signal);
     if (stint.halt !== undefined) return { content: [] };
@@ -2700,8 +2723,9 @@ export class AgentRunner {
       const done = await untilAborted(this.#run(tool, args, ctx), signal);
       answered = true;
       if (done === undefined) return { content: [] };
-      // A carrier that started its found tool's call has no answer yet: it waits on that call, and runs again once it ended.
-      if (done.parked !== undefined) return done;
+      // A call that parked on a nested task or on Pi Durable signals has no answer yet: it runs again once woken.
+      if (done.parked !== undefined || done.park !== undefined) return done;
+      if (readerPark !== undefined) return { content: [], park: readerPark };
       // A search's finds become its own: offered to its model from its next request, and run as its own when called by name.
       if (done.load !== undefined && done.load.length > 0) await this.#load(done.load);
       // A found tool's answer says which arguments it was sent that its agent was handed it without, as a call of the agent's own list does.

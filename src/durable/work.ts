@@ -34,7 +34,7 @@
 import type { AgentEvent, AgentToolResult, AgentTurnDecision } from "../loop/types";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
+import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type HelperSubmit, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import { CUT_RESULTS, resultOf } from "./view";
 import type { JsonValue, ToolContent } from "../contract";
@@ -72,6 +72,12 @@ export class SeatWork implements AgentWork {
   provider: string | undefined;
   /** The owner's hold on its run, as its runner answers it, asked by its seat's gate before each request. */
   heldAt: (() => GateHold | undefined) | undefined;
+  /** The child's place gate (`limits.turn.agentsAtOnce` and `limits.chat.agentsAtOnce`), asked at `beforeTurn`. */
+  placeAt: (() => { until: Promise<void> } | undefined) | undefined;
+  /** Resumes live parked helper calls of this conversation when a run left parked by a restart is taken up. */
+  resumeParked: (() => Promise<void>) | undefined;
+  /** Cleans up a parked tool call of this conversation if aborted while parked. */
+  cancelParked: ((callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>) | undefined;
   readonly #seat: Seat;
   readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
@@ -105,6 +111,8 @@ export class SeatWork implements AgentWork {
   #added: Message[] = [];
   /** Set by `abort`: the run under way ends, and nothing it queued is placed. */
   #aborted = false;
+  /** Set when `afterTools` asked Pi to end the run (`terminate: true`: a question, a limit). */
+  #terminated = false;
   /** What threw before a request (`fail`): the request is not made, and the run fails with it, whole. */
   #failed: { error: unknown } | undefined;
   /** The runner's steps around each call. */
@@ -227,6 +235,8 @@ export class SeatWork implements AgentWork {
     const ran = await this.#calls.execute(callId, tool, args, signal);
     // A carrier that started its found tool's call waits on it, holding nothing, and runs again once it has ended.
     if (ran.parked !== undefined) return { kind: "wait", on: [ran.parked as TaskId], policy: "allSettled" };
+    // A call that parked on Pi Durable signals/tasks holds no invocation until woken.
+    if (ran.park !== undefined) return ran.park;
     // How many pictures it gave, for what is said of them once they are fitted to the model.
     const pictures = ran.content.filter((part) => part.type === "image").length;
     if (pictures > 0) this.#pictures.set(callId, pictures);
@@ -304,8 +314,9 @@ export class SeatWork implements AgentWork {
   }
 
   /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */
-  async executeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+  async executeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
     const ran = await this.#calls.execute(parent, tool, args, signal);
+    if (ran.park !== undefined) return ran.park;
     return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
   }
 
@@ -332,10 +343,11 @@ export class SeatWork implements AgentWork {
   }
 
   /** A call a script made (Pi's `execute` of the nested call): its tool, run by the runner as a call of the agent's own. */
-  async executeScript(callId: string, codemode: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+  async executeScript(callId: string, codemode: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
     await this.#running.promise;
     this.#calls.script(callId, codemode);
     const ran = await this.#calls.execute(callId, tool, args, signal);
+    if (ran.park !== undefined) return ran.park;
     return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
   }
 
@@ -387,8 +399,8 @@ export class SeatWork implements AgentWork {
   }
 
   /** One run of its conversation, Pi's, for a stretch of work: `messages` written first where given, else a run on the context as it is. */
-  async run(messages?: Message[]): Promise<void> {
-    await this.#run(messages);
+  async run(messages?: Message[], submit?: HelperSubmit): Promise<void> {
+    await this.#run(messages, submit);
   }
 
   /** A message for it while it works: Pi's input, which steers the run under way at its next boundary (where none is under way, it waits for the next run), stored at once so that a crash before a request carries it does not lose it. */
@@ -443,7 +455,7 @@ export class SeatWork implements AgentWork {
   }
 
   /** One run of its conversation: what it starts with joined first (`join`), then a run on the context as it is; a run already under way (after a reopen) is waited for instead. Every try of every call of it is inside it. */
-  async #run(given: Message[] | undefined): Promise<void> {
+  async #run(given: Message[] | undefined, submit?: HelperSubmit): Promise<void> {
     let messages = given;
     // A run taken up whose calls still work (one a restart left waiting on the owner's word) is told what it starts with at its next request, after those calls' answers, as a steer is.
     if (messages !== undefined && messages.length > 0 && (await this.#seat.callsUnderWay(this.conversation, this.#seat.own)).size > 0) {
@@ -451,6 +463,7 @@ export class SeatWork implements AgentWork {
       messages = undefined;
     }
     this.#aborted = false;
+    this.#terminated = false;
     this.#failed = undefined;
     this.#synced = false;
     this.#added = [];
@@ -458,7 +471,7 @@ export class SeatWork implements AgentWork {
     this.#emit({ type: "agent_start" });
     let thrown: { error: unknown } | undefined;
     try {
-      await this.#seat.run(this, messages);
+      await this.#seat.run(this, messages, submit);
     } catch (error) {
       thrown = { error };
     } finally {
@@ -710,6 +723,11 @@ export class SeatWork implements AgentWork {
     return undefined;
   }
 
+  /** Whether the run under way was stopped or asked to terminate at a round's end (a question, a limit). */
+  get ended(): boolean {
+    return this.#aborted || this.#terminated;
+  }
+
   /**
    * A round's tools are done (pi durable's `afterTools`): their results join its work in the order
    * of the calls, and the runner's `finishTurn` is asked. A call whose end this work never heard (Pi
@@ -739,7 +757,10 @@ export class SeatWork implements AgentWork {
     const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message: last, toolResults: placed, context: { messages: this.#messages }, newMessages: this.#added })) ?? undefined;
     this.#emit({ type: "turn_end", message: last, toolResults: placed });
     await Promise.all(this.#given.map((one) => one.id));
-    if (decision?.action === "end" || this.#aborted) return true;
+    if (decision?.action === "end" || this.#aborted) {
+      this.#terminated = true;
+      return true;
+    }
     return false;
   }
 

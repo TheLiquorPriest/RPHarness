@@ -1,12 +1,8 @@
-// A job on a seat (build 2's design, §2 "Jobs and batches", §5 "Restart"): a job's run is a durable
-// task `rph.job` in its chat's database (its root session's, for a job of no chat), and its first agent's conversation is owned by that
-// task, so a stop of the task reaches the agent and everything beneath it. Each batch of a job over a
-// list (a piece of a `task` call its agent makes) is checkpointed in the task as it ends, so a job
-// that a crash cut off in the middle of a list goes on with the batches that had not finished: the
-// call the crash cut off is answered as cut off and never run again, and when the agent asks for
-// the same batches again, those that had ended are answered as they ended, not run again. The task
-// ends with the batches still unanswered, completed or stopped, so a job the owner goes on with
-// (Resume, more of a limit) is handed them in the same way, as a turn gone on with is handed its own.
+// A job on a seat (build 2's design, §5 "Restart"): a job's run is a durable task `rph.job` in its
+// chat's database (its root session's, for a job of no chat), and its first agent's conversation is
+// owned by that task, so a stop of the task reaches the agent and everything beneath it. Each helper
+// call the job's agents make parks on Pi Durable's own `SubmissionSettled` signals (`team.ts`), so a
+// job cut off mid-helper wakes once its helpers settle without re-running completed pieces.
 //
 // The task's one phase holds while the job's run goes on in this process and ends with it. After a
 // restart it is found live (`liveJob`), and the job goes on where its setting says so: its agent's
@@ -20,29 +16,20 @@
 import type { Message } from "@earendil-works/pi-ai";
 import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
 import type { DurablePort, Log } from "../contract";
-import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
+import type { TeamLoops } from "../agents/team";
 import type { WorkMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { Uncarried } from "./carry";
 import type { RunAbout, Seat } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type Seats, type SeatSettings } from "./seats";
 
-/** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
-export interface StoredBatch extends KeptBatch {
-  key: string;
-  call: string;
-}
-
-/** The job's task's checkpoint: the batches of calls not yet answered, as they ended. */
+/** The job's task's checkpoint. */
 interface JobState {
   phase: "run";
-  batches: StoredBatch[];
 }
 
-/** What the job's task ends with, completed or stopped: the batches of calls its run left unanswered, for a run that goes on with the job (`seatJob`'s `goesOn`). */
-interface JobResult {
-  batches: StoredBatch[];
-}
+/** What the job's task ends with, completed or stopped. */
+type JobResult = Record<string, never>;
 
 /** Each job's task and its first agent's conversation, by the job's id, so a reopen finds them. */
 export const JOBS = defineDocFamily<{ task: number; conversation: number }, { task: number; conversation: number }>({
@@ -54,89 +41,40 @@ export const JOBS = defineDocFamily<{ task: number; conversation: number }, { ta
   checkpointWhen: () => true,
 });
 
-/** What the job's run tells its task as it goes: a checkpoint of its batches, then its end. */
+/** What the job's run tells its task as it goes: its end. */
 class Anchor {
-  #commit: ((batches: StoredBatch[]) => Promise<void>) | undefined;
-  #pending: StoredBatch[] | undefined;
-  #chain: Promise<void> = Promise.resolve();
   readonly #ended = Promise.withResolvers<void>();
-  readonly #log: Log;
-
-  constructor(log: Log) {
-    this.#log = log;
-  }
 
   get ended(): Promise<void> {
     return this.#ended.promise;
   }
 
-  /** The task's phase holds it: checkpoints go through `commit` from now on. */
-  attach(commit: (batches: StoredBatch[]) => Promise<void>): void {
-    this.#commit = commit;
-    this.#flush();
-  }
-
-  detach(): void {
-    this.#commit = undefined;
-  }
-
-  checkpoint(batches: StoredBatch[]): void {
-    this.#pending = batches;
-    this.#flush();
-  }
-
   end(): void {
     this.#ended.resolve();
-  }
-
-  /** Every checkpoint asked for so far is stored, or could not be (logged). */
-  settled(): Promise<void> {
-    return this.#chain;
-  }
-
-  #flush(): void {
-    const commit = this.#commit;
-    const batches = this.#pending;
-    if (commit === undefined || batches === undefined) return;
-    this.#pending = undefined;
-    this.#chain = this.#chain
-      .then(() => commit(batches))
-      .catch((error: unknown) => this.#log.warn("A job's batches could not be kept in its database; a restart may run them again.", { error: error instanceof Error ? error.message : String(error) }));
   }
 }
 
 /** The anchors of one seat's jobs, by their tasks, and the task their phase runs in. */
 class Anchors {
-  readonly task: Task<{ job: string; batches?: StoredBatch[] }, JobState, JobResult, object>;
+  readonly task: Task<{ job: string }, JobState, JobResult, object>;
   readonly #anchors = new Map<number, Anchor>();
   readonly #waiting = new Map<number, (anchor: Anchor) => void>();
 
   constructor() {
-    this.task = defineTask<{ job: string; batches?: StoredBatch[] }, JobState, JobResult>({
+    this.task = defineTask<{ job: string }, JobState, JobResult>({
       name: "rph.job",
       version: 1,
-      // A job carried from an earlier build's database begins with the batches its task there had kept (`carry.ts`); every other, with none.
-      initial: (input) => ({ phase: "run", batches: input.batches ?? [] }),
+      initial: () => ({ phase: "run" }),
       phases: {
-        // Holds while the job's run goes on in this process, keeping what it is told of its batches, and ends with it, keeping the last of them.
+        // Holds while the job's run goes on in this process and ends with it.
         run: async (task, runtime, phaseContext) => {
-          let kept = task.state.checkpoint.batches;
           const anchor = await this.#wait(task.id, runtime.signal);
-          anchor.attach(async (batches) => {
-            await runtime.commit(() => ({ status: "running", checkpoint: { phase: "run", batches } }), phaseContext);
-            kept = batches;
-          });
-          try {
-            await Promise.race([anchor.ended, aborted(runtime.signal)]);
-            await anchor.settled();
-          } finally {
-            anchor.detach();
-          }
-          await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { batches: kept } } }), phaseContext);
+          await Promise.race([anchor.ended, aborted(runtime.signal)]);
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: {} } }), phaseContext);
         },
       },
-      abort: async (task, runtime, abortContext) => {
-        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted", result: { batches: task.state.checkpoint.batches } } }), abortContext);
+      abort: async (_task, runtime, abortContext) => {
+        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted", result: {} } }), abortContext);
       },
     });
   }
@@ -194,52 +132,13 @@ function keyOf(owner: SeatOwner): string {
   return JSON.stringify([owner.user, owner.chat ?? null, owner.session]);
 }
 
-/**
- * The batches of a job's or a turn's run: those of calls a restart or a stop cut off, to be answered
- * as they ended; those of its calls under way, kept as each ends, through `kept`'s checkpoint.
- */
-export class JobBatches implements Batches {
-  #all: StoredBatch[];
-  /** The calls a restart cut off, whose batches a call again finds. */
-  readonly #cut: Set<string>;
-  readonly #anchor: Pick<Anchor, "checkpoint">;
-
-  constructor(kept: StoredBatch[], anchor: Pick<Anchor, "checkpoint">) {
-    // Copies: what the database gave is frozen, and a batch taken changes the call it is of.
-    this.#all = kept.map((batch) => ({ ...batch }));
-    this.#cut = new Set(kept.map((batch) => batch.call));
-    this.#anchor = anchor;
-  }
-
-  take(key: string, call: string): KeptBatch | undefined {
-    const found = this.#all.find((batch) => batch.key === key && this.#cut.has(batch.call));
-    if (found === undefined) return undefined;
-    // It is the new call's now: a restart that cuts this one off too finds it again.
-    found.call = call;
-    this.#anchor.checkpoint([...this.#all]);
-    return { agent: found.agent, outcome: found.outcome, result: found.result };
-  }
-
-  ended(key: string, call: string, batch: KeptBatch): void {
-    this.#all.push({ key, call, ...batch });
-    this.#anchor.checkpoint([...this.#all]);
-  }
-
-  settled(call: string): void {
-    const before = this.#all.length;
-    this.#all = this.#all.filter((batch) => batch.call !== call);
-    if (this.#all.length !== before) this.#anchor.checkpoint([...this.#all]);
-  }
-}
-
-/** A job's run on its root session's seat, made and ready: its first agent's loop, the loops of what its agents' calls start, its batches, and what its run tells its task. */
+/** A job's run on its root session's seat, made and ready: its first agent's loop, the loops of what its agents' calls start, and what its run tells its task. */
 export interface SeatedJob {
   /** Its seat keeps what it does (a database): else its run is on a seat in memory, which keeps nothing, and the job cannot be left to go on at the next start. */
   kept: boolean;
   /** The first agent's loop: fresh, or its work as the conversation holds it (`resumed`). */
   loop: WorkMaker;
   loops: TeamLoops;
-  batches: Batches;
   /** Its run went on after a restart: its agent's work goes on where the conversation holds it. */
   resumed: boolean;
   /**
@@ -257,9 +156,8 @@ export interface SeatedJob {
   /**
    * RPH stops, and the job is to go on at its next start (`durable.resumeJobs`): its seat is closed
    * now, which stops its run where it stands and leaves its task, and everything the task owns, live
-   * in its database as a close leaves it, its batches as they were last kept; the next start finds it
-   * as it finds one a crash cut off (`liveJob`). Its task is not ended. Once, in place of `end`: an
-   * `end` after does nothing.
+   * in its database as a close leaves it; the next start finds it as it finds one a crash cut off
+   * (`liveJob`). Its task is not ended. Once, in place of `end`: an `end` after does nothing.
    */
   leave(): Promise<void>;
 }
@@ -269,7 +167,6 @@ export interface FoundJob {
   held: HeldSeat;
   task: number;
   conversation: number;
-  batches: StoredBatch[];
   release(): void;
 }
 
@@ -294,7 +191,7 @@ export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner,
       return undefined;
     }
     anchorsOf(held.seat);
-    return { held, task: kept.task, conversation: kept.conversation, batches: batchesOf(state.checkpoint), release: () => held.release() };
+    return { held, task: kept.task, conversation: kept.conversation, release: () => held.release() };
   } catch (error) {
     held.release();
     throw error;
@@ -321,8 +218,7 @@ export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, 
  * The job's run on its root session's seat: going on from `found` (a job a restart cut off), or
  * fresh, its task and its first agent's conversation made now (a task an earlier start of the same
  * job left live, that never ran or was cut off, is stopped first). Where the job goes on with an
- * earlier run of its own (`goesOn`), the batches that run's task kept are carried into this run, so
- * a batch that had ended is not run again; with `work`, that run's first agent's work is read too.
+ * earlier run of its own (`goesOn`), with `work`, that run's first agent's work is read first.
  * `onto`: the seat it runs on where it is given one (in memory, its database not opened); else its
  * root session's, held here. `port`: none for a seat in memory, which no later start finds. `about`:
  * what its first agent's run is, kept with it, for what a host is shown of it should a restart leave it.
@@ -342,16 +238,14 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let conversation: number;
     let loop: WorkMaker;
     let priorWork: Message[] | undefined;
-    let carried: StoredBatch[] = found?.batches ?? [];
     if (found !== undefined) {
       ({ task, conversation } = found);
       loop = await seat.loop(conversation as ConversationId, { fresh: false }, context, about);
     } else {
       const earlier = await harness.snapshot(JOBS, job, context);
-      // The job goes on with an earlier run of its own at the owner's press: that run's work and the batches its task kept, read before anything of this run is made.
+      // The job goes on with an earlier run of its own at the owner's press: that run's work, read before anything of this run is made.
       const before = goesOn?.work === true && earlier !== undefined ? await seat.work(earlier.conversation as ConversationId, context).catch((error: unknown) => void log.warn("A job's earlier work could not be read from its database; it goes on from its session file.", { job, error: error instanceof Error ? error.message : String(error) })) : undefined;
       if (before !== undefined) priorWork = before;
-      if (goesOn !== undefined && earlier !== undefined) carried = await keptBatches(seat, earlier.task, job, log);
       if (earlier !== undefined) await stop(seat, earlier.task, log);
       const anchor = await harness.conversation(await seat.conversation(`job:${job}`, context), context);
       if (anchor === undefined) throw new Error(`The seat holds no conversation for job ${job}.`);
@@ -365,8 +259,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
       }, context));
       loop = await seat.loop(conversation as ConversationId, { fresh: true }, context, about);
     }
-    const anchor = new Anchor(log);
-    const batches = new JobBatches(carried, anchor);
+    const anchor = new Anchor();
     let begun = false;
     let done = false;
     return {
@@ -374,7 +267,6 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
       untold: () => held.untold?.() ?? [],
       loop,
       loops: { ...seat.teamLoops(owner.session), kept: () => keptLoop(seat) },
-      batches,
       resumed: found !== undefined,
       ...(priorWork !== undefined ? { earlier: priorWork } : {}),
       begin: () => {
@@ -400,8 +292,6 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
         if (done) return;
         done = true;
         try {
-          // What its batches told it is kept before the close, which then writes its task back live.
-          await anchor.settled();
           await held.close();
         } catch (error) {
           const words = error instanceof Error ? error.message : String(error);
@@ -432,23 +322,5 @@ async function stop(seat: Seat, task: number, log: Log): Promise<void> {
   } catch (error) {
     log.warn("An earlier task of a job could not be stopped in its database.", { task, error: error instanceof Error ? error.message : String(error) });
   }
-}
-
-/** The batches a job's task keeps: its checkpoint's while it is live, those it ended with once it has ended; none where it cannot be read. */
-async function keptBatches(seat: Seat, task: number, job: string, log: Log): Promise<StoredBatch[]> {
-  try {
-    const state = (await seat.harness.getTask(task as TaskId, seat.own))?.state;
-    if (state === undefined) return [];
-    return batchesOf(state.status === "terminal" || state.status === "completing" ? state.outcome.result : state.checkpoint);
-  } catch (error) {
-    log.warn("A job's earlier batches could not be read from its database; going on with it may run them again.", { job, error: error instanceof Error ? error.message : String(error) });
-    return [];
-  }
-}
-
-/** The batches a checkpoint holds; none where it holds none, or none of this shape. */
-export function batchesOf(checkpoint: unknown): StoredBatch[] {
-  if (typeof checkpoint !== "object" || checkpoint === null || !("batches" in checkpoint) || !Array.isArray(checkpoint.batches)) return [];
-  return checkpoint.batches.filter((batch: unknown): batch is StoredBatch => typeof batch === "object" && batch !== null && "key" in batch && typeof batch.key === "string" && "call" in batch && typeof batch.call === "string" && "agent" in batch && typeof batch.agent === "string" && "outcome" in batch && "result" in batch);
 }
 

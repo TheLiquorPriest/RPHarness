@@ -79,7 +79,7 @@ import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { RunAbout, Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
-import { folderBatches, type ReplyPicture, type TurnBatches, turnBatches, type TurnPictures, turnPictures } from "../durable/turns";
+import { type ReplyPicture, type TurnPictures, turnPictures } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
@@ -553,8 +553,6 @@ export class Turn {
   #opensAt = 0;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
-  /** The turn's `task` batches on its seat, written as they end. */
-  #batches: TurnBatches | undefined;
   #intentWritten = false;
   /** Each agent's window this turn (series 1.2's plan, its section 7.2): what it holds, and what it let go of, kept whole in the turn's cache. */
   #windows: Windows | undefined;
@@ -723,7 +721,6 @@ export class Turn {
       if (cause === "restart" && this.#left) this.#keptAsLeft = true;
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
     }
-    await this.#batches?.settled();
     await this.#picturesKept?.settled();
     await this.#runs?.close();
     this.#seat?.release();
@@ -1126,9 +1123,6 @@ export class Turn {
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
     // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
     const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
-    // The turn's `task` batches, kept as each ends: in the session's database where its seat keeps it, else (a seat in memory) in the turn's folder; a run that goes on with one that ended unfinished is given those it kept.
-    if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.session, scope.turn, this.#resuming !== undefined, env.log);
-    else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     // The pictures for its reply, kept on its seat alone, given back to a run that goes on with the turn.
     if (this.#seat !== undefined) {
       this.#picturesKept = await turnPictures(this.#seat.seat, scope.session, scope.turn, this.#resuming !== undefined, env.log);
@@ -1186,7 +1180,6 @@ export class Turn {
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
       loops: this.#held().seat.teamLoops(this.scope.session),
-      ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
       standing,
       sharedWindows,
       chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
@@ -1596,7 +1589,13 @@ export class Turn {
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
-    const runner = new AgentRunner({ ...leadOptions, point, loop });
+    const runner = new AgentRunner({
+      ...leadOptions,
+      point,
+      loop,
+      resumeParked: () => team.resumeParked(conversation),
+      cancelParked: (callId, tool, taskId, cp) => team.cancelParked(callId, tool, taskId, cp),
+    });
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
     const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);
@@ -2825,6 +2824,8 @@ export class Turn {
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
       loop,
+      resumeParked: () => (loop.conversation !== undefined && this.#team !== undefined ? this.#team.resumeParked(loop.conversation) : Promise.resolve()),
+      cancelParked: (callId, tool, taskId, cp) => this.#team?.cancelParked(callId, tool, taskId, cp) ?? Promise.resolve(),
     });
     const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };

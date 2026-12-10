@@ -250,7 +250,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a task of two pieces, cut by a restart after one ended, is answered by both once the turn is gone on with, and the piece that had ended is not run again (fails today: the task's call is not kept across the restart; the lead's run is taken up, and its task answered as cut off)", async () => {
+  test("a task of two pieces, cut by a restart after one ended, is answered by both once the turn is gone on with, and the piece that had ended is not run again", async () => {
     const { s, asked } = await after("task", (whom) => ({ pieces: [{ text: whom === "scribe" ? SCRIBE_B : REPLY }] }));
     try {
       await wentOn(s);

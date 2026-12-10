@@ -52,7 +52,7 @@ import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
 import { JOBS } from "./jobs";
 import { KEYS, type Seat, TOOLS } from "./seat";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
-import { PICTURES, TURNS } from "./turns";
+import { PICTURES } from "./turns";
 import { entriesOf } from "./view";
 
 /** The ids of every call the conversations' answers made. */
@@ -275,8 +275,8 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
   // The tools its conversations offered, by each one's id. The questions its calls waited on are memos of the calls' tasks, which go with their conversations.
   const mine = new Set(conversations.map(String));
   for (const key of await seat.keysOf(TOOLS.definition.kind, true)) if (mine.has(key)) out.push({ kind: TOOLS.definition.kind, key });
-  // Their turns' batches and pictures, by `<session>:<turn>`. A run's rows of the same call are a job's task's own, and go with its task.
-  for (const kind of [TURNS.definition.kind, PICTURES.definition.kind]) {
+  // Their turns' pictures (and any legacy `rph.turn` batch docs left by an earlier build), by `<session>:<turn>`.
+  for (const kind of ["rph.turn", PICTURES.definition.kind]) {
     for (const key of await seat.keysOf(kind, true)) {
       const at = key.indexOf(":");
       if (at > 0 && ours(key.slice(0, at))) out.push({ kind, key });

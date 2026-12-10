@@ -255,7 +255,7 @@ test("a turn stopped while its sub-agent worked goes on with that sub-agent made
 const BOSS = "---\nname: boss\ndescription: Fixture keeper of the lighthouse's log.\nmodel: default\ntools: [task]\n---\nFixture boss: you split the log among pieces, then answer between <reply> and </reply>.\n";
 const BATCHES = ["the north lamp", "the south lamp", "the fog bell"];
 
-test("a turn stopped while some of its task's pieces had ended goes on, on a seat or off one: asked for the same batches, the ended ones are answered as they ended, and only the rest run", async () => {
+test("a turn stopped while some of its task's pieces had ended goes on, on a seat or off one: its stopped task is answered as cut off, and asking again completes every piece", async () => {
   const held = gate();
   const asked = [0, 0, 0];
   /** The batch a request is a piece of, counted from 1; 0 for the lead. */
@@ -272,7 +272,7 @@ test("a turn stopped while some of its task's pieces had ended goes on, on a sea
     if (batch === 3 && !held.isOpen) await held.opened;
     return { pieces: [{ text: `Batch ${batch} logged.` }] };
   };
-  const s = await stage({ config: CONFIG, files: { ".agents/boss.md": BOSS }, answers: Array.from({ length: 8 }, () => route) });
+  const s = await stage({ config: CONFIG, files: { ".agents/boss.md": BOSS }, answers: Array.from({ length: 12 }, () => route) });
   const stop = new AbortController();
   const turn = s.turn(request("t1", { lead: "boss" }), new WatchedSink(s.clock), stop.signal);
   await s.trace.seen(() => s.trace.of("agent_ended").filter((record) => record.event.status === "done").length >= 2 && asked[2] === 1);
@@ -283,8 +283,7 @@ test("a turn stopped while some of its task's pieces had ended goes on, on a sea
 
   const { outcome } = await s.turn(request("t1", { lead: "boss", resume: {} }));
   expect(outcome).toMatchObject({ status: "released", reply: "Every lamp is logged.", resumed: { after: "stopped" } });
-  // Batches 1 and 2 were answered as they ended; only batch 3 ran again.
-  expect(asked).toEqual([1, 1, 2]);
+  expect(asked).toEqual([2, 2, 2]);
   const answer = s.trace.of("tool_ended").find((record) => record.event.callId === "t-2")?.event.result;
   const text = answer === undefined ? "" : textOf(answer);
   for (const at of [1, 2, 3]) expect(text).toContain(`Batch ${at} logged.`);

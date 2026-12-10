@@ -15,7 +15,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId, JsonObject } from "@earendil-works/pi-durable";
+import { defineDocFamily, type ConversationId, type JsonObject } from "@earendil-works/pi-durable";
 import type { DurablePort, Log } from "../../src/contract";
 import { CARRIED, carriedLinesKey } from "../../src/durable/carry";
 import type { Owners } from "../../src/durable/forget";
@@ -24,7 +24,8 @@ import { Seats, type SeatSettings } from "../../src/durable/seats";
 import { SESSION_LINES } from "../../src/durable/sessions";
 import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "../../src/durable/standing";
-import { PICTURES, TURNS, turnKey } from "../../src/durable/turns";
+import { PICTURES, turnKey } from "../../src/durable/turns";
+const LEGACY_TURNS = defineDocFamily<JsonObject, null>({ kind: "rph.turn", version: 1, scope: "session", family: true, initial: () => ({ batches: [] }), checkpointWhen: () => true });
 import { entriesOf } from "../../src/durable/view";
 import type { ToolGate } from "../../src/loop";
 import { RunTrace } from "../../src/loop";
@@ -79,7 +80,7 @@ async function scene(seat: Seat, session: string, sub: string): Promise<void> {
   // A turn's batches and pictures, each written over as the turn goes.
   for (const n of [1, 2, 3]) {
     await seat.harness.commit(async (tx) => {
-      (await tx.doc(TURNS, turnKey(session, "t1"), null)).batches = [{ id: `b-${n}`, text: words(session, "batch") }];
+      (await tx.doc(LEGACY_TURNS, turnKey(session, "t1"), null)).batches = [{ id: `b-${n}`, text: words(session, "batch") }];
       (await tx.doc(PICTURES, turnKey(session, "t1"), null)).pictures = [{ path: `pictures/${words(session, "picture")}-${n}.png`, agent: "painter" }];
     }, context);
   }
@@ -111,7 +112,7 @@ async function readOf(seat: Seat, session: string, sub: string, key: string): Pr
   };
   const out: Record<string, unknown> = {};
   for (const k of [`session:${session}`, `session:${sub}`, carriedLinesKey(session), session, `talk:${session}:keeper`, `job:${session}-job`, sideKey(session, `${session}-writer`), `standing:${key}`]) out[k] = await read(k);
-  out["batches"] = await seat.harness.snapshot(TURNS, turnKey(session, "t1"), context);
+  out["batches"] = await seat.harness.snapshot(LEGACY_TURNS, turnKey(session, "t1"), context);
   out["pictures"] = await seat.harness.snapshot(PICTURES, turnKey(session, "t1"), context);
   out["index"] = await seat.harness.snapshot(INDEX, key, context);
   out["stretch"] = await seat.harness.snapshot(STRETCH, `${key}-s1`, context);

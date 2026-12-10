@@ -8,7 +8,7 @@
 // names, the copy holding what was given; and an earlier build's database of a root session of the
 // chat is carried into the chat's database at its open, read through a copy, and not again; and a
 // session forgotten in the chat's database is found there no more, the chat's other sessions whole.
-// Resumable: what going on with a turn reads from there (its lead's work, its ended batches) is found
+// Resumable: what going on with a turn reads from there (its lead's work, its reply pictures) is found
 // again after a close. And Pi Durable's own conformance suite for a storage (task 4.92,
 // `registerStorageConformance`) is run on a database at the places the host gives, each case on a
 // fresh one opened as a seat opens its own (`openSeatStore`, whatever the seat's adapter is): at a
@@ -31,12 +31,10 @@ import { Seats } from "../../durable/seats";
 import { DEFAULT_SETTINGS } from "../../harness/settings";
 import type { KitContext } from "./context";
 import type { Message } from "@earendil-works/pi-ai";
-import type { KeptBatch } from "../../agents/team";
 import { carriedLinesKey } from "../../durable/carry";
 import { SESSION_LINES } from "../../durable/sessions";
-import { turnBatches } from "../../durable/turns";
+import { turnPictures } from "../../durable/turns";
 import { entriesOf, INPUT } from "../../durable/view";
-import { emptyUsage } from "../../loop";
 
 function seatAt(file: string): Promise<Seat> {
   return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
@@ -273,24 +271,24 @@ export function durableCases(ctx: KitContext<"durable">): void {
     }
   });
 
-  test("resumable: where the host gives that place, a turn's ended batches kept in the chat's database are found after the seat is opened again by the run that goes on with it, and by no other", async () => {
+  test("resumable: where the host gives that place, a turn's reply pictures kept in the chat's database are found after the seat is opened again by the run that goes on with it, and by no other", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;
     const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat });
     const quiet = (): void => undefined;
     const log = { debug: quiet, info: quiet, warn: quiet, error: quiet };
-    const batch: KeptBatch = { agent: "kit-piece", outcome: { agent: { id: "kit-piece", definition: "kit" }, status: "done", text: "Two lamps.", usage: KIT_USAGE_OUT }, result: { content: [{ type: "text", text: "Two lamps." }] } };
+    const picture = { path: "pictures/kit-lamp.png", agent: "kit-painter" };
     const first = await seatAt(file);
-    const kept = await turnBatches(first, "kit-session", "kit-turn", false, log);
-    kept.batches.ended("kit-batch-1", "kit-call-1", batch);
+    const kept = await turnPictures(first, "kit-session", "kit-turn", false, log);
+    kept.keep([picture]);
     await kept.settled();
     await first.close();
     const again = await seatAt(file);
     try {
-      expect((await turnBatches(again, "kit-session", "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toEqual(batch);
-      const fresh = await turnBatches(again, "kit-session", "kit-turn", false, log);
+      expect((await turnPictures(again, "kit-session", "kit-turn", true, log)).pictures).toEqual([picture]);
+      const fresh = await turnPictures(again, "kit-session", "kit-turn", false, log);
       await fresh.settled();
-      expect((await turnBatches(again, "kit-session", "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toBeUndefined();
+      expect((await turnPictures(again, "kit-session", "kit-turn", true, log)).pictures).toEqual([]);
     } finally {
       await again.close();
     }
@@ -353,6 +351,5 @@ async function onDatabase(options: SeatStoreOptions, use: (storage: Storage) => 
   }
 }
 
-/** A model call's usage, as pi gives it, and as RPH counts it. */
+/** A model call's usage, as pi gives it. */
 const KIT_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const KIT_USAGE_OUT = emptyUsage();

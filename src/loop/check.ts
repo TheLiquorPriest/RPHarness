@@ -11,6 +11,16 @@
 //
 // And what of a call's arguments reaches its tool: none its agent was handed the tool without
 // (`handedOnly`), whichever engine runs the call.
+//
+// And a list given as text (`4.01-means.md` §5.7, "Every tool that takes a list reads one given as
+// text, by one reading in one place"): `listsRead`, which the seat gives Pi as each tool's
+// `prepareArguments` (Pi's own means for "a JSON string where an array belongs", run before its check)
+// and which `check` runs before its own, so the tool and the line read a call alike. Where a string
+// stands is judged by pi-schema itself: a string is read only where the schema refuses a string and
+// takes the list it holds, so text meant as text is never a list; `readList` is the reading of one
+// value, also a host's (`rp-harness/helpers`) for an argument its tool leaves unchecked. The text is
+// parsed by pi-ai's own reader of a model's JSON (`parseJsonWithRepair`).
+import { parseJsonWithRepair } from "@earendil-works/pi-ai/utils/json-parse";
 import { compile, type CoercingValidator, type JsonSchema, Validator } from "@earendil-works/pi-schema";
 import { formats } from "@earendil-works/pi-schema/formats";
 import type { JsonObject, JsonValue } from "../contract";
@@ -25,6 +35,93 @@ export type Checked = { args: JsonValue } | { misfits: Misfit[] };
 /** The check compiled for each schema: a tool's schema lives as long as the tool, and its check goes with it. */
 const compiled = new WeakMap<object, CoercingValidator>();
 
+/** pi's check of `schema`, compiled once for each schema object, as pi-ai compiles it. */
+function validatorOf(schema: JsonSchema): CoercingValidator {
+  let validator = typeof schema === "object" ? compiled.get(schema) : undefined;
+  if (validator === undefined) {
+    validator = compile(schema, { formats, coerce: true, unresolvedRefs: "reject" });
+    if (typeof schema === "object") compiled.set(schema, validator);
+  }
+  return validator;
+}
+
+/**
+ * The one reading of a list given as text: a list as it is; a text that is, trimmed, the JSON text of
+ * a list and nothing else, as that list; any other value none.
+ */
+export function readList(value: unknown): JsonValue[] | undefined {
+  if (Array.isArray(value)) return value as JsonValue[];
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  if (!text.startsWith("[") || !text.endsWith("]")) return undefined;
+  try {
+    const parsed: unknown = parseJsonWithRepair(text);
+    return Array.isArray(parsed) ? (parsed as JsonValue[]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A JSON Pointer's steps, unescaped. */
+function stepsOf(pointer: string): string[] {
+  return pointer
+    .slice(1)
+    .split("/")
+    .map((step) => step.replaceAll("~1", "/").replaceAll("~0", "~"));
+}
+
+/** What `value` holds at `steps`, or none. */
+function valueAt(value: unknown, steps: readonly string[]): unknown {
+  let at = value;
+  for (const step of steps) at = typeof at === "object" && at !== null && Object.hasOwn(at, step) ? (at as Record<string, unknown>)[step] : undefined;
+  return at;
+}
+
+/** `value` with `next` at `steps`, copied along that path alone. */
+function withValueAt(value: unknown, steps: readonly string[], next: unknown): unknown {
+  const [step, ...rest] = steps;
+  if (step === undefined) return next;
+  if (Array.isArray(value)) {
+    const copy = [...value];
+    copy[Number(step)] = withValueAt(value[Number(step)], rest, next);
+    return copy;
+  }
+  const object = value as Record<string, unknown>;
+  return { ...object, [step]: withValueAt(object[step], rest, next) };
+}
+
+/**
+ * `args` with each list given as text read as the list (`readList`), where pi-schema's own check
+ * refuses a string at that place and, read, the list fits there as pi coerces and checks it. Anything
+ * else stays as it was sent: a string the schema takes, an argument it leaves unchecked, a text that
+ * is not a list's, and a list that would not fit. A call that fits as it was sent comes back itself;
+ * else only the paths it reads are copied, and `args` is never changed. A pure function, as Pi asks of
+ * `prepareArguments`.
+ */
+export function listsRead(schema: JsonSchema, args: unknown): unknown {
+  const validator = validatorOf(schema);
+  if (validator.check(args)) return args;
+  let read: unknown = args;
+  for (let taken = true; taken; ) {
+    taken = false;
+    for (const error of validator.errors(read)) {
+      if (error.path === "") continue;
+      const steps = stepsOf(error.path);
+      const value = valueAt(read, steps);
+      if (typeof value !== "string") continue;
+      const list = readList(value);
+      if (list === undefined) continue;
+      const candidate = withValueAt(read, steps, list);
+      const result = validator.parse(candidate);
+      if (!result.ok && result.errors.some((one) => one.path === error.path || one.path.startsWith(`${error.path}/`))) continue;
+      read = candidate;
+      taken = true;
+      break;
+    }
+  }
+  return read;
+}
+
 /**
  * pi's check of `args` against `schema`. Each argument that did not fit is named once, by its
  * dotted path, in the order pi-schema found them; one the call as sent holds nothing at (or null) is
@@ -32,28 +129,22 @@ const compiled = new WeakMap<object, CoercingValidator>();
  * no argument: the line says that much in its own words.
  */
 export function check(schema: JsonSchema, args: JsonValue): Checked {
-  let validator = typeof schema === "object" ? compiled.get(schema) : undefined;
-  if (validator === undefined) {
-    validator = compile(schema, { formats, coerce: true, unresolvedRefs: "reject" });
-    if (typeof schema === "object") compiled.set(schema, validator);
-  }
+  const validator = validatorOf(schema);
+  // Lists given as text read as Pi's `prepareArguments` reads them for the tool, before the check.
+  const read = listsRead(schema, args) as JsonValue;
   // A copy, as pi checks one: coercion never changes the call as the model wrote it.
-  const result = validator.parse(structuredClone(args));
+  const result = validator.parse(structuredClone(read));
   if (result.ok) return { args: result.value as JsonValue };
   const seen = new Set<string>();
   const misfits: Misfit[] = [];
   for (const error of result.errors) {
     if (error.path === "") continue;
-    const steps = error.path
-      .slice(1)
-      .split("/")
-      .map((step) => step.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const steps = stepsOf(error.path);
     const argument = steps.join(".");
     if (seen.has(argument)) continue;
     seen.add(argument);
-    // Left out where the call as the model sent it holds nothing there (or null), whatever the keyword: an item of a list sent as text is missing, as the line has always said.
-    let value: JsonValue | undefined = args;
-    for (const step of steps) value = typeof value === "object" && value !== null && Object.hasOwn(value, step) ? (value as Record<string, JsonValue>)[step] : undefined;
+    // Left out where the call as the model sent it (its lists given as text read) holds nothing there (or null), whatever the keyword: an item of a list sent as text that is not read as one is missing, as the line has always said.
+    const value = valueAt(read, steps);
     misfits.push({ argument, missing: value === undefined || value === null });
   }
   return { misfits };

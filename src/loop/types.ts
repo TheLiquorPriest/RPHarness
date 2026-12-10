@@ -3,7 +3,7 @@ import type { Api, AssistantMessage, AssistantMessageEvent, ImageContent, Messag
 import type { Context } from "@earendil-works/chord/context";
 import type { RetryDecision, ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { NextModel, StreamFn } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
@@ -905,3 +905,40 @@ export interface AgentOutcome {
   question?: JsonValue;
   usage: Usage;
 }
+
+/**
+ * A model call's key in its run: the run, its agent's handle there and the call's number in that
+ * agent's work (`call_started.call`). The number goes on from the highest its conversation's record
+ * holds when a run is taken up after a restart, so no number is used twice in a run, and each book of
+ * spend counts a call once by its key.
+ */
+export interface CallKey {
+  run: string;
+  agent: string;
+  call: number;
+}
+
+/** A call key as one string, for a set of the keys a book counted. */
+export function callKeyText(key: CallKey): string {
+  return JSON.stringify([key.run, key.agent, key.call]);
+}
+
+/**
+ * A call of a run that a restart cut off, as its conversation's record keeps it (`durable/spent.ts`):
+ * its key, its agent, what its calls were for, the connection and model it went out on, when it was
+ * made (its answer's time), and what it spent, as the books count it. `cutShort`: its answer stopped
+ * before its end (cut by the restart, a stop or a rule), so its count is what its stream last said.
+ */
+export interface RunCall {
+  key: CallKey;
+  agent: AgentRef;
+  operation?: AgentOperation;
+  connection: string;
+  model: string;
+  at: number;
+  usage: Usage;
+  cutShort?: true;
+}
+
+/** The highest call number of each agent's (by its handle) that a book of a run has counted. */
+export type CallsThrough = Readonly<Record<string, number>>;

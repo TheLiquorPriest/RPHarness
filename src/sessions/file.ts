@@ -268,7 +268,9 @@ export interface CachedEntry extends EntryBase {
  * before they were counted), and their wall time in milliseconds, added up. `limits`: what the
  * turn's limits held, which counts besides what each piece of a standing session's work tagged with
  * the turn spent while its runs were open (absent in a mark written before the two were kept apart,
- * where they are one). The newest for a turn, in the order of the file, is the turn's: a later run
+ * where they are one). `runs`: the runs whose spend it holds, each once, a run a restart cut off
+ * among them once its spend was made up (task 4.87); absent in a mark written before they were
+ * named. The newest for a turn, in the order of the file, is the turn's: a later run
  * of it (a continue, a run that settles) goes on counting from it, over a restart too. A mark: it is
  * never the leaf, and no entry follows it.
  */
@@ -278,6 +280,7 @@ export interface SpentEntry extends EntryBase {
   usage: Usage;
   rounds?: number;
   limits?: { usage: Usage; rounds: number };
+  runs?: string[];
   ms: number;
 }
 
@@ -369,7 +372,7 @@ function isEntry(v: Record<string, unknown>): boolean {
       const usage = v["usage"];
       const counted = (u: unknown): boolean => isMapping(u) && USAGE_FIELDS.every((field) => typeof u[field] === "number");
       const limits = v["limits"];
-      return str(v["turn"]) && counted(usage) && (v["rounds"] === undefined || typeof v["rounds"] === "number") && (limits === undefined || (isMapping(limits) && counted(limits["usage"]) && typeof limits["rounds"] === "number")) && typeof v["ms"] === "number";
+      return str(v["turn"]) && counted(usage) && (v["rounds"] === undefined || typeof v["rounds"] === "number") && (limits === undefined || (isMapping(limits) && counted(limits["usage"]) && typeof limits["rounds"] === "number")) && optional(v["runs"], (runs) => Array.isArray(runs) && runs.every(str)) && typeof v["ms"] === "number";
     }
     case "halted": {
       const lead = v["lead"];

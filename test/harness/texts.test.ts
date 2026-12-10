@@ -293,11 +293,13 @@ test("every text sent to a provider in five whole turns, as the provider receive
   });
   const one = await s.turn(first);
   expect(one.outcome.status).toBe("released");
-  // Between the turns the player changes a file the lead's opening block holds: the next turn makes the block afresh and its briefing names the file (`guidance_changed`).
+  // Between turns 1 and 2 the player makes a small change to a file the lead's opening block holds: under the default `sessions.openingChangedShare` (0.25), turn 2 keeps the cached opening and sends a Pi section update (`file_changed`) after the briefing.
   await Bun.write(`${s.dir}/files/WRITING.md`, "# Writing the reply\n\nFixture: keep it to three sentences.\n");
   const second = request("t2", { kind: "swipe", parent: "t0", prefill: "The boat", prompt: [...PROMPT, { role: "assistant", content: "The boat" }], presetSampling: { temperature: 0.8 } });
   const two = await s.turn(second);
   expect(two.outcome).toMatchObject({ status: "released", form: "narrator" });
+  // Lowering `sessions.openingChangedShare` to 0 makes turn 3 remake the opening block afresh and name the changed file in its briefing (`guidance_changed`).
+  await Bun.write(`${s.dir}/files/config.yml`, "results:\n  clipChars: 90\nsessions:\n  openingChangedShare: 0\n");
   const third = request("t3", { parent: "t2" });
   const three = await s.turn(third);
   expect(three.outcome).toMatchObject({ status: "released", form: "narrator-live", reply: "At dawn, perhaps, Wren says." });
@@ -328,6 +330,7 @@ test("every text sent to a provider in five whole turns, as the provider receive
   for (const call of ["call_1_1", "call_1_2", "call_1_3", "call_1_4", "call_1_5"]) expect(answerTo(plainStage.bodies, call)).not.toBe("");
   const all = [...bodies, ...plainStage.bodies].flatMap(sentTexts).join("\n");
   for (const expected of [
+    "You changed @global/WRITING.md since this session opened.",
     "Changed: @global/WRITING.md.",
     "Fixture rule: the storm is the scene's clock.",
     "Fixture rule: that phrase is worn out.",

@@ -67,8 +67,8 @@ import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
-import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, UserEntry, type ContextView, type Cursor, type EntryDraft, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, SystemMessage, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
+import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, section, SystemEntry, UserEntry, type ContextView, type Cursor, type EntryDraft, type EntryId, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
@@ -83,7 +83,9 @@ import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
-import { isEmptyAnswer, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { isEmptyAnswer, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type OpeningSection, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { madeAs } from "../loop/runner";
+import { placed } from "../harness/requests";
 import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
@@ -92,8 +94,8 @@ import { keepBeforeMigration, schemaVersion } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, unplaced } from "./view";
-import { requestLaid } from "./context";
-import { editsOf, type LaidRequest, sentOf, spansBetween, WINDOW } from "./edits";
+import { type OpeningKey, requestLaid } from "./context";
+import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import type { KeptWindow } from "../loop/window";
@@ -284,6 +286,17 @@ const WORKFLOW = defineDoc<{ work: string | null; chosen: string | null; loaded:
   checkpointWhen: () => true,
 });
 
+/** What each opening `PromptSection` key in a conversation stands for (`file_changed`, `file_off`, `skills_changed`, `workflows_changed`), so historical section updates remain worded across restarts and forks even after a section is switched off. */
+const SECTION_KEYS = defineDoc<{ keys: { [key: string]: OpeningKey } }>({
+  kind: "rph.section-keys",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ keys: {} }),
+  checkpointWhen: () => true,
+});
+
 /** The work a kept document is for (`Kept`): the turn, whatever run of it, or else the run. */
 function workOf(at: KeptAt): string {
   return at.scope.turn !== undefined ? `turn ${at.scope.turn}` : `run ${at.run}`;
@@ -460,6 +473,12 @@ export class Seat {
   readonly #made = new Map<ConversationId, PromiseWithResolvers<SeatWork>>();
   /** The extensions of wraps installed, by name (`rph.as.<digest>`): one for each set of tools as agents hold them. */
   readonly #wraps = new Set<string>();
+  /** Each loop's wraps extension (`#prepare`), kept so reconfiguring prompt sections preserves it. */
+  readonly #wrapExt = new WeakMap<SeatWork, Extension>();
+  /** The extensions of opening prompt sections installed, by name (`rph.sections.<digest>`). */
+  readonly #sections = new Set<string>();
+  /** The name of the prompt-sections extension last configured on each loop's conversation. */
+  readonly #sectionExt = new WeakMap<SeatWork, string>();
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
@@ -998,7 +1017,34 @@ export class Seat {
   async sync(loop: SeatWork): Promise<boolean> {
     const context = this.own;
     const handle = await this.#conversation(loop.conversation, context);
+    // Refresh desired opening sections from the files and ensure the conversation's Pi `PromptSection`s match the current key set.
+    const keys = await loop.refreshOpening();
+    const newKeys = loop.unpersistedOpeningKeys();
+    if (newKeys !== undefined) {
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(SECTION_KEYS, loop.conversation);
+        doc.keys = { ...doc.keys, ...newKeys };
+      }, context);
+      loop.markOpeningKeysPersisted(Object.keys(newKeys));
+    }
+    const sectionsExt = this.#sectionsOf(keys);
+    if (this.#sectionExt.get(loop) !== sectionsExt.name) {
+      const wraps = this.#wrapExt.get(loop);
+      await handle.configure({ extensions: { add: wraps !== undefined ? [wraps, sectionsExt] : [sectionsExt] } }, context);
+      this.#sectionExt.set(loop, sectionsExt.name);
+    }
     const view = await handle.context(context);
+    // After a handoff (`pi.reset`), write the baseline `SystemEntry` with the agent's base opening and base tools before Pi runs `planSystemEntries`, so loaded tools stay in their own post-handoff entry and the cached opening/tools start holds.
+    const headId = view.head?.id;
+    let wroteBaseline = false;
+    if (headId !== undefined && !view.entries.some((entry, idx) => entry.kind === SystemEntry.kind && entry.id > headId && view.contributions[idx]?.some((message) => message.role === "system") === true)) {
+      const omits = view.entries.filter((entry) => entry.kind === SystemEntry.kind).map((entry) => entry.id as number);
+      const draft = this.#baselineDraft(loop.openingBaseline(), await this.declared(loop), omits);
+      if (draft !== undefined) {
+        await handle.submit({ type: "write", entry: draft }, context);
+        wroteBaseline = true;
+      }
+    }
     const { record, wanted } = this.#compared(view, loop);
     const spans = spansBetween(record.messages, wanted);
     const kept = keptData(loop.keptWindow(), await this.#textsKept(loop.conversation, handle));
@@ -1008,7 +1054,7 @@ export class Seat {
     const wrote = placed.edits.length > 0 || Object.keys(data).length > 0;
     if (wrote) await handle.submit({ type: "write", entry: { kind: WINDOW, ...(placed.edits.length > 0 ? { edits: placed.edits } : {}), data } }, context);
     for (const message of placed.appended) await handle.submit({ type: "write", entry: { kind: INPUT, model: [message], ...(this.#written.has(message) ? {} : { data: { laid: true } }) } }, context);
-    return wrote || placed.appended.length > 0;
+    return wroteBaseline || wrote || placed.appended.length > 0;
   }
 
   /** What a loop's window kept since the gate last wrote, kept alone in its conversation's record (a change after its last request, as its run ends). */
@@ -1058,29 +1104,56 @@ export class Seat {
   }
 
   /**
-   * The request a loop's next call sends: Pi's context of its conversation, laid in the runner's
-   * opening and words. It is what the runner's copy holds, since the gate wrote what differed (a
-   * difference left is a fault of the harness's, and the request is not made), and it is sent as the
-   * runner's own copies of those messages, the same in everything a request sends: what the runner
-   * counts and marks for the provider's cache finds them as it made them.
+   * The request a loop's next call sends: Pi's context of its conversation, laid directly from Pi's
+   * baseline `SystemEntry` and section updates (`requestLaid`). Non-system messages are verified
+   * against the runner's `fixed + work` (a difference left is a fault of the harness's) and sent as
+   * the runner's own message references so WeakMaps and `requestTokens` identity hold; the baseline
+   * opening and section updates are memoized per entry so their object identity holds too.
    */
   async laid(loop: SeatWork): Promise<Message[]> {
     const view = await (await this.#conversation(loop.conversation, this.own)).context(this.own);
-    const { record, wanted } = this.#compared(view, loop);
+    const { laid, entries, record, wanted } = this.#compared(view, loop);
     const spans = spansBetween(record.messages, wanted);
     const first = spans[0];
     if (first !== undefined) throw new Error(`The request laid from the conversation's record differs from the agent's work at message ${first.from} of ${record.messages.length}: the record holds ${JSON.stringify(record.messages.slice(first.from, first.to)).slice(0, 400)}, the work ${JSON.stringify(first.messages).slice(0, 400)}.`);
-    const opening = loop.laidNow().opening;
-    return [...(opening !== undefined ? [opening] : []), ...wanted];
+    const out: Message[] = [];
+    let regular = 0;
+    let sawOpening = false;
+    laid.messages.forEach((message, i) => {
+      const source = laid.sources[i];
+      if (source === undefined && message.role === "system") {
+        sawOpening = true;
+        const opening = loop.memoOpening(message, loop.openingFirst ? undefined : (m) => void placed(m, "opening"));
+        if (opening !== undefined) out.push(opening);
+        return;
+      }
+      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind && message.role === "system") {
+        out.push(loop.memoUpdate(source.entry as number, message, (m) => void madeAs(m, "reminder")));
+        return;
+      }
+      const next = wanted[regular];
+      regular += 1;
+      if (next !== undefined) out.push(next);
+    });
+    if (!sawOpening) loop.memoOpening(undefined);
+    return out;
   }
 
-  /** Pi's context laid in the loop's opening and words, the part of it after the opening, and what the runner holds there now. */
-  #compared(view: ContextView, loop: SeatWork): { record: LaidRequest; wanted: Message[] } {
+  /** Pi's context laid via `requestLaid`, the non-`SystemEntry` messages (`record`), and what the runner holds there now (`wanted`). */
+  #compared(view: ContextView, loop: SeatWork): { laid: LaidRequest; entries: Map<EntryId, EntryRecord>; record: LaidRequest; wanted: Message[] } {
     const now = loop.laidNow();
-    const laid = requestLaid(view, { first: true, openingMessage: now.opening ?? null, keyOf: () => undefined, notices: undefined, words: loop.words() });
-    const from = now.opening !== undefined ? 1 : 0;
-    const record = { messages: laid.messages.slice(from), sources: laid.sources.slice(from) };
-    return { record, wanted: [...now.fixed, ...now.work].filter(sent) };
+    const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+    const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), words: loop.words() });
+    const messages: Message[] = [];
+    const sources: Source[] = [];
+    laid.messages.forEach((message, i) => {
+      const source = laid.sources[i];
+      if (source === undefined && message.role === "system") return;
+      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
+      messages.push(message);
+      sources.push(source);
+    });
+    return { laid, entries, record: { messages, sources }, wanted: [...now.fixed, ...now.work].filter(sent) };
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -1361,13 +1434,35 @@ export class Seat {
       .laidNow()
       .fixed.filter(isMessage)
       .map((message): EntryDraft => ({ kind: INPUT, model: [message], data: { fixed: true } }));
+    const declared = await this.declared(loop);
+    const baseline = loop.openingBaseline();
+    const pushBaseline = (omits?: readonly number[]): void => {
+      const draft = this.#baselineDraft(baseline, declared, omits);
+      if (draft !== undefined) drafts.push(draft);
+    };
+    const pushFront = (): void => {
+      if (loop.openingFirst) {
+        pushBaseline();
+        drafts.push(...fixed);
+      } else {
+        drafts.push(...fixed);
+        pushBaseline();
+      }
+    };
     if (begin?.from === "carry" || begin?.from === "carry-view") {
       const [head, ...carried] = begin.from === "carry" ? carriedDrafts(begin.entries) : carriedViewDrafts(begin.work);
       if (head !== undefined) drafts.push(head);
-      drafts.push(...fixed, ...carried);
+      pushFront();
+      drafts.push(...carried);
     } else if (begin?.from === "fresh") {
       if ((await handle.context(context)).entries.length > 0) drafts.push({ kind: ResetEntry.kind, head: "self" });
-      drafts.push(...fixed);
+      pushFront();
+    } else {
+      const nowView = await handle.context(context);
+      const headId = nowView.head?.id;
+      const existing = nowView.entries.filter((entry, idx) => entry.kind === SystemEntry.kind && (headId === undefined || entry.id > headId) && nowView.contributions[idx]?.some((message) => message.role === "system") === true);
+      if (existing.length === 0) pushFront();
+      else if (loop.replaceBaseline) pushBaseline(existing.map((entry) => entry.id as number));
     }
     const { joined, held } = await loop.join(written, true);
     const after = joined > 0 && written.every((message) => message.role === "user");
@@ -1381,6 +1476,25 @@ export class Seat {
       }, context);
     if (after) for (const message of written) if (message.role === "user") await handle.submit({ type: "input", content: message.content, startsRun: false, onAbort: "keep", entry: { kind: INPUT } }, context);
     return held;
+  }
+
+  /** Builds a baseline `pi.system` entry draft holding `sections` and `tools` (omitting `omits` when replacing an earlier baseline). */
+  #baselineDraft(sections: readonly OpeningSection[], tools: readonly Tool[], omits?: readonly number[]): EntryDraft | undefined {
+    const hasSections = sections.length > 0;
+    const hasTools = tools.length > 0;
+    if (!hasSections && !hasTools && (omits === undefined || omits.length === 0)) return undefined;
+    const message: SystemMessage = {
+      role: "system",
+      content: "",
+      ...(hasSections ? { sections: Object.fromEntries(sections.map((s) => [s.key, s.text])) } : {}),
+      ...(hasTools ? { toolsAdded: [...tools] } : {}),
+      timestamp: Date.now(),
+    };
+    return {
+      kind: SystemEntry.kind,
+      model: [message],
+      ...(omits !== undefined && omits.length > 0 ? { edits: omits.map((target) => ({ target: target as EntryId, action: "omit" as const })) } : {}),
+    };
   }
 
   /** A run of the conversation began in this process, of `about`: kept with its conversation, so a restart that cuts it finds what it was, and listed at work. */
@@ -1533,16 +1647,51 @@ export class Seat {
       const registered = this.#tools.get(tool.name);
       return registered !== undefined ? [registered] : [];
     });
-    // The tools found on this conversation before stay callable by the carriers that called them (a call of one a restart left waits on the user's word), never offered to the model; those a search loaded for its model stay offered to it as they were, so a call of one its engine takes up (a call a restart left waiting on the user's word) finds it, whichever session's run opened the seat first.
-    const agent = await this.harness.snapshot(AgentDoc, loop.conversation, context);
+    // A fresh conversation (including a child conversation, which Pi's `createAgent` seeds with its owner's `AgentDoc`) starts with its own agent's tools alone; a continuing conversation preserves tools found or loaded earlier on it.
+    const fresh = this.#begins.get(loop)?.from === "fresh";
+    if (!fresh) {
+      const savedKeys = await this.harness.snapshot(SECTION_KEYS, loop.conversation, context);
+      if (savedKeys !== undefined) loop.seedOpeningKeys(savedKeys.keys);
+    }
+    const agent = fresh ? undefined : await this.harness.snapshot(AgentDoc, loop.conversation, context);
     const enabled = agent?.tools;
     const found = (Array.isArray(enabled) ? enabled : []).filter((name) => !loop.tools.some((tool) => tool.name === name) && this.#tools.has(name));
     if (found.length > 0) this.#enabled.set(loop, found);
     const offered = agent?.modelTools;
     const loaded = (Array.isArray(offered) ? offered : []).filter((name) => found.includes(name));
     const tools = [...own, ...found.flatMap((name) => this.#tools.get(name) ?? [])];
-    await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps] } }, context);
+    const sectionsExt = this.#sectionsOf(loop.openingKeys());
+    this.#wrapExt.set(loop, wraps);
+    this.#sectionExt.set(loop, sectionsExt.name);
+    await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps, sectionsExt] } }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
+  }
+
+  /**
+   * The extension registering Pi's `PromptSection`s for `keys` (verbatim, `tag: false`), installed
+   * once per ordered key list: each section renders from its conversation's active loop, or keeps
+   * its shown value where no loop is attached.
+   */
+  #sectionsOf(keys: readonly string[]): Extension {
+    const name = `${RPH}.sections.${createHash("sha256").update(JSON.stringify(keys)).digest("hex").slice(0, 16)}`;
+    const extension = defineExtension({
+      name,
+      sections: keys.map((key) =>
+        section(
+          key,
+          (input) => {
+            const loop = this.#loops.get(input.conversationId);
+            return loop === undefined ? input.shown[key] : loop.sectionText(key);
+          },
+          { tag: false },
+        ),
+      ),
+    });
+    if (!this.#sections.has(name)) {
+      this.#registry.install(extension);
+      this.#sections.add(name);
+    }
+    return extension;
   }
 
   /**
@@ -2168,12 +2317,16 @@ function givenAs(entry: { data?: unknown } | undefined): unknown {
  * the call's own comes, at its round's end.
  */
 function workLaid(view: ContextView, under: ReadonlySet<string>): { message: Message; source: LaidRequest["sources"][number] }[] {
-  const laid = requestLaid(view, { first: true, openingMessage: null, keyOf: () => undefined, notices: undefined, words: {}, cut: (message) => CUT_RESULTS.add(message) });
-  const fixed = fixedCount(view, laid);
-  return laid.messages.flatMap((message, at) => {
+  const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+  const laid = requestLaid(view, { first: true, keyOf: () => undefined, notices: undefined, words: {}, cut: (message) => CUT_RESULTS.add(message) });
+  const nonSystem = laid.messages.flatMap((message, at) => {
     const source = laid.sources[at];
-    return at >= fixed && (source === undefined || !("of" in source) || message.role !== "toolResult" || !under.has(message.toolCallId)) ? [{ message, source }] : [];
+    if (source === undefined && message.role === "system") return [];
+    if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return [];
+    return [{ message, source }];
   });
+  const fixed = fixedCount(view, { messages: nonSystem.map(({ message }) => message), sources: nonSystem.map(({ source }) => source) });
+  return nonSystem.flatMap(({ message, source }, at) => (at >= fixed && (source === undefined || !("of" in source) || message.role !== "toolResult" || !under.has(message.toolCallId)) ? [{ message, source }] : []));
 }
 
 function laidWork(view: ContextView, under: ReadonlySet<string> = new Set()): Message[] {

@@ -359,6 +359,7 @@ Code mode: an agent that holds `codemode` writes a script that calls its tools, 
 | `sessions.page` | whole ≥ 1 | 50 | all | **Sessions a page.** Sessions listed in one page of the Sessions page when it asks for no number. |
 | `sessions.carriedResultTokens` | whole ≥ 0, or `~` | 300 | all | **A call's answer, carried.** Tokens of one tool call's answer that a session carries into its later turns. A longer answer that a file holds whole is carried by its head, with how much that is of how much and that file; an answer no file holds, a failed call's answer, and every call's arguments and reports, are carried whole. At 0 it is carried by that line alone. `~`: each answer whole. |
 | `sessions.maxUnwrittenMiB` | whole ≥ 1 | 64 | shipped, global | **Most session lines held unwritten.** Mebibytes of session lines held in memory, every session's, while their files cannot be written (a full disk, a folder taken away, a host that refuses), to go out with the next write that lands. Past them, a turn or a job whose own session file cannot be written is stopped and ends failed, saying why; what is held stays held. |
+| `sessions.openingChangedShare` | number ≥ 0, or `~` | 0.25 | all | **Changed share before remaking an opening.** Share of a lead's new opening block and declared tools that may change before the next turn remakes the opening afresh instead of keeping the cached start and sending each changed part as an update after the briefing. At 0, any change remakes the opening afresh; at none, only Apply now does. `~`: only at Apply now. |
 
 ## `durable`
 

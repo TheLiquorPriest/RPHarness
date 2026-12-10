@@ -53,7 +53,7 @@ import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import type { Watches } from "../harness/watches";
 import { layAgain, pinsAgain } from "../harness/pins";
-import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
+import { desiredSections, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
@@ -356,6 +356,8 @@ interface Origin {
   on?: { connection?: string; model?: string; effort?: Effort };
   /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
   opening?(block: OpeningBlock): void;
+  /** Replace the conversation's existing baseline `SystemEntry` (a talk whose opening block was made afresh between messages). */
+  replaceBaseline?(block: OpeningBlock): boolean;
   /**
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
@@ -1053,7 +1055,8 @@ export class Team implements TeamWork {
     const opening = (block: OpeningBlock): void => {
       seen.block = block;
     };
-    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening }, await this.#load());
+    const replaceBaseline = (block: OpeningBlock): boolean => opened?.last !== undefined && guidanceChange(opened.last, block) !== undefined;
+    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening, replaceBaseline }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "talk", undefined, made.laidAt);
@@ -1197,6 +1200,8 @@ export class Team implements TeamWork {
     const prefill = laid !== undefined && fixed?.prefill !== undefined && fixed.prefill !== "" ? placed(assistantMessage(fixed.prefill, model.model, at), "prompt") : undefined;
     if (prefill !== undefined) promptAt.set(prefill, laid?.messages.length ?? 0);
     const openingLaid = laid !== undefined && instructions !== "";
+    const notices = await d.guidance.as(definition.name).part("notices");
+    const replaceBaseline = origin.replaceBaseline?.(block) === true;
     const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
     const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
     // Each file pinned for it, handed again before its next request where it changed (4.103): read as it was at its start, through its door, laid by its given part after its work so far, in the place of the copy before it in its window.
@@ -1228,8 +1233,20 @@ export class Team implements TeamWork {
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms,
-      ...(instructions !== "" && !openingLaid ? { instructions } : {}),
-      context: [...promptContext, ...(openingLaid ? [placed(systemMessage(instructions, at), "opening")] : []), ...(inBrief ? [briefLaid] : [])],
+      opening: {
+        first: !openingLaid,
+        baseline: block.sections,
+        ...(notices !== undefined ? { notices } : {}),
+        ...(replaceBaseline ? { replaceBaseline: true } : {}),
+        // An ongoing run (a job, a continued sub-agent, a standing stretch, a talk) updates its opening via Pi's `PromptSection`s after its work so far without invalidating the cached opening.
+        current: this.#kept(async () => {
+          const now = loadGuidance(d.env.files, d.trace.scope);
+          const [current, forRun, curNotices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
+          const nowBlock = await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
+          return { sections: desiredSections(block, nowBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
+        }),
+      },
+      context: [...promptContext, ...(inBrief ? [briefLaid] : [])],
       ...(prefill !== undefined ? { prefill } : {}),
       ...(settings !== undefined ? { settings: () => settings } : {}),
       ...(stand?.channel !== undefined ? { channel: stand.channel } : {}),
@@ -1251,13 +1268,6 @@ export class Team implements TeamWork {
       ...(keep !== undefined ? { keep } : {}),
       ...(fallback !== undefined ? { fallback } : {}),
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
-      // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
-      // longer stands, against its block made again from the files as they stand (R-128).
-      changed: this.#kept(async () => {
-        const now = loadGuidance(d.env.files, d.trace.scope);
-        const [current, forRun, notices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
-      }),
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
       reader: (ctx, question, read) => this.reader(question, read, ctx),
@@ -1442,9 +1452,10 @@ export class Team implements TeamWork {
     const theirs = source.options.describe;
     const describe: DescribeMessage = (message, made) => (message === briefMessage || message === briefLaid || theirs === undefined ? own(message, made) : (theirs(message, made) ?? own(message, made)));
     // Its caller's loop is its caller's conversation, whose run is the call that starts it: a fork on it would wait on that call for good. It gets its own below.
-    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, loop: _loop, ...same } = source.options;
+    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, opening: callerOpening, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, loop: _loop, ...same } = source.options;
     const options: Omit<RunnerOptions, "loop"> = {
       ...same,
+      ...(callerOpening !== undefined ? { opening: { first: callerOpening.first, baseline: callerOpening.baseline, ...(callerOpening.notices !== undefined ? { notices: callerOpening.notices } : {}) } } : {}),
       agent: ref,
       session,
       cacheSession: cacheSession ?? source.options.session,
@@ -1717,7 +1728,7 @@ export class Team implements TeamWork {
   }
 
   /** A read of the run's guidance kept by the watches (`Watches.fresh`): read again only where they say a file changed; read every time where there are none, or no chat. */
-  #kept(read: () => Promise<string>): () => Promise<string> {
+  #kept<T>(read: () => Promise<T>): () => Promise<T> {
     const scope = this.#d.trace.scope;
     const watches = this.#d.watches;
     return watches !== undefined && scope.chat !== undefined ? watches.fresh({ user: scope.user, chat: scope.chat, session: scope.session }, read) : read;

@@ -57,8 +57,23 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
+
+/** Normalizes `RunnerOptions.opening` / `instructions` into the `LoopOpening` stored in Pi's `SystemEntry` `sections`. */
+function loopOpeningOf(o: Pick<RunnerOptions, "instructions" | "opening">): LoopOpening {
+  if (o.opening !== undefined) return o.opening;
+  const trimmed = o.instructions?.trimEnd() ?? "";
+  return { first: true, baseline: trimmed.trim() === "" ? [] : [{ key: "opening", text: trimmed }] };
+}
+
+/** The joined baseline text of a `LoopOpening`, matching Pi's `getSystemMessageText` byte-for-byte. */
+function openingTextOf(opening: LoopOpening): string {
+  return opening.baseline
+    .map((s) => s.text.trimEnd())
+    .filter((t) => t.trim() !== "")
+    .join("\n\n");
+}
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
 export function openingBlock(instructions: string | undefined, tools: readonly LoopTool[]): SystemMessage | undefined {
@@ -73,13 +88,17 @@ export function openingBlock(instructions: string | undefined, tools: readonly L
  * for one already made); a start that goes on from earlier work is weighed as its first request is
  * about to go (`WorkOptions.room`).
  */
-export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly Message[], charsPerToken: number): number {
-  return requestOf(openingBlock(o.instructions, o.tools ?? []), o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
+export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "opening" | "tools" | "context" | "prefill" | "terms">, start: readonly Message[], charsPerToken: number): number {
+  const loopOpening = loopOpeningOf(o);
+  const text = openingTextOf(loopOpening);
+  return requestOf(openingBlock(text === "" ? undefined : text, o.tools ?? []), loopOpening.first, o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
 }
 
 /** A first request's tokens, from its parts as a runner lays them. */
-function requestOf(opening: SystemMessage | undefined, context: readonly Message[], start: readonly Message[], prefill: Message | undefined, charsPerToken: number, pictureTokens: number): number {
-  const request = [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])];
+function requestOf(opening: SystemMessage | undefined, first: boolean, context: readonly Message[], start: readonly Message[], prefill: Message | undefined, charsPerToken: number, pictureTokens: number): number {
+  const request = first
+    ? [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])]
+    : [...context, ...(opening !== undefined ? [opening] : []), ...start, ...(prefill !== undefined ? [prefill] : [])];
   return requestTokens(request as Message[], charsPerToken, pictureTokens);
 }
 
@@ -161,6 +180,8 @@ export interface RunnerOptions {
   effortSet?: Effort;
   /** Its instructions, as its definition and the files it reads give them: with its tools, the opening block every request carries first. */
   instructions?: string;
+  /** Structured opening sections stored in Pi's `SystemEntry` `sections` (over `instructions`). */
+  opening?: LoopOpening;
   /**
    * The run's fixed context (§10.2), which every request carries right after the opening block and
    * ahead of the agent's own work: a lead's prompt, what its session carries and its briefing; a
@@ -204,14 +225,6 @@ export interface RunnerOptions {
   channel?: TextChannel;
   /** Keeps what its calls are sent, where the user's setting asks for it; none keeps nothing. */
   keep?: KeepRequest;
-  /**
-   * What of its opening block no longer stands, in the words it is told it (§5.2, R-128): asked
-   * before each request once it has made a call. When that is something other than it last said, it
-   * goes into the agent's work as a message, so an agent that goes on past an edit (a job's agent, a
-   * sub-agent continued) is told the file's new text in its next message, as the lead is in its next
-   * briefing.
-   */
-  changed?(): Promise<string>;
   /**
    * What is handed to it again before a request, once it has made a call (a file pinned for it that
    * changed since it was handed it, 4.103): a message that goes into its work after all its work so
@@ -532,14 +545,16 @@ export class AgentRunner {
   readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
-  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentWork.declared`). The run's point never touches it (R-119). */
+  /** The normalized opening sections stored in Pi's `SystemEntry` `sections`. */
+  readonly #loopOpening: LoopOpening;
+  /** The opening block laid first by Pi (`first: true`), updated when Pi lays the baseline `SystemEntry`. The run's point never touches it (R-119). */
   #opening: SystemMessage | undefined;
+  /** For a `first: false` writer, its opening block for token estimation (`startTokens`, `#atPoint`). */
+  readonly #writerOpening: SystemMessage | undefined;
   /** Its opening declares the tools as its loop's engine resolves them. */
   #declared = false;
   /** The run's fixed context (`RunnerOptions.context`), as the run's point last left it. */
   readonly #context: Message[];
-  /** What `changed` last said: the same is not told twice. */
-  #told = "";
   /** The settings decided for the request being prepared, which its call goes out with. */
   #settings: CallSettings = {};
   /** The provider's count of the last request it counted: an estimate of a later request starts from it. */
@@ -597,18 +612,27 @@ export class AgentRunner {
         alongside.push(heldOf(more));
       }
     }
-    this.#opening = openingBlock(options.instructions, options.tools ?? []);
+    this.#loopOpening = loopOpeningOf(options);
+    const openingText = openingTextOf(this.#loopOpening);
+    const initialBlock = openingBlock(openingText === "" ? undefined : openingText, options.tools ?? []);
+    this.#opening = this.#loopOpening.first ? initialBlock : undefined;
+    this.#writerOpening = this.#loopOpening.first ? undefined : initialBlock;
     this.#context = [...(options.context ?? [])];
-    // Its opening block, its tools and the run's fixed context go with each request as its work lays
-    // it (`LoopOptions.laid`): a seat writes the fixed context and what the gate put in place into its
-    // conversation's record, and lays each request from it.
+    // Its opening block lives in Pi's `SystemEntry` `sections`, and the run's fixed context and work
+    // go with each request as its seat lays them (`LoopOptions.laid`): a seat writes the baseline
+    // `SystemEntry`, fixed context and what the gate put in place into its conversation's record,
+    // and lays each request directly from it.
     const made: LoopOptions = {
       model: options.model,
       ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
+      opening: this.#loopOpening,
       prepareRequest: () => this.#prepare(),
       failedAttempt: (earlier) => this.#failedAttempt(earlier),
       gate: () => this.#gate(),
-      laid: () => ({ opening: this.#opening, fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
+      laid: () => ({ fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
+      laidOpening: (opening) => {
+        if (this.#loopOpening.first) this.#opening = opening;
+      },
       kept: () => this.#o.point?.kept?.(),
       restarted: (partial) => this.#restarted(partial),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
@@ -721,7 +745,7 @@ export class AgentRunner {
    * is started.
    */
   startTokens(start: readonly Message[]): number {
-    return requestOf(this.#opening, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
+    return requestOf(this.#opening ?? this.#writerOpening, this.#loopOpening.first, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
   }
 
   /** Whether pi's loop has settled: nothing streaming, no tool running. */
@@ -1198,7 +1222,10 @@ export class AgentRunner {
     try {
       // The tools its requests declare are its loop's, as its engine resolves them; they never change over its life.
       if (!this.#declared && this.#pi.declared !== undefined) {
-        this.#opening = createInitialSystemMessage(this.#o.instructions, await this.#pi.declared());
+        if (this.#loopOpening.first) {
+          const text = openingTextOf(this.#loopOpening);
+          this.#opening = createInitialSystemMessage(text === "" ? undefined : text, await this.#pi.declared());
+        }
         this.#declared = true;
       }
       const hold = this.#o.trace.hold;
@@ -1208,8 +1235,6 @@ export class AgentRunner {
         const own = stint.halt === undefined ? hold.agent?.(this.agent, this.#o.trace.scope) : undefined;
         if (own !== undefined) await this.#held(stint, own);
       }
-      const changed = this.#o.changed;
-      if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
       const again = this.#o.again;
       if (stint !== undefined && again !== undefined && stint.halt === undefined && this.#calls > 0) {
         const handed = await again();
@@ -1290,14 +1315,6 @@ export class AgentRunner {
     }
   }
 
-  /** What of its opening block no longer stands, when it is news: a message in its work. */
-  async #tellChanged(changed: () => Promise<string>): Promise<void> {
-    const text = await changed();
-    if (text === this.#told) return;
-    this.#told = text;
-    if (text !== "") this.#pi.state.messages = [...this.#pi.state.messages, this.#message([text], "reminder")];
-  }
-
   /** The request as it would go now: the opening block, the run's fixed context, then the agent's own work. */
   #request(): Message[] {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
@@ -1330,7 +1347,7 @@ export class AgentRunner {
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
     // The model layer's own estimate of the whole request as it is sent, the tools its opening block declares and a prefilled start it goes on from included, as its limits count it.
-    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -1658,6 +1675,7 @@ export class AgentRunner {
       const tools = getCurrentTools(context.messages);
       const declared = JSON.stringify(tools);
       stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
+      const openingText = this.#loopOpening.first ? (this.#opening !== undefined ? contentText(this.#opening.content) : openingTextOf(this.#loopOpening)) : "";
       this.#emit(stint, {
         kind: "call_started",
         call: this.#calls,
@@ -1670,7 +1688,7 @@ export class AgentRunner {
         ...(request !== undefined ? { request } : {}),
         // The model layer's own estimate, so these weigh as its counts of a whole request do.
         toolTokens: tokensOf(declared, this.#ratio()),
-        openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
+        openingTokens: tokensOf(openingText, this.#ratio()),
         parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
         ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
       });
@@ -1702,7 +1720,10 @@ export class AgentRunner {
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
-        cache: { ...this.#o.cache?.(), ...(this.#o.instructions !== undefined && this.#o.instructions !== "" ? { opening: this.#o.instructions } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
+        cache: (() => {
+          const text = this.#loopOpening.first ? (this.#opening !== undefined ? contentText(this.#opening.content) : openingTextOf(this.#loopOpening)) : "";
+          return { ...this.#o.cache?.(), ...(text !== "" ? { opening: text } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id };
+        })(),
         // The call is fitted at this agent's ratio, as every count of its own is: read once the layer has said which connection carries it, so a stand-in's call is fitted at the stand-in's.
         ratio: () => this.#ratio(),
       };

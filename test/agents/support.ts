@@ -244,8 +244,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const source = scriptedSource(models, USER);
   const hub = new LiveHub();
   const usage = new UsageBook({ store: env.store, clock, log: env.log, files: env.files });
-  // The seat every play's agents run on: the one given, or one in memory the stage closes.
-  const { seat, close: closeSeat } = options.seat !== undefined ? { seat: options.seat, close: async (): Promise<void> => {} } : await memorySeat();
+  // The seat every play's agents run on: the one given, or one in memory the stage closes, Pi on the stage's clock with its pacing at 0, so that its timers fall due without moving that clock.
+  const { seat, close: closeSeat } = options.seat !== undefined ? { seat: options.seat, close: async (): Promise<void> => {} } : await memorySeat({ clock, progressMs: 0, persistWithinMs: 0 });
   const progress: string[] = [];
   /** Every play's agents at work, so a close stops each. */
   const plays: Set<{ runner: AgentRunner; work: Work }>[] = [];

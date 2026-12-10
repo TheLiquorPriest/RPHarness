@@ -7,7 +7,7 @@
 // without its agent's wraps is never handed another agent's words; and a tool found through
 // `tool_use` runs as a call of Pi's own, nested under its carrier's. Every text is invented.
 import { expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { Cursor } from "@earendil-works/pi-durable";
@@ -111,10 +111,10 @@ test("a tool found through tool_use runs as a call of Pi's own, nested under its
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
   const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
   await s.restart(true);
-  const db = new Database(file);
+  const db = new DatabaseSync(file);
   try {
     // Pi's own record of each tool call it ran: the carrier's, and the found tool's beneath it.
-    const calls = db.query("select record from tasks where kind = 'pi.tool'").all().map((row) => (JSON.parse((row as { record: string }).record) as { input: Record<string, unknown> }).input);
+    const calls = db.prepare("select record from tasks where kind = 'pi.tool'").all().map((row) => (JSON.parse((row as { record: string }).record) as { input: Record<string, unknown> }).input);
     expect(calls).toEqual([
       { kind: "model", assistant: expect.any(Number), callId: "u-1" },
       { kind: "nested", parent: expect.any(Number), parentCallId: "u-1", key: "found", call: { type: "toolCall", id: "u-1/found", name: "anchor_drop", arguments: { depth: 4 } } },

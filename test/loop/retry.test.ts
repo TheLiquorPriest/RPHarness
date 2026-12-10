@@ -6,7 +6,20 @@
 import { describe, expect, test } from "bun:test";
 import { callTerms, DEFAULT_SETTINGS, type Settings } from "../../src/harness/settings";
 import { TagReply } from "../../src/reply";
+import { type AssistantMessageEventStream, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { type FailureFacts, withFacts } from "../../src/model/failure";
 import { FakeClock, type Reply, replyMissing, rigAgent, said, scriptedModel, SinkRecorder, textOf, tool, user } from "./support";
+
+/** The stream with `facts` on the answer it fails with, as the model layer ends a failed call on a connection. */
+function withLayerFacts(stream: AssistantMessageEventStream, facts: FailureFacts): AssistantMessageEventStream {
+  const out = createAssistantMessageEventStream();
+  void (async () => {
+    for await (const event of stream) out.push(event.type === "error" ? { ...event, error: withFacts(event.error, facts, 0) } : event);
+    const result = await stream.result();
+    out.end(result.stopReason === "error" ? withFacts(result, facts, 0) : result);
+  })();
+  return out;
+}
 
 const author = { id: "author", definition: "author" };
 const tags = { reply: "reply", intent: "intent" };
@@ -109,6 +122,39 @@ describe("as the settings say", () => {
     const off = await rigAgent(author, [cut, { pieces: [{ text: "Never." }] }], { terms: terms({ retryOn: { ...DEFAULT_SETTINGS.model.retryOn, connection: false } }) });
     const failed = await off.clock.settle(off.runner.start({ messages: [user("Go.")] }).done);
     expect([failed.status, off.scripted.requests.length]).toEqual(["failed", 1]);
+  });
+});
+
+describe("in Pi's one run of the conversation", () => {
+  const cut: Reply = { pieces: [], end: "cut" };
+
+  test("a connection's own count of retries stands over calls.retries for an agent's call, as the model layer tells it on the failed answer", async () => {
+    for (const [own, sent, status] of [
+      [0, 1, "failed"],
+      [3, 4, "done"],
+    ] as const) {
+      const clock = new FakeClock();
+      const scripted = scriptedModel([cut, cut, cut, { pieces: [{ text: "Here." }] }], { clock, id: "model-of-author" });
+      const streamFn: typeof scripted.streamFn = async (model, context, options) => withLayerFacts(await scripted.streamFn(model, context, options), { retries: own });
+      const { runner } = await rigAgent(author, [], { clock, model: scripted.model, streamFn });
+      const outcome = await clock.settle(runner.start({ messages: [user("Go.")] }).done);
+      expect([own, outcome.status, scripted.requests.length]).toEqual([own, status, sent]);
+    }
+  });
+
+  test("a stop inside the wait before a try ends the work at once, and no request goes out after it", async () => {
+    const terms = callTerms({ ...DEFAULT_SETTINGS, model: { ...DEFAULT_SETTINGS.model, retryWait: 60_000 } });
+    const { runner, clock, scripted, recorder } = await rigAgent(author, [cut, { pieces: [{ text: "Never." }] }], { terms });
+    const work = runner.start({ messages: [user("Go.")] });
+    // The first try has failed and the wait before the next is told; the clock has not moved.
+    for (let turns = 0; turns < 100 && recorder.of("call_failed").length === 0; turns += 1) {
+      await clock.idle();
+      clock.advance(0);
+    }
+    expect(recorder.of("call_failed").map((record) => [record.event.retried, record.event.wait])).toEqual([[true, 60_000]]);
+    work.stop();
+    const outcome = await clock.settle(work.done);
+    expect([outcome.status, scripted.requests.length, clock.now() < 60_000]).toEqual(["stopped", 1, true]);
   });
 });
 

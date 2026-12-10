@@ -98,14 +98,18 @@ export async function rigAgent(agent: AgentRef, answers: readonly Answer[], opti
   const recorder = givenRecorder ?? new TraceRecorder();
   const trace = givenTrace ?? new RunTrace(recorder, scope, "run-1", clock);
   const scripted = scriptedModel(answers, { clock, id: `model-of-${agent.id}` });
-  const loop = givenLoop ?? (await seated());
+  const loop = givenLoop ?? (await seated(clock));
   const runner = new AgentRunner({ agent, trace, model: scripted.model, streamFn: scripted.streamFn, connection: "connection-a", session: `session-of-${agent.id}`, texts, terms, loop, ...rest });
   return { runner, scripted, recorder, trace, clock };
 }
 
-/** A fresh loop on a seat in memory of its own, closed when the test ends. */
-export async function seated(): Promise<RunnerOptions["loop"]> {
-  const seat = await memorySeat();
+/**
+ * A fresh loop on a seat in memory of its own, closed when the test ends: Pi on the test's clock, where
+ * it gives one, so that a wait before a try is the test's; Pi's pacing of an answer's pieces and the
+ * window of a held commit at 0, so that their timers fall due without moving that clock.
+ */
+export async function seated(clock?: FakeClock): Promise<RunnerOptions["loop"]> {
+  const seat = await memorySeat({ ...(clock !== undefined ? { clock } : {}), progressMs: 0, persistWithinMs: 0 });
   onTestFinished(() => seat.close());
   return seat.loop();
 }

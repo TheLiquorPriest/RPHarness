@@ -6,7 +6,7 @@
 // be run again, and rejected in the script in the runner's words where it may not; it goes on under
 // the values it began with; and an engine changed in between ends it in the words for that. Every
 // name and text is invented.
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -207,11 +207,11 @@ if (process.env.SCRIPT_CHILD !== undefined) {
     // The engine it began on, as its start keeps it, made another's: as an update that changed the engine leaves it.
     let rewrote = 0;
     for (const file of await databases(s.dir)) {
-      const db = new Database(file);
+      const db = new DatabaseSync(file);
       try {
         for (const table of ["documents", "document_revisions"]) {
-          for (const column of db.query<{ name: string }, []>(`SELECT name FROM pragma_table_info('${table}')`).all().map((row) => row.name)) {
-            rewrote += db.run(`UPDATE ${table} SET ${column} = replace(${column}, 'quickjs-wasi ', 'quickjs-wasi 0.0.0-before-') WHERE typeof(${column}) = 'text' AND ${column} LIKE '%quickjs-wasi %'`).changes;
+          for (const column of (db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all() as { name: string }[]).map((row) => row.name)) {
+            rewrote += Number(db.prepare(`UPDATE ${table} SET ${column} = replace(${column}, 'quickjs-wasi ', 'quickjs-wasi 0.0.0-before-') WHERE typeof(${column}) = 'text' AND ${column} LIKE '%quickjs-wasi %'`).run().changes);
           }
         }
       } finally {

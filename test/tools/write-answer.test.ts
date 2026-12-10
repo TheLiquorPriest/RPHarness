@@ -3,9 +3,9 @@
 // changed, each with its number, after an edit; so no `file_read` is needed after it, and a long
 // file's answer is clipped as every result is. Everything here is invented.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { JsonObject, ToolCtx } from "../../src/contract";
+import type { AgentRef, JsonObject, ToolCtx } from "../../src/contract";
 import type { Fields } from "../../src/files/api";
-import { fileWrite } from "../../src/tools";
+import { fileWrite, toolTextOf } from "../../src/tools";
 import type { OwnTool, Words } from "../../src/tools/kit";
 import { type Bench, bench, LEAD, SCOPE, SIZES, textOf, turnGate } from "./base/support";
 
@@ -105,5 +105,137 @@ describe("file_write", () => {
     expect(read.startsWith(head)).toBe(true);
     expect(read).not.toContain("Entry 400");
     expect(read).toContain(`300 of ${textOf(result).length} characters`);
+  });
+
+  test("one call edits a file in three places, as the calling agent, and the answer shows each stretch it changed at its lines", async () => {
+    const path = `${notes}ledger-three.md`;
+    const before = "Lamp oil: two barrels.\nRope: one coil.\nSalt: a sack.\nFlint: six.\nNets: four.\nTar: a pot.\nCanvas: a bolt.\nPitch: a cask.\n";
+    await call({ path, op: "write", text: before });
+    const by: unknown[] = [];
+    const files = { ...b.host.files, write: (...args: Parameters<typeof b.host.files.write>) => (by.push(args[3]), b.host.files.write(...args)) };
+    const three = fileWrite({ files, words, texts: new Map(), sizes: () => SIZES });
+    const ctx: ToolCtx = { scope: SCOPE, agent: LEAD, run: "kit-run", callId: "call-3", signal: new AbortController().signal, onUpdate: () => {} };
+    const answer = textOf(await three.run({ path, op: "edit", edits: [{ old: "two barrels", new: "three barrels" }, { old: "a sack", new: "two sacks" }, { old: "a cask", new: "a keg" }] }, ctx));
+    const now = before.replace("two barrels", "three barrels").replace("a sack", "two sacks").replace("a cask", "a keg");
+    const read = await b.host.files.read(SCOPE, path);
+    expect(read.status === "read" ? read.text : "").toBe(now);
+    expect(by).toEqual([LEAD]);
+    const fields = { path, lines: 8, bytes: now.length };
+    expect(answer).toBe(
+      [
+        worded("edited", { path, bytes: now.length }),
+        worded("now_stretch", { ...fields, from: 1, to: 1 }),
+        worded("now_line", { line: 1, text: "Lamp oil: three barrels." }),
+        worded("now_stretch", { ...fields, from: 3, to: 3 }),
+        worded("now_line", { line: 3, text: "Salt: two sacks." }),
+        worded("now_stretch", { ...fields, from: 8, to: 8 }),
+        worded("now_line", { line: 8, text: "Pitch: a keg." }),
+      ].join("\n"),
+    );
+  });
+
+  test("two agents changing one file at once, each naming it its own way, wait in one queue: neither change is lost", async () => {
+    const path = `${notes}ledger-both.md`;
+    await call({ path, op: "write", text: "Lamp oil: two barrels.\nRope: one coil.\n" });
+    // The first write the port is asked to make is held until the second agent's call has asked of the file by its own spelling, so that the second edit comes while the first is under way.
+    const asked = Promise.withResolvers<void>();
+    let held = true;
+    const files = {
+      ...b.host.files,
+      readBytes: (...args: Parameters<typeof b.host.files.readBytes>) => {
+        if (args[1].startsWith("./")) asked.resolve();
+        return b.host.files.readBytes(...args);
+      },
+      write: async (...args: Parameters<typeof b.host.files.write>) => {
+        if (held) {
+          held = false;
+          await asked.promise;
+        }
+        return b.host.files.write(...args);
+      },
+    };
+    const edit = fileWrite({ files, words, texts: new Map(), sizes: () => SIZES });
+    const as = (agent: AgentRef): ToolCtx => ({ scope: SCOPE, agent, run: "kit-run", callId: `call-${agent.id}`, signal: new AbortController().signal, onUpdate: () => {} });
+    const [first, second] = await Promise.all([
+      edit.run({ path, op: "edit", old: "two barrels", new: "three barrels" }, as(LEAD)),
+      edit.run({ path: `./${path}`, op: "edit", edits: [{ old: "one coil", new: "two coils" }] }, as({ id: "mara-1", definition: "mara" })),
+    ]);
+    expect([first.error, second.error]).toEqual([undefined, undefined]);
+    const read = await b.host.files.read(SCOPE, path);
+    expect(read.status === "read" ? read.text : "").toBe("Lamp oil: three barrels.\nRope: two coils.\n");
+  });
+
+  test("edits that cannot apply change nothing and say which edit and why, from what Pi's edit found; a list beside old, new or all, an empty one, or an empty old text asks for what to give", async () => {
+    const path = `${notes}ledger-unapplied.md`;
+    await call({ path, op: "write", text: LEDGER });
+    const unchanged = async () => {
+      const read = await b.host.files.read(SCOPE, path);
+      expect(read.status === "read" ? read.text : "").toBe(LEDGER);
+    };
+    const failed = async (args: JsonObject, line: string) => {
+      const answer = await call({ path, op: "edit", ...args });
+      expect(textOf(answer)).toBe(line);
+      expect(answer.error).toBe(true);
+      await unchanged();
+    };
+    await failed({ edits: [{ old: "Rope", new: "Twine" }, { old: "Pitch", new: "Tar" }] }, worded("no_match", { path, edit: 2 }));
+    await failed({ edits: [{ old: "Salt", new: "Sugar" }, { old: ": ", new: " - " }] }, worded("several", { path, matches: 4, edit: 2 }));
+    await failed({ edits: [{ old: "Lamp oil: two", new: "Lamp oil: three" }, { old: "two barrels.", new: "three barrels." }] }, worded("overlap", { path, edits: [1, 2] }));
+    await failed({ old: "Rope", new: "Rope" }, worded("unchanged", { path }));
+    await failed({ edits: [{ old: "Rope", new: "Rope" }] }, worded("unchanged", { path }));
+    await failed({ old: ": ", new: " - " }, worded("several", { path, matches: 4 }));
+    await failed({ old: "Pitch", new: "Tar" }, worded("no_match", { path }));
+    await failed({ edits: [{ old: "Rope", new: "Twine" }], old: "Salt" }, worded("needs", { op: "edit", fields: ["edits"] }));
+    await failed({ edits: [] }, worded("needs", { op: "edit", fields: ["edits"] }));
+    await failed({ edits: [{ old: "", new: "Twine" }] }, worded("needs", { op: "edit", fields: ["edits"] }));
+    await failed({ old: "", new: "Twine" }, worded("needs", { op: "edit", fields: ["old"] }));
+  });
+
+  test("file_write's file describes edits and its old and new fields in the tool's schema", async () => {
+    const text = toolTextOf(await b.guidance.tool("file_write"));
+    expect(text).toBeDefined();
+    const described = fileWrite({ files: b.host.files, words, texts: new Map([["file_write", text!]]), sizes: () => SIZES });
+    const properties = described.parameters["properties"] as Record<string, JsonObject>;
+    const edits = properties["edits"] as { description?: string; items?: { properties?: Record<string, { description?: string }> } };
+    expect(edits.description).toBe(text!.arguments["edits"]);
+    expect(edits.items?.properties?.["old"]?.description).toBe(text!.arguments["edits.old"]);
+    expect(edits.items?.properties?.["new"]?.description).toBe(text!.arguments["edits.new"]);
+    expect((edits.description ?? "").length).toBeGreaterThan(0);
+    expect((edits.items?.properties?.["old"]?.description ?? "").length).toBeGreaterThan(0);
+    expect((edits.items?.properties?.["new"]?.description ?? "").length).toBeGreaterThan(0);
+  });
+
+  describe("an edit is exact: no byte outside the text asked changes, and an old text not in the file as it is changes nothing", () => {
+    /** A paragraph of one line with curly quotes, an em dash, an ellipsis, a no-break space and two trailing spaces, beside another such. */
+    const PROSE = "\u201CThe lamp\u2019s lit,\u201D she said \u2014 and waited\u2026 the\u00A0tide turned.  \nHe said \u201Cno\u201D \u2014 twice\u2026  \n";
+    const bytesOf = async (path: string): Promise<Buffer> => {
+      const read = await b.host.files.readBytes(SCOPE, path);
+      return Buffer.from(read.status === "bytes" ? read.data : new Uint8Array());
+    };
+
+    test("an exact old text changes only the stretch asked; every other byte of the file is as it was", async () => {
+      const path = `${notes}prose-exact.md`;
+      await call({ path, op: "write", text: PROSE });
+      const answer = await call({ path, op: "edit", edits: [{ old: "and waited", new: "and wept" }] });
+      expect(answer.error).toBeUndefined();
+      expect((await bytesOf(path)).equals(Buffer.from(PROSE.replace("and waited", "and wept"), "utf8"))).toBe(true);
+    });
+
+    test("an old text typed with a straight quote where the file has a curly one is no match, the file byte for byte as it was", async () => {
+      const path = `${notes}prose-straight.md`;
+      await call({ path, op: "write", text: PROSE });
+      const answer = await call({ path, op: "edit", edits: [{ old: "The lamp's lit", new: "The lamp's out" }] });
+      expect(textOf(answer)).toBe(worded("no_match", { path, edit: 1 }));
+      expect(answer.error).toBe(true);
+      expect((await bytesOf(path)).equals(Buffer.from(PROSE, "utf8"))).toBe(true);
+    });
+
+    test("of several edits in one call, one not exact: none is made", async () => {
+      const path = `${notes}prose-several.md`;
+      await call({ path, op: "write", text: PROSE });
+      const answer = await call({ path, op: "edit", edits: [{ old: "and waited", new: "and wept" }, { old: "He said \"no\"", new: "He said yes" }] });
+      expect(textOf(answer)).toBe(worded("no_match", { path, edit: 2 }));
+      expect((await bytesOf(path)).equals(Buffer.from(PROSE, "utf8"))).toBe(true);
+    });
   });
 });

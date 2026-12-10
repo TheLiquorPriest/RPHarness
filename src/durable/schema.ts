@@ -11,7 +11,7 @@
 // pi durable gives its own schema's version (`CURRENT_SQLITE_SCHEMA_VERSION`) and no reader of a
 // database's: the version is read from the table its migrations keep, by the name pi durable keeps
 // for good (its `schema.ts`: an existing name is never changed). The copy is made by SQLite through
-// the database's own connection (`BunSqliteDatabase.copyInto`), which holds the file alone, and put
+// the database's own connection (`copyInto`, over Pi's `NodeSqliteDatabase`), which holds the file alone, and put
 // in place on pi durable's own file system (`NodeExecutionEnv`): written under another name, its
 // content flushed, put over whatever stood under the copy's name in one rename, and the folder
 // flushed, so a crash or a power loss never leaves a part of a copy under the copy's name. A copy
@@ -26,13 +26,14 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
-import { type BunSqliteDatabase, SeatBehind, SeatCopyFailed } from "./sqlite";
+import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+import { copyInto, SeatBehind, SeatCopyFailed } from "./sqlite";
 
 /** The table pi durable's SQLite migrations keep their version in (no prefix: RPH gives none). */
 const SCHEMA_TABLE = "durable_schema";
 
 /** The schema version a database holds, as pi durable's migrations wrote it; none where they never ran on it (a database made now). */
-export async function schemaVersion(db: BunSqliteDatabase): Promise<number | undefined> {
+export async function schemaVersion(db: NodeSqliteDatabase): Promise<number | undefined> {
   const table = await db.get<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", SCHEMA_TABLE);
   if (table === undefined) return undefined;
   return (await db.get<{ version: number }>(`SELECT version FROM ${SCHEMA_TABLE} WHERE singleton = 1`))?.version;
@@ -50,7 +51,7 @@ export function keptAs(file: string, version: number): string {
  * under the copy's name; a reader is refused. Answers the schema it stands at where pi durable's
  * open is to move it on; none where it is not.
  */
-export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, readOnly: boolean): Promise<number | undefined> {
+export async function keepBeforeMigration(db: NodeSqliteDatabase, file: string, readOnly: boolean): Promise<number | undefined> {
   const version = await schemaVersion(db);
   if (version === undefined || version >= CURRENT_SQLITE_SCHEMA_VERSION) return undefined;
   if (readOnly) throw new SeatBehind(file, version, CURRENT_SQLITE_SCHEMA_VERSION);
@@ -64,7 +65,7 @@ export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, r
   try {
     getOrThrow(await files.remove(making, { force: true }, context));
     writing = true;
-    await db.copyInto(making);
+    await copyInto(db, making);
     getOrThrow(await files.flushFile(making, context));
     getOrThrow(await files.renameFile(making, to, context));
     writing = false;

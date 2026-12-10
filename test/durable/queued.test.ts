@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import { Seat } from "../../src/durable/seat";
-import type { LoopMaker } from "../../src/loop";
+import type { WorkMaker } from "../../src/loop";
 import { type Answer, rigAgent, said, textOf, tool, user } from "../loop/support";
 
 const MESSAGE = "Fixture: and ring the fog bell too.";
@@ -21,7 +21,7 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The keeper on a seat's loop, with `lamp_check`, which does `during` while it runs. */
-async function keeper(loop: LoopMaker, answers: readonly Answer[], during: () => Promise<void>) {
+async function keeper(loop: WorkMaker, answers: readonly Answer[], during: () => Promise<void>) {
   const tools = [
     tool("lamp_check", async () => {
       await during();

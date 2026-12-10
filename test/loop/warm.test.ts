@@ -5,7 +5,7 @@
 // touched; a read that failed is traced as failed; and a request that cannot be replayed is traced
 // once as told. Everything here is invented.
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { AgentRef } from "../../src/contract";
 import { AgentRunner, RunTrace } from "../../src/loop";

@@ -3,15 +3,17 @@
 // the job's own, and everything owned beneath it (a sub-agent, an instance of `task`, a reader, a
 // fork). Its registry holds one extension of RPH's own, `rph`: a tool for each name an agent on the
 // seat holds, whose call is Pi's own tool task, its hooks before and after it and its tool asking
-// the runner's steps for it through the agent's loop (`loop.ts`); and hooks that hand pi durable's
-// generation to that loop at each request, at the end of each round and at each answer. Each
+// the runner's steps for it through the agent's work (`work.ts`); and hooks that ask that work's
+// runner at each request, after each failed try, at the end of each round and at each answer. Each
 // conversation is configured to the model its agent runs on as the user's pi-ai models list it
 // (`connection:<id>` and the model, the rig's in tests), at the level its calls are sent at, and pi
 // durable finds it in the user's models (`SeatOptions.models`) or, where they no longer list it (a
-// connection removed while its agent works), as the agent's own loop holds it. The seat's models
-// hand each request to the loop of the conversation that makes it, whose runner makes the call: the
-// runner's call (its limits, its trace, what it hears) is on the path until task 4.85 moves it into
-// pi durable's hooks, and this hand-over goes with it.
+// connection removed while its agent works), as the agent's own work holds it. The seat's models
+// are a wrapper of the user's, in the pattern of Pi's own (`withClientIdentity`): a request goes to
+// the work of the conversation whose provider session it names, which gives the connection's own
+// stream what its run asks of that call (its room, its sampling, its cache, the session's key, which a
+// fork shares with its caller) and hears it as it passes. Pi gives a provider's stream nothing of one
+// conversation but its session, so this wrapper is the harness's own; it starts nothing.
 //
 // Each tool is Pi's own, declared as it is: the base registration of a name in `rph` carries the
 // description and schema it is declared with to every agent of the run (its general declaration,
@@ -40,37 +42,61 @@
 // such port or the database could not be opened, which keeps nothing past the seat's close. Every
 // agent runs on a seat of one or the other: one engine, pi durable's, runs every run.
 //
-// pi durable's own retries and compaction are off: RPH's own make a failed call again and compact,
-// as the runner and its point do. Everything of pi durable that RPH reaches is in this folder.
+// What each request carries is Pi's context of the conversation (`Conversation.context`, laid in
+// the runner's opening and words by `context.ts` and verified against the runner's work by `laid`).
+// Before each request, the `beforeTurn` gate runs `sync`: window changes become stored `ContextEdit`
+// entries in `rph.window` (with `data.kept`, texts hashed once in `data.texts`, and `data.fixed`
+// counting the leading fixed-context messages), and messages laid after the work become `rph.input`
+// (`data.laid`). A handoff is Pi's own reset head (`pi.reset` via `ToolControl.handoff`). Messages
+// given at work or to a talk are Pi inputs (`rph.input`, `data.as` naming `steer`, `follow-up` or
+// `message`); refused talk messages are omitted via `rph.passed` (`data.size`, `data.room`). An
+// earlier build's conversation (`rph.view` or `rph.queued`) is carried once under a `pi.reset` head
+// and `rph.carried-work` (`carried-work.ts`) without changing its earlier entries; `rph.view`,
+// `rph.start` and `rph.queued` are no longer written.
+//
+// Pi Durable's retries are on, their numbers the user's (`calls.*`): every try of a call is an
+// attempt of the conversation's one run, and its wait Pi's durable sleep on the host's clock, so a
+// restart keeps it. What follows a failed try is the runner's (`onFailedAttempt`), since the
+// product's policy is more than Pi's (a switch for each kind of failure, a count for each connection
+// and for refusals, the wait a provider asked, a reply that goes on from where it was shown, a refusal
+// carried to the connection for refusals); the hook is given to Pi by a patch of the pinned package.
+// Pi's compaction is off: the run's point compacts (4.86). Everything of pi durable that RPH reaches
+// is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
+import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
-import { MemoryStorage, recordUsage, type Cursor, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
+import { AssistantEntry, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, UserEntry, type ContextView, type Cursor, type EntryDraft, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { DEFAULT_SETTINGS } from "../harness/settings";
+import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { obj } from "@earendil-works/pi-schema";
 import type { AgentRef, RunScope, WaitOn } from "../contract";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
-import { type DataMisfit, dataMisfit, handedOnly, unreadSchema } from "../loop/check";
+import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
-import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type LoopMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
-import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./loop";
+import { isEmptyAnswer, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
-import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
+import { copyInto, openSeatDatabase, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration, schemaVersion } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
-import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
-import type { Joins, KeptAt, KeptDocs } from "../loop/types";
+import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, unplaced } from "./view";
+import { requestLaid } from "./context";
+import { editsOf, type LaidRequest, sentOf, spansBetween, WINDOW } from "./edits";
+import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
+import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
+import type { KeptWindow } from "../loop/window";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
 export interface SeatTelemetry {
@@ -95,6 +121,14 @@ interface SeatRunOptions {
   progressMs: number;
   /** How long such pieces may wait in memory before they are stored (`durable.persistWithinMs`): what a crash may lose of an answer. */
   persistWithinMs: number;
+  /**
+   * The host's clock, which Pi is opened with (`now`, `setTimer`): the clock its sleeping tasks keep
+   * their deadlines on (a retry's wait among them) and the one that wakes them, so a test's clock
+   * drives every wait. Absent: Pi's own, `Date.now` and `setTimeout`.
+   */
+  clock?: LoopClock;
+  /** The user's terms for making a failed call again (`calls.*`) as they stand when Pi reads its settings, which its retries are given. None: the shipped ones. */
+  retry?: () => RetryTerms | undefined;
   /**
    * Told of each run the open ended because nothing can take it up: its conversation and the kind of
    * the task that owns it (none for one nobody owns). Every other run the open finds under way is left
@@ -192,7 +226,7 @@ export const APPROVAL = defineSignal({ name: "rph.approval", version: 1, schema:
 
 /**
  * Every tool a conversation of the seat has offered (an agent's own, and one found and called through
- * a carrier, `AgentLoop.found`), by name, as each was last declared there, keyed by the
+ * a carrier, `AgentWork.found`), by name, as each was last declared there, keyed by the
  * conversation's id: a seat opened again offers those of every conversation from its start, so a
  * call that a close or a restart left (a question waiting on the user's word) resolves when the open
  * takes it up, before any agent's loop is made again; and a forget of a session takes those of its
@@ -335,7 +369,7 @@ const END = defineTask<null, { phase: "end" }, AfterToolsDecision>({
 interface Call {
   seat: Seat;
   api: ToolExecutionApi;
-  loop: DurableLoop;
+  loop: SeatWork;
   context: Context;
 }
 
@@ -346,33 +380,70 @@ interface Call {
  */
 const CALLS = new AsyncLocalStorage<Call>();
 
-function isMessage(message: AgentMessage): message is Message {
+function isMessage(message: Message): message is Message {
   if (!("role" in message)) return false;
   const role: unknown = message.role;
   return role === "user" || role === "assistant" || role === "toolResult" || role === "system";
 }
 
-/** What a loop of the seat keeps of its record: where its work's last record is, what it held, and the entries already found. */
-interface Record {
-  /** The entry of its last record of its work. */
-  at: number;
-  base: Item[];
-  /** The newest entry whose messages were found in its work. */
-  scanned: number;
-  /** The ids of the messages given at work that its records have held (`rph.queued`). */
-  placed: string[];
+/**
+ * How a loop's work begins (`Seat.loop`), which its first run writes before its own messages
+ * (`Seat.#begin`): a fresh agent's, which starts a new context of its conversation; one from work
+ * the conversation holds already (`view`); the work it holds as a reopen finds it (`on`); or an
+ * earlier build's work, from its records, carried once (`carry`, every entry the conversation sees).
+ */
+type Begin = { from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] };
+
+/** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
+export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
+
+/**
+ * The one place a seat's database is opened: the file through Pi's SQLite adapter, prepared as the
+ * harness's settings ask (`sqlite.ts`), and pi durable's storage over it (`SqliteStorage`), as
+ * `Seat.open` takes them. An earlier build's database is first kept beside itself as it stood
+ * (`schema.ts`), and one pi durable refuses to move on is refused with its cause whole
+ * (`SeatMigrationRefused`). The kit opens the databases it holds to Pi's storage suite here too, so
+ * that what a seat opens on is what the suite is run on. The caller closes `db`.
+ */
+export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: NodeSqliteDatabase; storage: Storage }> {
+  const readOnly = options.readOnly === true;
+  const opened = openSeatDatabase(options.file, {
+    synchronous: options.synchronous ?? "normal",
+    ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
+    ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
+    ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
+    ...(readOnly ? { readOnly: true } : {}),
+  });
+  let behind: number | undefined;
+  try {
+    if (options.ownCopy === true) {
+      const version = await schemaVersion(opened);
+      behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
+    } else behind = await keepBeforeMigration(opened, options.file, readOnly);
+  } catch (error) {
+    await opened.close();
+    throw error;
+  }
+  // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
+  const storage = await SqliteStorage.open(opened).catch((cause: unknown) => {
+    throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
+  });
+  // A reader changes nothing past the storage's own check of its schema.
+  if (readOnly) await opened.exec("PRAGMA query_only = 1");
+  return { db: opened, storage };
 }
 
 export class Seat {
   readonly harness: Harness;
   readonly #registry: Registry;
-  readonly #loops = new Map<ConversationId, DurableLoop>();
-  readonly #ready = new WeakMap<DurableLoop, Promise<void>>();
-  readonly #records = new WeakMap<DurableLoop, Record>();
-  /** Each message of a seat's work by its place among the entries, once its entry is found. */
-  readonly #items = new WeakMap<object, { e: number; i: number }>();
-  /** Each loop's messages written as its input, and its answers that ended whole, in order, not yet found among the entries. */
-  readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
+  readonly #loops = new Map<ConversationId, SeatWork>();
+  readonly #ready = new WeakMap<SeatWork, Promise<void>>();
+  /** How each loop's work begins, until its first run has written it. */
+  readonly #begins = new WeakMap<SeatWork, Begin>();
+  /** What a run taken up was started with, which its gate writes as the work's own inputs. */
+  readonly #written = new WeakSet<Message>();
+  /** The hashes of the texts each conversation's record holds for its windows' states (`keptData`), by the conversation, as read and written here. */
+  readonly #texts = new Map<ConversationId, Set<string>>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
   /** The questions this process told its host, at their first pass here: a wake tells none again. */
@@ -384,17 +455,15 @@ export class Seat {
   /** Each tool's declaration as this process kept it in `TOOLS`, by its conversation and its name. */
   readonly #offered = new Map<string, string>();
   /** The found tools each loop's conversation has enabled beyond its agent's own (`found`), in the order they were found: a loop made later on the conversation begins from its agent's own again (`#prepare`). */
-  readonly #enabled = new WeakMap<DurableLoop, string[]>();
+  readonly #enabled = new WeakMap<SeatWork, string[]>();
   /** A loop not yet made for a conversation that a call of it waits for (a call a restart left to run again), by the conversation. */
-  readonly #made = new Map<ConversationId, PromiseWithResolvers<DurableLoop>>();
+  readonly #made = new Map<ConversationId, PromiseWithResolvers<SeatWork>>();
   /** The extensions of wraps installed, by name (`rph.as.<digest>`): one for each set of tools as agents hold them. */
   readonly #wraps = new Set<string>();
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
   readonly #queued = new Map<ConversationId, Promise<void>>();
-  /** Each message given at work by its stored id, so a record names those it holds. */
-  readonly #given = new WeakMap<object, string>();
   readonly #report: (report: Report) => void;
   /**
    * Its own context, cancelled once it has closed: pi durable's invocations run under it, as its
@@ -406,7 +475,7 @@ export class Seat {
   readonly own: Context;
   readonly #cancel: () => void;
   /** The database's own connection, which a copy of it is made through; none for a seat in memory. */
-  readonly #db: BunSqliteDatabase | undefined;
+  readonly #db: NodeSqliteDatabase | undefined;
   /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
   readonly kept: boolean;
   /** A name for this open of the database, which every gate a run parks on in it carries, so a park of an earlier process is never mistaken for one of this. */
@@ -423,7 +492,7 @@ export class Seat {
   readonly #parks = new Set<ConversationId>();
   readonly #parked = new Map<ConversationId, PromiseWithResolvers<void>>();
   /** What each loop's run is, as the work that made it says once it begins. */
-  readonly #abouts = new WeakMap<DurableLoop, () => RunAbout | undefined>();
+  readonly #abouts = new WeakMap<SeatWork, () => RunAbout | undefined>();
   /** Settles once the open has ended what nothing can take up. */
   #recovered: Promise<void> = Promise.resolve();
   readonly #runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined;
@@ -454,7 +523,7 @@ export class Seat {
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
   #settled: SeatOptions["settled"];
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.telemetry = telemetry;
     this.#registry = registry;
@@ -477,41 +546,17 @@ export class Seat {
    */
   static async open(options: SeatOptions): Promise<Seat> {
     let storage: Storage;
-    let db: BunSqliteDatabase | undefined;
+    let db: NodeSqliteDatabase | undefined;
     const readOnly = "file" in options && options.readOnly === true;
-    if ("file" in options) {
-      const opened = openBunSqlite(options.file, {
-        synchronous: options.synchronous ?? "normal",
-        ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
-        ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
-        ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
-        ...(readOnly ? { readOnly: true } : {}),
-      });
-      let behind: number | undefined;
-      try {
-        if (options.ownCopy === true) {
-          const version = await schemaVersion(opened);
-          behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
-        } else behind = await keepBeforeMigration(opened, options.file, readOnly);
-      } catch (error) {
-        await opened.close();
-        throw error;
-      }
-      // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
-      storage = await SqliteStorage.open(opened).catch((cause: unknown) => {
-        throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
-      });
-      // A reader changes nothing past the storage's own check of its schema.
-      if (readOnly) opened.queryOnly();
-      db = opened;
-    } else storage = new MemoryStorage();
+    if ("file" in options) ({ db, storage } = await openSeatStore(options));
+    else storage = new MemoryStorage();
     const telemetry = await options.telemetry?.();
     const own = withCancel(BACKGROUND_CONTEXT);
     const registry = createRegistry();
     // Pi's own fitting of an answer's pictures comes first, so that RPH's steps after a call see them fitted.
     const fitting = options.pictures === undefined ? undefined : createFitImagesExtension(options.pictures);
     if (fitting !== undefined) registry.install(fitting);
-    const holder: { dropped?: (task: TaskId) => boolean; loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
+    const holder: { dropped?: (task: TaskId) => boolean; loops?: () => Iterable<SeatWork>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
     const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
     const harness = await Harness.open(
       storage,
@@ -519,8 +564,10 @@ export class Seat {
         models,
         registry,
         identity: { attribution: null },
-        settings: {
-          retry: { enabled: false },
+        // Read at each use, so that a try is made under the user's terms as they stand.
+        settings: () => ({
+          // Pi's retries, their numbers the user's (`calls.*`): every failed try of a run of this process is decided by its runner (`onFailedAttempt`), so these say what a try is made under where no hook answers.
+          retry: retryPolicy(options.retry?.()),
           compaction: { enabled: false },
           restartLimit: options.restartLimit,
           progress: { partialIntervalMs: options.progressMs, outputIntervalMs: options.progressMs, persistWithinMs: options.persistWithinMs },
@@ -529,7 +576,7 @@ export class Seat {
           afterFailedRun: "keep",
           // A conversation selects `rph` and, by its own configuration, its agent's wraps alone: never another agent's. The extension is found by its name as it is installed.
           extensions: [...(fitting !== undefined ? [defineExtension({ name: fitting.name })] : []), defineExtension({ name: RPH })],
-        },
+        }),
         // Pi's report of a tool whose data it dropped from a model's call is the seat's `misfit`, told already.
         onReport: (report) => {
           if (report.kind === "extension_error" && report.task !== undefined && holder.dropped?.(report.task.id) === true) return;
@@ -537,6 +584,8 @@ export class Seat {
         },
         ...(readOnly ? { readOnly: true } : {}),
         ...(telemetry !== undefined ? { telemetry: telemetry.context } : {}),
+        // The host's clock is Pi's: its sleeping tasks keep their deadlines on it and are woken by its timers, so a wait before a try runs on the clock every other wait of the harness runs on. No `onWake`: a host of the harness is a process, which Pi's own timer on that clock wakes.
+        ...(options.clock !== undefined ? { now: () => options.clock?.now() ?? Date.now(), setTimer: timerOn(options.clock) } : {}),
       },
       own.context,
     ).catch(async (error: unknown) => {
@@ -710,25 +759,50 @@ export class Seat {
   }
 
   /**
-   * The loop of an agent on `conversation`: fresh (`fresh`, a new agent's work begins here, from
-   * `view`), or the work the conversation holds, as a reopen finds it, read under `context`. Give it
-   * as the runner's `loop`. A fresh loop's `view` taken from `work` of the same conversation keeps its
-   * messages' places among the entries, so its first record names them and copies none. `about`: what
-   * its run is, asked as each run of it begins, where a restart may leave it to be taken up (a turn's,
-   * a piece's, a talk's, a job's first agent's); kept, so a host is shown it while it waits.
+   * The loop of an agent on `conversation`. Fresh (`fresh`): a new agent's work begins here, either
+   * from nothing, its first run starting a new context of the conversation with its fixed context
+   * (`Seat.run`), or from `view`, work the conversation already holds (a fork's, a run that goes back
+   * to a point of its own, a standing session's stretch), which its first gate brings the record to.
+   * Else the work the conversation holds, as a reopen finds it, read under `context`: Pi's context of
+   * it as the runner lays it, without its opening and fixed context, with what its window kept there
+   * (`WorkMaker.window`); or an earlier build's records,
+   * rebuilt (`view.ts`) and carried once at its first run (`carried-work.ts`). Give it as the
+   * runner's `loop`. `about`: what its run is, asked as each run of it begins, where a restart may
+   * leave it to be taken up (a turn's, a piece's, a talk's, a job's first agent's); kept, so a host
+   * is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<LoopMaker> {
-    let view: AgentMessage[];
-    let record: Record;
-    let queued: AgentMessage[] = [];
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<WorkMaker> {
+    let view: Message[];
+    let left: Message[] = [];
+    let begin: Begin;
+    let window: KeptWindow | undefined;
     if (start.fresh) {
-      view = [...(start.view ?? [])];
-      record = { at: 0, base: [], scanned: 0, placed: [] };
-    } else ({ view, record, queued } = await this.#rebuild(conversation, context));
+      const raw = [...(start.view ?? [])];
+      if (start.view !== undefined && earlier(await (await this.#conversation(conversation, context)).context(context))) {
+        view = everyResult(raw);
+        begin = { from: "carry-view", work: raw };
+      } else {
+        view = raw;
+        begin = start.view !== undefined ? { from: "view" } : { from: "fresh" };
+      }
+    } else {
+      const handle = await this.#conversation(conversation, context);
+      const now = await handle.context(context);
+      if (earlier(now)) {
+        const entries = await entriesOf(handle, context);
+        view = everyResult(rebuilt(entries));
+        left = unplaced(entries).map(({ message }) => message);
+        begin = { from: "carry", entries };
+      } else {
+        view = laidWork(now, await this.callsUnderWay(conversation, context));
+        window = await this.windowKept(conversation, undefined, context);
+        begin = { from: "on" };
+      }
+    }
+    const queued = await this.inbox(conversation, context);
     const kept = await this.#kept(conversation, context);
-    const initial = [...view];
     // What its next request carries before what it is started with: the work it goes on from, then what was given to it and went into no request.
-    const held = [...view, ...queued];
+    const held = [...view, ...left, ...queued.map(({ message }) => message)];
     const make = (options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
       for (const message of view) {
@@ -737,38 +811,39 @@ export class Seat {
         message.content = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
         message.isError = true;
       }
-      const loop = new DurableLoop(this, conversation, options, tools, view, calls, kept, queued, span);
+      const loop = new SeatWork(this, conversation, options, tools, view, calls, kept, left, queued, span);
       this.#loops.set(conversation, loop);
       this.#made.get(conversation)?.resolve(loop);
       this.#made.delete(conversation);
-      this.#records.set(loop, record);
+      this.#begins.set(loop, begin);
       if (about !== undefined) this.#abouts.set(loop, about);
-      this.#unfound.set(loop, { inputs: [], answers: [], results: new Map() });
-      const ready = this.#prepare(loop, start.fresh ? initial : undefined);
+      const ready = this.#prepare(loop);
       // Its run awaits it and fails with what it failed with; a loop no run took (its work stopped before it began, its seat closed under it) leaves it to nobody.
       ready.catch(() => undefined);
       this.#ready.set(loop, ready);
       return loop;
     };
-    return Object.assign(make, { held });
+    return Object.assign(make, { held, ...(window !== undefined ? { window } : {}), ...(this.kept ? {} : { inMemory: true as const }) });
   }
 
   /**
-   * The work the conversation holds, as a reopen finds it (a loop with `fresh: false` starts from it),
-   * each message known by its place among the entries, without an answer that failed or was cut off
-   * (the call it was is made again): what a run that goes back to a point cuts, and begins a fresh loop from.
+   * The work the conversation holds, as a reopen finds it (a loop with `fresh: false` starts from it):
+   * what a run that goes back to a point cuts, and begins a fresh loop from, without an answer that
+   * failed or was cut off (the call it was is made again).
    */
-  async work(conversation: ConversationId, context: Context): Promise<AgentMessage[]> {
-    return (await this.#rebuild(conversation, context)).view.filter((message) => message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted"));
+  async work(conversation: ConversationId, context: Context): Promise<Message[]> {
+    const handle = await this.#conversation(conversation, context);
+    const now = await handle.context(context);
+    const work = earlier(now) ? everyResult(rebuilt(await entriesOf(handle, context))) : laidWork(now, await this.callsUnderWay(conversation, context));
+    return work.filter((message) => message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted"));
   }
 
   /**
    * The messages of `items`, read from `entries` of one conversation (`entriesOf`), each an entry's
-   * message known by its place: a fresh loop whose view they are (`loop`) names them in its first
-   * record and copies none. An item whose entry is not among `entries` fails with its place, since
-   * entries are never removed: the record that names it is read as it is, never shortened.
+   * message by its place (an earlier build's record of a standing session's stretch). An item whose
+   * entry is not among `entries` fails with its place, since entries are never removed.
    */
-  byReference(entries: readonly EntryRecord[], items: readonly Item[]): AgentMessage[] {
+  byReference(entries: readonly EntryRecord[], items: readonly Item[]): Message[] {
     const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
     // An answer stopped before anything of it came, which a record written before the runner settled its work may name, is no part of the work.
     return items.flatMap((item) => {
@@ -776,56 +851,64 @@ export class Seat {
       const entry = byId.get(item.e);
       const message = entry !== undefined ? messageOf(entry, item.i) : undefined;
       if (message === undefined) throw new Error(`The seat's conversation holds no message at entry ${item.e}, place ${item.i}, which a record of its work names.`);
-      if (isEmptyAnswer(message)) return [];
-      this.#items.set(message, { e: item.e, i: item.i });
-      return [message];
+      return isEmptyAnswer(message) ? [] : [message];
     });
   }
 
-  /** The work the conversation holds, the record it was read from, and what was given to it that went into no request. */
-  async #rebuild(conversation: ConversationId, context: Context): Promise<{ view: AgentMessage[]; record: Record; queued: AgentMessage[] }> {
-    const entries = await entriesOf(await this.#conversation(conversation, context), context);
-    const view = rebuilt(entries);
-    // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
-    const waiting = unplaced(entries);
-    for (const { id, message } of waiting) this.#given.set(message, id);
-    const last = entries.findLast((entry) => entry.kind === VIEW);
-    // What it rebuilt is found where it was read: the record's items as they stood, the entries after it by their places.
-    const items = itemsOf(last);
-    const record: Record = { at: last?.id ?? 0, base: items, scanned: entries.at(-1)?.id ?? 0, placed: placedOf(entries) };
-    const after = natural(entries.filter((entry) => entry.id > record.at));
-    const from = view.length - after.length;
-    after.forEach(({ item }, at) => {
-      const message = view[from + at];
-      if (message !== undefined) this.#items.set(message, item);
+  /** What Pi keeps queued for the conversation's next run (its inputs no boundary placed yet), in the order given, each with how it was given (`data.as`). */
+  async inbox(conversation: ConversationId, context: Context): Promise<{ id: SubmissionId; message: Message; passive: boolean; as: string }[]> {
+    const inbox = await this.harness.snapshot(InboxDoc, conversation, context);
+    return (inbox?.items ?? []).flatMap((item) => {
+      if (item.mode === "write") return [];
+      const as = givenAs(item.entry);
+      return [{ id: item.id, message: { role: "user" as const, content: item.content as UserMessage["content"], timestamp: Date.now() }, passive: item.startsRun === false, as: typeof as === "string" ? as : "steer" }];
     });
-    items.forEach((item, at) => {
-      const message = view[at];
-      if (message !== undefined && "e" in item) this.#items.set(message, item);
-    });
-    return { view, record, queued: waiting.map(({ message }) => message) };
   }
 
   /**
-   * Stores a message given to a loop's agent while it works (`rph.queued`), with an id of its own and
-   * how it joins the work, at once and after any given before it: a crash before a request carries
-   * it leaves it to go into the work after the storage is opened again, as it was given. One that
-   * cannot be stored is reported, and is still given.
+   * Gives a message to a loop's agent while it works, as Pi's input placed as an entry of its own
+   * (`rph.input`, `as`), stored at once and after any given before it, so that a crash before a
+   * request carries it leaves it queued for the next run: a steer steers the run under way (one
+   * given while none is waits for the next run's start), a follow-up (`passive`) waits for the next
+   * run, or for its run's answer to take it back (`withdraw`). A message only an input can carry is
+   * a user's; any other, or one that cannot be stored (reported), is placed by the next gate.
    */
-  queue(loop: DurableLoop, message: AgentMessage, as: Joins): void {
-    const id = crypto.randomUUID();
-    this.#given.set(message, id);
+  input(loop: SeatWork, message: Message, as: string, passive = as === "follow-up"): Promise<{ id: SubmissionId; passive: boolean } | undefined> {
+    if (message.role !== "user") return Promise.resolve(undefined);
     const before = this.#queued.get(loop.conversation) ?? Promise.resolve();
+    const entry = { kind: INPUT, data: { as } };
+    const waiting = { type: "input" as const, content: message.content, startsRun: false as const, onAbort: "keep" as const, entry };
     // Stored under the seat's own context: a message given is kept whatever its giver does next.
-    const stored = before
-      .then(async () => {
-        await this.#ready.get(loop);
-        const handle = await this.#conversation(loop.conversation, this.own);
-        const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id, message, ...(as === "follow-up" ? { as } : {}) })) as JsonObject } }, this.own);
-        await entry.status(this.own);
-      })
-      .catch((error: unknown) => this.#report({ kind: "storage_failed", error }));
-    this.#queued.set(loop.conversation, stored);
+    const admitted = before.then(async () => {
+      await this.#ready.get(loop);
+      const handle = await this.#conversation(loop.conversation, this.own);
+      if (passive) return { id: (await handle.submit(waiting, this.own)).id, passive: true };
+      try {
+        return { id: (await handle.submit({ type: "input", content: message.content, whenBusy: "steer", whenIdle: "reject", onAbort: "keep", entry }, this.own)).id, passive: false };
+      } catch (error) {
+        if (!(error instanceof ConversationIdle)) throw error;
+        return { id: (await handle.submit(waiting, this.own)).id, passive: true };
+      }
+    });
+    const settled = admitted.catch((error: unknown) => {
+      this.#report({ kind: "storage_failed", error });
+      return undefined;
+    });
+    this.#queued.set(
+      loop.conversation,
+      settled.then(() => undefined),
+    );
+    return settled;
+  }
+
+  /** Where Pi has a submission of the seat's now: queued, placed (its entry), or settled. */
+  async submitted(id: SubmissionId): Promise<SubmissionRecord | undefined> {
+    return (await this.harness.submission(id, this.own))?.status(this.own);
+  }
+
+  /** Takes a queued input back from Pi: `aborted` where it was still queued, and so is no longer Pi's to place. */
+  async withdraw(id: SubmissionId): Promise<"aborted" | "already_placed" | "settled" | undefined> {
+    return (await this.harness.submission(id, this.own))?.abort(this.own);
   }
 
   /** Settles once every message given to the conversation's agent so far is stored; `context` bounds the wait. */
@@ -834,18 +917,18 @@ export class Seat {
   }
 
   /**
-   * Stores a message for the conversation's agent that begins a run of its own (a talk's message),
-   * as a message given to it is stored (`rph.queued`, `as: "message"`), before any run of it: a
-   * stop, a failure or a crash before a run takes it leaves it in the conversation, untaken, and
-   * the next run of it takes it first (`unplaced`). Settles once it is stored; `context` bounds the
-   * wait, and the message is stored under the seat's own whoever stops waiting.
+   * Stores a message for the conversation's agent that begins a run of its own (a talk's message), as
+   * Pi's input that waits for its next run (`as: "message"`), before any run of it: a stop, a failure
+   * or a crash before a run takes it leaves it queued, and the next run of it places it first.
+   * Settles once it is stored; `context` bounds the wait, and the message is stored under the seat's
+   * own whoever stops waiting.
    */
-  async give(conversation: ConversationId, message: AgentMessage, context: Context): Promise<void> {
+  async give(conversation: ConversationId, message: Message, context: Context): Promise<void> {
+    if (message.role !== "user") throw new Error("Only a user's message begins a run of its own.");
     const before = this.#queued.get(conversation) ?? Promise.resolve();
     const stored = before.then(async () => {
       const handle = await this.#conversation(conversation, this.own);
-      const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id: crypto.randomUUID(), message, as: "message" })) as JsonObject } }, this.own);
-      await entry.status(this.own);
+      await handle.submit({ type: "input", content: message.content, startsRun: false, onAbort: "keep", entry: { kind: INPUT, data: { as: "message" } } }, this.own);
     });
     this.#queued.set(
       conversation,
@@ -855,38 +938,149 @@ export class Seat {
   }
 
   /**
-   * Passes over every message given to the conversation's agent that no run took (a talk's message
-   * whose start was refused for its size: `tooLarge`, what its request came to and its model's room):
-   * each stays in the conversation as it was given, no later run takes it, and it goes into no
-   * request (`PASSED`). Settles once that is stored; `context` bounds the wait.
+   * Passes over every message given to the conversation's agent that began a run no answer took (a
+   * talk's message whose start was refused for its size: `tooLarge`, what its request came to and its
+   * model's room): one still queued is taken back and written as an entry of its own, as Pi would
+   * have placed it, and each is left out of the context by an edit (`PASSED`), so no later run takes
+   * it; each stays in the conversation as it was given. Settles once that is stored; `context`
+   * bounds the wait.
    */
   async passOver(conversation: ConversationId, tooLarge: { size: number; room: number }, context: Context): Promise<void> {
     await this.queued(conversation, context);
     const stored = (async () => {
       const handle = await this.#conversation(conversation, this.own);
-      const ids = unplaced(await entriesOf(handle, this.own)).map(({ id }) => id);
-      if (ids.length === 0) return;
-      const entry = await handle.submit({ type: "write", entry: { kind: PASSED, data: { ids, size: tooLarge.size, room: tooLarge.room } } }, this.own);
+      for (const item of (await this.harness.snapshot(InboxDoc, conversation, this.own))?.items ?? []) {
+        if (item.mode === "write" || givenAs(item.entry) !== "message" || (await this.withdraw(item.id)) !== "aborted") continue;
+        const written = await handle.submit({ type: "write", entry: { kind: INPUT, model: [{ role: "user", content: item.content as UserMessage["content"], timestamp: Date.now() }], data: { as: "message" } } }, this.own);
+        await written.status(this.own);
+      }
+      const view = await handle.context(this.own);
+      // The last answer the agent gave: one that failed or was cut off answered nothing (the answer a refused start ends in among them).
+      const answered = view.entries.findLastIndex((entry) => {
+        const message = entry.kind === AssistantEntry.kind ? entry.model?.[0] : undefined;
+        return message?.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+      });
+      const passed = view.entries.slice(answered + 1).filter((entry) => entry.kind === INPUT && givenAs(entry) === "message");
+      if (passed.length === 0) return;
+      const entry = await handle.submit({ type: "write", entry: { kind: PASSED, edits: passed.map((one) => ({ target: one.id, action: "omit" as const })), data: { size: tooLarge.size, room: tooLarge.room } } }, this.own);
       await entry.status(this.own);
     })();
     await awaitWithContext(stored, context);
   }
 
   /**
-   * Whether the conversation's agent owes an answer: it holds a message given to it that no run took,
-   * or a message in its work that no answer came after (a run halted at a limit before the request
-   * that would have carried it, or failed first; an answer that ended in a failure or was cut off is
-   * none).
+   * Whether the conversation's agent owes an answer: Pi keeps an input queued for it, or its work
+   * ends in a message no answer came after (a run halted at a limit before the request that would
+   * have carried it, or failed first; an answer that ended in a failure or was cut off is none).
    */
   async owed(conversation: ConversationId, context: Context): Promise<boolean> {
     await this.queued(conversation, context);
-    const entries = await entriesOf(await this.#conversation(conversation, context), context);
-    if (unplaced(entries).length > 0) return true;
-    for (const message of rebuilt(entries).toReversed()) {
-      if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) continue;
+    if (((await this.harness.snapshot(InboxDoc, conversation, context))?.items ?? []).some((item) => item.mode !== "write")) return true;
+    const handle = await this.#conversation(conversation, context);
+    const now = await handle.context(context);
+    if (earlier(now) && unplaced(await entriesOf(handle, context)).length > 0) return true;
+    for (const message of (earlier(now) ? rebuilt(await entriesOf(handle, context)) : laidWork(now)).toReversed()) {
+      if (message.role === "system" || (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted"))) continue;
       return message.role === "user";
     }
     return false;
+  }
+
+  /**
+   * The gate's write (`SeatWork.gate`): what the runner's steps put in place in its request that
+   * the record does not hold, written there as one change Pi places at the gate. Edits of the
+   * entries whose messages it changed (`editsOf`), with how many messages at the front of the
+   * context are the run's fixed context now (`fixed`, which an edit may have put in any entry) and
+   * the window's state where it changed (`WINDOW`); and what stands after every entry, as entries of
+   * their own (`rph.input`, `data.laid`: none of the work's own inputs). A handoff is no change
+   * here: its call gave Pi's own (`LoopToolResult.handoff`). Whether anything was submitted.
+   */
+  async sync(loop: SeatWork): Promise<boolean> {
+    const context = this.own;
+    const handle = await this.#conversation(loop.conversation, context);
+    const view = await handle.context(context);
+    const { record, wanted } = this.#compared(view, loop);
+    const spans = spansBetween(record.messages, wanted);
+    const kept = keptData(loop.keptWindow(), await this.#textsKept(loop.conversation, handle));
+    const placed = spans.length > 0 ? editsOf(view, record, spans) : { edits: [], appended: [] };
+    const fixed = loop.laidNow().fixed.filter(sent).length;
+    const data: JsonObject = { ...kept, ...(spans.length > 0 || fixed !== fixedCount(view, record) ? { fixed } : {}) };
+    const wrote = placed.edits.length > 0 || Object.keys(data).length > 0;
+    if (wrote) await handle.submit({ type: "write", entry: { kind: WINDOW, ...(placed.edits.length > 0 ? { edits: placed.edits } : {}), data } }, context);
+    for (const message of placed.appended) await handle.submit({ type: "write", entry: { kind: INPUT, model: [message], ...(this.#written.has(message) ? {} : { data: { laid: true } }) } }, context);
+    return wrote || placed.appended.length > 0;
+  }
+
+  /** What a loop's window kept since the gate last wrote, kept alone in its conversation's record (a change after its last request, as its run ends). */
+  async #keepWindow(loop: SeatWork): Promise<void> {
+    const handle = await this.#conversation(loop.conversation, this.own);
+    const kept = keptData(loop.keptWindow(), await this.#textsKept(loop.conversation, handle));
+    if (kept === undefined) return;
+    await handle.submit({ type: "write", entry: { kind: WINDOW, data: kept } }, this.own);
+  }
+
+  /** The hashes of the texts its windows' states keep that the conversation's record holds (`WINDOW`'s `texts`), read once a seat, and each one written since. */
+  async #textsKept(conversation: ConversationId, handle: Conversation): Promise<Set<string>> {
+    let known = this.#texts.get(conversation);
+    if (known === undefined) {
+      known = new Set(textsIn(await entriesOf(handle, this.own)).keys());
+      this.#texts.set(conversation, known);
+    }
+    return known;
+  }
+
+  /**
+   * The window an agent's work kept in its conversation's record (`WINDOW`), in its context as it
+   * stands: the newest, or with `upTo`, as it stood at that point of the work (the newest kept at a
+   * point not past it that changed the window, with the sizes its answers were first counted at; none
+   * where it changed at none). None where the record keeps none. Each text it names is read from
+   * where the record wrote it (`keptState`).
+   */
+  async windowKept(conversation: ConversationId, upTo: number | undefined, context: Context): Promise<KeptWindow | undefined> {
+    const handle = await this.#conversation(conversation, context);
+    const view = await handle.context(context);
+    // Each state as the window kept it (`keptData`), its texts read only for the one given.
+    const kept: { data: JsonObject; at: number | undefined; sizesOnly: boolean }[] = [];
+    for (const entry of view.entries) {
+      const data = entry.kind === WINDOW ? entry.data : undefined;
+      if (typeof data === "object" && data !== null && !Array.isArray(data) && typeof data.kept === "object" && data.kept !== null && !Array.isArray(data.kept)) kept.push({ data, at: typeof data.at === "number" ? data.at : undefined, sizesOnly: data.sizesOnly === true });
+    }
+    const newest = kept.at(-1);
+    if (newest === undefined) return undefined;
+    const texts = textsIn(await entriesOf(handle, context));
+    const last = keptState(newest.data, texts);
+    if (upTo === undefined || (newest.at ?? 0) <= upTo) return last;
+    const sizes = last.sizes;
+    const stood = kept.findLast((one) => !one.sizesOnly && (one.at ?? 0) <= upTo);
+    if (stood === undefined) return sizes !== undefined ? { things: [], sizes } : undefined;
+    const state = keptState(stood.data, texts);
+    return { ...state, ...(sizes !== undefined || state.sizes !== undefined ? { sizes: { ...sizes, ...state.sizes } } : {}) };
+  }
+
+  /**
+   * The request a loop's next call sends: Pi's context of its conversation, laid in the runner's
+   * opening and words. It is what the runner's copy holds, since the gate wrote what differed (a
+   * difference left is a fault of the harness's, and the request is not made), and it is sent as the
+   * runner's own copies of those messages, the same in everything a request sends: what the runner
+   * counts and marks for the provider's cache finds them as it made them.
+   */
+  async laid(loop: SeatWork): Promise<Message[]> {
+    const view = await (await this.#conversation(loop.conversation, this.own)).context(this.own);
+    const { record, wanted } = this.#compared(view, loop);
+    const spans = spansBetween(record.messages, wanted);
+    const first = spans[0];
+    if (first !== undefined) throw new Error(`The request laid from the conversation's record differs from the agent's work at message ${first.from} of ${record.messages.length}: the record holds ${JSON.stringify(record.messages.slice(first.from, first.to)).slice(0, 400)}, the work ${JSON.stringify(first.messages).slice(0, 400)}.`);
+    const opening = loop.laidNow().opening;
+    return [...(opening !== undefined ? [opening] : []), ...wanted];
+  }
+
+  /** Pi's context laid in the loop's opening and words, the part of it after the opening, and what the runner holds there now. */
+  #compared(view: ContextView, loop: SeatWork): { record: LaidRequest; wanted: Message[] } {
+    const now = loop.laidNow();
+    const laid = requestLaid(view, { first: true, openingMessage: now.opening ?? null, keyOf: () => undefined, notices: undefined, words: loop.words() });
+    const from = now.opening !== undefined ? 1 : 0;
+    const record = { messages: laid.messages.slice(from), sources: laid.sources.slice(from) };
+    return { record, wanted: [...now.fixed, ...now.work].filter(sent) };
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -920,11 +1114,10 @@ export class Seat {
    * that call: it sees the caller's entries up to that answer without a copy of them. With the
    * caller's work up to and with that answer, which it starts from. None outside a seat's tool call.
    */
-  async fork(callId: string): Promise<{ conversation: ConversationId; work: AgentMessage[] } | undefined> {
+  async fork(callId: string): Promise<{ conversation: ConversationId; work: Message[] } | undefined> {
     const call = this.#call();
     if (call === undefined) return undefined;
     const caller = call.loop;
-    await this.record(caller);
     const entries = await entriesOf(await this.#conversation(caller.conversation, call.context), call.context);
     const answer = entries.findLast((entry) => entry.kind === "pi.assistant" && (entry.model?.[0]?.role === "assistant" ? entry.model[0].content.some((part) => part.type === "toolCall" && part.id === callId) : false));
     if (answer === undefined) return undefined;
@@ -1003,10 +1196,10 @@ export class Seat {
     return (await db.get<{ busy: number }>("PRAGMA wal_checkpoint(TRUNCATE)"))?.busy === 0;
   }
 
-  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). A seat in memory has none to copy. */
+  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`copyInto`). A seat in memory has none to copy. */
   copyInto(to: string): Promise<void> {
     if (this.#db === undefined) return Promise.reject(new Error(`A seat in memory has no database to copy to ${to}.`));
-    return this.#db.copyInto(to);
+    return copyInto(this.#db, to);
   }
 
   /**
@@ -1057,7 +1250,8 @@ export class Seat {
   /**
    * Whether the conversation's run is one a restart left parked before its next request, waiting to be
    * taken up: once the open's own work on it is done (its cut calls answered), it has either parked
-   * at its gate or ended (a model call a restart cut ends, pi durable's retries being off on a seat).
+   * at its gate or ended (a call a restart cut is made again from the top, so its run parks at its
+   * gate; a run of an earlier build's model ends).
    * False where no run of it is under way, or a run of this process works on it.
    */
   async parked(conversation: ConversationId, context: Context): Promise<boolean> {
@@ -1095,13 +1289,13 @@ export class Seat {
   }
 
   /**
-   * One run of a loop's conversation: `messages` written first, then a run on its context, or the run
-   * a reopen found under way, waited for. `given`: the run begins from messages given to it
-   * beforehand (`rph.queued`, data its context does not hold). Under the seat's own context, whole:
-   * the runner that asked never waits on it past a stop (its stretch ends at the stop), and what the
-   * run did is recorded once it has ended.
+   * One run of a loop's conversation: what it starts with joined to its work and written to its
+   * record, then a run on its context; or the run a reopen found under way, waited for. A loop's
+   * first run writes what its begin asks before its own messages, in one commit (`#begin`). Under the
+   * seat's own context, whole: the runner that asked never waits on it past a stop (its stretch ends
+   * at the stop).
    */
-  async run(loop: DurableLoop, messages: AgentMessage[] | undefined, given = false): Promise<void> {
+  async run(loop: SeatWork, messages: Message[] | undefined): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
     await this.#ready.get(loop);
@@ -1113,34 +1307,32 @@ export class Seat {
       const about = this.#abouts.get(loop)?.();
       if (about !== undefined && this.kept) await this.#began(conversation, about);
       const written = (messages ?? []).filter(isMessage);
-      if (written.length > 0) {
-        this.#unfound.get(loop)?.inputs.push(...written);
-        await handle.submit({ type: "write", entry: { kind: INPUT, model: written } }, context);
-      }
+      const begin = this.#begins.get(loop);
+      this.#begins.delete(loop);
+      // What was followed up before the run starts, held back from its start and queued again once it is under way.
+      let held: Parameters<SeatWork["requeue"]>[0] = [];
       const live = await this.harness.snapshot(LiveDoc, conversation, context);
       if (live?.run !== undefined) {
-        // The run a restart left, taken up: it goes on from its gate in this loop, its conversation configured to the model its agent has now.
+        // The run a restart left, taken up: what it is given joins its work now, and its gate writes it to the record before its next request; it goes on from its gate in this loop, its conversation configured to the model its agent has now.
+        await loop.join(written, false);
+        for (const message of written) this.#written.add(message);
+        await loop.steerQueued();
         await this.#takeUp(conversation, context);
         await handle.waitForIdle(context);
-      }
-      // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
-      if (live?.run !== undefined && loop.state.messages.at(-1)?.role === "assistant") {
-        await this.record(loop);
-        return;
-      }
-      const last = loop.state.messages.at(-1);
-      // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context. A run that goes on with nothing written (no input, or an empty one) after the runner took its last answer out (cut to fit) has a context that still ends in it; so has one that goes on so after a restart from a context that ends in an answer cut to fit, which the rebuilt work leaves out.
-      if (last === undefined || last.role === "assistant" || (given && written.length === 0) || (written.length === 0 && (loop.answerTakenOut || (await endsInCut(handle, context))))) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
+        // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
+        if (loop.state.messages.at(-1)?.role === "assistant") return;
+      } else held = await this.#begin(loop, handle, begin, written, context);
       // The run is made in its agent's span where the seat keeps telemetry: Pi's trace of it is linked to that span.
       const go = async (submitIn: Context): Promise<void> => {
         const submitted = await handle.submit({ type: "continue" }, submitIn);
+        loop.requeue(held);
         await submitted.wait(context);
         await handle.waitForIdle(context);
       };
       const telemetry = this.telemetry?.context;
       if (telemetry !== undefined && loop.span !== undefined) await loop.span(telemetry, loop.conversation, (span) => go(withTelemetry(span, context)));
       else await go(context);
-      await this.record(loop);
+      await this.#keepWindow(loop);
     } finally {
       const left = (this.#taken.get(conversation) ?? 1) - 1;
       if (left > 0) this.#taken.set(conversation, left);
@@ -1150,6 +1342,45 @@ export class Seat {
         if (this.own.abortSignal?.aborted !== true) this.#ended(conversation);
       }
     }
+  }
+
+  /**
+   * What a new run writes before it is made, in one commit, and what it starts with joined to the
+   * work in the order Pi's context will hold it (`SeatWork.join`). At a loop's first run, what its
+   * begin asks: a fresh agent's work begins a new context of the conversation (Pi's head, where it
+   * holds entries already) with the run's fixed context, each message an input of its own
+   * (`data.fixed`); an earlier build's work is carried under a head of its own (`carriedDrafts`), the
+   * fixed context after the head. Then the run's own messages, each an input; where Pi keeps inputs
+   * queued for the run, which it places at the run's start, they are queued after those instead. A
+   * run whose work would give the model nothing to answer starts from an empty input, which no
+   * request sends.
+   */
+  async #begin(loop: SeatWork, handle: Conversation, begin: Begin | undefined, written: readonly Message[], context: Context): Promise<Parameters<SeatWork["requeue"]>[0]> {
+    const drafts: EntryDraft[] = [];
+    const fixed = loop
+      .laidNow()
+      .fixed.filter(isMessage)
+      .map((message): EntryDraft => ({ kind: INPUT, model: [message], data: { fixed: true } }));
+    if (begin?.from === "carry" || begin?.from === "carry-view") {
+      const [head, ...carried] = begin.from === "carry" ? carriedDrafts(begin.entries) : carriedViewDrafts(begin.work);
+      if (head !== undefined) drafts.push(head);
+      drafts.push(...fixed, ...carried);
+    } else if (begin?.from === "fresh") {
+      if ((await handle.context(context)).entries.length > 0) drafts.push({ kind: ResetEntry.kind, head: "self" });
+      drafts.push(...fixed);
+    }
+    const { joined, held } = await loop.join(written, true);
+    const after = joined > 0 && written.every((message) => message.role === "user");
+    if (!after) for (const message of written) drafts.push({ kind: INPUT, model: [message] });
+    const now = loop.laidNow();
+    const last = [...now.fixed, ...now.work].filter(sent).findLast((message) => message.role !== "system");
+    if (joined === 0 && last?.role !== "user" && last?.role !== "toolResult") drafts.push({ kind: INPUT, model: [{ role: "user", content: [], timestamp: Date.now() }] });
+    if (drafts.length > 0)
+      await handle.commit(async (tx) => {
+        for (const draft of drafts) await tx.appendEntry(handle.id, draft);
+      }, context);
+    if (after) for (const message of written) if (message.role === "user") await handle.submit({ type: "input", content: message.content, startsRun: false, onAbort: "keep", entry: { kind: INPUT } }, context);
+    return held;
   }
 
   /** A run of the conversation began in this process, of `about`: kept with its conversation, so a restart that cuts it finds what it was, and listed at work. */
@@ -1238,66 +1469,20 @@ export class Seat {
   }
 
   /**
-   * Writes a record of a loop's work where it is not the entries' own order (`view.ts`); with
-   * `start`, the work a fresh agent begins from, always, so that it begins from its own.
-   */
-  async record(loop: DurableLoop, start?: readonly AgentMessage[]): Promise<void> {
-    // Under the seat's own context: the record of an agent's work is written whoever stopped waiting for it.
-    const context = this.own;
-    const record = this.#records.get(loop);
-    const unfound = this.#unfound.get(loop);
-    if (record === undefined || unfound === undefined) return;
-    const handle = await this.#conversation(loop.conversation, context);
-    // A fresh agent's start is written as it is: nothing of the conversation before it is its work, so nothing of it is read.
-    const entries = start === undefined ? await entriesOf(handle, context, record.at) : [];
-    const found = natural(entries);
-    for (const { message, item } of found) {
-      if (item.e <= record.scanned) continue;
-      if (message.role === "toolResult") {
-        const own = loop.state.messages.find((one) => one.role === "toolResult" && one.toolCallId === message.toolCallId);
-        if (own !== undefined) this.#items.set(own, item);
-        continue;
-      }
-      const queue = message.role === "assistant" ? unfound.answers : unfound.inputs;
-      const own = queue.shift();
-      if (own !== undefined) this.#items.set(own, item);
-    }
-    for (const entry of entries) record.scanned = Math.max(record.scanned, entry.id);
-    // An answer stopped before anything of it came is no part of the work: the runner settles it out, and no record holds it meanwhile.
-    const work = (start ?? loop.state.messages).filter((message) => isMessage(message) && !isEmptyAnswer(message));
-    const items: Item[] = work.map((message) => this.#items.get(message) ?? { m: message });
-    const now = JSON.stringify(items);
-    if (start === undefined && now === JSON.stringify([...record.base, ...found.map(({ item }) => item)])) return;
-    // The messages given at work that its work holds now, by their ids, with those an earlier record named: none of them goes in again after a reopen.
-    const placed = start !== undefined ? [] : [...new Set([...record.placed, ...work.flatMap((message) => this.#given.get(message) ?? [])])];
-    const entry = await handle.submit({ type: "write", entry: { kind: VIEW, data: json({ items, placed, ...(start !== undefined ? { fresh: true } : {}) }) } }, context);
-    const status = await entry.status(context);
-    record.at = "entry" in status && typeof status.entry === "number" ? status.entry : ((await entriesOf(handle, context, record.at)).findLast((one) => one.kind === VIEW)?.id ?? record.at);
-    record.scanned = Math.max(record.scanned, record.at);
-    record.base = items;
-    record.placed = placed;
-  }
-
-  /**
    * A call outside a loop's runs' requests spent `usage` (a warm read of its last request, a picture a
    * tool of its drew, a classifier's answer to a question about what it wrote): kept in its
    * conversation's ledger (`pi.usage`) in the models' part, as the requests of its runs are, under the
    * model it was asked of (a warm read's, the one its conversation is configured to), in a commit of its
    * own under the seat's own context.
    */
-  spent(loop: DurableLoop, usage: PiUsage, aside: SpentAside): void {
+  spent(loop: SeatWork, usage: PiUsage, aside: SpentAside): void {
     const { provider, id } = loop.configuredModel;
     const key = aside.of === "warm" ? `${provider}/${id}` : aside.model;
     void this.harness.commit((tx) => recordUsage(tx, loop.conversation, "models", key, usage), this.own).catch((error: unknown) => this.#unkept?.(loop.conversation, aside.of, error));
   }
 
-  /** Notes an answer of a loop's that ended whole: pi durable keeps it as an entry, which a record finds it by. */
-  answered(loop: DurableLoop, message: AgentMessage): void {
-    this.#unfound.get(loop)?.answers.push(message);
-  }
-
   /** Runs `work` as the tool call `api` is, under `context`, the call's own: what it starts beneath itself is owned by the call. */
-  inCall<T>(api: ToolExecutionApi, loop: DurableLoop, context: Context, work: () => Promise<T>): Promise<T> {
+  inCall<T>(api: ToolExecutionApi, loop: SeatWork, context: Context, work: () => Promise<T>): Promise<T> {
     return CALLS.run({ seat: this, api, loop, context }, work);
   }
 
@@ -1327,10 +1512,10 @@ export class Seat {
 
   /**
    * A loop's conversation offers its agent's tools as its agent holds them, through the wraps of its
-   * own extension (`#wrapsOf`), exactly those and in its definition's order; a fresh loop's work
-   * begins with a record of what it starts from (`fresh`). Under the seat's own context: its run waits on it.
+   * own extension (`#wrapsOf`), exactly those and in its definition's order. Under the seat's own
+   * context: its run waits on it.
    */
-  async #prepare(loop: DurableLoop, fresh: readonly AgentMessage[] | undefined): Promise<void> {
+  async #prepare(loop: SeatWork): Promise<void> {
     const context = this.own;
     let added = false;
     for (const tool of loop.tools) {
@@ -1358,7 +1543,6 @@ export class Seat {
     const tools = [...own, ...found.flatMap((name) => this.#tools.get(name) ?? [])];
     await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps] } }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
-    if (fresh !== undefined) await this.record(loop, fresh);
   }
 
   /**
@@ -1379,6 +1563,8 @@ export class Seat {
             ...tool,
             description: as.description,
             parameters: as.parameters,
+            // A list given as text read as the list, by the schema the agent holds, before Pi checks the call.
+            prepareArguments: (args) => listsRead(as.parameters, args),
             // What the agent was handed without never reaches the tool: an argument its file leaves out that the call sent anyway is dropped and the answer says so; one the harness added is the gate's.
             execute: async (args, api, context) => {
               const handed = handedOnly(as, argumentsOf(args));
@@ -1446,12 +1632,12 @@ export class Seat {
   }
 
   /** The loop of a conversation, made in this process; waited for where none is made yet (a call a restart left to run again, whose work is taken up later), as long as `context` lets it wait. */
-  async #loopFor(conversation: ConversationId, context: Context): Promise<DurableLoop> {
+  async #loopFor(conversation: ConversationId, context: Context): Promise<SeatWork> {
     const loop = this.#loops.get(conversation);
     if (loop !== undefined) return loop;
     let made = this.#made.get(conversation);
     if (made === undefined) {
-      made = Promise.withResolvers<DurableLoop>();
+      made = Promise.withResolvers<SeatWork>();
       this.#made.set(conversation, made);
     }
     // Its run waits there, as it stood, for a run of this process to take it up: parked, as one at its gate is (its call's question, where it waits on one, told again once it is).
@@ -1464,7 +1650,7 @@ export class Seat {
    * `executeTool`, awaited): registered as every agent of the run is declared it, and enabled for the
    * loop's conversation (never offered to its model), so Pi resolves it among the tools a call may call.
    */
-  async found(loop: DurableLoop, callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall> {
+  async found(loop: SeatWork, callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall> {
     const call = this.#call();
     if (call === undefined || call.api.callId !== callId) throw new Error(`A found tool runs inside its carrier's call ${callId}, which is not the call being run.`);
     if (this.#tools.get(tool.name) === undefined) {
@@ -1626,18 +1812,18 @@ export class Seat {
   }
 
   /** The tools of a loop's own list its conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. A tool a search loaded is declared where it was loaded, never in the opening. */
-  async declared(loop: DurableLoop): Promise<Tool[]> {
+  async declared(loop: SeatWork): Promise<Tool[]> {
     await this.#ready.get(loop);
     const handle = await this.#conversation(loop.conversation, this.own);
     return (await handle.agent(this.own)).tools.filter((tool) => loop.tools.some((one) => one.name === tool.name)).map((tool) => toToolDeclaration(tool));
   }
 
   /**
-   * Makes `tools`, loaded by a search, a loop's besides its own list (`AgentLoop.load`): each
+   * Makes `tools`, loaded by a search, a loop's besides its own list (`AgentWork.load`): each
    * registered as every agent of the run is declared it, kept for a seat opened again, and enabled for
    * the conversation. Gives each as a request declares it.
    */
-  async load(loop: DurableLoop, tools: readonly LoopHeldTool[]): Promise<Tool[]> {
+  async load(loop: SeatWork, tools: readonly LoopHeldTool[]): Promise<Tool[]> {
     await this.#ready.get(loop);
     let added = false;
     for (const tool of tools) {
@@ -1661,8 +1847,8 @@ export class Seat {
     });
   }
 
-  /** The tools loaded by search a loop's model is offered now besides its own list, in order (`AgentLoop.offer`). */
-  async offer(loop: DurableLoop, names: readonly string[]): Promise<void> {
+  /** The tools loaded by search a loop's model is offered now besides its own list, in order (`AgentWork.offer`). */
+  async offer(loop: SeatWork, names: readonly string[]): Promise<void> {
     await this.#ready.get(loop);
     const handle = await this.#conversation(loop.conversation, this.own);
     await handle.configure({ modelTools: [...loop.tools.map((tool) => tool.name), ...names].flatMap((name) => this.#tools.get(name) ?? []) }, this.own);
@@ -1677,7 +1863,7 @@ export class Seat {
         hooks: [
           hook(GenerationTask, {
             // The gate before each request: a run no run of this process works on (one a restart left) parks here until one takes it up (`run`). The count is read before the run is, so a take-up between them still wakes the park.
-            beforeTurn: async (_turn, api) => {
+            beforeTurn: async (_turn, api, hookContext) => {
               const conversation = api.conversationId;
               const key = this.#gateKey(conversation);
               if (!this.#taken.has(conversation)) {
@@ -1688,7 +1874,10 @@ export class Seat {
               const held = this.#loops.get(conversation)?.heldAt?.();
               if (held === undefined) {
                 this.#unheld(conversation);
-                return undefined;
+                // The runner's steps before the request, and what they put in place written to the record: the gate waits for Pi to place it, and passes when asked again.
+                const loop = this.#loops.get(conversation);
+                const wrote = loop !== undefined ? await awaitWithContext(loop.gate(), hookContext) : false;
+                return wrote ? { sleep: { until: api.now() } } : undefined;
               }
               const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
               this.#heldAt(conversation, held.reason);
@@ -1701,9 +1890,10 @@ export class Seat {
               // A list of what is at work that the store refused is written again, round after round, until one is kept.
               if (this.#listUnkept) await this.#changed();
               try {
+                // A request a restart cut, made again now (`restarted`): its run is told so first, with what Pi kept of its answer.
+                const restart = await restartedBefore(api, hookContext);
                 // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
-                const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
-                await this.record(loop);
+                const messages = await awaitWithContext(loop.beforeRequest(restart), hookContext);
                 return { messages };
               } catch (error) {
                 if (hookContext.abortSignal?.aborted === true) throw error;
@@ -1722,13 +1912,32 @@ export class Seat {
                 Object.assign(doc, { times: 0 });
               }, this.own);
             },
-            afterTools: async (_assistant, _results, api) => {
+            afterTools: async (_assistant, results, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
-              return (await loop.afterTools()) ? { tasks: [hookTask(END, null)] } : undefined;
+              // The round's results as Pi keeps them: what of them its work never heard (a call Pi ended at an open, before the work was made) is answered from them.
+              const entries = (await Promise.all(results.map((id) => api.entry(id, hookContext)))).flatMap((entry) => (entry !== undefined ? [entry] : []));
+              return (await loop.afterTools(entries)) ? { tasks: [hookTask(END, null)] } : undefined;
             },
-            // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Any other failed attempt of a run of this process's is left to pi durable's own policy. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
-            onFailedAttempt: async (failure, api) => (failure.interrupted === true || !this.#taken.has(api.conversationId) ? { retry: true, delayMs: 0 } : undefined),
+            // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Every other failed try is its runner's to decide (`SeatWork.failed`), with the tries before it in this row as Pi's record of the run keeps them; the wait it answers is Pi's durable sleep. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
+            onFailedAttempt: async (failure, api, hookContext) => {
+              const conversation = api.conversationId;
+              // A request a restart cut is no failure of its connection: it is made again at once, with no switch and outside the count of retries, and the attempt that makes it again knows it by Pi's record of its run (`RESTARTED`).
+              if (failure.interrupted === true) {
+                await api.memo(`${RESTARTED}${failure.attempt}`, true, hookContext);
+                return { retry: true, delayMs: 0 };
+              }
+              if (!this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
+              const work = this.#loops.get(conversation);
+              if (work === undefined) return { retry: false };
+              // What the decision waits on (the run's point making room, 4.86's) ends with its invocation, so a close of the seat is not held up by it: the try is then made again at once by the run that takes it up.
+              try {
+                return await awaitWithContext(work.failed(await rowOf(api, hookContext)), hookContext);
+              } catch (error) {
+                if (hookContext.abortSignal?.aborted === true) return { retry: true, delayMs: 0 };
+                throw error;
+              }
+            },
             onYield: async (answer, api) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
@@ -1801,6 +2010,8 @@ export class Seat {
       name: held.name,
       description: held.general.description,
       parameters: held.general.parameters,
+      // A list given as text read as the list, before Pi checks the call (Pi's own means for it).
+      prepareArguments: (args) => listsRead(held.general.parameters, args),
       deferred: true,
       replay: held.replay ?? "unsafe",
       // A program's alone (code mode's model calls) is kept from the model by Pi. One the model alone calls is kept from a script by the harness (`LoopToolCtx.scriptMay`, the runner's steps), not by Pi, whose nested calls also carry a tool the model reaches through `tool_use`.
@@ -1824,13 +2035,13 @@ export class Seat {
    * Configures a loop's conversation to the model its agent runs on and the level its calls are sent at
    * (null: the provider's own default), once its tools are offered: a change applies from its next request.
    */
-  async configure(loop: DurableLoop, change: Pick<AgentChange, "model" | "thinkingLevel">): Promise<void> {
+  async configure(loop: SeatWork, change: Pick<AgentChange, "model" | "thinkingLevel">): Promise<void> {
     await this.#ready.get(loop);
     const handle = await this.#conversation(loop.conversation, this.own);
     await handle.configure(change, this.own);
   }
 
-  /** A request pi durable makes on a conversation's model: the loop of the conversation whose provider session it names makes it (task 4.85 moves this into pi durable's hooks). */
+  /** A request pi durable makes on a conversation's model: the work of the conversation whose provider session it names gives it the connection's stream with what its run asks of the call; one no work of this process makes ends unmade. */
   #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
     for (const loop of this.#loops.values()) if (loop.provider === session) return loop.stream(options);
@@ -1859,10 +2070,168 @@ function argumentsOf(value: unknown): JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as JsonObject) : {};
 }
 
-/** A record as pi durable stores it: JSON, which every message is. */
-function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObject {
-  const parsed: JsonObject = JSON.parse(JSON.stringify(value));
-  return parsed;
+/**
+ * What a window kept, as its conversation's record keeps it (`WINDOW`'s data): the state, each
+ * thing's text named by its sha-256 in hex (`textHash`) and written once in the record, in the entry
+ * that first names it (`texts`, by hash); the point of the work it was kept at; and whether only
+ * sizes changed. `known`: the hashes of the texts the record holds already, which this adds to. A
+ * thing whose text could not be read back keeps naming its hash, so a later read tries it again.
+ */
+function keptData(held: KeptHeld | undefined, known: Set<string>): JsonObject | undefined {
+  if (held === undefined) return undefined;
+  const texts: JsonObject = {};
+  const things = (Array.isArray(held.state.things) ? held.state.things : []).map((thing): JsonValue => {
+    if (typeof thing !== "object" || thing === null || Array.isArray(thing)) return thing;
+    const { text, unreadable: _unreadable, ...rest } = thing;
+    if (typeof text !== "string") return rest;
+    const hash = createHash("sha256").update(text, "utf8").digest("hex");
+    if (!known.has(hash)) {
+      texts[hash] = text;
+      known.add(hash);
+    }
+    return { ...rest, textHash: hash };
+  });
+  return { kept: { ...held.state, things }, ...(Object.keys(texts).length > 0 ? { texts } : {}), ...(held.at !== undefined ? { at: held.at } : {}), ...(held.sizesOnly ? { sizesOnly: true } : {}) };
+}
+
+/** Every text the record's kept windows name, by its hash (`WINDOW`'s `texts`). */
+export function textsIn(entries: readonly EntryRecord[]): Map<string, string> {
+  const texts = new Map<string, string>();
+  for (const entry of entries) {
+    const data = entry.kind === WINDOW ? entry.data : undefined;
+    const written = typeof data === "object" && data !== null && !Array.isArray(data) ? data.texts : undefined;
+    if (typeof written !== "object" || written === null || Array.isArray(written)) continue;
+    for (const [hash, text] of Object.entries(written)) if (typeof text === "string") texts.set(hash, text);
+  }
+  return texts;
+}
+
+/**
+ * A window's state as a `WINDOW` entry keeps it (`keptData`), each thing's text read by its hash
+ * from `texts` (`textsIn`); one the record holds no text for stays listed, unreadable, naming its
+ * hash, and cannot be brought back while that lasts.
+ */
+export function keptState(data: JsonObject, texts: ReadonlyMap<string, string>): KeptWindow {
+  const kept = JSON.parse(JSON.stringify(data.kept)) as { things?: unknown };
+  for (const thing of Array.isArray(kept.things) ? kept.things : []) {
+    if (typeof thing !== "object" || thing === null || typeof thing.textHash !== "string") continue;
+    const text = texts.get(thing.textHash);
+    if (text === undefined) thing.unreadable = true;
+    else {
+      delete thing.textHash;
+      thing.text = text;
+    }
+  }
+  return kept as unknown as KeptWindow;
+}
+
+/** A message the record's copy of the work holds as the runner's does: none that failed or was stopped (Pi leaves those out of its context), and no answer stopped before anything of it came. */
+function sent(message: Message): boolean {
+  if (!isMessage(message) || isEmptyAnswer(message)) return false;
+  return message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted");
+}
+
+/**
+ * How many messages at the front of Pi's context, as a request lays it (`requestLaid`, without an
+ * opening), are the run's fixed context: as the newest gate that wrote the context counted them
+ * (`WINDOW`'s `fixed`; its edits may have put them in any entry), or where none did, those of the
+ * entries a fresh agent's first run writes them in (`data.fixed`).
+ */
+function fixedCount(view: ContextView, laid: LaidRequest): number {
+  for (const entry of view.entries.toReversed()) {
+    const data = entry.kind === WINDOW ? entry.data : undefined;
+    if (typeof data === "object" && data !== null && !Array.isArray(data) && typeof data.fixed === "number") return data.fixed;
+  }
+  const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+  let count = 0;
+  for (const source of laid.sources) {
+    const entry = source !== undefined && "entry" in source ? entries.get(source.entry) : undefined;
+    const data = entry?.data;
+    const fixed = entry?.kind === ResetEntry.kind || (typeof data === "object" && data !== null && !Array.isArray(data) && data.fixed === true);
+    if (!fixed) break;
+    count += 1;
+  }
+  return count;
+}
+
+/** How an input was given (`data.as`): a steer, a follow-up, a message that begins a run of its own. */
+function givenAs(entry: { data?: unknown } | undefined): unknown {
+  const data = entry?.data;
+  return typeof data === "object" && data !== null && !Array.isArray(data) && "as" in data ? data.as : undefined;
+}
+
+/**
+ * The agent's work as Pi's context of its conversation holds it, laid as its requests lay it
+ * (`requestLaid`), without an opening and without the run's fixed context (`fixedCount`), each
+ * message with where it came from; each result Pi Durable ended as cut off marked for the loop's
+ * words (`CUT_RESULTS`). A result Pi made up for a call whose task still works (`under`) is none:
+ * the call's own comes, at its round's end.
+ */
+function workLaid(view: ContextView, under: ReadonlySet<string>): { message: Message; source: LaidRequest["sources"][number] }[] {
+  const laid = requestLaid(view, { first: true, openingMessage: null, keyOf: () => undefined, notices: undefined, words: {}, cut: (message) => CUT_RESULTS.add(message) });
+  const fixed = fixedCount(view, laid);
+  return laid.messages.flatMap((message, at) => {
+    const source = laid.sources[at];
+    return at >= fixed && (source === undefined || !("of" in source) || message.role !== "toolResult" || !under.has(message.toolCallId)) ? [{ message, source }] : [];
+  });
+}
+
+function laidWork(view: ContextView, under: ReadonlySet<string> = new Set()): Message[] {
+  return workLaid(view, under).map(({ message }) => message);
+}
+
+/**
+ * The agent's work as Pi's context of its conversation holds it (`workLaid`), as items of the
+ * conversation: each message an entry holds as it was written, by its place; any other whole (one
+ * an edit put in place, a result Pi made up).
+ */
+export function workItems(view: ContextView, under: ReadonlySet<string>): Item[] {
+  const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
+  return workLaid(view, under).map(({ message, source }): Item => {
+    const entry = source !== undefined && "entry" in source ? entries.get(source.entry) : undefined;
+    const sentAs = sentOf(message);
+    const i = entry?.model?.findIndex((_, place) => {
+      const own = messageOf(entry, place);
+      return own !== undefined && sentOf(own) === sentAs;
+    });
+    return entry !== undefined && i !== undefined && i >= 0 ? { e: entry.id, i } : { m: message };
+  });
+}
+
+/**
+ * Work rebuilt from an earlier build's records with a result after every call, in the order of the
+ * calls, as Pi's context of it holds it once it is carried: Pi makes one up for a call that has none
+ * (the earlier build's run was cut in it), which the request hook lays in the runner's words for a
+ * call stopped before it finished (marked here, `CUT_RESULTS`), or empty after an answer cut at its
+ * length limit, as the runner answers those.
+ */
+function everyResult(work: readonly Message[]): Message[] {
+  const out: Message[] = [];
+  for (let at = 0; at < work.length; at += 1) {
+    const message = work[at];
+    if (message === undefined) continue;
+    out.push(message);
+    if (message.role !== "assistant") continue;
+    const calls = message.content.filter((part): part is ToolCall => part.type === "toolCall");
+    if (calls.length === 0) continue;
+    const results = new Map<string, Message>();
+    let end = at + 1;
+    for (let next = work[end]; next?.role === "toolResult"; next = work[(end += 1)]) results.set(next.toolCallId, next);
+    for (const call of calls) {
+      const result = results.get(call.id);
+      results.delete(call.id);
+      if (result !== undefined) {
+        out.push(result);
+        continue;
+      }
+      const made: ToolResultMessage = { role: "toolResult", toolCallId: call.id, toolName: call.name, content: [], isError: true, timestamp: message.timestamp };
+      if (message.stopReason !== "length") CUT_RESULTS.add(made);
+      out.push(made);
+    }
+    out.push(...results.values());
+    at = end - 1;
+  }
+  return out;
 }
 
 /** What the seat's own answer to a request no loop makes says it is (`unclaimed`): pi durable keeps it as the failed answer's error. */
@@ -1878,12 +2247,12 @@ export function unclaimedAnswer(message: { role: string; stopReason?: string; er
  * model a conversation is configured to that they do not list is found as a loop of the seat holds
  * it (its agent's model, under a connection removed while it works, or the rig's in a test); and every
  * request handed to `stream`, which gives it to the loop of the conversation that makes it. A loop's
- * model is the one its conversation was last configured to (`DurableLoop.configuredModel`): a request
+ * model is the one its conversation was last configured to (`SeatWork.configuredModel`): a request
  * of its own may go on another (a setting's model for one call), which pi durable never asks for.
  * A model a loop is configured to carries that loop's count (`Model.estimate`) as it stands when pi
  * durable asks for it, so that its threshold and its cut count as the harness does.
  */
-export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<DurableLoop, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
+export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<SeatWork, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {
@@ -1920,6 +2289,69 @@ export function seatModels(user: (() => Models) | undefined, loops: () => Iterab
       return typeof value === "function" ? value.bind(models) : value;
     },
   });
+}
+
+/**
+ * The row of tries before the one Pi asks about: the failed answers its generation task appended
+ * since the last answer, input or result of its conversation, oldest first, as Pi's record keeps them
+ * (each with what the model layer knew of it, `FACTS`). The lines it appended for the next try (a
+ * go-on line, a rule's) and the seat's own records between them are passed over, and so is the
+ * seat's own answer to a request no work made (`unclaimed`), which was no try.
+ */
+async function rowOf(api: HookApi, context: Context): Promise<AssistantMessage[]> {
+  const row: AssistantMessage[] = [];
+  let cursor: Cursor | undefined;
+  for (;;) {
+    const page = await api.entries({ order: "descending" }, ROW_PAGE, cursor, context);
+    for (const entry of page.items) {
+      const message = entry.model?.[0];
+      if (message === undefined || (UserEntry.is(entry) && entry.byTaskId === api.taskId)) continue;
+      if (!AssistantEntry.is(entry) || entry.byTaskId !== api.taskId || message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted")) return row;
+      if (!unclaimedAnswer(message)) row.unshift(message);
+    }
+    if (page.next === undefined) return row;
+    cursor = page.next;
+  }
+}
+
+/** The memo of a generation task, by the attempt it names, that marks that attempt as a request a restart cut: Pi's record holds no entry of such a try where nothing of its answer had come. */
+const RESTARTED = "rph.restarted.";
+
+/**
+ * Whether the request about to be made makes again one a restart cut (the attempt before it is
+ * marked `RESTARTED`), and what Pi kept of that request's answer, where anything of it had come:
+ * none where it is not.
+ */
+async function restartedBefore(api: HookApi, context: Context): Promise<{ partial?: AssistantMessage } | undefined> {
+  const attempt = (await api.snapshot(LiveDoc, api.conversationId, context))?.generation?.attempt;
+  if (attempt === undefined || attempt < 2 || (await api.memo<boolean>(`${RESTARTED}${attempt - 1}`, context)) !== true) return undefined;
+  const last = (await rowOf(api, context)).at(-1);
+  return last !== undefined && last.stopReason === "aborted" && !wasCut(last) ? { partial: last } : {};
+}
+
+/** How many entries a read of a row of tries asks for at a time (`rowOf`). */
+const ROW_PAGE = 16;
+
+/** Pi's retry policy from the user's terms for making a failed call again, the shipped ones where none are given (`SeatOptions.retry`). */
+function retryPolicy(terms: RetryTerms = retryTermsOf(DEFAULT_SETTINGS.model)): { enabled: true; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
+  return { enabled: true, maxRetries: terms.retries, baseDelayMs: terms.wait, maxAgentDelayMs: terms.most };
+}
+
+/**
+ * Pi's `setTimer` on the host's clock: a timer that paces or wakes work (a sleeping task's wake, a
+ * deferred commit's store) is armed on that clock; one that only frees memory is a timer of the
+ * process, unreferenced so that it never keeps the process alive, as Pi's own `nativeTimer` arms it.
+ */
+function timerOn(clock: LoopClock): SetTimer {
+  return (callback, delayMs, { background }) => {
+    if (background) {
+      const timer = setTimeout(callback, delayMs);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    }
+    const handle = clock.setTimeout(callback, delayMs);
+    return () => clock.clearTimeout(handle);
+  };
 }
 
 /**

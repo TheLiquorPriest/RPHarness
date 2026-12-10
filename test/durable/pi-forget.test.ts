@@ -1,5 +1,5 @@
 // The removal of conversations the patch of pi durable proposes (P-forget, task 4.112), in the form of
-// Pi's own tests: `Harness.forget()` over the harness's SQLite adapter, Pi's storage
+// Pi's own tests: `Harness.forget()` over Pi's SQLite adapter, prepared as a seat opens it, Pi's storage
 // suite with its new cases over that adapter and over Pi's memory storage. A removal takes a conversation and
 // everything owned beneath it; a fork of it that stays reads as before, after a reopen too; nothing of another
 // conversation goes; no id is minted again; work under way refuses it and removes nothing; a plan removes nothing; a
@@ -7,10 +7,10 @@
 // given by its parent as before, whatever the document's fork policy, after a reopen too, and a fork of it made after
 // the removal at an entry its forgotten parent wrote is given that parent's documents as of that entry. And the
 // conversations that stay go on across a removal: a run's writes before and after it both stand, a watch opened
-// before it hears a write after it, and a held change is kept; on the harness's SQLite adapter and on Pi's memory
+// before it hears a write after it, and a held change is kept; on Pi's SQLite adapter, prepared as a seat opens it and on Pi's memory
 // storage. Nothing of what went is read through the Session after it, without a reopen; and a task that stays and
 // still reads the outcome of a task of what would go, which it waited on, holds the removal. Every text is invented.
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,7 +24,7 @@ import { type Conversation, type ConversationId, createRegistry, defineDoc, defi
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
-import { openBunSqlite } from "../../src/durable/sqlite";
+import { openSeatDatabase } from "../../src/durable/sqlite";
 
 const context = BACKGROUND_CONTEXT;
 let dir: string | undefined;
@@ -33,10 +33,10 @@ afterEach(async () => {
   dir = undefined;
 });
 
-registerStorageConformance({ describe, expect, it } as never, "the harness's SQLite adapter, with forget", async (run) => {
+registerStorageConformance({ describe, expect, it } as never, "Pi's SQLite adapter, prepared as a seat opens it, with forget", async (run) => {
   const where = await mkdtemp(join(tmpdir(), "rph-forget-suite-"));
   try {
-    await run(await SqliteStorage.open(openBunSqlite(join(where, "suite.sqlite"), { synchronous: "normal" })));
+    await run(await SqliteStorage.open(openSeatDatabase(join(where, "suite.sqlite"), { synchronous: "normal" })));
   } finally {
     await rm(where, { recursive: true, force: true });
   }
@@ -107,7 +107,7 @@ const tallying = new Map<ConversationId, (n: number) => void>();
 
 /** A Harness over the database at `file`, its model answering a call of `spawn` and then text, or holding where `held` says. */
 async function opened(file: string, held?: Promise<void>): Promise<Harness> {
-  return openedOn(await SqliteStorage.open(openBunSqlite(file, { synchronous: "normal" })), held);
+  return openedOn(await SqliteStorage.open(openSeatDatabase(file, { synchronous: "normal" })), held);
 }
 
 /** A Harness over `storage`, as `opened` makes one, with `tally` beside `spawn`, its model asked to tally waiting where `held` says. */
@@ -242,7 +242,7 @@ test("a removal whose transaction fails leaves every record of every conversatio
   const conversations = (await harness.commit((tx) => tx.scanConversations({}, 100), context)).items;
   await harness.close(context);
 
-  const storage = await SqliteStorage.open(failingDeletes(openBunSqlite(file, { synchronous: "normal" })));
+  const storage = await SqliteStorage.open(failingDeletes(openSeatDatabase(file, { synchronous: "normal" })));
   await expect(storage.forget([{ id: gone.id }], context)).rejects.toThrow("Fixture: the disk failed.");
   await storage.close(context);
 
@@ -262,7 +262,7 @@ test("a read-only Harness forgets nothing", async () => {
   const kept = await made(harness);
   await said(kept, "Fixture: kept.");
   await harness.close(context);
-  const db = openBunSqlite(file, { synchronous: "normal", readOnly: true });
+  const db = openSeatDatabase(file, { synchronous: "normal", readOnly: true });
   const reader = await Harness.open(await SqliteStorage.open(db), { models: createModels(), registry: createRegistry(), readOnly: true }, context);
   try {
     await expect(reader.forget([kept.id], undefined, context)).rejects.toThrow();
@@ -325,7 +325,7 @@ test("a fork that never wrote its parent's documents reads each, of every fork p
 });
 
 describe.each([
-  ["the harness's SQLite adapter", async (where: string): Promise<Storage> => SqliteStorage.open(openBunSqlite(join(where, "chat.sqlite"), { synchronous: "normal" }))],
+  ["Pi's SQLite adapter, prepared as a seat opens it", async (where: string): Promise<Storage> => SqliteStorage.open(openSeatDatabase(join(where, "chat.sqlite"), { synchronous: "normal" }))],
   ["Pi's memory storage", async (): Promise<Storage> => new MemoryStorage()],
 ] as const)("the conversations that stay go on across a forget, on %s", (name, storageAt) => {
   test("another conversation's run that writes its document before and after a forget ends with both writes", async () => {
@@ -492,10 +492,10 @@ const Alone = defineDoc<{ text: string }>({ kind: "fixture.alone", version: 1, s
 
 /** Rows of the database at `file`, of documents of `kind` keyed `key` and of their revisions, read as stored. */
 function rowsOf(file: string, kind: string, key: string): { documents: number; revisions: number } {
-  const db = new Database(file);
+  const db = new DatabaseSync(file);
   try {
-    const documents = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM documents WHERE kind = ? AND key_value = ?").get(kind, key)!.n;
-    const revisions = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM document_revisions WHERE document_id IN (SELECT id FROM documents WHERE kind = ? AND key_value = ?)").get(kind, key)!.n;
+    const documents = (db.prepare("SELECT COUNT(*) AS n FROM documents WHERE kind = ? AND key_value = ?").get(kind, key) as { n: number }).n;
+    const revisions = (db.prepare("SELECT COUNT(*) AS n FROM document_revisions WHERE document_id IN (SELECT id FROM documents WHERE kind = ? AND key_value = ?)").get(kind, key) as { n: number }).n;
     return { documents, revisions };
   } finally {
     db.close();

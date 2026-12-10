@@ -3,7 +3,7 @@
 // not on the agent's own model, which a stand-in connection's model may have taken the place of.
 // Everything here is invented.
 import { expect, test } from "bun:test";
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { AgentRef } from "../../src/contract";
 import { AgentRunner, RunTrace } from "../../src/loop";
@@ -23,7 +23,7 @@ test("a call broken off with no count, sent to a model priced other than the age
     (options as (SimpleStreamOptions & LayerOptions) | undefined)?.heard?.({ kind: "priced", price });
     return scripted.streamFn(model, context, options);
   };
-  const runner = new AgentRunner({ loop: await seated(), agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, limits: { calls: 1 } });
+  const runner = new AgentRunner({ loop: await seated(clock), agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, limits: { calls: 1 } });
   await clock.settle(runner.start({ messages: [user("Rule on the tide.")] }).done);
   const used = recorder.of("call_ended")[0]?.event;
   if (used?.kind !== "call_ended") throw new Error("no call ended");

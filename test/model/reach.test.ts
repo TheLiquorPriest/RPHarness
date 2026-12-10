@@ -12,7 +12,7 @@ import { fauxAssistantMessage, fauxProvider, normalizeContext } from "@earendil-
 import { SETTINGS } from "rp-harness/helpers";
 import type { Scope } from "../../src/contract";
 import type { AgentModel } from "../../src/model";
-import { failureOf } from "../../src/model/failure";
+import { failureOf, FACTS } from "../../src/model/failure";
 import { kinds, offerOf } from "../../src/model/kinds";
 import type { FakeClock } from "../../src/testing/rig";
 import type { Rig } from "./support";
@@ -183,7 +183,7 @@ describe("redirects", () => {
     const redirected = "the server answered with a redirect to another address, which isn't followed, so that the connection's key and headers never go with it: give the connection the address it moved to.";
     await expect(made.layer.api.models(USER, listing.id)).rejects.toThrow(`The server didn't list its models: ${redirected}`);
     const refused = await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK);
-    expect([refused.errorMessage, refused.diagnostics?.map((d) => d.type)]).toEqual([`The call wasn't made: ${redirected}`, ["redirected"]]);
+    expect([refused.errorMessage, refused.diagnostics?.filter((d) => d.type !== FACTS).map((d) => d.type)]).toEqual([`The call wasn't made: ${redirected}`, ["redirected"]]);
     // Every provider whose calls go through the layer's own fetch takes an address: all but Bedrock's, whose client takes none.
     expect(kinds().filter((kind) => !kind.takesAddress).map((kind) => kind.id)).toEqual(["amazon-bedrock"]);
     const offered = await Promise.all(kinds().filter((kind) => kind.takesAddress).map(offerOf));
@@ -250,7 +250,7 @@ describe("redirects", () => {
       globalThis.fetch = real;
     }
     expect(refused).toEqual([]);
-    expect([answer.stopReason, answer.diagnostics?.map((d) => d.type)]).toEqual(["error", ["redirected"]]);
+    expect([answer.stopReason, answer.diagnostics?.filter((d) => d.type !== FACTS).map((d) => d.type)]).toEqual(["error", ["redirected"]]);
     expect(asked).toEqual(["generativelanguage.googleapis.com"]);
     expect(reached).toEqual([]);
   });

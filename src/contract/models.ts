@@ -446,11 +446,17 @@ export interface PassResult {
 /**
  * Why a passed request has no answer: no connection to send it on; something in it the connection
  * cannot carry (never sent with a part dropped); the provider's failure; or the signal stopped it.
- * `detail` holds the provider's or the layer's own words.
+ * `detail` holds the provider's or the layer's own words, and is absent where there are none.
  */
 export interface PassError {
   code: "no-connection" | "not-carried" | "provider" | "stopped";
   detail?: string;
+  /**
+   * Set wherever `code` is `provider`: the kind of failure the layer judged the call's last try to
+   * have ended in, as `call_failed` names it for an agent's call. A host words it for its user in its
+   * own files. An answer its provider cut to fit, with nothing written, is `too-long`.
+   */
+  failure?: CallFailureKind;
 }
 
 /** Where a passed request's answer goes as it streams. It ends with exactly one `finish` or one `error`. */

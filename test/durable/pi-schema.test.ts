@@ -5,7 +5,7 @@
 // place refuses the open, changes nothing and leaves nothing of itself; a reader never moves a database on. The fixture
 // is copied out before it is opened, so the committed file is never written; as it is laid, each ledger
 // that names a model is given an earlier spend, so that what the next run adds to it shows. Every text is invented.
-import { constants, Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -41,10 +41,9 @@ async function laid(folder: string): Promise<string> {
   await mkdir(folder, { recursive: true });
   const file = join(folder, "rph.sqlite");
   await copyFile(FIXTURE, file);
-  const db = new Database(file);
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
   try {
-    db.query("UPDATE document_revisions SET content = ? WHERE content LIKE '%\"rig/scripted\"%' AND document_id IN (SELECT id FROM documents WHERE kind = '\"pi.usage\"')").run(JSON.stringify(SPENT));
+    db.prepare("UPDATE document_revisions SET content = ? WHERE content LIKE '%\"rig/scripted\"%' AND document_id IN (SELECT id FROM documents WHERE kind = '\"pi.usage\"')").run(JSON.stringify(SPENT));
   } finally {
     db.close();
   }
@@ -53,10 +52,9 @@ async function laid(folder: string): Promise<string> {
 
 /** A ledger's latest state, read once nothing holds the database. */
 function ledger(file: string, id: number): unknown {
-  const db = new Database(file);
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
   try {
-    return JSON.parse(db.query<{ content: string }, [number]>("SELECT content FROM document_revisions WHERE document_id = ? ORDER BY seq DESC LIMIT 1").get(id)!.content);
+    return JSON.parse((db.prepare("SELECT content FROM document_revisions WHERE document_id = ? ORDER BY seq DESC LIMIT 1").get(id) as { content: string }).content);
   } finally {
     db.close();
   }
@@ -64,13 +62,12 @@ function ledger(file: string, id: number): unknown {
 
 /** Reads a database that nothing holds: its schema version and every row of pi durable's tables. */
 function contents(file: string): { version: number | undefined; rows: Record<string, unknown[]> } {
-  const db = new Database(file);
-  // Its `-wal` and `-shm` go at the close, as the harness's own connections leave them.
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
+  // Its `-wal` and `-shm` go at the close, as a seat's own connection leaves them (`node:sqlite` leaves none of its own).
   try {
-    const version = db.query<{ version: number }, []>("SELECT version FROM durable_schema WHERE singleton = 1").get()?.version;
+    const version = (db.prepare("SELECT version FROM durable_schema WHERE singleton = 1").get() as { version: number } | undefined)?.version;
     const rows: Record<string, unknown[]> = {};
-    for (const table of TABLES) rows[table] = db.query(`SELECT * FROM ${table} ORDER BY rowid`).all();
+    for (const table of TABLES) rows[table] = db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
     return { version, rows };
   } finally {
     db.close();
@@ -199,10 +196,9 @@ test("a reader refuses a database below this pi durable's schema with seat_behin
 
 /** Writes to a database nothing holds, as an earlier build would. */
 function written(file: string, sql: string): void {
-  const db = new Database(file);
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
   try {
-    db.run(sql);
+    db.exec(sql);
   } finally {
     db.close();
   }

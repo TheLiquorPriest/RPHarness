@@ -307,9 +307,11 @@ export function caseNeeding(gives: KitGives, needs: readonly (keyof KitGives)[],
 }
 
 /**
- * The case every run of a part asks: the host gives what its run of the kit declares, and nothing
- * of these ports it does not declare, so a host that has one is held to it. A host that gives
- * `durable` gives standing sessions, since the harness runs them on any host that gives it.
+ * The cases every run of a part asks: the host gives what its run of the kit declares, and nothing
+ * of these ports it does not declare, so a host that has one is held to it (a host that gives
+ * `durable` gives standing sessions, since the harness runs them on any host that gives it); and a
+ * call that failed is made again inside the run it failed in, as Pi's retries make it, which an
+ * install of RPH without the patches it ships for Pi does not do.
  */
 export function gaveCases(make: KitFactory, gives: KitGives): void {
   test("the host gives the optional ports its run of the kit declares, and none it does not", async () => {
@@ -336,6 +338,14 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
       await rm(place, { recursive: true, force: true });
     }
   });
+
+  test("a call whose stream dropped is made again in the same run, and the turn's reply is released", () =>
+    played(make, { "kit-chief": [{ pieces: [], end: "cut" }, { pieces: [{ text: "<reply>Carried on.</reply>" }] }] }, async (play) => {
+      const outcome = await play.turn("kit-play-1", "kit-chief");
+      expect([outcome.status, play.models["kit-chief"]?.requests.length]).toEqual(["released", 2]);
+      expect(play.of("call_failed").map((record) => [record.event.failure, record.event.retried, record.event.tries])).toEqual([["connection", true, 1]]);
+    }),
+  );
 }
 
 /** The text of a tool's answer. */

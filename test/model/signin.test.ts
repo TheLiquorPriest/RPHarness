@@ -9,6 +9,7 @@
 // why for a while, and signing out forgets the tokens. Every choice of way a flow of the pin asks
 // holds one a page can finish, and no sign-in's address is read from the process's environment.
 
+import { FACTS } from "../../src/model/failure";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AuthInteraction, Message } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -167,7 +168,7 @@ describe("signing in to Anthropic", () => {
     const { r, connection } = await signInRig();
     await signIn(r);
     const answer = await call(await r.layer.agentModel({ user: USER, connectionId: connection, model: null, effort: "off" }), ASK);
-    expect([answer.errorMessage, answer.diagnostics?.map((d) => [d.type, d.details])]).toEqual(["The Anthropic sign-in couldn't be renewed: sign in again on the Connections page.", [["signin_unrenewed", { connection: "Claude sign-in", provider: "anthropic" }]]]);
+    expect([answer.errorMessage, answer.diagnostics?.filter((d) => d.type !== FACTS).map((d) => [d.type, d.details])]).toEqual(["The Anthropic sign-in couldn't be renewed: sign in again on the Connections page.", [["signin_unrenewed", { connection: "Claude sign-in", provider: "anthropic" }]]]);
     expect(r.sent).toEqual([]);
   });
 
@@ -234,7 +235,7 @@ describe("signing in to Anthropic", () => {
     expect(await r.layer.api.signIn(USER).state("anthropic")).toEqual({ provider: "anthropic", signedIn: false, until: null, flow: null, ended: null });
     expect(JSON.stringify(r.store.secretsDoc)).not.toContain("sk-ant-");
     const answer = await call(await r.layer.agentModel({ user: USER, connectionId: connection, model: null, effort: "off" }), ASK);
-    expect([answer.errorMessage, answer.diagnostics?.map((d) => [d.type, d.details])]).toEqual(['There is no sign-in to Anthropic, which the connection "Claude sign-in" uses: sign in on the Connections page.', [["no_signin", { connection: "Claude sign-in", provider: "anthropic" }]]]);
+    expect([answer.errorMessage, answer.diagnostics?.filter((d) => d.type !== FACTS).map((d) => [d.type, d.details])]).toEqual(['There is no sign-in to Anthropic, which the connection "Claude sign-in" uses: sign in on the Connections page.', [["no_signin", { connection: "Claude sign-in", provider: "anthropic" }]]]);
     expect(r.sent).toEqual([]);
   });
 });

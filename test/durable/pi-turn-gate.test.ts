@@ -15,7 +15,7 @@ import { createRegistry, defineExtension, defineSignal, GenerationTask, Harness,
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { obj } from "@earendil-works/pi-schema";
 // Bun's SQLite under Pi's storage, as the harness opens a seat; Pi's own tests open Node's.
-import { openBunSqlite } from "../../src/durable/sqlite";
+import { openSeatDatabase } from "../../src/durable/sqlite";
 
 const Go = defineSignal({ name: "test.go", version: 1, schema: obj({}) });
 
@@ -85,7 +85,7 @@ describe("beforeTurn", () => {
       const parked = goGate();
       const first = createRegistry();
       first.install(parked.extension);
-      const before = await chat(first, await SqliteStorage.open(openBunSqlite(file, { synchronous: "normal" })));
+      const before = await chat(first, await SqliteStorage.open(openSeatDatabase(file, { synchronous: "normal" })));
       await before.root.submit({ type: "input", content: "hello" }, context);
       await settle();
       expect(before.requests).toHaveLength(0);
@@ -95,7 +95,7 @@ describe("beforeTurn", () => {
       let asked = 0;
       const second = createRegistry();
       second.install(defineExtension({ name: "go-gate", hooks: [hook(GenerationTask, { beforeTurn: () => void (asked += 1) })] }));
-      const after = await chat(second, await SqliteStorage.open(openBunSqlite(file, { synchronous: "normal" })));
+      const after = await chat(second, await SqliteStorage.open(openSeatDatabase(file, { synchronous: "normal" })));
       after.faux.setResponses([after.answer("answered after the open") as never]);
       after.harness.resume();
       await after.root.waitForIdle(context);

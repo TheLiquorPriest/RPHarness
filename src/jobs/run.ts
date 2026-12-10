@@ -6,10 +6,10 @@
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
 import type { Watches } from "../harness/watches";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, ToolCtx, Usage } from "../contract";
+import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, StorePort, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { Fields, RuleMemory } from "../files/api";
 import type { OpenTurn } from "../harness/turn";
@@ -19,16 +19,19 @@ import type { LiveHub } from "../harness/live";
 import { lines, refusalFallback, type RunMeans, runMeans, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
-import type { DaySpend, UsageBook } from "../harness/usage";
+import { type DaySpend, storedUsage, type UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
 import type { External } from "../external";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import { joined } from "../agents/attachments";
+import type { CallsThrough, RunCall } from "../loop/types";
+import { addUsage } from "../loop/budget";
+import { keySegment } from "../keys";
 import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/book";
 import { keptWork } from "../sessions/work";
 import { answerUnanswered, cutAt, holdsCutOff, writesIn } from "../harness/resume";
 import { userMessage } from "../harness/prompt";
-import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
+import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import type { Ratios } from "../model/ratio";
 import { answer, fileFind, fileRead, fileWrite, type OwnTool, Registry, replyEdit, replyRelease, type ReplyWork, todo, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
@@ -131,7 +134,7 @@ export interface JobAsk {
    * without its thinking), cut back to a point where they name one, then the line `resumed_after`;
    * its first agent runs on the connection, model and effort they name.
    */
-  goOn?: { used: Usage; counted: Usage; more?: JobLimits; line?: string; resume?: JobResume };
+  goOn?: { used: Usage; counted: Usage; through?: CallsThrough; more?: JobLimits; line?: string; resume?: JobResume };
   /**
    * A run of a talk, not of a job (§13.4, build 2): its thread `scope.session`, with the agent
    * `call.agent` names. Its agent has no brief; it works on `loop`, its thread's conversation, which
@@ -144,7 +147,7 @@ export interface JobAsk {
    * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
   /** `untold`: what the open of the chat's database could not carry of its earlier databases, which this run of the talk tells on its trace (`HeldSeat.untold`). */
-  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
+  talk?: { loop: WorkMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -203,6 +206,16 @@ export interface PreparedJob {
   ruleMemory?(): RuleMemory;
   /** Runs it to its end. `hearing` is told what its agent writes, what all its agents have spent and each write any of them makes, as they happen; the signal stops every agent of it. */
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
+  /**
+   * The calls of the job's own agents that a restart cut off, read from their conversations' records
+   * as its run is taken up (`durable/spent.ts`). Those past the calls of each agent its record of its
+   * spend had counted (`JobSpent.through`) count in what its own agents spent and in what its limits
+   * count, as a call that ended does, and its record is kept; the user's day gains the same, past the
+   * same bound. The run's book, which nothing kept while the run was cut off, gains every one of them,
+   * so it says what the job's record says. Answers those the day lacked, which the run tells again.
+   * None for a talk's run or a stretch's.
+   */
+  madeUp?(calls: readonly RunCall[]): Promise<RunCall[]>;
   /** The job ends without its run having begun (refused, cancelled while it waited): what it holds is let go. Nothing where it ran. */
   release(): Promise<void>;
   /**
@@ -223,6 +236,34 @@ export interface JobHearing {
   text(text: string): void;
   spent(usage: Usage, counted: Usage): void;
   wrote(write: JobWrite): void;
+}
+
+/**
+ * A job's own record of its spend (task 4.87), kept in the user's store beside his job's record and
+ * gone with it: what its own agents spent, what its limits counted (as `JobView.usage` and `counted`
+ * hold them), and the highest call number of each of its agents (by handle) those hold, written in one
+ * write as each call counted into its limits ends. It is the harness's own: the job's record is a sum
+ * with no calls named in it, written apart, so after a kill only this says which calls the sums hold.
+ * A job under way that a restart cut off counts on from it, and its record is put right from it.
+ */
+export interface JobSpent {
+  usage: Usage;
+  counted: Usage;
+  through: CallsThrough;
+}
+
+/** Where a job's record of its spend is kept in the user's store: `jobs/spent/<job>`, the job's id a key segment. */
+export function jobSpentKey(job: string): string {
+  return `jobs/spent/${keySegment(job)}`;
+}
+
+/** A job's record of its spend, as the user's store keeps it; none for a job of an earlier build, or one whose record is not one. */
+export async function readJobSpent(store: StorePort, user: string, job: string): Promise<JobSpent | undefined> {
+  const kept = await store.get({ user }, jobSpentKey(job));
+  if (typeof kept !== "object" || kept === null || Array.isArray(kept)) return undefined;
+  const through = kept["through"];
+  if (typeof through !== "object" || through === null || Array.isArray(through)) return undefined;
+  return { usage: storedUsage(kept["usage"]), counted: storedUsage(kept["counted"]), through: Object.fromEntries(Object.entries(through).flatMap(([agent, call]) => (typeof call === "number" ? [[agent, call]] : []))) };
 }
 
 /** Makes a job's run and its first agent, or gives the answer (in `.prompts/delegation.md`'s words) that says why none can be made; for a standing session's stretch, a run of its own with no first agent (`ask.owner`). */
@@ -409,7 +450,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             ...(ask.over !== undefined ? { under: ask.over } : {}),
             ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}),
             ended: () => {
-              if (running) heard?.spent({ ...ownSpent }, { ...bounds.used });
+              if (!running) return;
+              heard?.spent({ ...ownSpent }, { ...bounds.used });
+              keepSpent();
             },
           },
         );
@@ -424,6 +467,39 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             ownSpent = { ...budget.used };
           },
         });
+  /**
+   * The job's own record of its spend (`JobSpent`): what its own agents spent, what its limits
+   * counted, and the calls of each agent those hold, kept in one write as each call counted into its
+   * limits ends. Kept once the call that ended is told (`through` is read from its record), a
+   * microtask after its count, so the sums and the calls they hold never disagree. A talk's run and
+   * a stretch's keep none: they have no job's record.
+   */
+  const keepsSpent = ask.talk === undefined && limits !== undefined;
+  const through: Record<string, number> = { ...(ask.goOn?.through ?? {}) };
+  let keeping = false;
+  let spentWrite: Promise<unknown> = Promise.resolve();
+  const keepSpent = (): void => {
+    if (!keepsSpent || keeping) return;
+    keeping = true;
+    queueMicrotask(() => {
+      keeping = false;
+      const kept: JobSpent = { usage: { ...ownSpent }, counted: { ...bounds.used }, through: { ...through } };
+      spentWrite = spentWrite.then(() => env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject)).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
+      tell(spentWrite);
+    });
+  };
+  const madeUp = async (calls: readonly RunCall[]): Promise<RunCall[]> => {
+    const past = { ...through };
+    const own = calls.filter((call) => call.key.run === ask.id);
+    const spent = emptyUsage();
+    for (const call of own) {
+      if (call.key.call <= (past[call.key.agent] ?? 0)) continue;
+      addUsage(spent, call.usage);
+      through[call.key.agent] = Math.max(through[call.key.agent] ?? 0, call.key.call);
+    }
+    if (spent.calls > 0 || spent.input + spent.output > 0) budget.callEnded(budget.count(spent));
+    return core.usage.madeUp(scope.user, ask.id, own, past);
+  };
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
   const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
@@ -447,7 +523,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     pending.add(settled);
     void settled.finally(() => pending.delete(settled));
   };
-  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in the job's `cache/window/`, so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them; a stretch's own run finds the windows of the turn it is tagged with too.
+  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in its conversation's record (in the job's `cache/window/` where its seat is in memory), so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them; a stretch's own run finds the windows of the turn it is tagged with too.
   const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell, ask.owner !== undefined) : undefined;
   const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), pictureTokens: () => settings.tokens.pictureTokens, track: tell, log: env.log, ...(shared !== undefined ? { shared } : {}) });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.
@@ -868,6 +944,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     tell: (text, as) => first?.runner.tell(text, as) ?? false,
     ruleMemory: () => rules.memory(),
     release: async () => seated?.end(),
+    ...(keepsSpent ? { madeUp } : {}),
     leave: async () => {
       // A run on a seat in memory cannot be left to go on at the next start: nothing of it is kept.
       if (seated === undefined || !seated.kept) return false;
@@ -899,6 +976,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         }
         const { event } = record;
         if (event.kind !== "call_ended") return;
+        // The call that ended is among those its record of its spend holds, kept once its count is (`keepSpent`).
+        if (record.agent !== undefined) through[record.agent.id] = Math.max(through[record.agent.id] ?? 0, event.call);
         // What a call that broke off, or was stopped, wrote is no text of the job's: the call is made again, or the job ends on it.
         if (record.agent?.id === ref.id && event.stop !== "error" && event.stop !== "aborted" && event.text.trim() !== "") hearing.text(event.text);
       });
@@ -985,9 +1064,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
         // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
         const resumed = seated?.resumed === true;
-        let messages: AgentMessage[] = first.told !== undefined ? [first.told] : [];
+        let messages: Message[] = first.told !== undefined ? [first.told] : [];
         // The line it goes on under: what a job that goes on adds to its earlier work, taken out again where its start is refused.
-        const goesOnUnder: AgentMessage[] = [];
+        const goesOnUnder: Message[] = [];
         if (ask.goOn !== undefined && !resumed) {
           const going = ask.goOn.resume;
           const unfinished = (tool: string): string | undefined => texts.unfinished?.({ tool });

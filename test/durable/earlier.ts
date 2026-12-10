@@ -2,7 +2,7 @@
 // conversation is configured to the seat's own model (`rph/seat`), which the seat's models listed, and
 // every request still goes to its agent's loop. For a test that leaves a database as that build left
 // it, in a process of its own, before this build opens it. Not a test the gate runs.
-import { constants, Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { rmSync } from "node:fs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
@@ -34,13 +34,12 @@ export interface Rows {
 }
 
 export function rowsOf(file: string): Rows {
-  const db = new Database(file);
-  // Its `-wal` and `-shm` go at the close, as the harness's own connections leave them.
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
+  // Its `-wal` and `-shm` go at the close, as a seat's own connection leaves them (`node:sqlite` leaves none of its own).
   try {
     const rows = {} as Record<Table, Set<string>>;
-    for (const table of TABLES) rows[table] = new Set(db.query(`SELECT * FROM ${table} ORDER BY rowid`).all().map((row) => JSON.stringify(row)));
-    const documents = new Map(db.query<{ id: number; kind: string }, []>("SELECT id, kind FROM documents").all().map((row) => [row.id, row.kind] as const));
+    for (const table of TABLES) rows[table] = new Set(db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map((row) => JSON.stringify(row)));
+    const documents = new Map((db.prepare("SELECT id, kind FROM documents").all() as { id: number; kind: string }[]).map((row) => [row.id, row.kind] as const));
     return { rows, documents };
   } finally {
     db.close();
@@ -97,17 +96,16 @@ export async function modelsNamed(file: string): Promise<string[]> {
  */
 export function asLineBefore(dir: string): void {
   for (const file of new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: dir, absolute: true })) {
-    const db = new Database(file);
-    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+    const db = new DatabaseSync(file);
     try {
-      db.transaction(() => {
-        const ids = db.query<{ id: number }, []>("SELECT id FROM documents WHERE kind IN ('rph.about', 'rph.side')").all().map((row) => row.id);
-        for (const id of ids) {
-          db.run("DELETE FROM document_revisions WHERE document_id = ?", [id]);
-          db.run("DELETE FROM documents WHERE id = ?", [id]);
-          db.run("DELETE FROM record_ids WHERE id = ?", [id]);
-        }
-      })();
+      db.exec("BEGIN");
+      const ids = (db.prepare("SELECT id FROM documents WHERE kind IN ('rph.about', 'rph.side')").all() as { id: number }[]).map((row) => row.id);
+      for (const id of ids) {
+        db.prepare("DELETE FROM document_revisions WHERE document_id = ?").run(id);
+        db.prepare("DELETE FROM documents WHERE id = ?").run(id);
+        db.prepare("DELETE FROM record_ids WHERE id = ?").run(id);
+      }
+      db.exec("COMMIT");
     } finally {
       db.close();
     }
@@ -122,11 +120,10 @@ export function forgetRunRecords(dir: string): void {
 
 /** The runs a session database holds under way (each `pi.generation` not ended), read once nothing holds it. */
 export function runsUnderWay(file: string): number {
-  const db = new Database(file);
-  // Its `-wal` and `-shm` go at the close, as the harness's own connections leave them.
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
+  // Its `-wal` and `-shm` go at the close, as a seat's own connection leaves them (`node:sqlite` leaves none of its own).
   try {
-    return db.query<{ n: number }, []>("SELECT count(*) AS n FROM tasks WHERE kind = 'pi.generation' AND status != 'terminal'").get()?.n ?? 0;
+    return (db.prepare("SELECT count(*) AS n FROM tasks WHERE kind = 'pi.generation' AND status != 'terminal'").get() as { n: number } | undefined)?.n ?? 0;
   } finally {
     db.close();
   }

@@ -728,13 +728,14 @@ test("while the turn's run is open, a piece tagged with it that reads a view of 
   const order: string[] = [];
   const filesPort = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
-    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
+    // A file is read by its bytes, whole: that read is the piece's.
+    readBytes: (scope, path, span) => {
+      if (path.endsWith("/persona.md") && span === undefined) order.push("read");
+      return inner.readBytes(scope, path, span);
+    },
     places: (scope, agent) => inner.places(scope, agent),
     find: (scope, query) => inner.find(scope, query),
-    read: (scope, path, range) => {
-      if (path.endsWith("/persona.md")) order.push("read");
-      return inner.read(scope, path, range);
-    },
+    read: (scope, path, range) => inner.read(scope, path, range),
     write: async (scope, path, change, by) => {
       if (by !== "harness" || !path.endsWith("/persona.md")) return inner.write(scope, path, change, by);
       // The view's write waits until the piece's read of it has begun, and the event loop has turned.

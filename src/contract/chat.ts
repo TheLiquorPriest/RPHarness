@@ -110,4 +110,10 @@ export interface ChatPort {
   line?(scope: Scope, turns: readonly string[]): Promise<(number | null)[]>;
   /** The chat this one was branched from; none for a chat made new. A branch whose database is first opened, with no earlier build's of its own, begins as a copy of the nearest such chat's database. Without it, no chat is a branch. */
   source?(scope: Scope): Promise<{ chat: string } | undefined>;
+  /**
+   * The scene a piece of work at `scope` belongs to (4.51 / 4.55 (c)): recorded on each stretch so a
+   * played character's `window` groups its pieces by scene (`scene:<scene>`) and knows when a scene
+   * has closed (`sizes.tellAtSceneEnd`). Absent, or returning undefined: falls back to `scope.session`.
+   */
+  scene?(scope: Scope): Promise<string | undefined>;
 }

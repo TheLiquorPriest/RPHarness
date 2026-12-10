@@ -44,16 +44,16 @@
 // the session (an item given, a stretch begun, taken or ended) is written whole, and none of its
 // callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
 import { existsSync } from "node:fs";
-import { defineDocFamily, type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject, type SubmissionId, type SubmissionNotify, type TaskId } from "@earendil-works/pi-durable";
+import { CompactionEntry, defineDocFamily, type ContextView, type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject, type SubmissionId, type SubmissionNotify, type TaskId } from "@earendil-works/pi-durable";
 import type { BeginAtResult, Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept, TurnReleasePoint } from "../contract";
 import type { PromptPart } from "../files/api";
 import { carriedRecords, SeatCarryPending } from "./carry";
-import type { KeptWindow } from "../loop/window";
+import type { KeptWindow, PastPiece } from "../loop/window";
 import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
 import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
 import type { HelperReporterInput } from "./helpers";
 import type { TeamLoops } from "../agents/team";
-import { itemsOf, keptState, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems } from "./seat";
+import { itemsOf, keptState, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems, workLaid } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, type Item, natural, ownInput, QUEUED, VIEW } from "./view";
@@ -74,13 +74,14 @@ export type StandingBeginAt = {
   at: number;
 };
 
-/** A session's index, by its key: its stretches as they began, its inbox as given, the items of it no stretch took, all forked conversation ids, and any pending sub-turn beginAt. */
+/** A session's index, by its key: its stretches as they began, its inbox as given, the items of it no stretch took, all forked conversation ids, any pending sub-turn beginAt, and scenes already shown `scene_closed`. */
 export type IndexDoc = {
   stretches: string[];
   inbox: string[];
   open: string[];
   conversations?: number[];
   beginAt?: StandingBeginAt;
+  shownClosedScenes?: string[];
 };
 
 export const INDEX = defineDocFamily<IndexDoc, null>({
@@ -962,7 +963,7 @@ class StandingRecord implements SessionRecord {
     await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
-  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined; inbox?: PromptPart; resume?: boolean }): Promise<BegunStretch> {
+  async begin(start: { turn: string; scene?: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined; inbox?: PromptPart; resume?: boolean }): Promise<BegunStretch> {
     // Held by the stretch's work until it ends or is left.
     const held = await this.#hold("work");
     const state = stateOf(held.seat);
@@ -987,6 +988,22 @@ class StandingRecord implements SessionRecord {
           const found = byId.get(rid);
           return found !== undefined ? [found] : [];
         });
+        const indexSnapResume = await seat.harness.snapshot(INDEX, this.key, seat.own);
+        const shownClosedScenes = isStrings(indexSnapResume?.["shownClosedScenes"]) ? [...indexSnapResume["shownClosedScenes"]] : [];
+        const workingHandle = await this.#conversation(seat, workingConv);
+        const workingEntries = await entriesOf(workingHandle, seat.own);
+        const workingCtx = await workingHandle.context(seat.own);
+        const pieces = await buildPastPieces({
+          handle: workingHandle,
+          seat,
+          entries: workingEntries.filter((e) => e.id <= existingWorking.from),
+          view: workingCtx,
+          under: await seat.callsUnderWay(workingConv, seat.own),
+          inbox: start.inbox,
+          base,
+          replayed,
+          byId,
+        });
         return {
           record: stretchRecord(existingWorking),
           loop,
@@ -996,11 +1013,14 @@ class StandingRecord implements SessionRecord {
           first: base === undefined && replayed.length === 0,
           held: heldOf(base, replayed, byId, () => true),
           ...firedOf(base, replayed, byId),
+          ...(pieces.length > 0 ? { pieces } : {}),
+          ...(shownClosedScenes.length > 0 ? { shownClosedScenes } : {}),
         };
       }
       // Live before it is written, so no settle of this process takes it for one an earlier process left.
       state.live.add(id);
       const indexSnap = await seat.harness.snapshot(INDEX, this.key, seat.own);
+      const shownClosedScenes = isStrings(indexSnap?.["shownClosedScenes"]) ? [...indexSnap["shownClosedScenes"]] : [];
       const pendingBeginAt = isObject(indexSnap?.["beginAt"]) && indexSnap["beginAt"]["forTurn"] === start.turn ? (indexSnap["beginAt"] as unknown as StandingBeginAt) : undefined;
       const ended = all.filter((one) => one.status !== "working");
       const turns = [...new Set(ended.map((one) => one.turn))];
@@ -1034,6 +1054,7 @@ class StandingRecord implements SessionRecord {
         const record: StoredStretch = {
           id,
           turn: start.turn,
+          ...(start.scene !== undefined ? { scene: start.scene } : {}),
           cause: start.cause,
           ...(base !== undefined ? { base: base.id } : {}),
           replayed: [],
@@ -1046,7 +1067,7 @@ class StandingRecord implements SessionRecord {
           fired: [],
         };
         record.took = await seat.harness.commit(async (tx) => {
-          await tx.appendEntry(targetConv, { kind: ENTRY_STRETCH, data: plain({ id, turn: start.turn, ...(base !== undefined ? { base: base.id } : {}), replayed: [], at: record.began }) });
+          await tx.appendEntry(targetConv, { kind: ENTRY_STRETCH, data: plain({ id, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: [], at: record.began }) });
           await tx.doc(STRETCH, id, plain(record));
           const idx = await tx.doc(INDEX, this.key, null);
           idx.stretches = [...this.#index(idx).stretches, id];
@@ -1066,7 +1087,19 @@ class StandingRecord implements SessionRecord {
         this.#held.set(id, held);
         this.#conversations.set(id, targetConv);
         stateOf(seat).keys.set(targetConv, this.key);
-        const holding = new Set(workItems(cutCtx, await seat.callsUnderWay(targetConv, seat.own), start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
+        const underBeginAt = await seat.callsUnderWay(targetConv, seat.own);
+        const holding = new Set(workItems(cutCtx, underBeginAt, start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
+        const piecesBeginAt = await buildPastPieces({
+          handle: targetHandle,
+          seat,
+          entries: targetEntries.filter((e) => (e.id as number) <= pendingBeginAt.entry),
+          view: cutCtx,
+          under: underBeginAt,
+          inbox: start.inbox,
+          base,
+          replayed: [],
+          byId,
+        });
         return {
           record: stretchRecord(record),
           loop,
@@ -1080,6 +1113,8 @@ class StandingRecord implements SessionRecord {
             return input !== undefined && holding.has(input);
           }),
           ...firedOf(base, [], byId),
+          ...(piecesBeginAt.length > 0 ? { pieces: piecesBeginAt } : {}),
+          ...(shownClosedScenes.length > 0 ? { shownClosedScenes } : {}),
         };
       }
 
@@ -1152,11 +1187,11 @@ class StandingRecord implements SessionRecord {
 
       let targetConv: ConversationId = conversation;
       let migratedLive = false;
-      const replayedDrafts: { stretch: string; turn: string; messages: Message[] }[] = [];
+      const replayedDrafts: { stretch: string; turn: string; scene?: string; messages: Message[] }[] = [];
       for (const one of replayed) {
         const ownItems = work.own(one);
         if (ownItems.length > 0) {
-          replayedDrafts.push({ stretch: one.id, turn: one.turn, messages: seat.byReference(entriesOfStretch(one), ownItems) });
+          replayedDrafts.push({ stretch: one.id, turn: one.turn, ...(one.scene !== undefined ? { scene: one.scene } : {}), messages: seat.byReference(entriesOfStretch(one), ownItems) });
         }
       }
 
@@ -1196,7 +1231,7 @@ class StandingRecord implements SessionRecord {
             await tx.appendEntry(created.id, {
               kind: ENTRY_RELAID,
               model: relaid.messages,
-              data: plain({ stretch: relaid.stretch, turn: relaid.turn }),
+              data: plain({ stretch: relaid.stretch, turn: relaid.turn, ...(relaid.scene !== undefined ? { scene: relaid.scene } : {}) }),
             });
           }
           const keyDoc = await tx.doc(KEYS, this.#conversationKey(), created.id as number);
@@ -1225,6 +1260,7 @@ class StandingRecord implements SessionRecord {
       const record: StoredStretch = {
         id,
         turn: start.turn,
+        ...(start.scene !== undefined ? { scene: start.scene } : {}),
         cause: start.cause,
         ...(base !== undefined ? { base: base.id } : {}),
         replayed: replayed.map((one) => one.id),
@@ -1240,7 +1276,7 @@ class StandingRecord implements SessionRecord {
       record.took = await seat.harness.commit(async (tx) => {
         await tx.appendEntry(targetConv, {
           kind: ENTRY_STRETCH,
-          data: plain({ id, turn: start.turn, ...(base !== undefined ? { base: base.id } : {}), replayed: record.replayed, at: record.began }),
+          data: plain({ id, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: record.replayed, at: record.began }),
         });
         await tx.doc(STRETCH, id, plain(record));
         const index = await tx.doc(INDEX, this.key, null);
@@ -1257,6 +1293,9 @@ class StandingRecord implements SessionRecord {
 
       let loop: BegunStretch["loop"];
       let holding = new Set<number>();
+      let pastView: ContextView | undefined;
+      let pastUnder: ReadonlySet<string> = new Set();
+      let pastEntries: readonly EntryRecord[] = targetEntries;
       if (isEarlierBuild) {
         const items = [...(base !== undefined ? work.of(base) : []), ...replayed.flatMap((one) => work.own(one))];
         holding = new Set(items.flatMap((item) => ("e" in item ? [item.e] : [])));
@@ -1269,14 +1308,35 @@ class StandingRecord implements SessionRecord {
         const under = await seat.callsUnderWay(targetConv, seat.own);
         const view = ctxAt !== undefined ? laidWork(ctxAt, under, start.inbox) : [];
         if (ctxAt !== undefined) holding = new Set(workItems(ctxAt, under, start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
+        pastView = ctxAt;
+        pastUnder = under;
+        pastEntries = base?.last !== undefined ? targetEntries.filter((e) => (e.id as number) <= base.last!) : [];
         loop = await seat.loop(targetConv, { fresh: true, view }, seat.own, start.about, start.inbox);
       } else {
         // Forked or idle tip: Pi's `ContextView` on `targetConv` ALREADY holds exact `[...base, ...replayed]` natively!
         const targetHandle = await this.#conversation(seat, targetConv);
         const ctxNow = await targetHandle.context(seat.own);
-        holding = new Set(workItems(ctxNow, await seat.callsUnderWay(targetConv, seat.own), start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
+        const under = await seat.callsUnderWay(targetConv, seat.own);
+        holding = new Set(workItems(ctxNow, under, start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
+        pastView = ctxNow;
+        pastUnder = under;
+        pastEntries = targetEntries;
         loop = await seat.loop(targetConv, { fresh: false }, seat.own, start.about, start.inbox);
       }
+      const pieces =
+        pastView !== undefined && (base !== undefined || replayed.length > 0)
+          ? await buildPastPieces({
+              handle: await this.#conversation(seat, targetConv),
+              seat,
+              entries: pastEntries,
+              view: pastView,
+              under: pastUnder,
+              inbox: start.inbox,
+              base,
+              replayed,
+              byId,
+            })
+          : [];
       this.#held.set(id, held);
       this.#conversations.set(id, targetConv);
       const replayedIds = new Set(replayed.map((one) => one.id));
@@ -1293,6 +1353,8 @@ class StandingRecord implements SessionRecord {
           return input !== undefined && holding.has(input);
         }),
         ...firedOf(base, replayed, byId),
+        ...(pieces.length > 0 ? { pieces } : {}),
+        ...(shownClosedScenes.length > 0 ? { shownClosedScenes } : {}),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
@@ -1305,6 +1367,17 @@ class StandingRecord implements SessionRecord {
 
   async letGo(): Promise<void> {
     await this.#seats.letGo(this.#owner);
+  }
+
+  async markScenesClosedShown(stretch: string, scenes: readonly string[]): Promise<void> {
+    if (scenes.length === 0) return;
+    await this.#onSeat(stretch, (seat) =>
+      seat.harness.commit(async (tx) => {
+        const idx = await tx.doc(INDEX, this.key, null);
+        const prev = isStrings(idx.shownClosedScenes) ? idx.shownClosedScenes : [];
+        idx.shownClosedScenes = [...new Set([...prev, ...scenes])];
+      }, seat.own),
+    );
   }
 
   async fired(stretch: string, keys: readonly string[]): Promise<void> {
@@ -1649,6 +1722,216 @@ function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | 
 function stretchRecord(stored: StoredStretch): StretchRecord {
   const { from: _from, last: _last, conversation: _conversation, opening: _opening, handed: _handed, fired: _fired, givenBack: _givenBack, ...record } = stored;
   return record;
+}
+
+/**
+ * Builds the ordered list of earlier pieces (`PastPiece[]`) on the active line before the current
+ * stretch, derived from Pi's conversation entries and `ContextView` (4.51 (a)).
+ */
+async function buildPastPieces(input: {
+  handle: Conversation;
+  seat: Seat;
+  entries: readonly EntryRecord[];
+  view: ContextView;
+  under: ReadonlySet<string>;
+  inbox?: PromptPart;
+  base: StoredStretch | undefined;
+  replayed: readonly StoredStretch[];
+  byId: ReadonlyMap<string, StoredStretch>;
+}): Promise<PastPiece[]> {
+  const { handle, seat, entries, view, under, inbox, base, replayed, byId } = input;
+  // Walk base chain oldest-first, then any replayed stretches on this line.
+  const chain: StoredStretch[] = [];
+  const seen = new Set<string>();
+  const walk = (stretch: StoredStretch | undefined): void => {
+    if (stretch === undefined || seen.has(stretch.id)) return;
+    seen.add(stretch.id);
+    if (stretch.base !== undefined) walk(byId.get(stretch.base));
+    for (const rid of stretch.replayed) walk(byId.get(rid));
+    chain.push(stretch);
+  };
+  walk(base);
+  for (const one of replayed) walk(one);
+  const ended = chain.filter((s) => s.givenBack !== true && s.last !== undefined);
+  if (ended.length === 0) return [];
+
+  const laid = workLaid(view, under, inbox);
+  const entryIdsInConv = new Set(entries.map((e) => e.id as number));
+  const relaidByStretch = new Map<string, EntryRecord>();
+  for (const e of entries) {
+    if (e.kind === ENTRY_RELAID && isObject(e.data) && typeof e.data["stretch"] === "string") {
+      relaidByStretch.set(e.data["stretch"], e);
+    }
+  }
+  const sourceEntryId = (src: (typeof laid)[number]["source"]): number | undefined => {
+    if (src === undefined) return undefined;
+    return "entry" in src ? (src.entry as number) : (src.of as number);
+  };
+  const viewContribById = new Map<number, readonly Message[]>();
+  const activeEntryIds = new Set<number>();
+  view.entries.forEach((e, idx) => {
+    const id = e.id as number;
+    activeEntryIds.add(id);
+    viewContribById.set(id, view.contributions[idx] ?? []);
+  });
+
+  type RawSegment = {
+    stretchId: string;
+    turn: string;
+    scene?: string;
+    range?: [number, number];
+    original: Message[];
+    firstEntryId?: number;
+    lastEntryId?: number;
+    summarized?: true;
+  };
+  const segments: RawSegment[] = [];
+
+  for (const stretch of ended) {
+    const relaidEntry = relaidByStretch.get(stretch.id);
+    let ownEntryIds: Set<number>;
+    let original: Message[] = [];
+    if (relaidEntry !== undefined) {
+      ownEntryIds = new Set([relaidEntry.id as number]);
+      original = [...(relaidEntry.model ?? [])];
+    } else {
+      const ownEntries = entries.filter(
+        (e) => (e.id as number) > stretch.from && (e.id as number) <= stretch.last! && e.kind !== ENTRY_STRETCH && e.kind !== WINDOW_KEPT && e.kind !== "pi.system" && e.kind !== CompactionEntry.kind && e.kind !== "pi.reset",
+      );
+      if (ownEntries.length === 0) continue;
+      ownEntryIds = new Set(ownEntries.map((e) => e.id as number));
+      // Read the stretch's exact messages as of its own end (`at: stretch.last`) so original formatted inputs and unstripped thinking blocks are preserved intact even after later `let_go`, `thinkingCrosses: false`, or compaction!
+      const lastId = ownEntries.at(-1)!.id;
+      if (entryIdsInConv.has(lastId as number)) {
+        const atId = lastId as EntryId;
+        try {
+          const ctxAtEnd = await handle.context(seat.own, { at: atId });
+          const atEndLaid = workLaid(ctxAtEnd, new Set(), inbox);
+          original = atEndLaid
+            .filter(({ source }) => {
+              const eid = sourceEntryId(source);
+              return eid !== undefined && ownEntryIds.has(eid);
+            })
+            .map(({ message }) => message);
+        } catch {
+          original = natural(ownEntries).map(({ message }) => message);
+        }
+      } else {
+        original = natural(ownEntries).map(({ message }) => message);
+      }
+      // Ensure any `pi.assistant` entry in `ownEntries` keeps its original unedited thinking blocks (in case an earlier `rph.window` inside the same stretch touched anything else).
+      const rawAssistants = new Map<number, Message>();
+      for (const e of ownEntries) {
+        if (e.kind === "pi.assistant" && e.model?.[0]?.role === "assistant") rawAssistants.set(e.id as number, e.model[0]);
+      }
+      if (rawAssistants.size > 0 && original.length > 0) {
+        // Match assistant messages in order against raw `pi.assistant` entries of this stretch.
+        const rawList = [...rawAssistants.values()];
+        let rIdx = 0;
+        original = original.map((m) => {
+          if (m.role !== "assistant") return m;
+          const raw = rawList[rIdx];
+          if (raw !== undefined) {
+            rIdx += 1;
+            return raw;
+          }
+          return m;
+        });
+      }
+    }
+    if (original.length === 0) continue;
+
+    // Locate where this stretch currently stands in `laid` (active `ContextView`).
+    let minIdx = Number.POSITIVE_INFINITY;
+    let maxIdx = -1;
+    let firstEntryId: number | undefined;
+    laid.forEach(({ source }, idx) => {
+      const eid = sourceEntryId(source);
+      const grouped = source !== undefined && "entry" in source && source.entries !== undefined ? source.entries.map((x) => x as number) : undefined;
+      const matches = (eid !== undefined && ownEntryIds.has(eid)) || (grouped?.some((id) => ownEntryIds.has(id)) === true);
+      if (!matches) return;
+      if (idx < minIdx) {
+        minIdx = idx;
+        firstEntryId = eid;
+      }
+      if (idx > maxIdx) maxIdx = idx;
+    });
+
+    if (maxIdx >= 0) {
+      // Find earliest and latest contributing entry in `view.entries` belonging to `ownEntryIds` for exact compaction cut boundaries.
+      let lastEntryId: number | undefined;
+      for (const e of view.entries) {
+        if (ownEntryIds.has(e.id as number) && (viewContribById.get(e.id as number)?.length ?? 0) > 0) {
+          if (firstEntryId === undefined) firstEntryId = e.id as number;
+          lastEntryId = e.id as number;
+        }
+      }
+      segments.push({
+        stretchId: stretch.id,
+        turn: stretch.turn,
+        ...(stretch.scene !== undefined ? { scene: stretch.scene } : {}),
+        range: [minIdx, maxIdx + 1],
+        original,
+        ...(firstEntryId !== undefined ? { firstEntryId } : {}),
+        ...(lastEntryId !== undefined ? { lastEntryId } : {}),
+      });
+    } else {
+      const inView = [...ownEntryIds].some((id) => activeEntryIds.has(id));
+      if (!inView && view.head !== undefined) {
+        segments.push({
+          stretchId: stretch.id,
+          turn: stretch.turn,
+          ...(stretch.scene !== undefined ? { scene: stretch.scene } : {}),
+          original,
+          summarized: true,
+        });
+      } else {
+        // Still on the active side of `view.head`, omitted from `laid` by an outer edit (e.g. `scene:<scene>` let-go).
+        segments.push({
+          stretchId: stretch.id,
+          turn: stretch.turn,
+          ...(stretch.scene !== undefined ? { scene: stretch.scene } : {}),
+          original,
+        });
+      }
+    }
+  }
+
+  // Merge contiguous segments of the same turn into one `piece:<turn>` (disambiguating only if non-contiguous).
+  const out: PastPiece[] = [];
+  const usedNames = new Map<string, number>();
+  for (const seg of segments) {
+    const prev = out.at(-1);
+    const contiguous =
+      prev !== undefined &&
+      prev.turn === seg.turn &&
+      prev.summarized === seg.summarized &&
+      ((prev.range !== undefined && seg.range !== undefined && prev.range[1] === seg.range[0]) || (prev.summarized === true && seg.summarized === true));
+    if (contiguous && prev !== undefined) {
+      prev.stretchIds.push(seg.stretchId);
+      prev.original.push(...seg.original);
+      if (prev.range !== undefined && seg.range !== undefined) prev.range = [prev.range[0], seg.range[1]];
+      if (seg.lastEntryId !== undefined) prev.lastEntryId = seg.lastEntryId;
+      if (prev.scene === undefined && seg.scene !== undefined) prev.scene = seg.scene;
+      continue;
+    }
+    const baseName = `piece:${seg.turn}`;
+    const count = (usedNames.get(baseName) ?? 0) + 1;
+    usedNames.set(baseName, count);
+    const name = count === 1 ? baseName : `${baseName}#${count}`;
+    out.push({
+      name,
+      turn: seg.turn,
+      ...(seg.scene !== undefined ? { scene: seg.scene } : {}),
+      stretchIds: [seg.stretchId],
+      ...(seg.range !== undefined ? { range: seg.range } : {}),
+      original: seg.original,
+      ...(seg.firstEntryId !== undefined ? { firstEntryId: seg.firstEntryId } : {}),
+      ...(seg.lastEntryId !== undefined ? { lastEntryId: seg.lastEntryId } : {}),
+      ...(seg.summarized === true ? { summarized: true as const } : {}),
+    });
+  }
+  return out;
 }
 
 /** A message's words, its text parts joined: what is matched against an item's words. */

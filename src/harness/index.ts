@@ -427,6 +427,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const owners = new AbortController();
   const standing: Standing = new Standing({
     chat: env.chat,
+    turnScene: (scope) => (scope.turn !== undefined ? turns.get(turnKey(scope))?.scene : undefined),
     ...(env.names !== undefined ? { names: env.names } : {}),
     store: env.store,
     now: () => env.clock.now(),
@@ -810,6 +811,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
           }
         : {}),
       standing,
+      sceneOf: async (scope) => (await env.chat.scene?.(scope).catch(() => undefined)) ?? scope.session,
       log: env.log,
       told,
       // His session-close hooks: a run of the host's word of its own, as `told`'s, with no agent.

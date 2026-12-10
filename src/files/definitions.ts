@@ -12,7 +12,7 @@
 
 import type { DefinitionKeySource, DefinitionLimitsView, DefinitionPartView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
 import { AT_HAND_MARK, FIRST_MARK } from "../agents/attachments";
-import type { AgentDefinition, DefinitionLimits, DefinitionPart, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
+import type { AgentDefinition, DefinitionKeys, DefinitionLimits, DefinitionPart, DefinitionSizes, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
 import { BODY_FIELDS, DEFINITION_FIELDS, DRAW_TOOL, NAME, SKILL_MODES } from "./api";
 import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import type { At, Split } from "./header";
@@ -430,7 +430,24 @@ function bodyFieldProblems(template: Template, text: string, firstLine: number, 
 // ---------------------------------------------------------------- a definition as a folder
 
 /** What a header gives a definition, before what every definition carries besides: its form, its parts, its sources, its keys. */
-export type HeaderFields = Omit<AgentDefinition, "form" | "parts" | "sources" | "keys" | "toolStates">;
+export type HeaderFields = Omit<AgentDefinition, "form" | "parts" | "sources" | "keys" | "sizes" | "toolStates">;
+
+/** Resolves `sizes.*` from a definition's `context.yml` keys (4.51); returns an empty object when none are set. */
+export function definitionSizes(keys: DefinitionKeys | undefined): DefinitionSizes {
+  const sizes: DefinitionSizes = {};
+  if (keys === undefined) return sizes;
+  const tc = keys.key("context", "sizes.thinkingCrosses")?.value;
+  if (typeof tc === "boolean") sizes.thinkingCrosses = tc;
+  const tt = keys.key("context", "sizes.tellTokens")?.value;
+  if (typeof tt === "number" || tt === null) sizes.tellTokens = tt;
+  const ts = keys.key("context", "sizes.tellAtSceneEnd")?.value;
+  if (typeof ts === "boolean") sizes.tellAtSceneEnd = ts;
+  const cc = keys.key("context", "sizes.compactAtCloseTokens")?.value;
+  if (typeof cc === "number" || cc === null) sizes.compactAtCloseTokens = cc;
+  const cw = keys.key("context", "sizes.compactAtWorkTokens")?.value;
+  if (typeof cw === "number" || cw === null) sizes.compactAtWorkTokens = cw;
+  return sizes;
+}
 
 /** The line that opens and closes a header. */
 const FENCE = /^---[ \t]*$/;
@@ -700,6 +717,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   const source = whole?.source ?? (reading.home.hash !== undefined ? { path: reading.home.path, level: reading.home.level, hash: reading.home.hash } : (nearest?.source ?? { path: reading.home.path, level: reading.home.level, hash: "" }));
   const sources = [...keys.sources(), ...keys.held()];
   for (const problem of keys.misplaced) said(problem.source, beforeNothing(problem.name, problem.mapping));
+  const sizes = definitionSizes(keys);
   return {
     definition: {
       name,
@@ -729,6 +747,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       ...(heldParts.length > 0 ? { heldParts } : {}),
       sources,
       keys,
+      ...(Object.keys(sizes).length > 0 ? { sizes } : {}),
       ...(toolStates !== undefined && toolStates.sections.length > 0 ? { toolStates } : {}),
       ...(draw !== undefined ? { draw } : {}),
     },

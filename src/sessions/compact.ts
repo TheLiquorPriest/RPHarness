@@ -75,6 +75,8 @@ export interface SaveContext {
   work: readonly Message[];
   /** Fork the parent conversation at its newest entry for a mid-run save call (`Q10`). */
   forkSave?: () => Promise<WorkMaker | undefined>;
+  /** `net_before` text laid before a net compaction (`4.51 (e)`), giving the session a save call even when no `before-compaction` rule exists. */
+  netBefore?: string;
 }
 
 export interface RunCompactorDeps {
@@ -141,11 +143,13 @@ export interface SaveDeps {
 export async function saveBeforeCompaction(ctx: SaveContext, d: SaveDeps): Promise<void> {
   const { options } = d;
   const due = await d.rules.beforeCompaction(options.agent);
-  if (due.length === 0 || d.stopped()) return;
+  const netBefore = ctx.netBefore?.trim() ?? "";
+  if ((due.length === 0 && netBefore === "") || d.stopped()) return;
   for (const fired of due) options.trace.event(options.agent, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: options.agent, action: "call" } });
-  const { channel: _channel, point: _point, compaction: _compaction, runEnd: _runEnd, questions: _questions, opening: origOpening, keep: _keep, ...own } = options;
+  const { channel: _channel, point: _point, compaction: _compaction, net: _net, runEnd: _runEnd, questions: _questions, opening: origOpening, keep: _keep, ...own } = options;
   const forked = await ctx.forkSave?.();
   const loop = forked ?? (await d.loop(options.agent));
+  const saveCalls = netBefore !== "" ? Math.max(1, d.saveCalls) : d.saveCalls;
   const saver = new AgentRunner({
     ...own,
     // Share the parent's cache session so the provider serves the cached front to the save fork (`Q10`).
@@ -153,7 +157,7 @@ export async function saveBeforeCompaction(ctx: SaveContext, d: SaveDeps): Promi
     ...(origOpening !== undefined ? { opening: { first: origOpening.first, baseline: origOpening.baseline, ...(origOpening.notices !== undefined ? { notices: origOpening.notices } : {}) } } : {}),
     // On a fork, the conversation already holds the parent's entries (`fixed + work`), so fixed context alone matches `Seat.laid`.
     context: forked !== undefined ? [...ctx.fixed] : [...ctx.fixed, ...ctx.work],
-    limits: { ...options.limits, calls: Math.min(d.saveCalls, options.limits?.calls ?? d.saveCalls) },
+    limits: { ...options.limits, calls: Math.min(saveCalls, options.limits?.calls ?? saveCalls) },
     stream: d.rules.stream(options.agent),
     ...(d.keep !== undefined ? { keep: d.keep } : {}),
     loop,
@@ -161,7 +165,8 @@ export async function saveBeforeCompaction(ctx: SaveContext, d: SaveDeps): Promi
     operation: "save",
   });
   if (d.stopped()) return;
-  const text = due.map((fired) => fired.text.trimEnd()).filter((line) => line.trim() !== "").join("\n\n");
+  const parts = [...(netBefore !== "" ? [netBefore] : []), ...due.map((fired) => fired.text.trimEnd()).filter((line) => line.trim() !== "")];
+  const text = parts.join("\n\n");
   const work = saver.start({ messages: [madeAs({ role: "user", content: text, timestamp: options.trace.clock.now() }, "rule")] }, { ...(d.given !== undefined ? { given: d.given } : {}), ...(d.sent !== undefined ? { sent: d.sent } : {}) });
   const untrack = d.track({ runner: saver, work });
   try {
@@ -474,7 +479,7 @@ export class RunCompactor {
 
     // Moment before compaction: save call on a fork at newest entry, memoized across restarts (`Q10`, `Q12`).
     if (d.before !== undefined && (await input.memo.get<boolean>("rph.compact.saved")) !== true) {
-      await d.before({ fixed: input.start, work: input.work, forkSave: () => input.forkSave() });
+      await d.before({ fixed: input.start, work: input.work, forkSave: () => input.forkSave(), ...(input.net !== undefined ? { netBefore: input.net.netBefore } : {}) });
       if (this.#stopped(input.signal)) return { kind: "decline" };
       await input.memo.set("rph.compact.saved", true);
     }
@@ -518,7 +523,9 @@ export class RunCompactor {
       return { kind: "decline", ...(earlierUpdated !== undefined ? { madeRoom: true, earlierUpdated } : {}) };
     }
 
-    const text = parts.carried?.render({ run: true, summary }).text.trim() || summary;
+    const carriedText = parts.carried?.render({ run: true, summary }).text.trim() || summary;
+    const doneLine = input.net !== undefined ? input.net.formatDone(tokensOf(summary, ratio)).trim() : "";
+    const text = doneLine !== "" ? [doneLine, carriedText].filter((part) => part !== "").join("\n\n") : carriedText;
     const now = d.trace.clock.now();
     const carried: Message = { role: "user", content: text, timestamp: now };
     const id = d.ids();
@@ -534,6 +541,7 @@ export class RunCompactor {
         before: size,
         rphReason: input.reason,
         at: now,
+        ...(input.net !== undefined ? { net: true, pieces: [...input.net.names] } : {}),
       },
       before: size,
       reason: input.reason,

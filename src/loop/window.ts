@@ -53,7 +53,27 @@ import type { RunTrace } from "./trace";
 import type { AnswerSize, Described, KeptHeld, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
 
 /** What a thing of a window is. */
-export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work" | "window";
+export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work" | "window" | "piece" | "scene" | "thinking";
+
+/**
+ * One earlier piece of a standing session's work on the active path (4.51 (a)): its name
+ * (`piece:<turn>`), turn id, optional scene id, stretch ids, active message span `[from, to)` in
+ * the conversation's work at the start of the current stretch (undefined when summarized before
+ * `view.head`), its original unedited messages (from Pi's entry log, so `bring_back` restores them
+ * whole across restarts and compactions), its first message entry id (for the net's cut boundary),
+ * and whether it was already summarized by compaction.
+ */
+export interface PastPiece {
+  name: string;
+  turn: string;
+  scene?: string;
+  stretchIds: string[];
+  range?: [number, number];
+  original: Message[];
+  firstEntryId?: number;
+  lastEntryId?: number;
+  summarized?: true;
+}
 
 /** A message a builder placed, with the things it holds as text, each by its offsets into the message's text (its text parts, joined). */
 export interface PlacedHome {
@@ -141,6 +161,16 @@ export interface KeptThing {
   adds?: true;
   /** The door's line it stands as, let go by the rescue (`Thing.door`): after a restart its place is laid that line again, whether the work comes back holding the line or the answer whole. */
   door?: string;
+  /** For a `thinking:<piece>` item: explicitly brought back by the session, so `sizes.thinkingCrosses: false` keeps it across the next piece boundary until let go again. */
+  broughtBack?: true;
+}
+
+/** Token breakdown of one piece of work or the work currently under way (`4.51 (a)`). */
+export interface WorkBreakdown {
+  words: number;
+  thinking: number;
+  args: number;
+  answers: number;
 }
 
 export interface WindowDeps {
@@ -155,6 +185,12 @@ export interface WindowDeps {
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, as they stand. */
   weights(): { cached: number; write: number };
   words(): Promise<WindowWords>;
+  /** Earlier pieces of a standing session's own work on the active path (`4.51 (a)`), oldest first. */
+  pieces?: readonly PastPiece[];
+  /** Whether this session plays a character (`plays` set): lists `scene:<scene>` groupings over its pieces. */
+  plays?: boolean;
+  /** `sizes.thinkingCrosses` from the definition: `false` omits previous pieces' thinking at the boundary into this piece while keeping them restorable as `thinking:<piece>`. */
+  thinkingCrosses?: boolean | null;
   /** Where its run's seat keeps nothing past its close (a seat in memory): what to keep whole for after a restart, after each change put in place, at most once a request, kept by the deps themselves. `sizesOnly`: nothing changed since it was last kept but the sizes of answers come in (`KeptWindow.sizes`). None: the window holds it for its run's point to take (`RequestPoint.kept`), which its loop keeps in its conversation's record. */
   keep?(kept: KeptWindow, sizesOnly?: boolean): void;
   /** The point of the agent's work now, for an agent whose work can be gone back to (how many whole answers it holds): what the state it holds for its point is kept at. */
@@ -306,6 +342,12 @@ interface Thing {
   textHash?: string;
   /** Its copies add (`PlacedThing.adds`). */
   adds?: true;
+  /** One earlier piece of a standing session's own work (`piece:<turn>`). */
+  pieceRef?: { turn: string; scene?: string; stretchIds: string[]; original: Message[]; firstEntryId?: number; lastEntryId?: number; range?: [number, number]; line?: Message; activeMessages?: Message[] };
+  /** All pieces of one scene for a played character (`scene:<scene>`). */
+  sceneRef?: { scene: string; pieceNames: string[]; line?: Message };
+  /** The thinking blocks of one earlier piece (`thinking:<turn>`). */
+  thinkingRef?: { pieceName: string; turn: string; broughtBack?: true };
 }
 
 /** The request being changed, its fixed context and its own work apart. */
@@ -448,6 +490,54 @@ function stretchText(messages: readonly Message[]): string {
     .join("\n\n");
 }
 
+/** Token breakdown of a piece of work or the work under way: assistant text, thinking, tool-call arguments, and tool answers, at `ratio` / `pictureTokens`. */
+function breakdownOf(messages: readonly Message[], ratio: number, pictureTokens: number): WorkBreakdown {
+  let words = 0;
+  let thinking = 0;
+  let args = 0;
+  let answers = 0;
+  for (const m of messages) {
+    if (m.role === "assistant") {
+      for (const part of m.content) {
+        if (part.type === "text") words += tokensOf(part.text, ratio);
+        else if (part.type === "thinking") thinking += tokensOf(part.thinking, ratio);
+        else if (part.type === "toolCall") args += tokensOf(`${part.name} ${JSON.stringify(part.arguments ?? {})}`, ratio);
+      }
+    } else if (m.role === "toolResult") {
+      answers += promptTokens([m], ratio, pictureTokens);
+    }
+  }
+  return { words, thinking, args, answers };
+}
+
+/** All thinking blocks in `messages`, joined as text. */
+function thinkingTextOf(messages: readonly Message[]): string {
+  const parts: string[] = [];
+  for (const m of messages) {
+    if (m.role !== "assistant") continue;
+    for (const part of m.content) {
+      if (part.type === "thinking" && part.thinking.trim() !== "") parts.push(part.thinking);
+    }
+  }
+  return parts.join("\n\n");
+}
+
+/** Whether any assistant message in `messages` carries a thinking block. */
+function hasThinking(messages: readonly Message[]): boolean {
+  return messages.some((m) => m.role === "assistant" && m.content.some((part) => part.type === "thinking"));
+}
+
+/** Copy of an assistant message with its thinking blocks removed (non-assistant or already stripped returned unchanged). */
+function stripThinking(message: Message): Message {
+  if (message.role !== "assistant") return message;
+  if (!message.content.some((part) => part.type === "thinking")) return message;
+  const kept = message.content.filter((part) => part.type !== "thinking");
+  return { ...message, content: kept.length > 0 ? kept : [{ type: "text", text: "" }] } as Message;
+}
+
+/** Positive 1-based call index pattern for `work:<first>..<last>` call numbers (`4.51 (a)`). */
+const CALL_NUMBER = /^[1-9]\d*$/;
+
 /** A `work:` name's two calls, where it is one. */
 function stretchOf(name: string): { first: string; last: string } | undefined {
   const found = /^work:(.+?)\.\.(.+)$/.exec(name.trim());
@@ -551,14 +641,89 @@ export class Window {
   readonly #laidAt: number;
   /** The words its lines are made of, once read: what says where a thing's line stands in a message, for what is kept. */
   #words: WindowWords | undefined;
+  /** Saved state from `KeptWindow` for `piece:`, `scene:`, and `thinking:` things, reconciled against Pi's `view.contributions` at the first `check()`. */
+  readonly #restoredPast = new Map<string, KeptThing>();
+  /** Whether past pieces (`piece:`, `scene:`, `thinking:`) have been bound to `scene.work` on this stretch's first `check()`. */
+  #pastBound = false;
 
   constructor(deps: WindowDeps, homes: readonly PlacedHome[], things: readonly PlacedThing[], kept?: KeptWindow) {
     this.#d = deps;
     this.#laidAt = deps.laidAt ?? deps.ratio();
     this.#placeAll(homes, things, 0, false);
+    if (deps.pieces !== undefined && deps.pieces.length > 0) this.#initPieces(deps.pieces, deps.plays === true);
     if (kept !== undefined) {
       this.#unkept = true;
       this.#restore(kept);
+    }
+  }
+
+  /** Registers earlier pieces (`piece:<turn>`), their thinking (`thinking:<turn>`), and (when `plays`) scene groupings (`scene:<scene>`). */
+  #initPieces(pieces: readonly PastPiece[], plays: boolean): void {
+    const ratio = this.#d.ratio();
+    const pictureTokens = this.#d.pictureTokens();
+    const byScene = new Map<string, PastPiece[]>();
+    for (const past of pieces) {
+      const breakdown = breakdownOf(past.original, ratio, pictureTokens);
+      const tokens = this.#tokens(past.original, ratio);
+      const text = stretchText(past.original);
+      const pieceThing: Thing = {
+        name: past.name,
+        kind: "piece",
+        what: { turn: past.turn, ...(past.scene !== undefined ? { scene: past.scene } : {}), ...breakdown },
+        since: 0,
+        text,
+        tokens,
+        state: past.summarized === true ? "gone" : "carried",
+        ...(past.summarized === true ? { left: "summary" as const } : {}),
+        pieceRef: {
+          turn: past.turn,
+          ...(past.scene !== undefined ? { scene: past.scene } : {}),
+          stretchIds: [...past.stretchIds],
+          original: past.original,
+          ...(past.firstEntryId !== undefined ? { firstEntryId: past.firstEntryId } : {}),
+          ...(past.lastEntryId !== undefined ? { lastEntryId: past.lastEntryId } : {}),
+          ...(past.range !== undefined ? { range: past.range } : {}),
+        },
+      };
+      this.#things.set(pieceThing.name, pieceThing);
+      if (breakdown.thinking > 0) {
+        const thinkingName = past.name.startsWith("piece:") ? `thinking:${past.name.slice("piece:".length)}` : `thinking:${past.turn}`;
+        const thinkingThing: Thing = {
+          name: thinkingName,
+          kind: "thinking",
+          what: { piece: past.name },
+          since: 0,
+          text: thinkingTextOf(past.original),
+          tokens: breakdown.thinking,
+          state: past.summarized === true ? "gone" : "carried",
+          ...(past.summarized === true ? { left: "summary" as const } : {}),
+          thinkingRef: { pieceName: past.name, turn: past.turn },
+        };
+        this.#things.set(thinkingThing.name, thinkingThing);
+      }
+      if (plays && past.scene !== undefined) {
+        const list = byScene.get(past.scene) ?? [];
+        list.push(past);
+        byScene.set(past.scene, list);
+      }
+    }
+    for (const [scene, group] of byScene) {
+      const members = group.map((p) => this.#things.get(p.name)).filter((t): t is Thing => t !== undefined);
+      if (members.length === 0) continue;
+      const tokens = members.reduce((sum, t) => sum + t.tokens, 0);
+      const allSummarized = group.every((p) => p.summarized === true);
+      const sceneThing: Thing = {
+        name: `scene:${scene}`,
+        kind: "scene",
+        what: { scene, pieces: members.length, ...(members.length === 1 ? { one: true } : {}) },
+        since: 0,
+        text: members.map((t) => t.text).filter((t) => t !== "").join("\n\n"),
+        tokens,
+        state: allSummarized ? "gone" : "carried",
+        ...(allSummarized ? { left: "summary" as const } : {}),
+        sceneRef: { scene, pieceNames: members.map((t) => t.name) },
+      };
+      this.#things.set(sceneThing.name, sceneThing);
     }
   }
 
@@ -663,10 +828,16 @@ export class Window {
     this.#named.set(target, { alias, what });
   }
 
-  /** The thing a name names: another name's thing, else the name itself. */
+  /** The thing a name names: another name's thing, `thinking:piece:<turn>` normalized to `thinking:<turn>`, else the name itself. */
   #resolve(name: string): string {
     const trimmed = name.trim();
-    return this.#aliases.get(trimmed) ?? trimmed;
+    const aliased = this.#aliases.get(trimmed);
+    if (aliased !== undefined) return aliased;
+    if (trimmed.startsWith("thinking:piece:")) {
+      const normalized = `thinking:${trimmed.slice("thinking:piece:".length)}`;
+      if (this.#things.has(normalized)) return normalized;
+    }
+    return trimmed;
   }
 
   /** What a thing is, with what its other name says beside it. */
@@ -704,8 +875,16 @@ export class Window {
   #span(work: readonly Message[], first: string, last: string): [number, number] | "reversed" | undefined {
     const own = this.#ownFrom(work);
     const mine = own === 0 ? work : work.slice(own);
-    const from = groupOf(mine, first);
-    const to = groupOf(mine, last);
+    const resolveCall = (ref: string): [number, number] | undefined => {
+      const direct = groupOf(mine, ref);
+      if (direct !== undefined) return direct;
+      if (!CALL_NUMBER.test(ref)) return undefined;
+      const allIds = mine.flatMap(callIds);
+      const id = allIds[Number(ref) - 1];
+      return id === undefined ? undefined : groupOf(mine, id);
+    };
+    const from = resolveCall(first);
+    const to = resolveCall(last);
     if (from === undefined || to === undefined) return undefined;
     if (to[0] < from[0]) return "reversed";
     return [own + from[0], own + Math.max(from[1], to[1]) + 1];
@@ -770,7 +949,31 @@ export class Window {
         if (!keptCalls.has(thing.call.id)) lost.add(thing);
       } else if (thing.work?.line !== undefined) {
         if (!keptWork.has(thing.work.line)) lost.add(thing);
+      } else if (thing.pieceRef !== undefined) {
+        const present =
+          thing.pieceRef.line !== undefined
+            ? keptWork.has(thing.pieceRef.line)
+            : thing.pieceRef.activeMessages !== undefined && thing.pieceRef.activeMessages.some((m) => keptWork.has(m));
+        if (!present && !within.has(thing)) lost.add(thing);
+      } else if (thing.sceneRef !== undefined) {
+        if (thing.sceneRef.line !== undefined && !keptWork.has(thing.sceneRef.line)) lost.add(thing);
       }
+    }
+    // Any `thinking:` whose piece was summarized is also summarized, and any `scene:` whose pieces are all gone is summarized.
+    for (const thing of this.#things.values()) {
+      if (thing.state === "gone" || lost.has(thing)) continue;
+      if (thing.thinkingRef !== undefined) {
+        const piece = this.#things.get(thing.thinkingRef.pieceName);
+        if (piece !== undefined && (piece.state === "gone" || lost.has(piece))) lost.add(thing);
+      }
+    }
+    for (const thing of this.#things.values()) {
+      if (thing.state === "gone" || lost.has(thing) || thing.sceneRef === undefined) continue;
+      const allGone = thing.sceneRef.pieceNames.every((name) => {
+        const piece = this.#things.get(name);
+        return piece === undefined || piece.state === "gone" || lost.has(piece);
+      });
+      if (allGone) lost.add(thing);
     }
     for (let more = true; more; ) {
       more = false;
@@ -789,6 +992,11 @@ export class Window {
       delete thing.outer;
       delete thing.work;
       if (thing.call !== undefined) delete thing.call.line;
+      if (thing.pieceRef !== undefined) {
+        delete thing.pieceRef.activeMessages;
+        delete thing.pieceRef.line;
+      }
+      if (thing.sceneRef !== undefined) delete thing.sceneRef.line;
     }
     for (const home of this.#homes) if (!keptFixed.has(home.current) && !keptWork.has(home.current)) home.things.length = 0;
     if (lost.size > 0) this.#keep(this.kept());
@@ -837,6 +1045,11 @@ export class Window {
     await this.#reopened();
     const { from, to } = request.context;
     const scene: Scene = { fixed: request.messages.slice(from, to), work: request.messages.slice(to) };
+    // Bind earlier pieces (`piece:`, `scene:`, `thinking:`) to `scene.work` once on the first request of the stretch, reconciling any restored let-go state and `sizes.thinkingCrosses: false`.
+    if (!this.#pastBound) {
+      this.#pastBound = true;
+      this.#bindPast(scene);
+    }
     // What was brought back after the work, found where the work holds it first; where it does not, it is brought back again with what is queued.
     const replacedBacks = this.#backs.length === 0 ? [] : await this.#refindBacks(scene);
     const queued = this.#queued;
@@ -1101,10 +1314,11 @@ export class Window {
 
   /**
    * The ledger as of the agent's last request: every thing in the order it came into the window
-   * (what its builder placed, then each result as it came, a stretch of work from when it is let go
-   * or held as text), with the request's size.
+   * (what its builder placed, then earlier pieces/scenes/thinking, then each result as it came, a
+   * stretch of work from when it is let go or held as text), with the request's size and the
+   * breakdown of work currently under way (`underWay`).
    */
-  ledger(): { rows: LedgerRow[]; tokens: number } {
+  ledger(): { rows: LedgerRow[]; tokens: number; underWay: WorkBreakdown } {
     const last = this.#last;
     const calls = last?.call ?? 0;
     const within = this.#within();
@@ -1139,14 +1353,113 @@ export class Window {
         ...(inside !== undefined ? { within: inside } : {}),
       });
     }
-    return { rows, tokens: last?.tokens ?? 0 };
+    const work = last === undefined ? [] : last.messages.slice(last.context.to);
+    const currentFrom = this.#currentWorkFrom(work);
+    const underWay = breakdownOf(work.slice(currentFrom), this.#d.ratio(), this.#d.pictureTokens());
+    return { rows, tokens: last?.tokens ?? 0, underWay };
   }
 
-  /** Each thing that stands inside a stretch of work let go, with that stretch's name. */
+  /** Where the current stretch's own work begins in `work`: immediately after the agent's own start (`#ownFrom`, skipping a fork's caller's work) and any active earlier piece or scene. */
+  #currentWorkFrom(work: readonly Message[]): number {
+    let from = this.#ownFrom(work);
+    for (const thing of this.#things.values()) {
+      if (thing.pieceRef !== undefined) {
+        if (thing.pieceRef.line !== undefined) {
+          const at = work.indexOf(thing.pieceRef.line);
+          if (at >= from) from = at + 1;
+        }
+        if (thing.pieceRef.activeMessages !== undefined) {
+          for (const m of thing.pieceRef.activeMessages) {
+            const at = work.indexOf(m);
+            if (at >= from) from = at + 1;
+          }
+        }
+      }
+      if (thing.sceneRef?.line !== undefined) {
+        const at = work.indexOf(thing.sceneRef.line);
+        if (at >= from) from = at + 1;
+      }
+    }
+    return from;
+  }
+
+  /** Largest carried things currently held in the window, largest first (for `window.over` / `window.largest` rule facts). */
+  largest(limit = 8): { name: string; tokens: number }[] {
+    const within = this.#within();
+    const out: { name: string; tokens: number }[] = [];
+    for (const thing of this.#things.values()) {
+      if (thing.state !== "carried" || thing.tokens <= 0) continue;
+      if (within.has(thing) || this.#letGoAround(thing) !== undefined) continue;
+      out.push({ name: this.#named.get(thing.name)?.alias ?? thing.name, tokens: thing.tokens });
+    }
+    out.sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+    return out.slice(0, limit);
+  }
+
+  /** Human-readable summary of held things with their token sizes, for `scene_closed` (`{{things}}`). */
+  heldSummary(): string {
+    const within = this.#within();
+    const items: { name: string; tokens: number }[] = [];
+    for (const thing of this.#things.values()) {
+      if (thing.state !== "carried" || thing.tokens <= 0) continue;
+      if (within.has(thing) || this.#letGoAround(thing) !== undefined) continue;
+      items.push({ name: this.#named.get(thing.name)?.alias ?? thing.name, tokens: thing.tokens });
+    }
+    if (items.length === 0) return "nothing";
+    return items.map((item) => `${item.name} (${item.tokens} tokens)`).join(", ");
+  }
+
+  /** Active (not yet compacted/summarized) earlier pieces in oldest-first order, with their current held tokens and Pi entry bounds (for the net). */
+  activePieces(): { name: string; turn: string; tokens: number; firstEntryId?: number; lastEntryId?: number }[] {
+    const ratio = this.#d.ratio();
+    const out: { name: string; turn: string; tokens: number; firstEntryId?: number; lastEntryId?: number }[] = [];
+    for (const thing of this.#things.values()) {
+      if (thing.pieceRef === undefined || thing.state === "gone") continue;
+      const messages = thing.pieceRef.line !== undefined ? [thing.pieceRef.line] : (thing.pieceRef.activeMessages ?? thing.pieceRef.original);
+      out.push({
+        name: thing.name,
+        turn: thing.pieceRef.turn,
+        tokens: this.#tokens(messages, ratio),
+        ...(thing.pieceRef.firstEntryId !== undefined ? { firstEntryId: thing.pieceRef.firstEntryId } : {}),
+        ...(thing.pieceRef.lastEntryId !== undefined ? { lastEntryId: thing.pieceRef.lastEntryId } : {}),
+      });
+    }
+    return out;
+  }
+
+  /** Each thing that stands inside a stretch, piece, or scene of work let go, with that outer thing's name. */
   #within(): Map<Thing, string> {
     const within = new Map<Thing, string>();
     for (const outer of this.#things.values()) {
-      if (outer.work === undefined || outer.state !== "let_go") continue;
+      if (outer.state !== "let_go") continue;
+      if (outer.sceneRef !== undefined) {
+        const pieceSet = new Set(outer.sceneRef.pieceNames);
+        const callSet = new Set<string>();
+        for (const pname of pieceSet) {
+          const piece = this.#things.get(pname);
+          if (piece !== undefined && piece.state !== "gone") {
+            within.set(piece, outer.name);
+            for (const m of piece.pieceRef?.original ?? []) if (m.role === "toolResult") callSet.add(m.toolCallId);
+          }
+        }
+        for (const thing of this.#things.values()) {
+          if (thing === outer || thing.state === "gone" || within.has(thing)) continue;
+          if (thing.thinkingRef !== undefined && pieceSet.has(thing.thinkingRef.pieceName)) within.set(thing, outer.name);
+          else if (thing.places === undefined && thing.call !== undefined && callSet.has(thing.call.id)) within.set(thing, outer.name);
+        }
+        continue;
+      }
+      if (outer.pieceRef !== undefined) {
+        const callSet = new Set<string>();
+        for (const m of outer.pieceRef.original) if (m.role === "toolResult") callSet.add(m.toolCallId);
+        for (const thing of this.#things.values()) {
+          if (thing === outer || thing.state === "gone" || within.has(thing)) continue;
+          if (thing.thinkingRef !== undefined && thing.thinkingRef.pieceName === outer.name) within.set(thing, outer.name);
+          else if (thing.places === undefined && thing.call !== undefined && callSet.has(thing.call.id)) within.set(thing, outer.name);
+        }
+        continue;
+      }
+      if (outer.work === undefined) continue;
       const held = new Set(outer.work.original);
       for (const thing of this.#things.values()) {
         if (thing === outer || thing.state === "gone") continue;
@@ -1343,7 +1656,7 @@ export class Window {
           refused("unknown");
           continue;
         }
-        changes.push({ op: "let_go", name: shown, ok: true, tokens: done.spared + lineTokens(letGo, note), spared: done.spared, ...(note !== undefined ? { note: true as const } : {}) });
+        changes.push({ op: "let_go", name: shown, ok: true, tokens: done.spared + (letGo.thinkingRef !== undefined ? 0 : lineTokens(letGo, note)), spared: done.spared, ...(note !== undefined ? { note: true as const } : {}) });
       }
       for (const written of asked.bringBack) {
         const shown = written.trim();
@@ -1374,7 +1687,7 @@ export class Window {
         }
         // Where its place is gone, or it stands at hand, it comes after the agent's work so far, laid out with its name, whole (its at-hand line stays untouched in place); else in its place, what stands let go inside it still its line.
         const after = thing.state === "gone" || thing.atHand !== undefined;
-        const line = after ? 0 : lineTokens(thing, thing.note);
+        const line = after || thing.thinkingRef !== undefined ? 0 : lineTokens(thing, thing.note);
         const still = after ? [] : this.#stillIn(thing);
         const tokens = thing.tokens;
         const done = tried({ op: "bring_back", name });
@@ -1409,17 +1722,28 @@ export class Window {
    */
   #held(): () => void {
     const things = [...this.#things];
-    const fields = things.map(([, thing]) => ({ thing, own: { ...thing }, call: thing.call !== undefined ? { ...thing.call } : undefined, work: thing.work !== undefined ? { ...thing.work } : undefined }));
+    const fields = things.map(([, thing]) => ({
+      thing,
+      own: { ...thing },
+      call: thing.call !== undefined ? { ...thing.call } : undefined,
+      work: thing.work !== undefined ? { ...thing.work } : undefined,
+      pieceRef: thing.pieceRef !== undefined ? { ...thing.pieceRef, ...(thing.pieceRef.activeMessages !== undefined ? { activeMessages: [...thing.pieceRef.activeMessages] } : {}) } : undefined,
+      sceneRef: thing.sceneRef !== undefined ? { ...thing.sceneRef, pieceNames: [...thing.sceneRef.pieceNames] } : undefined,
+      thinkingRef: thing.thinkingRef !== undefined ? { ...thing.thinkingRef } : undefined,
+    }));
     const homes = this.#homes.map((home) => ({ home, own: { ...home, ...(home.frozen !== undefined ? { frozen: [...home.frozen] } : {}) }, things: [...home.things] }));
     const handed = this.#handedAfter;
     const opened = [...this.#opened].map(([name, open]) => [name, { ...open }] as const);
     return () => {
       this.#things.clear();
       for (const [name, thing] of things) this.#things.set(name, thing);
-      for (const { thing, own, call, work } of fields) {
+      for (const { thing, own, call, work, pieceRef, sceneRef, thinkingRef } of fields) {
         refill(thing, own);
         if (thing.call !== undefined && call !== undefined) refill(thing.call, call);
         if (thing.work !== undefined && work !== undefined) refill(thing.work, work);
+        if (thing.pieceRef !== undefined && pieceRef !== undefined) refill(thing.pieceRef, pieceRef);
+        if (thing.sceneRef !== undefined && sceneRef !== undefined) refill(thing.sceneRef, sceneRef);
+        if (thing.thinkingRef !== undefined && thinkingRef !== undefined) refill(thing.thinkingRef, thinkingRef);
       }
       for (const { home, own, things: held } of homes) {
         refill(home, own);
@@ -1452,7 +1776,9 @@ export class Window {
    * nothing let go between them.
    */
   #stillIn(thing: Thing): string[] {
-    if (thing.work !== undefined) return [...this.#within()].flatMap(([inner, outer]) => (outer === thing.name && inner.state === "let_go" ? [inner.name] : []));
+    if (thing.work !== undefined || thing.pieceRef !== undefined || thing.sceneRef !== undefined) {
+      return [...this.#within()].flatMap(([inner, outer]) => (outer === thing.name && inner.state === "let_go" ? [inner.name] : []));
+    }
     const still: string[] = [];
     for (const inner of this.#things.values()) {
       if (inner === thing || inner.state !== "let_go") continue;
@@ -1570,6 +1896,80 @@ export class Window {
         scene.work.splice(start, end - start, thing.work.line);
         return measure(change.note !== undefined ? "note" : "let_go");
       }
+      if (thing.pieceRef !== undefined) {
+        const active = thing.pieceRef.activeMessages;
+        if (active === undefined || active.length === 0) return [];
+        const indices = active.map((m) => scene.work.indexOf(m)).filter((i) => i >= 0);
+        if (indices.length === 0) return [];
+        const start = Math.min(...indices);
+        const end = Math.max(...indices) + 1;
+        thing.state = "let_go";
+        if (change.note !== undefined) thing.note = change.note;
+        thing.pieceRef.line = madeAs({ role: "user", content: this.#line(words, thing, change.note), timestamp: this.#d.trace.clock.now() } as Message, "summary");
+        scene.work.splice(start, end - start, thing.pieceRef.line);
+        delete thing.pieceRef.activeMessages;
+        return measure(change.note !== undefined ? "note" : "let_go");
+      }
+      if (thing.sceneRef !== undefined) {
+        const presentIndices: number[] = [];
+        const members = thing.sceneRef.pieceNames.map((n) => this.#things.get(n)).filter((t): t is Thing => t !== undefined && t.pieceRef !== undefined);
+        for (const piece of members) {
+          const ref = piece.pieceRef!;
+          if (ref.line !== undefined) {
+            const at = scene.work.indexOf(ref.line);
+            if (at >= 0) presentIndices.push(at);
+          } else if (ref.activeMessages !== undefined) {
+            for (const m of ref.activeMessages) {
+              const at = scene.work.indexOf(m);
+              if (at >= 0) presentIndices.push(at);
+            }
+          }
+        }
+        if (presentIndices.length === 0) return [];
+        const unique = [...new Set(presentIndices)].sort((a, b) => a - b);
+        thing.state = "let_go";
+        if (change.note !== undefined) thing.note = change.note;
+        thing.sceneRef.line = madeAs({ role: "user", content: this.#line(words, thing, change.note), timestamp: this.#d.trace.clock.now() } as Message, "summary");
+        // Group contiguous index runs and splice from right to left, placing the scene line in the earliest run.
+        const runs: [number, number][] = [];
+        for (const idx of unique) {
+          const last = runs.at(-1);
+          if (last !== undefined && last[1] === idx) last[1] = idx + 1;
+          else runs.push([idx, idx + 1]);
+        }
+        for (let r = runs.length - 1; r >= 0; r -= 1) {
+          const [s, e] = runs[r]!;
+          if (r === 0) scene.work.splice(s, e - s, thing.sceneRef.line);
+          else scene.work.splice(s, e - s);
+        }
+        for (const piece of members) {
+          delete piece.pieceRef!.activeMessages;
+          delete piece.pieceRef!.line;
+        }
+        return measure(change.note !== undefined ? "note" : "let_go");
+      }
+      if (thing.thinkingRef !== undefined) {
+        const piece = this.#things.get(thing.thinkingRef.pieceName);
+        const active = piece?.pieceRef?.activeMessages;
+        if (active === undefined || active.length === 0) return [];
+        let changed = false;
+        const nextActive = active.map((m) => {
+          const stripped = stripThinking(m);
+          if (stripped === m) return m;
+          const at = scene.work.indexOf(m);
+          if (at >= 0) {
+            scene.work[at] = stripped;
+            changed = true;
+          }
+          return stripped;
+        });
+        if (!changed) return [];
+        piece!.pieceRef!.activeMessages = nextActive;
+        thing.state = "let_go";
+        if (change.note !== undefined) thing.note = change.note;
+        delete thing.thinkingRef.broughtBack;
+        return measure(change.note !== undefined ? "note" : "let_go");
+      }
       return [];
     }
     // Brought back: after the work so far where its place is gone or it stands at hand (leaving its at-hand line untouched in place), laid out with its name; else whole where its line stands; made again after a restart, where its message stood.
@@ -1648,6 +2048,67 @@ export class Window {
       this.#things.delete(thing.name);
       return measure("restore");
     }
+    if (thing.pieceRef?.line !== undefined) {
+      const at = scene.work.indexOf(thing.pieceRef.line);
+      if (at < 0) return [];
+      thing.state = "carried";
+      delete thing.note;
+      const restored = this.#againPiece(thing, words);
+      scene.work.splice(at, 1, ...restored);
+      thing.pieceRef.activeMessages = restored;
+      delete thing.pieceRef.line;
+      return measure("restore");
+    }
+    if (thing.sceneRef?.line !== undefined) {
+      const at = scene.work.indexOf(thing.sceneRef.line);
+      if (at < 0) return [];
+      thing.state = "carried";
+      delete thing.note;
+      const restored: Message[] = [];
+      for (const pname of thing.sceneRef.pieceNames) {
+        const piece = this.#things.get(pname);
+        if (piece?.pieceRef === undefined || piece.state === "gone") continue;
+        if (piece.state === "let_go") {
+          piece.pieceRef.line = madeAs({ role: "user", content: this.#line(words, piece, piece.note), timestamp: this.#d.trace.clock.now() } as Message, "summary");
+          delete piece.pieceRef.activeMessages;
+          restored.push(piece.pieceRef.line);
+        } else {
+          const pieceMsgs = this.#againPiece(piece, words);
+          piece.pieceRef.activeMessages = pieceMsgs;
+          delete piece.pieceRef.line;
+          restored.push(...pieceMsgs);
+        }
+      }
+      scene.work.splice(at, 1, ...restored);
+      delete thing.sceneRef.line;
+      return measure("restore");
+    }
+    if (thing.thinkingRef !== undefined) {
+      const piece = this.#things.get(thing.thinkingRef.pieceName);
+      const active = piece?.pieceRef?.activeMessages;
+      if (piece?.pieceRef === undefined || active === undefined || active.length === 0) return [];
+      const origAssistants = piece.pieceRef.original.filter((m) => m.role === "assistant");
+      let aIdx = 0;
+      let changed = false;
+      const nextActive = active.map((m) => {
+        if (m.role !== "assistant") return m;
+        const orig = origAssistants[aIdx];
+        aIdx += 1;
+        if (orig === undefined || orig === m) return m;
+        const at = scene.work.indexOf(m);
+        if (at >= 0) {
+          scene.work[at] = orig;
+          changed = true;
+        }
+        return orig;
+      });
+      if (!changed) return [];
+      piece.pieceRef.activeMessages = nextActive;
+      thing.state = "carried";
+      delete thing.note;
+      thing.thinkingRef.broughtBack = true;
+      return measure("restore");
+    }
     return [];
   }
 
@@ -1663,6 +2124,98 @@ export class Window {
     const thing: Thing = { name: name.trim(), kind: "work", what: { from: stretch.first, to: stretch.last }, since, text, tokens: this.#tokens(held), state: "carried", work: { first: stretch.first, last: stretch.last, original: held } };
     this.#things.set(thing.name, thing);
     return thing;
+  }
+
+  /** Messages of a piece brought back whole from Pi's immutable entry log: preserves any inner let-go call lines and respects whether `thinking:<turn>` is currently let go. */
+  #againPiece(piece: Thing, words: WindowWords): Message[] {
+    const ref = piece.pieceRef;
+    if (ref === undefined) return [];
+    const thinkingName = piece.name.startsWith("piece:") ? `thinking:${piece.name.slice("piece:".length)}` : `thinking:${ref.turn}`;
+    const thinkingLetGo = this.#things.get(thinkingName)?.state === "let_go";
+    return this.#again(ref.original, words).map((m) => (thinkingLetGo ? stripThinking(m) : m));
+  }
+
+  /**
+   * Reconciles earlier pieces (`piece:`, `scene:`, `thinking:`) with `scene.work` once on a stretch's
+   * first request. On Pi Durable, previously written `rph.window` edits are already reflected in
+   * `scene.work`; binding detects them without emitting duplicate edits, preserving prompt caches.
+   * Where `sizes.thinkingCrosses === false`, any earlier piece whose thinking is still present in
+   * `scene.work` (and was not explicitly brought back) is quietly let go before the first request.
+   */
+  #bindPast(scene: Scene): void {
+    const insideLetGoScene = new Set<string>();
+    // 1. Bind scenes let go in an earlier stretch.
+    for (const thing of this.#things.values()) {
+      if (thing.sceneRef === undefined || thing.state === "gone") continue;
+      const saved = this.#restoredPast.get(thing.name);
+      if (saved?.state !== "let_go") continue;
+      const targetHash = saved.at?.message;
+      const lineMsg =
+        targetHash !== undefined
+          ? scene.work.find((m) => m.role === "user" && hashOf(textOf(m)) === targetHash)
+          : undefined;
+      if (lineMsg !== undefined) {
+        thing.state = "let_go";
+        if (saved.note !== undefined) thing.note = saved.note;
+        thing.sceneRef.line = lineMsg;
+        for (const pname of thing.sceneRef.pieceNames) insideLetGoScene.add(pname);
+      } else {
+        this.#queued.push({ op: "let_go", name: thing.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
+      }
+    }
+    // 2. Bind each earlier piece to its live messages or its already-stored let-go line in `scene.work`.
+    for (const thing of this.#things.values()) {
+      if (thing.pieceRef === undefined || thing.state === "gone") continue;
+      const saved = this.#restoredPast.get(thing.name);
+      if (insideLetGoScene.has(thing.name)) {
+        if (saved?.state === "let_go") {
+          thing.state = "let_go";
+          if (saved.note !== undefined) thing.note = saved.note;
+        }
+        continue;
+      }
+      const range = thing.pieceRef.range;
+      if (range === undefined) continue;
+      const live = scene.work.slice(range[0], range[1]);
+      if (live.length === 0) continue;
+      if (
+        saved?.state === "let_go" &&
+        live.length === 1 &&
+        live[0]?.role === "user" &&
+        (saved.at === undefined || hashOf(textOf(live[0])) === saved.at.message)
+      ) {
+        thing.state = "let_go";
+        if (saved.note !== undefined) thing.note = saved.note;
+        thing.pieceRef.line = live[0];
+      } else {
+        thing.pieceRef.activeMessages = [...live];
+        if (saved?.state === "let_go") {
+          this.#queued.push({ op: "let_go", name: thing.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
+        }
+      }
+    }
+    // 3. Bind each `thinking:<turn>` item and enforce `sizes.thinkingCrosses === false` at piece boundaries.
+    for (const thing of this.#things.values()) {
+      if (thing.thinkingRef === undefined || thing.state === "gone") continue;
+      const saved = this.#restoredPast.get(thing.name);
+      if (saved?.broughtBack === true) thing.thinkingRef.broughtBack = true;
+      const piece = this.#things.get(thing.thinkingRef.pieceName);
+      const active = piece?.pieceRef?.activeMessages;
+      if (active !== undefined) {
+        if (!hasThinking(active)) {
+          // Already stripped in Pi's `view.contributions`: reflect state without emitting a redundant edit.
+          thing.state = "let_go";
+          if (saved?.note !== undefined) thing.note = saved.note;
+        } else if (saved?.state === "let_go") {
+          this.#queued.push({ op: "let_go", name: thing.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
+        } else if (this.#d.thinkingCrosses === false && thing.thinkingRef.broughtBack !== true) {
+          this.#queued.push({ op: "let_go", name: thing.name, quiet: true });
+        }
+      } else if (saved?.state === "let_go") {
+        thing.state = "let_go";
+        if (saved.note !== undefined) thing.note = saved.note;
+      }
+    }
   }
 
   /** Messages of a stretch brought back, as its things now stand: a result let go stays its line, one carried is itself. */
@@ -2083,18 +2636,22 @@ export class Window {
       const home = thing.places?.[0]?.home;
       // An item handed to a stretch, in the work where it was laid: kept by where it stands there, its text only where the work does not hold it whole.
       const handed = thing.hash !== undefined && thing.state !== "gone" && home !== undefined && home.later === true && home.made === undefined ? home : undefined;
-      // A stretch of work let go, by the line that stands for it, so a later window finds it there whatever the words are then.
-      const line = thing.state === "let_go" ? thing.work?.line : undefined;
+      // A stretch, piece, or scene of work let go, by the line that stands for it, so a later window finds it there whatever the words are then.
+      const line = thing.state === "let_go" ? (thing.work?.line ?? thing.pieceRef?.line ?? thing.sceneRef?.line) : undefined;
       // A thing brought back after the work, by where its message stands, so a later window finds that message rather than laying another.
       const back = home?.made === "back" && thing.state !== "gone" ? home : undefined;
       const at = handed !== undefined ? this.#sentAt(thing, handed) : line !== undefined ? { message: hashOf(textOf(line)), start: 0, end: textOf(line).length, hash: hashOf(textOf(line)) } : back !== undefined ? this.#sentAt(thing, back) : undefined;
-      if (thing.state === "carried" && at === undefined && (home?.made === undefined || home.made === "open")) continue;
+      const pastRef = thing.pieceRef !== undefined || thing.sceneRef !== undefined || thing.thinkingRef !== undefined;
+      const keepThinkingBack = thing.thinkingRef?.broughtBack === true && thing.state === "carried";
+      if (thing.state === "carried" && at === undefined && !keepThinkingBack && (home?.made === undefined || home.made === "open")) continue;
+      // Past pieces/scenes/thinking come from Pi's immutable entry log on each stretch: keep their state only when let go, explicitly brought back, or brought back after work.
+      if (pastRef && thing.state === "gone") continue;
       things.push({
         name: thing.name,
         kind: thing.kind,
         what: thing.what,
-        // An item handed to a stretch and held whole is found by where it stands, its text not kept; one brought back after the work keeps its text, for a work that holds none of the window's own messages.
-        ...(handed !== undefined && thing.state === "carried" && at !== undefined ? {} : thing.unreadable === true ? { unreadable: true as const, ...(thing.textHash !== undefined ? { textHash: thing.textHash } : {}) } : { text: thing.text }),
+        // An item handed to a stretch and held whole is found by where it stands, its text not kept; past pieces/scenes/thinking are restored from Pi's entry log (no need to duplicate their transcript in `KeptWindow`); one brought back after the work keeps its text, for a work that holds none of the window's own messages.
+        ...((handed !== undefined && thing.state === "carried" && at !== undefined) || (pastRef && back === undefined) ? {} : thing.unreadable === true ? { unreadable: true as const, ...(thing.textHash !== undefined ? { textHash: thing.textHash } : {}) } : { text: thing.text }),
         tokens: thing.tokens,
         since: thing.since,
         state: thing.state,
@@ -2108,6 +2665,7 @@ export class Window {
         ...(thing.adds === true ? { adds: true as const } : {}),
         // The door's line the rescue let it go as: laid again after a restart, whatever the work comes back holding.
         ...(thing.door !== undefined && thing.state === "let_go" && thing.call !== undefined ? { door: thing.door } : {}),
+        ...(thing.thinkingRef?.broughtBack === true ? { broughtBack: true as const } : {}),
       });
     }
     // Each answer carried whole, by the size it was counted at, so a window made again lists it the same.
@@ -2129,6 +2687,11 @@ export class Window {
     for (const open of kept.opened ?? []) this.#queued.push({ op: "reopen", name: open.name, seen: open.seen });
     const handed = new Set(kept.handoff?.keep ?? []);
     for (const saved of kept.things) {
+      // Past pieces/scenes/thinking (`piece:`, `scene:`, `thinking:`) are reconciled against Pi's `view.contributions` in `#bindPast`.
+      if ((saved.kind === "piece" || saved.kind === "scene" || saved.kind === "thinking") && saved.back === undefined) {
+        this.#restoredPast.set(saved.name, saved);
+        continue;
+      }
       // A thing brought back after the work, kept with where its message stood: found there at the first request, and brought back again only where the work does not hold that message.
       if (saved.back !== undefined && saved.at !== undefined && saved.state !== "gone" && !handed.has(saved.name)) {
         this.#backs.push(saved);

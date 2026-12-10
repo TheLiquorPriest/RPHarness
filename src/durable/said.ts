@@ -152,6 +152,7 @@ export function heardOfSaid(data: SaidData): Heard {
     item: data.id,
     from: data.from,
     text: data.text,
+    ...(data.attached.length > 0 ? { attached: data.attached.map((one) => ({ ...one })) } : {}),
     turn: data.turn,
     ...(data.window !== undefined ? { window: data.window } : {}),
     urgent: data.urgent,

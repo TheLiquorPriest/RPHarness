@@ -63,7 +63,10 @@ export interface SessionsDeps {
     views(user: string, chat: string): Promise<StandingView[]>;
     stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
     beginStandingAt?(scope: Scope & { turn: string }, key: string, point: SessionBeginPoint, release?: TurnReleasePoint): Promise<BeginAtResult>;
+    sceneClosed?(user: string, chat: string, scene: string): Promise<void>;
   };
+  /** Resolves the host's scene id for `scope` (`ChatPort.scene`), falling back to `scope.session`. */
+  sceneOf?(scope: Scope): Promise<string>;
 }
 
 export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi {
@@ -109,6 +112,10 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
       const view = await store.closeSession(scope, { ...by, ...turnOf(scope) });
       d.closed(scope);
       d.told(scope, { session: scope.session, change: "closed", ...turnOf(scope), ...by });
+      if (scope.chat !== undefined && d.standing?.sceneClosed !== undefined) {
+        const scene = d.sceneOf !== undefined ? await d.sceneOf(scope) : scope.session;
+        if (scene !== "") await d.standing.sceneClosed(scope.user, scope.chat, scene);
+      }
       return { ...view, ...(hooked !== undefined && hooked.added.length > 0 ? { hooked: joined(hooked.added) } : {}) };
     },
 
@@ -220,6 +227,12 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
     },
 
     releasePoint: (scope) => store.releasePoint(scope),
+
+    async sceneClosed(scope, scene) {
+      if (scope.chat === undefined || d.standing?.sceneClosed === undefined) return;
+      const resolved = scene ?? (d.sceneOf !== undefined ? await d.sceneOf(scope) : scope.session);
+      if (resolved !== "") await d.standing.sceneClosed(scope.user, scope.chat, resolved);
+    },
   };
 }
 

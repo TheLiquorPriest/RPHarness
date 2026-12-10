@@ -36,9 +36,9 @@ export function entryOf(item: InboxItem, waits: boolean): InboxEntry {
   return { from: item.from, text: item.text, attached: item.attached, wake: item.wake, urgent: item.urgent, waits, ...(item.window !== undefined ? { window: item.window } : {}), at: item.at };
 }
 
-/** Words heard as the inbox lays them out: nobody waits on them, and nothing was handed with them. */
+/** Words heard as the inbox lays them out: nobody waits on them, carrying any attachments that came with them. */
 export function heardEntry(heard: Heard): InboxEntry {
-  return { from: heard.from, text: heard.text, attached: [], wake: true, urgent: heard.urgent, waits: false, ...(heard.window !== undefined ? { window: heard.window } : {}), at: heard.at };
+  return { from: heard.from, text: heard.text, attached: heard.attached ?? [], wake: true, urgent: heard.urgent, waits: false, ...(heard.window !== undefined ? { window: heard.window } : {}), at: heard.at };
 }
 
 function fieldsOf(entry: InboxEntry): Field {

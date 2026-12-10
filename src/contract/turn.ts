@@ -130,6 +130,8 @@ export interface TurnRequest {
    * work and untaken `rph.said` inbox words queued after that point).
    */
   beginAt?: SessionBeginPoint;
+  /** The scene this turn belongs to (4.51 / 4.55 (c)); falls back to `ChatPort.scene` or `scope.session`. */
+  scene?: string;
 }
 
 /** Why a turn's run ended without finishing its work: a failure after its tries, a stop, one of the turn's limits, a restart that cut it off. */

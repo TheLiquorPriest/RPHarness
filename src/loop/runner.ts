@@ -48,6 +48,7 @@ import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { PromptPart } from "../files/api";
 import type { SaidData } from "../durable/said";
+import type { InboxEntry } from "../standing/inbox";
 import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -60,7 +61,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, NetCompactPlan, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 import { sentOf } from "../durable/edits";
 import type { RunCompactor } from "../sessions/compact";
@@ -313,6 +314,10 @@ export interface RunnerOptions {
   resumeParked?: () => Promise<void>;
   /** Called when a parked tool call of this agent is aborted while parked (`ToolRegistration.cancel`). */
   cancelParked?: (callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
+  /** The net (`4.51 (e)`): mid-work threshold (`compactAtWorkTokens`) and planner over active pieces. */
+  net?: { work?: number | null; plan(threshold: number, mode: "work" | "close", heldTokens: number): Promise<NetCompactPlan | undefined> };
+  /** Passes attachments on externally steered `rph.said` entries through the recipient's attachment door (`4.51`). */
+  doorSaid?(entries: readonly InboxEntry[], inboxPart: PromptPart | undefined, timestamp: number): Promise<Message | undefined>;
   /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid`. */
   inboxPart?: PromptPart;
   /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
@@ -703,6 +708,8 @@ export class AgentRunner {
           }
         : {}),
       gate: () => this.#gate(),
+      checkNet: () => this.#checkNet(),
+      ...(options.doorSaid !== undefined ? { doorSaid: options.doorSaid } : {}),
       laid: () => ({ fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
       laidOpening: (opening) => {
         if (this.#loopOpening.first) this.#opening = opening;
@@ -1744,6 +1751,29 @@ export class AgentRunner {
     this.#o.point?.replaceFixed?.(prev, message);
   }
 
+  /** Call number at which mid-work net compaction was last checked/armed, preventing repeat triggers on the same call if declined. */
+  #netCheckedCall = -1;
+
+  /** Mid-work net check (`4.51 (e)`): if `sizes.compactAtWorkTokens` is set and held tokens pass it, arm Pi Durable blocking compaction over the oldest active pieces. */
+  async #checkNet(): Promise<boolean> {
+    const net = this.#o.net;
+    const threshold = net?.work;
+    const stint = this.#stint;
+    if (net === undefined || typeof threshold !== "number" || threshold <= 0 || stint === undefined || stint.halt !== undefined) return false;
+    if (this.#netCheckedCall === this.#calls) return false;
+    const heldTokens = this.windowSize().tokens;
+    if (heldTokens <= threshold) return false;
+    this.#netCheckedCall = this.#calls;
+    const plan = await net.plan(threshold, "work", heldTokens);
+    if (plan === undefined) return false;
+    return (await this.#pi.armNet?.(plan)) === true;
+  }
+
+  /** Runs an idle net compaction on Pi Durable (`4.51 (e)`, at close). */
+  async compactNet(plan: NetCompactPlan): Promise<boolean> {
+    return (await this.#pi.compactNet?.(plan)) ?? false;
+  }
+
   /**
    * Pi Durable's `CompactionTask.beforeCompact` handler: rescue-first on blocking threshold (`Q13`),
    * then fork-based save, earlier turns, and `Summarizer` via `RunCompactor`. Never returns
@@ -1753,8 +1783,8 @@ export class AgentRunner {
     const compaction = this.#o.compaction;
     const stint = this.#stint;
     if (compaction === undefined) return { kind: "decline" };
-    // Rescue first on blocking threshold compaction if rescuable tool results bring the request within room (`Q13`).
-    if (input.blocking && input.piReason === "threshold" && this.#o.point?.rescue !== undefined && stint !== undefined && stint.halt === undefined) {
+      // Rescue first on blocking threshold compaction if rescuable tool results bring the request within room (`Q13`), except for net compactions (`4.51 (e)`).
+      if (input.blocking && input.piReason === "threshold" && input.net === undefined && this.#o.point?.rescue !== undefined && stint !== undefined && stint.halt === undefined) {
       const rescued = await this.#rescuePoint(stint, this.#o.point, undefined, input.before);
       if (stint.halt !== undefined) return { kind: "decline" };
       if (rescued?.fits === true) {

@@ -31,7 +31,7 @@
 // request) and a judge's answer and the reply's hooks before release (the end of a round or an
 // answer) are 4.89's; the run's point, which may make room in the request hook and after a request
 // refused as too long, is 4.86's.
-import type { AgentEvent, AgentToolResult, AgentTurnDecision, BeforeCompactDecision, BeforeCompactInput, LoopOpening, OpeningSection } from "../loop/types";
+import type { AgentEvent, AgentToolResult, AgentTurnDecision, BeforeCompactDecision, BeforeCompactInput, LoopOpening, NetCompactInfo, NetCompactPlan, OpeningSection } from "../loop/types";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type DeferredFetchOptions, type DeferredHandle, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, type CallRecorded, CUT_OFF, type GateHold, type HelperSubmit, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
@@ -100,6 +100,8 @@ export class SeatWork implements AgentWork {
   readonly #given: Given[] = [];
   /** The write the gate submitted last, which Pi places as the gate next lets the request go (`gate`). */
   #synced = false;
+  /** True after mid-work net compaction was armed so `beforeTurn` parks once and `GenerationTask.prepare` re-resolves `AgentDoc.compaction`. */
+  #netArmed = false;
   /** The last Pi `CompactionEntry` head ID already adopted into the runner, so each compaction is adopted once. */
   #adoptedHead: number | undefined;
   /** How many requests this loop has laid so far, so `opening.current` runs on Call 2+ (or Call 1 when `checkFirst` is set). */
@@ -141,6 +143,8 @@ export class SeatWork implements AgentWork {
   #terminated = false;
   /** What threw before a request (`fail`): the request is not made, and the run fails with it, whole. */
   #failed: { error: unknown } | undefined;
+  /** Pending net compaction metadata armed for the next `beforeCompact` hook (`4.51 (e)`). */
+  #pendingNet: NetCompactInfo | undefined;
   /** The runner's steps around each call. */
   readonly #calls: LoopCalls;
   /** Its conversation configured to the model its runner last gave it (`configure`): a run starts once it is. */
@@ -279,6 +283,25 @@ export class SeatWork implements AgentWork {
   /** Whether this agent's conversation compacts on Pi Durable (`4.86`). False on uncompacted runs (`Q9`). */
   get hasCompaction(): boolean {
     return this.#o.compaction !== undefined;
+  }
+
+  /** Pending net compaction metadata armed for the next `beforeCompact` hook (`4.51 (e)`). */
+  get pendingNet(): NetCompactInfo | undefined {
+    return this.#pendingNet;
+  }
+
+  setPendingNet(info: NetCompactInfo | undefined): void {
+    this.#pendingNet = info;
+  }
+
+  /** Arms a blocking net compaction on Pi Durable for the next `GenerationTask.prepare` (`4.51 (e)`, mid-work). */
+  armNet(plan: NetCompactPlan): Promise<boolean> {
+    return this.#seat.armNet(this, plan);
+  }
+
+  /** Runs an idle net compaction on Pi Durable (`4.51 (e)`, at close). */
+  compactNet(plan: NetCompactPlan): Promise<boolean> {
+    return this.#seat.compactNet(this, plan);
   }
 
   /** The last Pi `CompactionEntry` head ID adopted into this loop. */
@@ -657,6 +680,7 @@ export class SeatWork implements AgentWork {
     this.#terminated = false;
     this.#failed = undefined;
     this.#synced = false;
+    this.#netArmed = false;
     this.#added = [];
     this.#running.resolve();
     this.#emit({ type: "agent_start" });
@@ -722,7 +746,7 @@ export class SeatWork implements AgentWork {
     if (dataIds !== undefined) for (const id of dataIds) this.#seenSaidIds.add(id);
   }
 
-  /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`). */
+  /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`), applying the attachment door where any attachment exceeds `results.doorTokens` (`4.51`). */
   async #adoptExternalSaid(): Promise<void> {
     const fresh = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid, this.#seenSaidIds);
     if (fresh.length === 0) return;
@@ -730,11 +754,15 @@ export class SeatWork implements AgentWork {
       this.#seenSaid.add(one.entryId as number);
       this.#seenSaidIds.add(one.data.id);
     }
-    const text = inboxText(
-      this.inboxPart,
-      fresh.map((one) => inboxEntryOf(one.data)),
-    );
-    if (text !== "") this.#place([{ role: "user", content: text, timestamp: fresh[0]!.timestamp }]);
+    const entries = fresh.map((one) => inboxEntryOf(one.data));
+    const hasAttached = entries.some((entry) => entry.attached.length > 0);
+    const doored = hasAttached && this.#o.doorSaid !== undefined ? await this.#o.doorSaid(entries, this.inboxPart, fresh[0]!.timestamp) : undefined;
+    if (doored !== undefined) {
+      this.#place([doored]);
+    } else {
+      const text = inboxText(this.inboxPart, entries);
+      if (text !== "") this.#place([{ role: "user", content: text, timestamp: fresh[0]!.timestamp }]);
+    }
     this.onExternalSaid?.(fresh.map((one) => one.data));
   }
 
@@ -746,8 +774,16 @@ export class SeatWork implements AgentWork {
    * with nothing more done, as Pi places that write then. What throws fails the request (`fail`).
    */
   async gate(): Promise<boolean> {
+    if (this.#netArmed) {
+      this.#netArmed = false;
+      return false;
+    }
     if (this.#synced) {
       this.#synced = false;
+      if ((await this.#o.checkNet?.()) === true) {
+        this.#netArmed = true;
+        return true;
+      }
       return false;
     }
     if (this.#failed !== undefined || this.#aborted) return false;
@@ -758,7 +794,12 @@ export class SeatWork implements AgentWork {
       await this.#adoptExternalSaid();
       await this.#o.gate?.();
       this.#synced = await this.#seat.sync(this);
-      return this.#synced;
+      if (this.#synced) return true;
+      if ((await this.#o.checkNet?.()) === true) {
+        this.#netArmed = true;
+        return true;
+      }
+      return false;
     } catch (error) {
       this.fail(error);
       return false;

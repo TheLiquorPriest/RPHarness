@@ -244,6 +244,19 @@ export interface ToolStates {
   sections: { tools: Record<string, "held" | "reach" | "off">; families: Record<string, "reach" | "out">; every?: "reach" | "off" }[];
 }
 
+/**
+ * An agent's own window sizing keys from its folder's `context.yml` (`sizes.*`, 4.51): whether a
+ * piece's thinking crosses to the next, when it is told its size, whether it is shown what it holds
+ * when a scene closes, and the net's thresholds at close and mid-work. Absent where nothing sets it.
+ */
+export interface DefinitionSizes {
+  thinkingCrosses?: boolean;
+  tellTokens?: number | null;
+  tellAtSceneEnd?: boolean;
+  compactAtCloseTokens?: number | null;
+  compactAtWorkTokens?: number | null;
+}
+
 /** An agent's own limits from its definition (§10.11). Each absent is no limit of the definition's. */
 export interface DefinitionLimits {
   calls?: number;
@@ -351,6 +364,8 @@ export interface AgentDefinition {
   sources: DefinitionKeySource[];
   /** Its keys for its run, with where each is set: what no reader above reads yet is read here. */
   keys: DefinitionKeys;
+  /** Its window sizing keys from `context.yml` (`sizes.*`, 4.51), where any are set. */
+  sizes?: DefinitionSizes;
   /** Where each tool stands beyond `tools` and `outOfReach`, where those two cannot say it; absent where they say it all. */
   toolStates?: ToolStates;
 }
@@ -534,7 +549,7 @@ export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", 
 // ---------------------------------------------------------------- facts
 
 /** RPH's own facts. */
-export type OwnFactName = "todo.open" | "reply.released" | "reply.owed" | "reply.parts" | "prompt.notices" | "session.turns" | "window.tokens" | "window.resultTokens" | "limits.left";
+export type OwnFactName = "todo.open" | "reply.released" | "reply.owed" | "reply.parts" | "prompt.notices" | "session.turns" | "window.tokens" | "window.resultTokens" | "window.over" | "window.tell" | "window.largest" | "limits.left";
 
 /** RPH's own facts' values at a moment, given by whoever keeps them (the todo list, the reply, the prompt's notices). Absent: unknown, and a rule that tests it does not fire. */
 export type OwnFactValues = Partial<Record<OwnFactName, FactValue>>;

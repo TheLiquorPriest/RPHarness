@@ -17,11 +17,12 @@
 // word is a file's: the lines of `.prompts/window.md`, the layout of `.prompts/window-kept.md`, and
 // what others changed in a shared window, `.prompts/window-changed.md`.
 import type { Message } from "@earendil-works/pi-ai";
-import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
-import type { Guidance } from "../files/api";
+import type { AgentRef, ContextBlock, FactValue, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
+import type { Guidance, OwnFactValues, PromptPart } from "../files/api";
 import { marksOff } from "../agents/attachments";
-import type { DescribeMessage, RunTrace } from "../loop";
-import { type KeptWindow, type PlacedHome, type PlacedThing, textOf, Window, type WindowDeps, type WindowWords } from "../loop/window";
+import { madeAs, type DescribeMessage, type RunTrace, type ToolGate } from "../loop";
+import { type KeptWindow, type PastPiece, type PlacedHome, type PlacedThing, textOf, Window, type WindowDeps, type WindowWords } from "../loop/window";
+import { type InboxEntry, inboxText } from "../standing/inbox";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { Words } from "../tools/kit";
 import type { SharedWindows } from "../windows/api";
@@ -305,7 +306,7 @@ export class Windows {
    * an agent whose work can be gone back to: what each state it keeps is kept at, and, in a file,
    * each write where the window changed is kept as a copy at its point too.
    */
-  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; files?: boolean; rescue?: WindowDeps["rescue"] }): Promise<Window> {
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; files?: boolean; rescue?: WindowDeps["rescue"]; pieces?: readonly PastPiece[]; plays?: boolean; thinkingCrosses?: boolean | null }): Promise<Window> {
     let kept: KeptFile | undefined = made.kept;
     const path = made.files === true || (kept === undefined && made.again === true) ? await this.#path(made.session) : undefined;
     if (path !== undefined && kept === undefined && made.again === true) {
@@ -332,6 +333,9 @@ export class Windows {
         ratio: () => made.ratio(),
         ...(made.laidAt !== undefined ? { laidAt: made.laidAt } : {}),
         ...(made.rescue !== undefined ? { rescue: made.rescue } : {}),
+        ...(made.pieces !== undefined ? { pieces: made.pieces } : {}),
+        ...(made.plays === true ? { plays: true as const } : {}),
+        ...(made.thinkingCrosses !== undefined ? { thinkingCrosses: made.thinkingCrosses } : {}),
         weights: () => this.#d.weights(),
         pictureTokens: () => this.#d.pictureTokens(),
         words: async () => (await this.words()).window,
@@ -397,4 +401,86 @@ export class Windows {
     this.#writes.set(path, write);
     this.#d.track(write);
   }
+}
+
+/**
+ * Computes `window.over`, `window.tell`, and `window.largest` rule facts (`4.51 (c)`) for an agent
+ * given its current window tokens, its definition's resolved `sizes.tellTokens`, and its `Window`.
+ */
+export function windowOverFacts(
+  tokens: number | undefined,
+  tellTokens: number | null | undefined,
+  window: Window | undefined,
+): Pick<OwnFactValues, "window.over" | "window.tell" | "window.largest"> {
+  if (tokens === undefined) return {};
+  const tell = typeof tellTokens === "number" && tellTokens >= 0 ? tellTokens : undefined;
+  const largest = window?.largest() ?? [];
+  const over = tell !== undefined && tokens > tell ? 1 : 0;
+  const largestValue: FactValue = {
+    count: largest.length,
+    names: largest.map((item) => item.name),
+    fields: { ".": largest.map((item) => ({ name: item.name, tokens: item.tokens })) },
+  };
+  return {
+    "window.over": {
+      count: over,
+      fields: {
+        tokens,
+        ...(tell !== undefined ? { tell } : {}),
+        largest: largest.map((item) => ({ name: item.name, tokens: item.tokens })),
+      },
+    },
+    ...(tell !== undefined ? { "window.tell": { count: tell } } : { "window.tell": { count: 0 } }),
+    "window.largest": largestValue,
+  };
+}
+
+/**
+ * Formats inbox entries (`.prompts/inbox.md`), passing every attachment through `gate.attached`
+ * (`4.51`: attachment door on words said to a session). Returns `undefined` if no attachment was
+ * doored and `onlyIfDoored` is true; otherwise lays the message (registering doored attachments as
+ * `atHand` items in `window` when `holds && window` are present so `bring_back` restores them whole).
+ */
+export async function doorInboxEntries(params: {
+  entries: readonly InboxEntry[];
+  inboxPart: PromptPart | undefined;
+  gate: Pick<ToolGate, "attached">;
+  window: Window | undefined;
+  holds: boolean;
+  laidAt?: number;
+  timestamp: number;
+  onlyIfDoored?: boolean;
+}): Promise<Message | undefined> {
+  const { entries, inboxPart, gate, window, holds, laidAt, timestamp, onlyIfDoored } = params;
+  if (entries.length === 0) return undefined;
+  const atHandWindow = holds && window !== undefined;
+  const dooredItems: HandedText[] = [];
+  let anyDoored = false;
+  const processed: InboxEntry[] = await Promise.all(
+    entries.map(async (entry) => {
+      if (entry.attached.length === 0) return entry;
+      const nextAttached = await Promise.all(
+        entry.attached.map(async (att) => {
+          const thingName = `given:${marksOff(att.name)}`;
+          const line = await gate.attached?.(thingName, att.text, atHandWindow, laidAt);
+          if (line === undefined) return att;
+          anyDoored = true;
+          if (atHandWindow) {
+            dooredItems.push({ name: att.name, text: att.text, thing: thingName, atHand: {}, line });
+            return att;
+          }
+          return { ...att, text: line };
+        }),
+      );
+      return { ...entry, attached: nextAttached };
+    }),
+  );
+  if (onlyIfDoored === true && !anyDoored) return undefined;
+  const formatted = inboxText(inboxPart, processed).trimEnd();
+  if (formatted === "") return undefined;
+  const message = madeAs({ role: "user", content: [{ type: "text", text: formatted }], timestamp } as Message, "brief");
+  if (!atHandWindow || dooredItems.length === 0) return message;
+  const homes: PlacedHome[] = [];
+  window.place(homes, givenThings(message, dooredItems, homes, "brief"));
+  return await window.lay(message);
 }

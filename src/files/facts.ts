@@ -15,6 +15,17 @@ export const OWN_FACTS: readonly (FactDef & { name: OwnFactName })[] = [
   { name: "window.tokens", counts: "The tokens the agent's next request carries, by RPH's own estimate: its opening instructions, its tools and everything its window holds." },
   { name: "window.resultTokens", counts: "The tokens of the results of the agent's own tool calls its window holds, by RPH's own estimate." },
   {
+    name: "window.over",
+    counts: "Whether the agent's window has passed its definition's sizes.tellTokens threshold: 1 when held tokens exceed sizes.tellTokens, 0 otherwise (or when no threshold is set).",
+    fields: ["tokens", "tell", "largest", "largest.name", "largest.tokens"],
+  },
+  { name: "window.tell", counts: "The agent definition's sizes.tellTokens threshold, in tokens (0 when none is set)." },
+  {
+    name: "window.largest",
+    counts: "The largest carried items currently held in the agent's window, largest first.",
+    fields: ["name", "tokens"],
+  },
+  {
     name: "limits.left",
     counts: "What is left to the agent under its limits and its run's: the fewest left of any limit set. Each group is the fewest left of that limit, the agent's own or the run's, where either is set; a group of a limit set on neither counts 0, so pick only limits that are set.",
     by: ["calls", "toolRounds", "tokensIn", "tokensOut"],
@@ -156,7 +167,12 @@ export function factFields(values: Readonly<Record<string, FactValue>>, test?: F
     }
     const last = parts[parts.length - 1] ?? name;
     const there = at[last];
-    at[last] = typeof there === "object" && there !== null && !Array.isArray(there) ? { ...there, ...node } : node;
+    const listField = v.fields !== undefined && Array.isArray(v.fields["."]) && Object.keys(v.fields).length === 1 ? v.fields["."] : undefined;
+    if (listField !== undefined && picked === undefined && v.by === undefined && there === undefined) {
+      at[last] = listField;
+    } else {
+      at[last] = typeof there === "object" && there !== null && !Array.isArray(there) ? { ...there, ...node } : node;
+    }
   }
   return root;
 }

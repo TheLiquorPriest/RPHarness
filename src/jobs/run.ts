@@ -21,7 +21,7 @@ import { lines, refusalFallback, type RunMeans, runMeans, runnerTexts, runnerTex
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import { type DaySpend, emitDeadTrace, storedUsage, type UsageBook } from "../harness/usage";
-import { Windows } from "../harness/window";
+import { windowOverFacts, Windows } from "../harness/window";
 import type { External } from "../external";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import { joined } from "../agents/attachments";
@@ -369,18 +369,21 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ...(watches !== undefined && ofChat !== undefined ? { fresh: (read) => watches.fresh({ user: scope.user, chat: ofChat, session: scope.session }, read) } : {}),
     // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
     toolFormerly: (tool) => registry?.formerly(tool) ?? [],
-    facts: createFacts(env.facts, (_scope, agent) => {
-      const open = (runners.get(agent.id)?.todo() ?? []).filter((item) => !item.done);
-      const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
+    facts: createFacts(env.facts, async (_scope, agent) => {
+      const open = ((runners.get(agent.id) ?? stretchRunners.get(agent.id))?.todo() ?? []).filter((item) => !item.done);
+      const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner ?? stretchRunners.get(agent.id);
       // What is left under its own limits and its run's: a job's limits, or, for a stretch's own run, the turn's or the job's it is bound to while that run is open.
       const left = leftFact(runner?.left() ?? {}, bounds.left());
       // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
       const size = runner?.windowSize();
+      const def = size !== undefined ? await guidance.definition(agent.definition) : undefined;
+      const over = windowOverFacts(size?.tokens, def?.sizes?.tellTokens, windows.of(agent));
       return {
         // The turn's facts that are no agent's own, while the turn a stretch's run is tagged with is open.
         ...turn()?.facts(),
         "todo.open": { count: open.length, names: open.map((item) => item.text) },
         ...(size !== undefined ? { "window.tokens": { count: size.tokens }, "window.resultTokens": { count: size.results } } : {}),
+        ...over,
         ...(left !== undefined ? { "limits.left": left } : {}),
       };
     }),

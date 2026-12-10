@@ -73,7 +73,7 @@ import { callTerms, DEFAULT_SETTINGS, formFor, interruptFor, readSettings, type 
 import { turnHold } from "../jobs/hold";
 import type { ReplyTags } from "../reply/tags";
 import { deadRunSummary, flushTurnDead, type UsageBook } from "./usage";
-import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
+import { briefPlaced, doorInboxEntries, type HandedText, leadPlaced, type LoreText, type Placed, windowed, windowOverFacts, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import { failedOpen, stoppedBy } from "../durable/seats";
@@ -444,6 +444,10 @@ function replyError(outcome: RunOutcome, lastText: string | undefined): ReplyErr
 export class Turn {
   readonly run: string;
   readonly scope: TurnRequest["scope"];
+  /** The scene the host says this turn belongs to, where it names one (`TurnRequest.scene`). */
+  get scene(): string | undefined {
+    return this.#req.scene;
+  }
   readonly #c: TurnCore;
   /** The request; its lead, where it names one by a name that moved, the new one once the turn plays. */
   #req: TurnRequest;
@@ -1768,6 +1772,7 @@ export class Turn {
       cache: () => ({ inPlay: this.#inPlay, ...(this.#front.length > 0 ? { front: this.#front } : {}) }),
       // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.
       describe: windowed(leadWindow, partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound })),
+      doorSaid: (entries, part, timestamp) => doorInboxEntries({ entries, inboxPart: part, gate: leadGate, window: leadWindow, holds: declared.some((tool) => tool.name === "window"), laidAt: ratio, timestamp, onlyIfDoored: true }),
     };
     // Window changes and rescue at the point before each request; Pi Durable handles run compaction (`4.86`).
     const modelWindow = model.limits.contextWindow?.tokens;
@@ -1817,8 +1822,18 @@ export class Turn {
     try {
       if (!this.#ended()) {
         const heard = parkedListen ? [] : ((await asLead?.waiting()) ?? []);
-        const waited = heard.length === 0 ? "" : inboxText(inboxPart, heard.map(heardEntry));
-        if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
+        if (heard.length > 0) {
+          const waitedMessage = await doorInboxEntries({
+            entries: heard.map(heardEntry),
+            inboxPart,
+            gate: leadGate,
+            window: leadWindow,
+            holds: declared.some((tool) => tool.name === "window"),
+            laidAt: ratio,
+            timestamp: env.clock.now(),
+          });
+          if (waitedMessage !== undefined) first = [...first, waitedMessage];
+        }
         const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
         const entry = { runner, work };
         this.#track(entry);
@@ -2511,17 +2526,20 @@ export class Turn {
   }
 
   /** RPH's own facts for an agent, now (§5.4 "Facts"). */
-  #ownFacts(agent: AgentRef): OwnFactValues {
+  async #ownFacts(agent: AgentRef): Promise<OwnFactValues> {
     const open = (this.#runners.get(agent.id)?.todo() ?? []).filter((item) => !item.done);
     // What is left to the agent at work under its own limits and the turn's.
     const runner = [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
     const left = leftFact(runner?.left() ?? {}, this.#limits.left());
     // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
     const size = runner?.windowSize();
+    const def = size !== undefined ? await this.#guidance?.definition(agent.definition) : undefined;
+    const over = windowOverFacts(size?.tokens, def?.sizes?.tellTokens, this.#windows?.of(agent));
     return {
       ...this.#turnFacts(),
       "todo.open": { count: open.length, names: open.map((item) => item.text) },
       ...(size !== undefined ? { "window.tokens": { count: size.tokens }, "window.resultTokens": { count: size.results } } : {}),
+      ...over,
       ...(left !== undefined ? { "limits.left": left } : {}),
     };
   }

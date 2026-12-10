@@ -61,6 +61,12 @@ export interface AttachMoment {
    * were read then), so the host may give what is new since. Absent for every other agent.
    */
   stretch?: { key: string; first: boolean; since?: string; sinceAt?: number };
+  /**
+   * For a reply writer's call (`write_reply`, 4.48 (b)): the part being written and the beats
+   * `write_reply` named for it (`beats` absent when omitted, meaning every beat not given to an
+   * earlier part applies). Used by hosts laying `reply:part(<part>)`.
+   */
+  reply?: { part: string; beats?: string[] };
 }
 
 /**
@@ -211,6 +217,16 @@ export interface PictureKept {
   usage?: Usage;
 }
 
+/** A part of the reply released to the player (`reply_release` with `through` or final release, 4.48 (c)). */
+export interface ReleasedPart {
+  part: string;
+  order: number;
+  text: string;
+  beats?: string[];
+  by?: AgentRef;
+  final: boolean;
+}
+
 /** RPH tells the host. None of these returns a decision; a suggestion is answered with whether it was kept. */
 export interface TurnEvents {
   /** The lead's intent record for the turn (§10.3): kept and shown, never read by code. */
@@ -237,6 +253,8 @@ export interface TurnEvents {
   suggestion(scope: Scope, agent: AgentRef, suggestion: Suggestion): Promise<SuggestionFiled>;
   /** The reply was released (§10.7): once per generation. */
   released(scope: Scope, release: Release): Promise<void>;
+  /** A part of the reply went out to the player (`reply_release` with `through` or final release, 4.48 (c)): told for each part in draft order as it goes out. */
+  partReleased?(scope: Scope & { turn: string }, part: ReleasedPart): void | Promise<void>;
   /** The lead's run is over (for a standing lead, at the reply's release). */
   ended(scope: Scope, outcome: RunOutcome): Promise<void>;
   /** Every piece of work tagged with the turn has ended (the lead's close, any woken session pieces, and work owed). */

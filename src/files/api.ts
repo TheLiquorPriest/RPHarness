@@ -244,6 +244,23 @@ export interface ToolStates {
   sections: { tools: Record<string, "held" | "reach" | "off">; families: Record<string, "reach" | "out">; every?: "reach" | "off" }[];
 }
 
+/** State of a `permissions.yml` right over another session that may be scoped to owned tables (`4.48 (d)`). */
+export type SessionRightState = "yes" | "no" | "own-table";
+
+/** Resolved `permissions.yml` rights over other sessions (`4.48 (d)`). */
+export interface SessionRights {
+  read: SessionRightState;
+  pause: SessionRightState;
+  stop: SessionRightState;
+  tidy: "yes" | "no";
+}
+
+/** Resolved `permissions.yml` rights over the reply (`4.48 (a)`). */
+export interface ReplyRights {
+  mend?: "yes" | "no" | "lent";
+  release?: "yes" | "no";
+}
+
 /** An agent's own limits from its definition (§10.11). Each absent is no limit of the definition's. */
 export interface DefinitionLimits {
   calls?: number;
@@ -338,6 +355,10 @@ export interface AgentDefinition {
    * `DRAW_TOOL` out and its `toolStates` set it off first, whatever else its files say.
    */
   draw?: "yes" | "reply";
+  /** Resolved `permissions.yml` rights over other sessions (`4.48 (d)`): absent for whole-file definitions (which have no `permissions.yml`). */
+  sessions?: SessionRights;
+  /** Resolved `permissions.yml` rights over the reply (`4.48 (a)`): absent for whole-file definitions. */
+  reply?: ReplyRights;
   /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). For a folder, its parts in order, each rendered alone. */
   instructions: Template;
   /** For a folder, its own `agent.yml` at the nearest level that has one, else its nearest part. */

@@ -526,7 +526,50 @@ export interface SessionsApi {
   beginAt(scope: Scope & { turn: string }, target: { lead: true } | { standing: string }, point: SessionBeginPoint): Promise<BeginAtResult>;
   /** Reads the release point recorded when `scope.turn`'s reply went out; undefined if no release was recorded for `scope.turn`. */
   releasePoint(scope: Scope & { turn: string }): Promise<TurnReleasePoint | undefined>;
+  /** Reads what standing session `key` currently holds in its Pi conversation window, largest item first (4.48 (d), Sessions page). */
+  holding(user: string, chat: string, key: string): Promise<StandingWindowView | undefined>;
+  /** Lets named items of standing session `key`'s window go as the player, writing durable Pi edits without calling any model (4.48 (d), Sessions page). */
+  letGo(user: string, chat: string, key: string, items: readonly { name: string; note?: string }[], options?: { why?: string }): Promise<StandingLetGoResult>;
+  /** Hands standing session `key` off to a fresh window with a note (Pi `pi.reset`) as the player, calling no model (4.48 (d), Sessions page). */
+  handoff(user: string, chat: string, key: string, handoff: { note: string; keep?: readonly string[]; why?: string }): Promise<StandingHandoffResult>;
 }
+
+/** One item held in a standing session's window (`SessionsApi.holding`, 4.48 (d)). */
+export interface HeldWindowItem {
+  name: string;
+  kind: string;
+  /** Human-readable description of what the item is (rendered from `.prompts/window.md`). */
+  what: string;
+  /** Full size of the item in tokens. */
+  tokens: number;
+  state: "carried" | "let_go" | "at_hand";
+  /** Size in tokens of the replacement line when `state` is `"let_go"` or `"at_hand"`. */
+  line?: number;
+  note?: string;
+}
+
+/** What a standing session currently holds in its Pi conversation window (`SessionsApi.holding`, 4.48 (d)). */
+export interface StandingWindowView {
+  key: string;
+  tokens: number;
+  count: number;
+  tellTokens?: number;
+  atWork: boolean;
+  on?: string;
+  lastTidyAt?: number;
+  /** Held items, largest first. */
+  items: HeldWindowItem[];
+}
+
+/** Outcome of letting named items go for a standing session by another's hand (`SessionsApi.letGo`, 4.48 (d)). */
+export type StandingLetGoResult =
+  | { ok: true; key: string; names: string[]; tokens: number }
+  | { ok: false; why: "no_session" | "not_held"; name?: string };
+
+/** Outcome of handing off a standing session by another's hand (`SessionsApi.handoff`, 4.48 (d)). */
+export type StandingHandoffResult =
+  | { ok: true; key: string; kept: string[] }
+  | { ok: false; why: "no_session" | "not_held"; name?: string };
 
 /** Entry cursors and turn-window watermarks recorded when a turn's reply went out (`SessionsApi.releasePoint`, task 4.90). */
 export interface TurnReleasePoint {
@@ -988,7 +1031,7 @@ export interface LiveApi {
    * standing session and no window (no window is found where neither `session` nor the chat's head
    * names a session); settles once they are stored. Owner's presses only.
    */
-  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean; session?: string; turn?: string }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
+  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean; session?: string; turn?: string; purpose?: string; leave?: string[] }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
   /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Settles once the hold is kept past a restart. Owner's presses only. */
   pauseSession(user: string, chat: string, key: string): Promise<boolean>;
   /** Lets his hold of one standing session go; false where there was none. Settles once the hold kept past a restart is gone. Owner's presses only. */

@@ -34,7 +34,7 @@ It lasts {{#turn}}this turn{{/turn}}{{#scene}}the scene{{/scene}}{{#chat}}the ch
 
 {{/said_count}}
 {{#said}}
-{{from}}: {{text}}
+{{#id}}[{{id}}] {{/id}}{{from}}: {{text}}
 {{/said}}
 {{#inside}}
 

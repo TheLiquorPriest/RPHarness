@@ -17,14 +17,19 @@ Work over a list goes in batches, one piece each: `shared` holds what every batc
 
     task {"shared": "For each entry, write its subject, its places and its people.", "together": true, "pieces": [{"brief": "Entries 1 to 40.", "name": "batch 1"}, {"brief": "Entries 41 to 80.", "name": "batch 2"}, {"brief": "Entries 81 to 120.", "name": "batch 3"}]}
 
-agent_message goes on with an agent that stopped; if it asked a question, the message is the answer. Only to allow it to invent something, add `consent`: `topic`, and where you have them `bounds` and `gap_check` (the id of the gap check it rests on). agent_drop takes back everything the named agent wrote this turn. ask_author is for an agent that was given a task: `question` in full and, in `searched`, what it looked for and where; the answer comes back to the same call.
+agent_message goes on with an agent that stopped; if it asked a question, the message is the answer. agent_drop takes back everything the named agent wrote this turn. ask_author puts a `question`, in full, to whoever is in charge of your work; in `searched` you may say what you already know of it, so that you are not told it twice. The answer comes back to the same call.
+
+With `wait: false`, delegate and task start their agents and answer at once with each one's name: you go on, and each answer comes back as words said to you. listen with `until` waits for the ones you name.
+
+    task {"wait": false, "pieces": [{"brief": "Build the room for the first table.", "name": "room 1"}, {"brief": "Build the room for the second table.", "name": "room 2"}]}
+    listen {"until": ["room 1", "room 2"]}
 
 Some definitions stand: each agent of theirs is a session of the chat that goes on from its own work, one for each character it plays (such as @character:Mara, by the character's name or id) or one alone (such as @gm). delegate, a task piece and agent_message to a definition that stands reach that one continuing session each time: your brief is said to it, it remembers the last time, and its answer comes back as from any agent, under its address (@gm, or @character: and the character's id), which agent_message and agent_drop take as `agent`, as they take @character:Mara. `keep` changes nothing there. A session's own pieces of its own definition stay agents of their own.
 
-say speaks to a session, or into a shared window by its name; `wait: true` waits for the answer, and without it the answer comes back as words said to you. `wake: false` leaves words to be read at the session's next stretch; `urgent: true` puts them before a session at work. listen gives what was said to you; `until` waits for the sessions it names to finish.
+say speaks to a session, or into a shared window by its name; `wait: true` waits for the answer, and without it the answer comes back as words said to you. Into a window, `hear` names the members your line wakes, each by name, by session, or `owner`; an empty list wakes nobody, and left out it wakes the owner and every writer. `wake: false` leaves words to be read when the session next works; words someone waits on reach a session at work at its next request, and `urgent: true` puts other words there too. listen gives what was said to you; `until` waits for the sessions and helpers it names to finish.
 
     say {"to": "@character:Mara", "text": "The bell rings twice: someone is at the gate.", "wait": true}
-    say {"to": "campfire", "text": "Each of you, say what you saw on the road.", "wake": true, "wait": true}
+    say {"to": "play/gate", "text": "The bell rings twice. Mara, you are nearest the gate.", "hear": ["@character:Mara"], "wait": true}
     listen {"from": ["@gm"]}
 
-In a session's stretch, ask_author puts the question to whoever woke it, or into the window it was woken in, and waits for the answer. An agent's header may narrow whom it speaks to (`speaks:`); an agent started for one task speaks only into the windows it is a member of. Words said into a window go to its owner and its writers; a reader sees them in the window. `attach` also takes `window:<name>` and `window:<name>/<part>`, given as the one you speak to may read that window.
+In a session's piece of work, ask_author puts the question to the owner of the window it was woken in, or to whoever woke it, and waits for the answer. Whom an agent may speak to and start is open unless its own files close it; where the player has closed it, the answer says so and names the file. An agent started for one task may speak to a session and be answered. Words said into a window are before every member of it; a reader sees them there and is never woken. `attach` also takes `window:<name>` and `window:<name>/<part>`, given as the one you speak to may read that window.

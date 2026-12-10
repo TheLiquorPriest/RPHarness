@@ -465,6 +465,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
     onStretchEnded: (scope) => checkTurnSettled(scope, true),
+    windowRatio: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).tokens.charsPerToken,
   });
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
   const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };

@@ -43,21 +43,24 @@
 // Every read and write of these records runs under the seat's own context (`Seat.own`): a record of
 // the session (an item given, a stretch begun, taken or ended) is written whole, and none of its
 // callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { defineDocFamily, type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject, type SubmissionId, type SubmissionNotify, type TaskId } from "@earendil-works/pi-durable";
-import type { BeginAtResult, Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept, TurnReleasePoint } from "../contract";
+import { defineDocFamily, ResetEntry, type ContextEdit, type ContextView, type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject, type SubmissionId, type SubmissionNotify, type TaskId } from "@earendil-works/pi-durable";
+import type { BeginAtResult, Clock, DurablePort, HeldWindowItem, JsonValue, Log, Scope, SeatUnkept, StandingHandoffResult, StandingLetGoResult, StandingWindowView, TurnReleasePoint } from "../contract";
 import type { PromptPart } from "../files/api";
 import { carriedRecords, SeatCarryPending } from "./carry";
-import type { KeptWindow } from "../loop/window";
-import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
+import type { KeptThing, KeptWindow } from "../loop/window";
+import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus, WindowActor } from "../standing/api";
+import type { HandNotice } from "../standing/inbox";
 import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
 import type { HelperReporterInput } from "./helpers";
 import type { TeamLoops } from "../agents/team";
-import { itemsOf, keptState, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems } from "./seat";
+import { itemsOf, keptData, keptState, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
-import { entriesOf, type Item, natural, ownInput, QUEUED, VIEW } from "./view";
+import { entriesOf, INPUT, type Item, natural, ownInput, QUEUED, VIEW } from "./view";
 import { WINDOW as WINDOW_KEPT } from "./edits";
+import { tokensOf } from "../model/tokens";
 
 /** Entry marking a standing session's stretch boundary on its Pi conversation (data-only). */
 export const ENTRY_STRETCH = "rph.stretch";
@@ -74,13 +77,15 @@ export type StandingBeginAt = {
   at: number;
 };
 
-/** A session's index, by its key: its stretches as they began, its inbox as given, the items of it no stretch took, all forked conversation ids, and any pending sub-turn beginAt. */
+/** A session's index, by its key: its stretches as they began, its inbox as given, the items of it no stretch took, all forked conversation ids, any pending sub-turn beginAt, any pending `{{#hand}}` notices from another's hand, and when it was last asked to tidy itself. */
 export type IndexDoc = {
   stretches: string[];
   inbox: string[];
   open: string[];
   conversations?: number[];
   beginAt?: StandingBeginAt;
+  hand?: HandNotice[];
+  lastTidyAt?: number;
 };
 
 export const INDEX = defineDocFamily<IndexDoc, null>({
@@ -792,6 +797,409 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
+  /**
+   * Reads what standing session `key` currently holds in its Pi conversation window (`4.48 (d)`):
+   * `call:<id>` tool results in Pi's live `ContextView` and handed/back/work things tracked in the
+   * latest `rph.window` entry, sorted largest `tokens` first. Calls no model.
+   */
+  async holding(
+    user: string,
+    chat: string,
+    key: SessionKey,
+    options: { ratio: number; whatOf(kind: string, what: JsonObject): string },
+  ): Promise<StandingWindowView> {
+    const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
+    try {
+      const seat = held.seat;
+      const idxSnap = await seat.harness.snapshot(INDEX, key, seat.own);
+      const lastTidyAt = typeof idxSnap?.["lastTidyAt"] === "number" ? idxSnap["lastTidyAt"] : undefined;
+      const conversation = await seat.find(conversationKey(key), seat.own);
+      if (conversation === undefined) {
+        return { key, tokens: 0, count: 0, atWork: false, items: [], ...(lastTidyAt !== undefined ? { lastTidyAt } : {}) };
+      }
+      const handle = await seat.harness.conversation(conversation, seat.own);
+      if (handle === undefined) {
+        return { key, tokens: 0, count: 0, atWork: false, items: [], ...(lastTidyAt !== undefined ? { lastTidyAt } : {}) };
+      }
+      const [view, allEntries] = await Promise.all([handle.context(seat.own), entriesOf(handle, seat.own)]);
+      const kept = latestKeptOf(allEntries);
+      const collected = collectHeld(view, kept, options.ratio);
+      const items: HeldWindowItem[] = [...collected.values()]
+        .map((item): HeldWindowItem => ({
+          name: item.name,
+          kind: item.kind,
+          what: options.whatOf(item.kind, item.what),
+          tokens: item.tokens,
+          state: item.state,
+          ...(item.lineTokens !== undefined ? { line: item.lineTokens } : {}),
+        }))
+        .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
+      const tokens = items.reduce((sum, item) => sum + (item.state === "let_go" ? (item.line ?? 0) : item.tokens), 0);
+      return { key, tokens, count: items.length, atWork: false, items, ...(lastTidyAt !== undefined ? { lastTidyAt } : {}) };
+    } finally {
+      held.release();
+    }
+  }
+
+  /**
+   * Another's hand `let_go` (`4.48 (d)`): writes durable Pi `ContextEdit`s (`rph.window`) directly on
+   * `standing:<key>` replacing each named item with `let_go_by` — calling no model — and records a
+   * durable `{{#hand}}` notice in `rph.standing` for the session's next piece of work. Every item
+   * keeps its full original text in `rph.window` so `window {"bring_back": ["<name>"]}` restores it whole.
+   */
+  async letGoWindow(
+    user: string,
+    chat: string,
+    key: SessionKey,
+    items: readonly { name: string; note?: string }[],
+    actor: WindowActor,
+    options: { ratio: number; letGoByLine(fields: { name: string; tokens: number; note?: string; why?: string; owner?: true; by?: string }): string; why?: string },
+  ): Promise<StandingLetGoResult> {
+    if (items.length === 0) return { ok: true, key, names: [], tokens: 0 };
+    const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
+    try {
+      const seat = held.seat;
+      const conversation = await seat.find(conversationKey(key), seat.own);
+      if (conversation === undefined) return { ok: false, why: "not_held", name: items[0]!.name };
+      const handle = await seat.harness.conversation(conversation, seat.own);
+      if (handle === undefined) return { ok: false, why: "not_held", name: items[0]!.name };
+      const [view, allEntries, idxSnap] = await Promise.all([handle.context(seat.own), entriesOf(handle, seat.own), seat.harness.snapshot(INDEX, key, seat.own)]);
+      const texts = textsIn(allEntries);
+      const kept = latestKeptOf(allEntries, texts) ?? { things: [] };
+      const collected = collectHeld(view, kept, options.ratio);
+
+      // Validate every named item is currently in the session's window before mutating anything.
+      const targets: { item: CollectedItem; note?: string }[] = [];
+      const seenNames = new Set<string>();
+      for (const req of items) {
+        if (seenNames.has(req.name)) continue;
+        seenNames.add(req.name);
+        const found = collected.get(req.name);
+        if (found === undefined) return { ok: false, why: "not_held", name: req.name };
+        targets.push({ item: found, ...(req.note !== undefined ? { note: req.note } : {}) });
+      }
+
+      const nextThings: KeptThing[] = kept.things.map((t) => JSON.parse(JSON.stringify(t)) as KeptThing);
+      const upsertThing = (next: KeptThing): void => {
+        const idx = nextThings.findIndex((t) => t.name === next.name);
+        if (idx >= 0) nextThings[idx] = next;
+        else nextThings.push(next);
+      };
+
+      const edits: ContextEdit[] = [];
+      const replacedEntryContribs = new Map<EntryId, Message[]>();
+      const getContrib = (entryId: EntryId, fallback: readonly Message[]): Message[] => {
+        let copy = replacedEntryContribs.get(entryId);
+        if (copy === undefined) {
+          copy = [...fallback];
+          replacedEntryContribs.set(entryId, copy);
+        }
+        return copy;
+      };
+
+      // Group slice targets by (entryId, msgIndex) so multiple cuts in one user message update sibling offsets cleanly.
+      const sliceGroups = new Map<string, { entryId: EntryId; msgIndex: number; contribution: readonly Message[]; message: Message; cuts: { item: CollectedItem; note?: string; line: string }[] }>();
+      let totalTokens = 0;
+      const doneNames: string[] = [];
+
+      for (const { item, note } of targets) {
+        const line = options.letGoByLine({
+          name: item.name,
+          tokens: item.tokens,
+          ...(note !== undefined && note !== "" ? { note } : {}),
+          ...(options.why !== undefined && options.why !== "" ? { why: options.why } : {}),
+          ...actor,
+        });
+        totalTokens += item.tokens;
+        doneNames.push(item.name);
+
+        if (item.source === "call") {
+          const contrib = getContrib(item.entryId, item.contribution);
+          const orig = contrib[item.msgIndex];
+          if (orig !== undefined && orig.role === "toolResult") {
+            contrib[item.msgIndex] = { ...orig, content: [{ type: "text", text: line }] };
+          }
+          upsertThing({
+            name: item.name,
+            kind: "call",
+            what: item.what,
+            since: item.since,
+            text: item.fullText,
+            tokens: item.tokens,
+            state: "let_go",
+            door: line,
+          });
+        } else if (item.source === "slice" && item.saved?.at !== undefined) {
+          const groupKey = `${item.entryId}:${item.msgIndex}`;
+          let group = sliceGroups.get(groupKey);
+          if (group === undefined) {
+            group = { entryId: item.entryId, msgIndex: item.msgIndex, contribution: item.contribution, message: item.message, cuts: [] };
+            sliceGroups.set(groupKey, group);
+          }
+          group.cuts.push({ item, ...(note !== undefined ? { note } : {}), line });
+        }
+      }
+
+      for (const group of sliceGroups.values()) {
+        const origText = messageBodyText(group.message);
+        const origHash = hashOf(origText);
+        const sortedCuts = group.cuts
+          .map((c) => ({ ...c, start: c.item.saved!.at!.start, end: c.item.saved!.at!.end }))
+          .sort((a, b) => a.start - b.start);
+        // Apply all cuts in order and compute offset mapping for sibling items in the same message.
+        let cursor = 0;
+        let out = "";
+        const applied: { oldStart: number; oldEnd: number; newStart: number; newEnd: number; cut: (typeof sortedCuts)[number] }[] = [];
+        for (const cut of sortedCuts) {
+          if (cut.start < cursor) continue;
+          out += origText.slice(cursor, cut.start);
+          const newStart = out.length;
+          out += cut.line;
+          const newEnd = out.length;
+          applied.push({ oldStart: cut.start, oldEnd: cut.end, newStart, newEnd, cut });
+          cursor = cut.end;
+        }
+        out += origText.slice(cursor);
+        const newHash = hashOf(out);
+        const shiftOffset = (pos: number): number => {
+          let delta = 0;
+          for (const a of applied) {
+            if (a.oldEnd <= pos) delta += (a.newEnd - a.newStart) - (a.oldEnd - a.oldStart);
+          }
+          return pos + delta;
+        };
+        // Update sibling KeptThings pointing into this message so `Window.#refind` still locates them.
+        const cutNames = new Set(applied.map((a) => a.cut.item.name));
+        for (const t of nextThings) {
+          if (t.at === undefined || t.at.message !== origHash || cutNames.has(t.name)) continue;
+          const ns = shiftOffset(t.at.start);
+          const ne = shiftOffset(t.at.end);
+          t.at = { message: newHash, start: ns, end: ne, hash: hashOf(out.slice(ns, ne)) };
+        }
+        for (const a of applied) {
+          const { item, line } = a.cut;
+          const baseSaved = item.saved!;
+          upsertThing({
+            ...baseSaved,
+            text: item.fullText,
+            state: "let_go",
+            door: line,
+            at: { message: newHash, start: a.newStart, end: a.newEnd, hash: hashOf(line) },
+          });
+          // Remove any `note` field from the replaced KeptThing so `door` (`let_go_by`) renders cleanly without duplicating notes.
+          const updated = nextThings.find((t) => t.name === item.name);
+          if (updated !== undefined) delete updated.note;
+        }
+        const contrib = getContrib(group.entryId, group.contribution);
+        const orig = contrib[group.msgIndex];
+        if (orig !== undefined && orig.role === "user") {
+          contrib[group.msgIndex] = replaceUserMessageText(orig, out);
+        }
+      }
+
+      for (const [entryId, messages] of replacedEntryContribs) {
+        edits.push({ target: entryId, action: "replace", messages });
+      }
+
+      const nextKept: KeptWindow = { ...kept, things: nextThings };
+      const data = keptData({ state: plain(nextKept), at: 0, sizesOnly: false }, new Set(texts.keys()));
+      const notice: HandNotice = {
+        id: crypto.randomUUID(),
+        at: this.#clock.now(),
+        ...actor,
+        kind: "let_go",
+        names: doneNames,
+        ...(options.why !== undefined && options.why !== "" ? { why: options.why } : {}),
+      };
+
+      const tipStretchId = await this.#tipEndedStretchId(seat, key, conversation, allEntries, idxSnap);
+      await seat.harness.commit(async (tx) => {
+        const entry = await tx.appendEntry(conversation, {
+          kind: WINDOW_KEPT,
+          ...(edits.length > 0 ? { edits } : {}),
+          ...(data !== undefined ? { data } : {}),
+        });
+        const idx = await tx.doc(INDEX, key, null);
+        const existingHand = Array.isArray(idx.hand) ? [...(idx.hand as HandNotice[])] : [];
+        idx.hand = [...existingHand, notice];
+        if (tipStretchId !== undefined) {
+          const stretchDoc = await tx.doc(STRETCH, tipStretchId, {});
+          if (stretchDoc["id"] === tipStretchId) stretchDoc["last"] = entry.id as number;
+        }
+      }, seat.own);
+
+      return { ok: true, key, names: doneNames, tokens: totalTokens };
+    } finally {
+      held.release();
+    }
+  }
+
+  /**
+   * Another's hand `handoff` (`4.48 (d)`): commits Pi's own `pi.reset` (`ResetEntry`, `head: "self"`),
+   * a fresh handoff `rph.input` from `handoff.note` + any `keep` items, and an `rph.window` keeping
+   * every pre-handoff item's full text recoverable by name via `window {"bring_back": [...]}` — calling
+   * no model — plus a durable `{{#hand}}` notice in `rph.standing` for the session's next piece.
+   */
+  async handoffWindow(
+    user: string,
+    chat: string,
+    key: SessionKey,
+    handoff: { note: string; keep?: readonly string[] },
+    actor: WindowActor,
+    options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string },
+  ): Promise<StandingHandoffResult> {
+    const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
+    try {
+      const seat = held.seat;
+      const keepNames = [...new Set(handoff.keep ?? [])];
+      const existingConv = await seat.find(conversationKey(key), seat.own);
+      if (existingConv === undefined && keepNames.length > 0) {
+        return { ok: false, why: "not_held", name: keepNames[0]! };
+      }
+      const conversation = existingConv ?? (await seat.conversation(conversationKey(key), seat.own));
+      stateOf(seat).keys.set(conversation, key);
+      const handle = await seat.harness.conversation(conversation, seat.own);
+      if (handle === undefined) {
+        return { ok: false, why: "not_held", name: keepNames[0] ?? "" };
+      }
+      const [view, allEntries, idxSnap] = await Promise.all([handle.context(seat.own), entriesOf(handle, seat.own), seat.harness.snapshot(INDEX, key, seat.own)]);
+      const texts = textsIn(allEntries);
+      const kept = latestKeptOf(allEntries, texts) ?? { things: [] };
+      const collected = collectHeld(view, kept, options.ratio);
+      const goneByName = new Map(kept.things.filter((t) => t.state === "gone" && t.text !== undefined).map((t) => [t.name, t] as const));
+
+      const keptList: { name: string; kind: KeptThing["kind"]; what: JsonObject; since: number; text: string; tokens: number; hash?: string }[] = [];
+      for (const name of keepNames) {
+        const found = collected.get(name);
+        if (found !== undefined) {
+          keptList.push({ name: found.name, kind: found.kind, what: found.what, since: found.since, text: found.fullText, tokens: found.tokens, ...(found.saved?.hash !== undefined ? { hash: found.saved.hash } : {}) });
+          continue;
+        }
+        const gone = goneByName.get(name);
+        if (gone !== undefined && gone.text !== undefined) {
+          keptList.push({ name: gone.name, kind: gone.kind, what: gone.what, since: gone.since, text: gone.text, tokens: gone.tokens, ...(gone.hash !== undefined ? { hash: gone.hash } : {}) });
+          continue;
+        }
+        return { ok: false, why: "not_held", name };
+      }
+
+      const handoffText = options.renderKept({ note: handoff.note, things: keptList.map((k) => ({ name: k.name, text: k.text })) });
+      const handoffHash = hashOf(handoffText);
+      const keepSet = new Set(keepNames);
+      const nextThings: KeptThing[] = [];
+      let searchFrom = 0;
+
+      for (const k of keptList) {
+        const start = handoffText.indexOf(k.text, searchFrom);
+        const end = start >= 0 ? start + k.text.length : undefined;
+        if (end !== undefined) searchFrom = end;
+        nextThings.push({
+          name: k.name,
+          kind: k.kind,
+          what: k.what,
+          since: k.since,
+          text: k.text,
+          tokens: k.tokens,
+          state: "carried",
+          back: {},
+          ...(k.hash !== undefined ? { hash: k.hash } : {}),
+          ...(start >= 0 && end !== undefined ? { at: { message: handoffHash, start, end, hash: hashOf(k.text) } } : {}),
+        });
+      }
+
+      // Every held item not kept becomes `gone` (`left: "handoff"`) with its full text preserved so `window {"bring_back": ["<name>"]}` restores it whole.
+      for (const item of collected.values()) {
+        if (keepSet.has(item.name)) continue;
+        nextThings.push({
+          name: item.name,
+          kind: item.kind,
+          what: item.what,
+          since: item.since,
+          text: item.fullText,
+          tokens: item.tokens,
+          state: "gone",
+          left: "handoff",
+          ...(item.saved?.hash !== undefined ? { hash: item.saved.hash } : {}),
+        });
+      }
+
+      // Preserve any previously gone items so nothing earlier stops being recoverable by name.
+      const seen = new Set(nextThings.map((t) => t.name));
+      for (const old of kept.things) {
+        if (seen.has(old.name) || old.text === undefined) continue;
+        seen.add(old.name);
+        nextThings.push({
+          name: old.name,
+          kind: old.kind,
+          what: old.what,
+          since: old.since,
+          text: old.text,
+          tokens: old.tokens,
+          state: "gone",
+          left: old.left ?? "handoff",
+          ...(old.hash !== undefined ? { hash: old.hash } : {}),
+        });
+      }
+
+      const nextKept: KeptWindow = {
+        things: nextThings,
+        ...(kept.earlier !== undefined ? { earlier: kept.earlier } : {}),
+      };
+      const data = keptData({ state: plain(nextKept), at: 0, sizesOnly: false }, new Set(texts.keys()));
+      const now = this.#clock.now();
+      const notice: HandNotice = {
+        id: crypto.randomUUID(),
+        at: now,
+        ...actor,
+        kind: "handoff",
+        note: handoff.note,
+        ...(options.why !== undefined && options.why !== "" ? { why: options.why } : {}),
+      };
+
+      const tipStretchId = await this.#tipEndedStretchId(seat, key, conversation, allEntries, idxSnap);
+      await seat.harness.commit(async (tx) => {
+        await tx.appendEntry(conversation, { kind: ResetEntry.kind, head: "self" });
+        await tx.appendEntry(conversation, {
+          kind: INPUT,
+          model: [{ role: "user", content: handoffText, timestamp: now }],
+          data: { handoff: true },
+        });
+        const entry = await tx.appendEntry(conversation, {
+          kind: WINDOW_KEPT,
+          ...(data !== undefined ? { data } : {}),
+        });
+        const idx = await tx.doc(INDEX, key, null);
+        const existingHand = Array.isArray(idx.hand) ? [...(idx.hand as HandNotice[])] : [];
+        idx.hand = [...existingHand, notice];
+        if (tipStretchId !== undefined) {
+          const stretchDoc = await tx.doc(STRETCH, tipStretchId, {});
+          if (stretchDoc["id"] === tipStretchId) stretchDoc["last"] = entry.id as number;
+        }
+      }, seat.own);
+
+      return { ok: true, key, kept: keptList.map((k) => k.name) };
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Finds the latest ended stretch whose tip is the current end of `conversation`, so another's-hand writes advance its `last` atomically and stay on tip without forking. */
+  async #tipEndedStretchId(seat: Seat, key: SessionKey, conversation: ConversationId, allEntries: readonly EntryRecord[], idxSnap: Readonly<JsonObject> | undefined): Promise<string | undefined> {
+    const stretchIds = Array.isArray(idxSnap?.["stretches"]) ? idxSnap["stretches"].filter((id): id is string => typeof id === "string") : [];
+    for (let i = stretchIds.length - 1; i >= 0; i -= 1) {
+      const id = stretchIds[i]!;
+      const snap = await seat.harness.snapshot(STRETCH, id, seat.own);
+      if (snap === undefined || snap["status"] === "working") continue;
+      const conv = typeof snap["conversation"] === "number" ? snap["conversation"] : (conversation as number);
+      const last = typeof snap["last"] === "number" ? snap["last"] : undefined;
+      if (conv !== (conversation as number) || last === undefined) continue;
+      const hasWorkAfter = allEntries.some((e) => (e.id as number) > last && (e.kind === "pi.assistant" || ownInput(e)));
+      if (!hasWorkAfter) return id;
+      return undefined;
+    }
+    return undefined;
+  }
+
   #owner(user: string, chat: string, key: SessionKey): SeatOwner {
     return { user, chat, session: this.sessionOf(key) };
   }
@@ -1091,6 +1499,7 @@ class StandingRecord implements SessionRecord {
         this.#conversations.set(id, targetConv);
         stateOf(seat).keys.set(targetConv, this.key);
         const holding = new Set(workItems(cutCtx, await seat.callsUnderWay(targetConv, seat.own), start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
+        const pendingHand = this.#index(await seat.harness.snapshot(INDEX, this.key, seat.own)).hand;
         return {
           record: stretchRecord(record),
           loop,
@@ -1104,6 +1513,7 @@ class StandingRecord implements SessionRecord {
             return input !== undefined && holding.has(input);
           }),
           ...firedOf(base, [], byId),
+          ...(pendingHand !== undefined && pendingHand.length > 0 ? { hand: pendingHand } : {}),
         };
       }
 
@@ -1304,6 +1714,7 @@ class StandingRecord implements SessionRecord {
       this.#held.set(id, held);
       this.#conversations.set(id, targetConv);
       const replayedIds = new Set(replayed.map((one) => one.id));
+      const pendingHand = this.#index(await seat.harness.snapshot(INDEX, this.key, seat.own)).hand;
       return {
         record: stretchRecord(record),
         loop,
@@ -1317,6 +1728,7 @@ class StandingRecord implements SessionRecord {
           return input !== undefined && holding.has(input);
         }),
         ...firedOf(base, replayed, byId),
+        ...(pendingHand !== undefined && pendingHand.length > 0 ? { hand: pendingHand } : {}),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
@@ -1329,6 +1741,29 @@ class StandingRecord implements SessionRecord {
 
   async letGo(): Promise<void> {
     await this.#seats.letGo(this.#owner);
+  }
+
+  async clearHand(ids: readonly string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const drop = new Set(ids);
+    await this.#use((seat) =>
+      seat.harness.commit(async (tx) => {
+        const idx = await tx.doc(INDEX, this.key, null);
+        const existing = Array.isArray(idx.hand) ? (idx.hand as HandNotice[]) : [];
+        const left = existing.filter((item) => !drop.has(item.id));
+        if (left.length === 0) delete idx.hand;
+        else idx.hand = left;
+      }, seat.own),
+    );
+  }
+
+  async markTidy(at: number): Promise<void> {
+    await this.#use((seat) =>
+      seat.harness.commit(async (tx) => {
+        const idx = await tx.doc(INDEX, this.key, null);
+        idx.lastTidyAt = at;
+      }, seat.own),
+    );
   }
 
   async fired(stretch: string, keys: readonly string[]): Promise<void> {
@@ -1617,9 +2052,18 @@ class StandingRecord implements SessionRecord {
 
   #index(value: Readonly<JsonObject> | undefined): IndexDoc {
     if (value === undefined) return { stretches: [], inbox: [], open: [] };
-    const { stretches, inbox, open } = value;
+    const { stretches, inbox, open, hand, lastTidyAt } = value;
     if (!isStrings(stretches) || !isStrings(inbox) || !isStrings(open)) throw new StandingRecordUnreadable(this.session, "index", this.key, "does not list its stretches, its inbox and its open items as ids", value);
-    return { stretches: [...stretches], inbox: [...inbox], open: [...open] };
+    const parsedHand = Array.isArray(hand)
+      ? hand.filter((item): item is HandNotice => isObject(item) && typeof item["id"] === "string" && typeof item["at"] === "number" && (item["kind"] === "let_go" || item["kind"] === "handoff"))
+      : undefined;
+    return {
+      stretches: [...stretches],
+      inbox: [...inbox],
+      open: [...open],
+      ...(parsedHand !== undefined && parsedHand.length > 0 ? { hand: parsedHand } : {}),
+      ...(typeof lastTidyAt === "number" ? { lastTidyAt } : {}),
+    };
   }
 
   #stretch(id: string, value: Readonly<JsonObject> | undefined): StoredStretch {
@@ -1887,4 +2331,151 @@ class Work {
     if (stretch === undefined) throw new StandingRecordUnreadable(this.#session, "work", id, "is named as a stretch but is not recorded", null);
     return stretch;
   }
+}
+
+function hashOf(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function messageBodyText(message: Message): string {
+  if (typeof message.content === "string") return message.content;
+  let text = "";
+  for (const part of message.content) if (part.type === "text") text += part.text;
+  return text;
+}
+
+function toolResultText(message: Extract<Message, { role: "toolResult" }>): string {
+  return message.content
+    .filter((part): part is { type: "text"; text: string } => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
+}
+
+function replaceUserMessageText(message: Extract<Message, { role: "user" }>, nextText: string): Extract<Message, { role: "user" }> {
+  if (typeof message.content === "string") return { ...message, content: nextText };
+  const nonText = message.content.filter((part) => part.type !== "text");
+  return { ...message, content: [{ type: "text", text: nextText }, ...nonText] };
+}
+
+function latestKeptOf(entries: readonly EntryRecord[], texts?: ReadonlyMap<string, string>): KeptWindow | undefined {
+  const knownTexts = texts ?? textsIn(entries);
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (entry.kind !== WINDOW_KEPT || !isObject(entry.data) || !isObject(entry.data["kept"])) continue;
+    return keptState(entry.data as JsonObject, knownTexts);
+  }
+  return undefined;
+}
+
+interface CollectedItem {
+  source: "call" | "slice";
+  name: string;
+  kind: KeptThing["kind"];
+  what: JsonObject;
+  since: number;
+  tokens: number;
+  fullText: string;
+  currentText: string;
+  state: "carried" | "let_go";
+  lineTokens?: number;
+  entryId: EntryId;
+  msgIndex: number;
+  message: Message;
+  contribution: readonly Message[];
+  saved?: KeptThing;
+}
+
+function collectHeld(view: Pick<ContextView, "entries" | "contributions">, kept: KeptWindow | undefined, ratio: number): Map<string, CollectedItem> {
+  const out = new Map<string, CollectedItem>();
+  const savedByName = new Map((kept?.things ?? []).map((t) => [t.name, t] as const));
+
+  // 1. Collect every `call:<toolCallId>` tool result currently in Pi's live context.
+  view.entries.forEach((entry, idx) => {
+    const contrib = view.contributions[idx] ?? [];
+    contrib.forEach((msg, msgIndex) => {
+      if (msg.role !== "toolResult") return;
+      const name = `call:${msg.toolCallId}`;
+      const currentText = toolResultText(msg);
+      const saved = savedByName.get(name);
+      if (saved !== undefined && saved.state === "let_go") {
+        out.set(name, {
+          source: "call",
+          name,
+          kind: "call",
+          what: saved.what,
+          since: saved.since,
+          tokens: saved.tokens,
+          fullText: saved.text ?? currentText,
+          currentText,
+          state: "let_go",
+          lineTokens: tokensOf(currentText, ratio),
+          entryId: entry.id,
+          msgIndex,
+          message: msg,
+          contribution: contrib,
+          saved,
+        });
+      } else {
+        const tokens = kept?.sizes?.[name] ?? tokensOf(currentText, ratio);
+        out.set(name, {
+          source: "call",
+          name,
+          kind: "call",
+          what: saved?.what ?? { tool: msg.toolName },
+          since: saved?.since ?? 0,
+          tokens,
+          fullText: currentText,
+          currentText,
+          state: "carried",
+          entryId: entry.id,
+          msgIndex,
+          message: msg,
+          contribution: contrib,
+          ...(saved !== undefined ? { saved } : {}),
+        });
+      }
+    });
+  });
+
+  // 2. Collect every handed / brought-back / work item tracked in `KeptWindow` that stands in Pi's live context.
+  for (const saved of kept?.things ?? []) {
+    if (saved.state === "gone" || out.has(saved.name) || saved.at === undefined) continue;
+    let found: { entryId: EntryId; msgIndex: number; message: Message; contribution: readonly Message[]; body: string } | undefined;
+    for (let idx = 0; idx < view.entries.length && found === undefined; idx += 1) {
+      const entry = view.entries[idx]!;
+      const contrib = view.contributions[idx] ?? [];
+      for (let msgIndex = 0; msgIndex < contrib.length; msgIndex += 1) {
+        const msg = contrib[msgIndex]!;
+        if (msg.role !== "user") continue;
+        const body = messageBodyText(msg);
+        if (hashOf(body) !== saved.at.message) continue;
+        const slice = body.slice(saved.at.start, saved.at.end);
+        if (hashOf(slice) !== saved.at.hash) continue;
+        found = { entryId: entry.id, msgIndex, message: msg, contribution: contrib, body };
+        break;
+      }
+    }
+    if (found === undefined) continue;
+    const currentSlice = found.body.slice(saved.at.start, saved.at.end);
+    const isLetGo = saved.state === "let_go";
+    out.set(saved.name, {
+      source: "slice",
+      name: saved.name,
+      kind: saved.kind,
+      what: saved.what,
+      since: saved.since,
+      tokens: saved.tokens,
+      fullText: isLetGo && saved.text !== undefined ? saved.text : currentSlice,
+      currentText: currentSlice,
+      state: isLetGo ? "let_go" : "carried",
+      ...(isLetGo ? { lineTokens: tokensOf(currentSlice, ratio) } : {}),
+      entryId: found.entryId,
+      msgIndex: found.msgIndex,
+      message: found.message,
+      contribution: found.contribution,
+      saved,
+    });
+  }
+
+  return out;
 }

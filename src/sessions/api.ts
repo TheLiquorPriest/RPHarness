@@ -18,7 +18,10 @@ import type {
   SessionBeginPoint,
   SessionsApi,
   SessionView,
+  StandingHandoffResult,
+  StandingLetGoResult,
   StandingView,
+  StandingWindowView,
   StoreCopy,
   StretchView,
   TraceEvent,
@@ -63,6 +66,9 @@ export interface SessionsDeps {
     views(user: string, chat: string): Promise<StandingView[]>;
     stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
     beginStandingAt?(scope: Scope & { turn: string }, key: string, point: SessionBeginPoint, release?: TurnReleasePoint): Promise<BeginAtResult>;
+    holding?(user: string, chat: string, key: string): Promise<StandingWindowView>;
+    letGoWindow?(user: string, chat: string, key: string, items: readonly { name: string; note?: string }[], actor: { owner: true } | { by: string }, why?: string): Promise<StandingLetGoResult>;
+    handoffWindow?(user: string, chat: string, key: string, handoff: { note: string; keep?: readonly string[] }, actor: { owner: true } | { by: string }, why?: string): Promise<StandingHandoffResult>;
   };
 }
 
@@ -220,6 +226,14 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
     },
 
     releasePoint: (scope) => store.releasePoint(scope),
+
+    holding: async (user, chat, key) => (await d.standing?.holding?.(user, chat, key)) ?? { key, tokens: 0, count: 0, atWork: false, items: [] },
+
+    letGo: async (user, chat, key, items, options) =>
+      (await d.standing?.letGoWindow?.(user, chat, key, items, { owner: true }, options?.why)) ?? { ok: false, why: "not_held", name: items[0]?.name ?? "" },
+
+    handoff: async (user, chat, key, handoff) =>
+      (await d.standing?.handoffWindow?.(user, chat, key, { note: handoff.note, ...(handoff.keep !== undefined ? { keep: handoff.keep } : {}) }, { owner: true }, handoff.why)) ?? { ok: false, why: "not_held", name: handoff.keep?.[0] ?? "" },
   };
 }
 

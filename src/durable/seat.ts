@@ -3802,7 +3802,7 @@ function argumentsOf(value: unknown): JsonObject {
  * sizes changed. `known`: the hashes of the texts the record holds already, which this adds to. A
  * thing whose text could not be read back keeps naming its hash, so a later read tries it again.
  */
-function keptData(held: KeptHeld | undefined, known: Set<string>): JsonObject | undefined {
+export function keptData(held: KeptHeld | undefined, known: Set<string>): JsonObject | undefined {
   if (held === undefined) return undefined;
   const texts: JsonObject = {};
   const things = (Array.isArray(held.state.things) ? held.state.things : []).map((thing): JsonValue => {

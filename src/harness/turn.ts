@@ -22,7 +22,7 @@ import type { Api, AssistantMessage, Model, ThinkingContent, Message } from "@ea
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
-import type { CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { AttachMoment, CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleasedPart, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, type PiCacheTarget, PROMPT_MAP_KEY, readCached, standing as legacyStandingCache } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -45,7 +45,7 @@ import { sessionScope, type Unreadable } from "../sessions/book";
 import { type LoadedSession, type PiSessionStore, readConversationCache } from "../durable/session-record";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { type EarlierTurns, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
-import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
+import { answer, type EditCall, type OwnTool, Registry, type ReleaseCall, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
 import { codemodeAllowed } from "../tools/codemode";
 import type { Scripts } from "./scripts";
@@ -87,7 +87,7 @@ import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
 import { usageSince } from "../loop/budget";
-import type { CauseHandle, SessionKey, StretchInput } from "../standing/api";
+import type { CauseHandle, SessionKey, Speaker, StretchInput } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
 import type { EarlierTurnFolder, ReplyWindow, SharedWindows } from "../windows/api";
@@ -187,6 +187,7 @@ const REPLY_PART = "reply-part";
 /** The turn's one writer (RPH 1.2.1.3.05), made at the first `write_reply` and gone on with at every later one. */
 interface TurnWriter {
   ref: AgentRef;
+  definition: AgentDefinition;
   runner: AgentRunner;
   /** Where its text goes: each stretch sets a part of the draft, which shows nothing, or the reply live. */
   channel: SwitchedReply;
@@ -217,8 +218,8 @@ interface StandingWriter {
   layout: TemplatePart | undefined;
   /** It was given the draft as it stands this turn: from then on, what was changed in it since. */
   shown: boolean;
-  /** The call it writes for, while it does: whether it goes live, where its stretch's text goes, and that stretch's agent and live reply once made. */
-  writing?: { live: boolean; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
+  /** The call it writes for, while it does: whether it goes live, the part and beats it writes for, where its stretch's text goes, and that stretch's agent and live reply once made. */
+  writing?: { live: boolean; part: string; beats?: string[]; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
   /** The agent of its last stretch this turn: the warm read between its `write_reply` calls is of that one's request alone. */
   stretch?: string;
   /** Its session with the model layer, which its stretches kept warm leave this turn to end (`MadeStretch.warmAfter`). */
@@ -388,7 +389,10 @@ export interface OpenTurn {
   /** The agents its runs start (`limits.turn.agents`, counted with its own), the handles the sessions' pieces take in it, and the name each character is told by. */
   readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string>; stretches: Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }> };
   /** Its reply's tools' work. */
-  readonly reply: Omit<ReplyWork, "release"> & { release(path: string | undefined, ctx: ToolCtx, trace?: RunTrace): Promise<LoopToolResult> };
+  readonly reply: Omit<ReplyWork, "write" | "release"> & {
+    write(call: WriteCall, ctx: ToolCtx, callerWindow?: (name: string) => string | undefined): Promise<LoopToolResult>;
+    release(call: ReleaseCall, ctx: ToolCtx, trace?: RunTrace): Promise<LoopToolResult>;
+  };
   /** Its own tools' ways: a lore entry read whole kept for the session, the scene's copy of the prompt map, the prompt as it carries it, and how its lead keeps its lore. */
   keepLore(ctx: ToolCtx, entry: LoreEntry): void;
   readonly sceneMap: SceneMap;
@@ -549,6 +553,12 @@ export class Turn {
   #draft: ReplyWindow | undefined;
   /** The turn's one writer, once `write_reply` made it: every later call goes on with it. */
   #writer: TurnWriter | undefined;
+  /** Whether the turn's primary writer is currently writing a part (or being made for its first part). */
+  #primaryWriterBusy = false;
+  /** Parts currently being written concurrently (`reply.partsAtOnce > 1`). */
+  readonly #activeParts = new Set<string>();
+  /** Concurrency slots for writing distinct parts at once (`reply.partsAtOnce > 1`). */
+  #partSlots: PlaceLine | undefined;
   /** The writer that stands, once a `write_reply` of this turn found it: every call of the turn is words said to it. */
   #standingWriter: StandingWriter | undefined;
   /** The lead that stands (`standing: true`, 4.45 (a)), once resolved: its piece runs on its own standing session conversation, and `answer()` resolves at the reply's release. */
@@ -700,7 +710,7 @@ export class Turn {
         await this.#views?.written(path);
       },
       team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names, stretches: this.#teamShared.stretches },
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
+      reply: { write: (call, ctx, callerWindow) => this.#write(call, ctx, callerWindow), edit: (call, ctx) => this.#editPart(call, ctx), release: (call, ctx, trace) => this.#releaseReply(call, ctx, trace), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
       prompt: async () => this.#prompt,
@@ -2051,9 +2061,10 @@ export class Turn {
     wanted: readonly Wanted[],
     slice: (ref: string, reader: AgentRef) => Promise<string | undefined>,
     atHand?: { slices: (kind: string, reader: AgentRef) => Promise<KindSlice[]>; holds(thing: string): boolean },
+    moment?: Partial<AttachMoment>,
   ): Promise<{ text: string; handed: string[]; found: HandedText[]; missing: string[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
-    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
+    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "", ...moment }, slice, draft: (name) => this.#draftText(name), ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
     // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
     given.blocks = given.blocks.filter((block) => block.thing === undefined || atHand?.holds(block.thing) !== true);
     const handed = given.blocks.map((block) => block.name);
@@ -2272,7 +2283,7 @@ export class Turn {
       words: (name, fields) => this.#words(name, fields),
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (call, ctx) => this.#releaseReply(call, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       team,
       jobs: this.#c.jobs,
       ids: () => this.#c.ids(),
@@ -2291,6 +2302,38 @@ export class Turn {
       workflows: {
         traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
         handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
+      },
+      session: {
+        words: async () => {
+          const parsed = lines(await guidance.part("session"));
+          return (name, fields) => parsed?.line(name, fields);
+        },
+        definition: (name) => guidance.definition(name),
+        resolve: (scope, definition, plays) => this.#c.standing.resolve({ ...scope, chat: scope.chat ?? this.scope.chat }, definition, plays),
+        ...(this.#shared?.ownsMember !== undefined ? { ownsMember: (caller, targetKey) => this.#shared!.ownsMember!(caller, targetKey) } : {}),
+        holding: (scope, targetKey) => this.#c.standing.holding(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        doing: (scope, targetKey) => this.#c.standing.doing(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        tidy: async (ctx, targetKey, text) => {
+          const from: Speaker = ctx.agent.key !== undefined ? { key: ctx.agent.key, agent: ctx.agent } : ctx.agent.id === this.#lead.id ? { key: this.#lead.definition, agent: ctx.agent } : { helper: ctx.agent };
+          await this.#c.standing.say({
+            scope: { ...ctx.scope, chat: ctx.scope.chat ?? this.scope.chat },
+            ...(this.#cause !== undefined ? { cause: this.#cause } : {}),
+            from,
+            to: targetKey,
+            text,
+            attached: [],
+            wait: false,
+            wake: true,
+            urgent: false,
+            purpose: "tidy",
+            signal: ctx.signal,
+          });
+        },
+        letGoWindow: (ctx, targetKey, items, actor, why) => this.#c.standing.letGoWindow(ctx.scope.user, ctx.scope.chat ?? this.scope.chat, targetKey, items, actor, why),
+        handoffWindow: (ctx, targetKey, handoff, actor, why) => this.#c.standing.handoffWindow(ctx.scope.user, ctx.scope.chat ?? this.scope.chat, targetKey, handoff, actor, why),
+        pause: (scope, targetKey) => this.#c.hub.pauseSession(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        resume: (scope, targetKey) => this.#c.hub.letGoSession(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        stop: (scope, targetKey) => this.#c.hub.stopSession(scope.user, scope.chat ?? this.scope.chat, targetKey),
       },
     });
   }
@@ -2921,157 +2964,228 @@ export class Turn {
    * (`reply` for a reply in one piece) and comes back to the caller with the part's name; live, it
    * goes out as it is written and no part is kept.
    */
-  async #write(call: WriteCall, ctx: ToolCtx): Promise<LoopToolResult> {
+  async #write(call: WriteCall, ctx: ToolCtx, callerWindow?: (name: string) => string | undefined): Promise<LoopToolResult> {
     const { env } = this.#c;
     const words = this.#words;
-    if (this.#desk.taken) return answer(words("second_reply"), true);
+    if (this.#desk.released || (this.#desk.taken && (this.#desk.form !== "narrator" || call.live))) return answer(words("second_reply"), true);
     if (call.part !== undefined && !isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const guidance = this.#guidance;
     const draft = this.#draft;
     const part = call.part ?? WHOLE_PART;
-    // The turn's writer, where one was made and has not ended: a stretch of its work under way is not set going again.
-    const kept = this.#writer !== undefined && this.#team?.gone(this.#writer.ref.id) !== true ? this.#writer : undefined;
-    if (kept?.runner.working === true) return answer(words("writer_busy", { writer: kept.ref.definition }), true);
-    if (this.#standingWriter !== undefined) return this.#writeStanding(call, ctx, this.#standingWriter);
-    let ref: AgentRef;
-    let fresh: AgentDefinition | undefined;
-    if (kept !== undefined) ref = kept.ref;
-    else {
-      // Who writes is in the definitions (§10.6): the writer the caller's own definition names; code names none of its own.
-      const writer = guidance === undefined ? undefined : (await guidance.definition(ctx.agent.definition))?.writer;
-      const definition = writer === undefined || guidance === undefined ? undefined : await guidance.definition(writer);
-      if (writer === undefined || guidance === undefined || definition === undefined) {
-        // Why there is none, for the file's line to say: none is named, or the one named is missing, switched off or broken.
-        const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer)).entries.find((entry) => entry.kind === "definition")?.left;
-        return answer(words("no_writer", { ...(writer !== undefined ? { writer } : {}), ...(left !== undefined ? { [left]: true } : {}) }), true);
+    if (draft?.isReleased(part) === true) return answer(words("part_out", { part }), true);
+    const partsAtOnce = this.#settings.partsAtOnce;
+    const replyMoment = { part, ...(call.beats !== undefined ? { beats: call.beats } : {}) };
+    // Resolve who writes before checking concurrency slots when needed for error wording.
+    const writerNameForBusy = async (): Promise<string> =>
+      this.#writer?.ref.definition ?? this.#standingWriter?.definition.name ?? (guidance === undefined ? "" : ((await guidance.definition(ctx.agent.definition))?.writer ?? ""));
+    if (partsAtOnce <= 1) {
+      // The turn's writer, where one was made and has not ended: a stretch of its work under way is not set going again.
+      const kept = this.#writer !== undefined && this.#team?.gone(this.#writer.ref.id) !== true ? this.#writer : undefined;
+      if (kept?.runner.working === true || this.#primaryWriterBusy) return answer(words("writer_busy", { writer: await writerNameForBusy() }), true);
+      if (this.#standingWriter !== undefined) return this.#writeStanding(call, ctx, this.#standingWriter);
+    } else {
+      if (this.#activeParts.has(part) || (call.live && this.#activeParts.size > 0)) {
+        return answer(words("writer_busy", { writer: await writerNameForBusy() }), true);
       }
-      // A writer that stands is the chat's session (RPH 4.1), where the host keeps standing sessions: each call is words said to it.
-      const routed = definition.standing === true ? await this.#c.standing.route(this.scope, writer, undefined, ctx.agent) : undefined;
-      if (routed !== undefined) {
-        const layout = template(await guidance.part(REPLY_PART));
-        this.#standingWriter ??= { key: routed.key, definition, layout, shown: false };
-        return this.#writeStanding(call, ctx, this.#standingWriter);
-      }
-      // The writer carries its definition's lane and tier, as every agent does.
-      ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id, ...laneOf(definition) };
-      fresh = definition;
     }
-    // From the first call that names a part, a message to the writer writes no part but the one its own question left owed.
-    if (call.part !== undefined && !call.live) this.#parted = true;
-    const layout = kept?.layout ?? template(await guidance?.part(REPLY_PART));
-    const handed = kept?.handed ?? new Map<string, string>();
-    const attached = await this.#attached(ref, handed, call, ctx);
-    // What was changed in the draft since the writer last saw it; a writer made anew is given the draft as it stands, as what it has written.
-    const changed = draft?.seen() ?? [];
-    const written = kept === undefined ? (draft?.parts().map(({ name, text }) => ({ name, text })) ?? []) : [];
-    const brief = partBrief(layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: kept === undefined ? [] : changed, written });
-    const text = joined([brief, attached.text]);
-    const message = placed(userMessage(text, env.clock.now()), WRITER_BRIEF);
-    // Each item attached is a thing of the writer's window, which it can let go once its part stands.
-    const things = briefPlaced(message, attached.found);
-    const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
-    this.#parents.set(ref.id, parent);
-    let writer: TurnWriter;
-    let input: WorkInput;
-    const given: string[] = [];
-    const sent: SentItem[] = [];
-    // A start past its room, a writer's first or a part of one that goes on from all it wrote: nothing starts, and the caller is told the sizes, as a helper's is.
-    const refused = async (name: string, size: number, room: number, ratio: number): Promise<LoopToolResult> => {
-      env.log.info("A writer was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
-      const said = lines(guidance === undefined ? undefined : await guidance.part(DELEGATION_PART));
-      return { ...answer(said?.line("too_large", { agent: name, size, room, attachments: attached.found.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }) ?? "", true), details: { tooLarge: { start: size, room } } };
-    };
-    if (kept === undefined && fresh !== undefined && guidance !== undefined) {
-      const made = await this.#makeWriter(ref, fresh, guidance, parent, { brief: message, things, attached: attached.found, layout, handed });
-      if ("tooLarge" in made) return await refused(fresh.name, made.tooLarge.size, made.tooLarge.room, made.tooLarge.ratio);
-      writer = made.writer;
-      input = { messages: made.messages };
-      given.push(...made.given);
-      sent.push(...made.sent);
-    } else if (kept !== undefined) {
-      // Its next part's first request holds all it wrote and was told so far: weighed as its first was.
-      if (kept.contextWindow !== undefined && kept.contextWindow > 0) {
-        const size = kept.runner.startTokens(kept.runner.asking ? [userMessage(text, env.clock.now())] : [message]);
-        const room = kept.contextWindow - this.#settings.compaction.reserveTokens;
-        if (size > room) return await refused(kept.ref.definition, size, room, this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken);
+    let freeSlot: (() => void) | undefined;
+    if (partsAtOnce > 1) {
+      this.#partSlots ??= new PlaceLine(partsAtOnce);
+      const held = await this.#partSlots.take(ctx.signal, () => undefined);
+      if (held === undefined || ctx.signal.aborted || this.#stopped) return { content: [] };
+      freeSlot = held;
+      if (this.#desk.released || (this.#desk.taken && (this.#desk.form !== "narrator" || call.live))) {
+        freeSlot();
+        return answer(words("second_reply"), true);
       }
-      writer = kept;
-      this.#team?.parented(ref.id, parent);
-      // The answer to its own question goes as that answer; anything else is a message of its own, whose items its window holds.
-      if (kept.runner.asking) input = { message: text };
-      else {
-        kept.window?.place(things.homes, things.things);
-        input = { messages: [message] };
+      if (draft?.isReleased(part) === true) {
+        freeSlot();
+        return answer(words("part_out", { part }), true);
       }
-    } else throw new Error("write_reply found neither the turn's writer nor a definition to make one from.");
-    given.push(...attached.found.map((item) => item.name));
-    // Each counted at the writer's own ratio, its runner made by now.
-    const writerRatio = this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken;
-    sent.push(...sentOf(attached.found, attached.wanted, writerRatio));
-    if (writer.briefGiven) {
-      given.push(WRITER_BRIEF);
-      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, writerRatio), from: "definition" });
+      if (this.#activeParts.has(part) || (call.live && this.#activeParts.size > 0)) {
+        freeSlot();
+        return answer(words("writer_busy", { writer: await writerNameForBusy() }), true);
+      }
     }
-    const check = call.live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
-    const shown = call.live
-      ? new MessageReply({
-          sink: this.#keep?.sink ?? this.#sink,
-          stream: true,
-          heldSentences: heldSentences(writer.stream, this.#settings.heldSentences, writer.tools > 0),
-          tailSentences: this.#settings.tailSentences,
-          claim: () => this.#desk.claim("narrator-live"),
-          onBegin: () => this.#say("writing"),
-          onReleased: (text) => this.#release(text, "narrator-live", ref),
-          ...(check !== undefined ? { beforeRelease: check } : {}),
-        })
-      : undefined;
-    // A part shows nothing, and the rules on the reply look at it as it is written all the same.
-    writer.channel.to = shown ?? new SilentReply();
-    // What of a live reply the player was shown, for a mark that the run ended unfinished.
-    if (shown !== undefined) this.#channels.push(shown);
-    writer.live = call.live;
-    if (!call.live) this.#say("writing");
-    if (kept === undefined) {
-      // The writer stands in the team as a sub-agent does: the user's limits hold for it and for what it
-      // starts, and its question comes back as this call's answer, for the agent that called to answer.
-      // Its session's cache is kept until it ends, so a later part does not pay for the prompt again.
-      const refused = await this.#team?.enlist(ref, writer.runner, parent, ctx, { session: writer.session, ended: (outcome, by) => this.#stretchEnded(writer, outcome, by), before: () => changesText(writer.layout, this.#draft?.seen() ?? []) });
-      if (refused !== undefined) return refused;
-      this.#writer = writer;
-    }
-    // A stop that came while the writer was being made fired before any listener was on it: from here
-    // on nothing is awaited until the writer's work is tracked and listening, so this is the last look.
-    if (ctx.signal.aborted || this.#stopped) return { content: [] };
-    this.#owed = undefined;
-    const work = writer.runner.start(input, { parent, given, sent });
-    const entry = { runner: writer.runner, work };
-    this.#track(entry);
-    const stop = (): void => work.stop();
-    ctx.signal.addEventListener("abort", stop, { once: true });
-    let outcome: AgentOutcome;
+    this.#activeParts.add(part);
+    let usePrimary = false;
+    let kept: TurnWriter | undefined;
+    let secondarySession: string | undefined;
     try {
-      outcome = await work.done;
+      // At partsAtOnce > 1, if a standing writer exists and is free, use it; if busy, fall through to a concurrent session of its definition.
+      if (partsAtOnce > 1 && this.#standingWriter !== undefined && this.#standingWriter.writing === undefined) {
+        return await this.#writeStanding(call, ctx, this.#standingWriter);
+      }
+      const existing = this.#writer !== undefined && this.#team?.gone(this.#writer.ref.id) !== true ? this.#writer : undefined;
+      if (!this.#primaryWriterBusy && (existing === undefined || !existing.runner.working)) {
+        usePrimary = true;
+        this.#primaryWriterBusy = true;
+        kept = existing;
+      }
+      let ref: AgentRef;
+      let fresh: AgentDefinition | undefined;
+      if (kept !== undefined) ref = kept.ref;
+      else if (this.#standingWriter !== undefined) {
+        // Concurrent secondary session for a standing writer definition when partsAtOnce > 1.
+        fresh = this.#standingWriter.definition;
+        ref = { id: this.#c.ids(), definition: fresh.name, parent: ctx.agent.id, ...laneOf(fresh) };
+      } else {
+        // Who writes is in the definitions (§10.6): the writer the caller's own definition names; code names none of its own.
+        const writer = guidance === undefined ? undefined : (await guidance.definition(ctx.agent.definition))?.writer;
+        const definition = writer === undefined || guidance === undefined ? undefined : await guidance.definition(writer);
+        if (writer === undefined || guidance === undefined || definition === undefined) {
+          // Why there is none, for the file's line to say: none is named, or the one named is missing, switched off or broken.
+          const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer)).entries.find((entry) => entry.kind === "definition")?.left;
+          return answer(words("no_writer", { ...(writer !== undefined ? { writer } : {}), ...(left !== undefined ? { [left]: true } : {}) }), true);
+        }
+        // A writer that stands is the chat's session (RPH 4.1), where the host keeps standing sessions: each call is words said to it.
+        const routed = usePrimary && definition.standing === true ? await this.#c.standing.route(this.scope, writer, undefined, ctx.agent) : undefined;
+        if (routed !== undefined) {
+          const layout = template(await guidance.part(REPLY_PART));
+          this.#standingWriter ??= { key: routed.key, definition, layout, shown: false };
+          return await this.#writeStanding(call, ctx, this.#standingWriter);
+        }
+        // The writer carries its definition's lane and tier, as every agent does.
+        ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id, ...laneOf(definition) };
+        fresh = definition;
+      }
+      // From the first call that names a part, a message to the writer writes no part but the one its own question left owed.
+      if (call.part !== undefined && !call.live) this.#parted = true;
+      const layout = kept?.layout ?? template(await guidance?.part(REPLY_PART));
+      const handed = kept?.handed ?? new Map<string, string>();
+      const attached = await this.#attached(ref, handed, call, ctx, replyMoment, callerWindow);
+      // For a kept warm writer on part 2+, re-resolve any part-specific `given:` entries (such as `reply:part(<part>)`).
+      let partGivenText = "";
+      let partGivenFound: readonly HandedText[] = [];
+      let partGivenWanted: Wanted[] = [];
+      if (kept !== undefined && guidance !== undefined) {
+        partGivenWanted = kept.definition.given
+          .filter((item) => item.includes("<part>") || item === "reply:part" || item.startsWith("reply:part("))
+          .map((item) => ({ ref: item.replaceAll("<part>", part), from: "definition" as const }));
+        if (partGivenWanted.length > 0) {
+          const resolved = await this.#given(guidance, ref, partGivenWanted, promptSlice(async () => this.#prompt, guidance, this.#reading()), undefined, { task: call.brief, reply: replyMoment });
+          partGivenText = resolved.text;
+          partGivenFound = resolved.found;
+        }
+      }
+      // What was changed in the draft since the writer last saw it; a writer made anew is given the draft as it stands, as what it has written.
+      const changed = draft?.seen() ?? [];
+      const written = kept === undefined ? (draft?.parts().map(({ name, text }) => ({ name, text })) ?? []) : [];
+      const brief = partBrief(layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: kept === undefined ? [] : changed, written });
+      const text = joined([brief, partGivenText, attached.text]);
+      const message = placed(userMessage(text, env.clock.now()), WRITER_BRIEF);
+      // Each item attached is a thing of the writer's window, which it can let go once its part stands.
+      const things = briefPlaced(message, [...partGivenFound, ...attached.found]);
+      const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
+      this.#parents.set(ref.id, parent);
+      let writer: TurnWriter;
+      let input: WorkInput;
+      const given: string[] = [];
+      const sent: SentItem[] = [];
+      // A start past its room, a writer's first or a part of one that goes on from all it wrote: nothing starts, and the caller is told the sizes, as a helper's is.
+      const refused = async (name: string, size: number, room: number, ratio: number): Promise<LoopToolResult> => {
+        env.log.info("A writer was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
+        const said = lines(guidance === undefined ? undefined : await guidance.part(DELEGATION_PART));
+        return { ...answer(said?.line("too_large", { agent: name, size, room, attachments: attached.found.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }) ?? "", true), details: { tooLarge: { start: size, room } } };
+      };
+      if (kept === undefined && fresh !== undefined && guidance !== undefined) {
+        const made = await this.#makeWriter(ref, fresh, guidance, parent, { brief: message, things, attached: attached.found, layout, handed, replyMoment, briefText: call.brief });
+        if ("tooLarge" in made) return await refused(fresh.name, made.tooLarge.size, made.tooLarge.room, made.tooLarge.ratio);
+        writer = made.writer;
+        if (!usePrimary) secondarySession = writer.session;
+        input = { messages: made.messages };
+        given.push(...made.given);
+        sent.push(...made.sent);
+      } else if (kept !== undefined) {
+        // Its next part's first request holds all it wrote and was told so far: weighed as its first was.
+        if (kept.contextWindow !== undefined && kept.contextWindow > 0) {
+          const size = kept.runner.startTokens(kept.runner.asking ? [userMessage(text, env.clock.now())] : [message]);
+          const room = kept.contextWindow - this.#settings.compaction.reserveTokens;
+          if (size > room) return await refused(kept.ref.definition, size, room, this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken);
+        }
+        writer = kept;
+        this.#team?.parented(ref.id, parent);
+        // The answer to its own question goes as that answer; anything else is a message of its own, whose items its window holds.
+        if (kept.runner.asking) input = { message: text };
+        else {
+          kept.window?.place(things.homes, things.things);
+          input = { messages: [message] };
+        }
+      } else throw new Error("write_reply found neither the turn's writer nor a definition to make one from.");
+      given.push(...partGivenFound.map((item) => item.name), ...attached.found.map((item) => item.name));
+      // Each counted at the writer's own ratio, its runner made by now.
+      const writerRatio = this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken;
+      sent.push(...sentOf(partGivenFound, partGivenWanted, writerRatio), ...sentOf(attached.found, attached.wanted, writerRatio));
+      if (writer.briefGiven) {
+        given.push(WRITER_BRIEF);
+        sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, writerRatio), from: "definition" });
+      }
+      const check = call.live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
+      const shown = call.live
+        ? new MessageReply({
+            sink: this.#keep?.sink ?? this.#sink,
+            stream: true,
+            heldSentences: heldSentences(writer.stream, this.#settings.heldSentences, writer.tools > 0),
+            tailSentences: this.#settings.tailSentences,
+            claim: () => this.#desk.claim("narrator-live"),
+            onBegin: () => this.#say("writing"),
+            onReleased: (text) => this.#release(text, "narrator-live", ref),
+            ...(check !== undefined ? { beforeRelease: check } : {}),
+          })
+        : undefined;
+      // A part shows nothing, and the rules on the reply look at it as it is written all the same.
+      writer.channel.to = shown ?? new SilentReply();
+      // What of a live reply the player was shown, for a mark that the run ended unfinished.
+      if (shown !== undefined) this.#channels.push(shown);
+      writer.live = call.live;
+      if (!call.live) this.#say("writing");
+      if (kept === undefined) {
+        // The writer stands in the team as a sub-agent does: the user's limits hold for it and for what it
+        // starts, and its question comes back as this call's answer, for the agent that called to answer.
+        // Its session's cache is kept until it ends, so a later part does not pay for the prompt again.
+        const refusedEnlist = await this.#team?.enlist(ref, writer.runner, parent, ctx, { session: writer.session, ended: (outcome, by) => this.#stretchEnded(writer, outcome, by), before: () => changesText(writer.layout, this.#draft?.seen() ?? []) });
+        if (refusedEnlist !== undefined) return refusedEnlist;
+        if (usePrimary) this.#writer = writer;
+      }
+      // A stop that came while the writer was being made fired before any listener was on it: from here
+      // on nothing is awaited until the writer's work is tracked and listening, so this is the last look.
+      if (ctx.signal.aborted || this.#stopped) return { content: [] };
+      if (usePrimary) this.#owed = undefined;
+      const work = writer.runner.start(input, { parent, given, sent });
+      const entry = { runner: writer.runner, work };
+      this.#track(entry);
+      const stop = (): void => work.stop();
+      ctx.signal.addEventListener("abort", stop, { once: true });
+      let outcome: AgentOutcome;
+      try {
+        outcome = await work.done;
+      } finally {
+        this.#working.delete(entry);
+        ctx.signal.removeEventListener("abort", stop);
+      }
+      if (outcome.status === "asked" && this.#team !== undefined) {
+        // The part waits for the answer: the stretch that answers the question writes it.
+        if (!call.live && usePrimary) this.#owed = part;
+        return this.#team.asked(ref, outcome);
+      }
+      // Why there is no reply is the file's to say, by how the writer's work ended; the error's own words are the model layer's or the provider's, for whoever runs the host.
+      if (outcome.error !== undefined && outcome.error !== "") env.log.warn("The writer's work ended in an error.", { writer: ref.definition, status: outcome.status, error: outcome.error });
+      const hit = outcome.limit;
+      const floor: JsonObject = hit?.floor !== undefined ? { floor: hit.floor, left: hit.max - hit.value } : {};
+      const failedWords = { writer: ref.definition, ...(outcome.status === "failed" || outcome.status === "limit" || outcome.status === "stopped" ? { [outcome.status]: true } : {}), ...(hit !== undefined ? { hit: { limit: hit.limit, is: { [hit.limit]: true }, per: hit.per, max: hit.max, value: hit.value, ...floor } } : {}) };
+      // Stopped by the least room for an answer, with the limit not passed: its own line says what was left, and that its call was not made for it.
+      const unwritten = outcome.status === "limit" && hit?.floor !== undefined ? "not_written_floor" : "not_written";
+      if (shown !== undefined) return shown.released ? { content: [{ type: "text", text: shown.shown }] } : answer(words(unwritten, failedWords), true);
+      if (outcome.status !== "done" || outcome.text.trim() === "") return answer(words(unwritten, failedWords), true);
+      const stood = this.#keepPart(part, outcome.text, ref, parent, call.beats);
+      const head = words("part_written", { writer: ref.definition, agent: ref.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
+      return { content: [{ type: "text", text: joined([head ?? "", outcome.text, ...attached.reports]) }] };
     } finally {
-      this.#working.delete(entry);
-      ctx.signal.removeEventListener("abort", stop);
+      this.#activeParts.delete(part);
+      if (usePrimary) this.#primaryWriterBusy = false;
+      if (secondarySession !== undefined) this.#c.models.ended?.(this.scope.user, secondarySession);
+      freeSlot?.();
     }
-    if (outcome.status === "asked" && this.#team !== undefined) {
-      // The part waits for the answer: the stretch that answers the question writes it.
-      if (!call.live) this.#owed = part;
-      return this.#team.asked(ref, outcome);
-    }
-    // Why there is no reply is the file's to say, by how the writer's work ended; the error's own words are the model layer's or the provider's, for whoever runs the host.
-    if (outcome.error !== undefined && outcome.error !== "") env.log.warn("The writer's work ended in an error.", { writer: ref.definition, status: outcome.status, error: outcome.error });
-    const hit = outcome.limit;
-    const floor: JsonObject = hit?.floor !== undefined ? { floor: hit.floor, left: hit.max - hit.value } : {};
-    const failedWords = { writer: ref.definition, ...(outcome.status === "failed" || outcome.status === "limit" || outcome.status === "stopped" ? { [outcome.status]: true } : {}), ...(hit !== undefined ? { hit: { limit: hit.limit, is: { [hit.limit]: true }, per: hit.per, max: hit.max, value: hit.value, ...floor } } : {}) };
-    // Stopped by the least room for an answer, with the limit not passed: its own line says what was left, and that its call was not made for it.
-    const unwritten = outcome.status === "limit" && hit?.floor !== undefined ? "not_written_floor" : "not_written";
-    if (shown !== undefined) return shown.released ? { content: [{ type: "text", text: shown.shown }] } : answer(words(unwritten, failedWords), true);
-    if (outcome.status !== "done" || outcome.text.trim() === "") return answer(words(unwritten, failedWords), true);
-    const stood = this.#keepPart(part, outcome.text, ref, parent);
-    const head = words("part_written", { writer: ref.definition, agent: ref.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
-    return { content: [{ type: "text", text: joined([head ?? "", outcome.text, ...attached.reports]) }] };
   }
 
   /**
@@ -3094,7 +3208,7 @@ export class Turn {
     const brief = partBrief(writer.layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: writer.shown ? changed : [], written });
     if (ctx.signal.aborted || this.#stopped) return { content: [] };
     writer.shown = true;
-    const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, channel: new SwitchedReply(new SilentReply()) };
+    const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, part, ...(call.beats !== undefined ? { beats: call.beats } : {}), channel: new SwitchedReply(new SilentReply()) };
     writer.writing = writing;
     if (!call.live) this.#say("writing");
     const said = await team.writeTo(writer.key, { text: brief, attach: call.attach }, ctx).finally(() => {
@@ -3108,7 +3222,7 @@ export class Turn {
     if (back.status !== "done" || back.words.trim() === "") return answer(words("not_written", failed), true);
     // Its stretch's agent wrote it; words taken into a stretch already at work were written by the session's.
     const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
-    const stood = this.#keepPart(part, back.words, by, { agent: ctx.agent.id, run: this.run, call: ctx.callId });
+    const stood = this.#keepPart(part, back.words, by, { agent: ctx.agent.id, run: this.run, call: ctx.callId }, call.beats);
     const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
     return { content: [{ type: "text", text: joined([head ?? "", back.words, ...said.reports]) }] };
   }
@@ -3119,10 +3233,10 @@ export class Turn {
    * for the very end; the preset's sampling and the reply's longest answer; where its text goes; and
    * the brief its definition names left out of what it is handed, the brief being its inbox's words.
    */
-  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave" | "warmBetween"> {
+  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave" | "warmBetween" | "reply"> {
     const req = this.#req;
     const givesPrompt = writer.definition.given.some((item) => item.startsWith("prompt:*"));
-    const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
+    const prefill = req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
     const last = req.prompt.at(-1);
     const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
     const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), fit: (laid: readonly Message[], model: Model<Api>) => this.#fitPictures(laid, model), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
@@ -3130,7 +3244,7 @@ export class Turn {
     writer.session = input.session;
     this.#lentChannels.add(writing.channel);
     // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is, while the turn's run is open.
-    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: Turn.#warmRead(this.#tie) };
+    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: Turn.#warmRead(this.#tie), reply: { part: writing.part, ...(writing.beats !== undefined ? { beats: writing.beats } : {}) } };
   }
 
   /** The writer's stretch, made: its agent writes the part; live, its text goes to the player as it is written, as the turn's writer's does. */
@@ -3163,7 +3277,7 @@ export class Turn {
    * over the brief and the items attached to it, and its runner, whose channel each stretch sets.
    * Its session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11).
    */
-  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: Message; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: Message[]; given: string[]; sent: SentItem[] } | { tooLarge: { size: number; room: number; ratio: number } }> {
+  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: Message; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string>; replyMoment: { part: string; beats?: string[] }; briefText: string }): Promise<{ writer: TurnWriter; messages: Message[]; given: string[]; sent: SentItem[] } | { tooLarge: { size: number; room: number; ratio: number } }> {
     const { env } = this.#c;
     const req = this.#req;
     const name = definition.name;
@@ -3195,7 +3309,7 @@ export class Turn {
     const promptAt = new Map<Message, number>();
     const promptContext: Message[] = [];
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
-    const prefilled = givesPrompt && req.prefill !== undefined && req.prefill !== "";
+    const prefilled = req.prefill !== undefined && req.prefill !== "";
     if (givesPrompt) {
       // A prefilled start is the prompt's last message; it is kept for the very end, where the writer goes on from it.
       const last = req.prompt.at(-1);
@@ -3215,10 +3329,10 @@ export class Turn {
     const writerOpening = { first: !givesPrompt || promptContext.length === 0, baseline: block.sections };
     // Everything else its definition's `given:` names but its own blocks (the prompt, the brief), and
     // each file pinned for it, read whole now, as a sub-agent's run is handed them (R-174).
-    const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item, from: "definition" as const })), ...(await pinsOf(guidance, name, env.log))];
+    const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item.replaceAll("<part>", start.replyMoment.part), from: "definition" as const })), ...(await pinsOf(guidance, name, env.log))];
     let givenFound: readonly NamedText[] = [];
     if (wanted.length > 0) {
-      const found = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance, this.#reading()));
+      const found = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance, this.#reading()), undefined, { task: start.briefText, reply: start.replyMoment });
       if (found.text !== "") messages.push(placed(systemMessage(found.text, at), wanted.map((item) => item.ref).join(", ")));
       given.push(...found.handed);
       givenFound = found.found;
@@ -3228,7 +3342,7 @@ export class Turn {
     if (prefilled) {
       const prefill = placed(assistantMessage(req.prefill ?? "", model.model, at), "prompt");
       // In the prompt's place of its last message, where that message was the prefilled start.
-      if (promptAt.size < req.prompt.length) promptAt.set(prefill, req.prompt.length - 1);
+      if (givesPrompt && promptAt.size < req.prompt.length) promptAt.set(prefill, req.prompt.length - 1);
       messages.push(prefill);
     }
     // Never cut, never silent (§10.5): its first request (the prompt, its block, what it is given, its brief and the prefilled start), as its runner will count it, against its model's window less the reserve for its reply; past it, it is not made and its caller is told the sizes, to decide.
@@ -3303,7 +3417,7 @@ export class Turn {
       resumeParked: () => (loop.conversation !== undefined && this.#team !== undefined ? this.#team.resumeParked(loop.conversation) : Promise.resolve()),
       cancelParked: (callId, tool, taskId, cp) => this.#team?.cancelParked(callId, tool, taskId, cp) ?? Promise.resolve(),
     });
-    const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
+    const writer: TurnWriter = { ref, definition, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };
   }
 
@@ -3314,15 +3428,16 @@ export class Turn {
    * is handed again, marked so. Laid out by the given part; each name nobody could give is a line of
    * the call's answer, as `delegate` says it.
    */
-  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx): Promise<{ text: string; found: NamedText[]; wanted: Wanted[]; reports: string[] }> {
+  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx, replyMoment?: { part: string; beats?: string[] }, callerWindow?: (name: string) => string | undefined): Promise<{ text: string; found: NamedText[]; wanted: Wanted[]; reports: string[] }> {
     const guidance = this.#guidance;
     if (call.attach.length === 0 || guidance === undefined) return { text: "", found: [], wanted: [], reports: [] };
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const said = lines(delegation);
-    const wanted: Wanted[] = call.attach.map((name) => ({ ref: name, from: "delegate" }));
+    const wanted: Wanted[] = call.attach.map((name) => ({ ref: replyMoment !== undefined ? name.replaceAll("<part>", replyMoment.part) : name, from: "delegate" }));
     const callers = this.#windows?.of(ctx.agent);
+    const windowRead = callers !== undefined ? (name: string) => callers.text(name) : callerWindow;
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
-    const given = await attach({ env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief }, slice, draft: (name) => this.#draftText(name), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted);
+    const given = await attach({ env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief, ...(replyMoment !== undefined ? { reply: replyMoment } : {}) }, slice, draft: (name) => this.#draftText(name), ...this.#sharedText(), ...(windowRead !== undefined ? { window: windowRead } : {}) }, ref, wanted);
     const fresh = given.blocks.filter((block) => handed.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: handed.has(block.name) }));
     for (const block of fresh) handed.set(block.name, block.text);
     const found = fresh.map(({ name, text }) => ({ name, text }));
@@ -3360,10 +3475,10 @@ export class Turn {
    * again in its place; the trace told; and the call's answer, which holds the part whole, named
    * `reply:<part>` in the caller's window.
    */
-  #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall): { order: number; count: number; file?: string; again: boolean } {
+  #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall, beats?: readonly string[]): { order: number; count: number; file?: string; again: boolean } {
     const draft = this.#draft;
     if (draft === undefined) return { order: 0, count: 0, again: false };
-    const { part, again } = draft.write(name, text, by);
+    const { part, again } = draft.write(name, text, by, undefined, beats);
     const file = draft.file(part);
     this.#trace.event(by, this.#parents.get(by.id), { kind: "reply_part", part: name, order: part.order, op: again ? "rewritten" : "written", by, callId: parent.call, length: text.length, ...(file !== undefined ? { file } : {}) });
     this.#wholeIn(parent.agent, name, `call:${parent.call}`);
@@ -3401,15 +3516,19 @@ export class Turn {
    */
   async #editPart(call: EditCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const words = this.#words;
-    if (this.#desk.taken) return answer(words("second_reply"), true);
+    if (this.#desk.released || (this.#desk.taken && this.#desk.form !== "narrator")) return answer(words("second_reply"), true);
     if (!isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const draft = this.#draft;
     const names = draft?.parts().map((part) => part.name) ?? [];
     if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names } : {}) }), true);
+    if (draft.isReleased(call.part)) return answer(words("part_out", { part: call.part }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
     const edited = draft.edit(call.part, edit, ctx.agent);
-    if (!edited.ok) return answer(words(edited.why === "ambiguous" ? "part_several" : "part_unmatched", { part: call.part, ...(edited.times !== undefined ? { times: edited.times } : {}) }), true);
+    if (!edited.ok) {
+      if (edited.why === "part_out") return answer(words("part_out", { part: call.part }), true);
+      return answer(words(edited.why === "ambiguous" ? "part_several" : "part_unmatched", { part: call.part, ...(edited.times !== undefined ? { times: edited.times } : {}) }), true);
+    }
     const { part } = edited;
     const file = draft.file(part);
     this.#trace.event(ctx.agent, this.#parents.get(ctx.agent.id), { kind: "reply_part", part: part.name, order: part.order, op: "edited", by: ctx.agent, callId: ctx.callId, length: part.text.length, ...(file !== undefined ? { file } : {}) });
@@ -3422,12 +3541,12 @@ export class Turn {
     return answer(words("part_edited", { ...fields, ...(edited.times > 1 ? { times: edited.times } : {}), at: edited.at ?? "" }));
   }
 
-  /** `reply_release`: the draft's parts in their order as one reply, or a file's text, sent whole (§10.7). */
-  async #releaseReply(path: string | undefined, ctx: ToolCtx, trace: RunTrace = this.#trace): Promise<LoopToolResult> {
+  /** `reply_release`: the draft's parts in their order as one reply, part by part through a named part (`reply.releaseParts`), or a file's text, sent whole (§10.7, 4.48). */
+  async #releaseReply(call: ReleaseCall, ctx: ToolCtx, trace: RunTrace = this.#trace): Promise<LoopToolResult> {
     const words = this.#words;
-    if (this.#desk.taken) return answer(words("second_reply"), true);
-    if (path !== undefined) {
-      const read = await this.#c.env.files.read(this.scope, path);
+    if (call.path !== undefined) {
+      if (this.#desk.taken) return answer(words("second_reply"), true);
+      const read = await this.#c.env.files.read(this.scope, call.path);
       // A stop that came while the file was read: the sink has had its error, and nothing follows it.
       if (ctx.signal.aborted || this.#stopped) return { content: [] };
       if (read.status === "refused") return answer(words(`refused_${read.reason}`, { path: read.path, writable: read.writable }), true);
@@ -3440,16 +3559,82 @@ export class Turn {
       this.#release(read.text, "file", ctx.agent, read.path, undefined, trace);
       return answer(words("released"));
     }
-    const parts = this.#draft?.parts() ?? [];
-    const text = this.#draft?.joined("\n".repeat(this.#settings.partsJoin + 1)) ?? "";
-    if (parts.length === 0 || text.trim() === "") return answer(words("no_draft"), true);
+    const joiner = "\n".repeat(this.#settings.partsJoin + 1);
+    const draft = this.#draft;
+    if (call.through !== undefined) {
+      if (!this.#settings.releaseParts) return answer(words("parts_off"), true);
+      if (this.#desk.released || (this.#desk.taken && this.#desk.form !== "narrator")) return answer(words("second_reply"), true);
+      const parts = draft?.parts() ?? [];
+      if (draft === undefined || parts.length === 0) return answer(words("no_draft"), true);
+      const names = parts.map((part) => part.name);
+      const targetIndex = parts.findIndex((part) => part.name === call.through);
+      if (targetIndex < 0) return answer(words("no_part", { part: call.through, parts: names }), true);
+      const pending = parts.slice(0, targetIndex + 1).filter((part) => part.releasedAt === undefined);
+      if (pending.length === 0) return answer(words("part_out", { part: call.through }), true);
+      const hadStreamed = parts.some((part) => part.releasedAt !== undefined);
+      const chunk = draft.joinParts(pending, joiner);
+      if (chunk.trim() === "") return answer(words("no_draft"), true);
+      const by = pending.findLast((part) => part.by !== undefined)?.by ?? this.#writer?.ref ?? ctx.agent;
+      const kept = await this.#heldBack(chunk, "narrator", by);
+      if (ctx.signal.aborted || this.#stopped) return { content: [] };
+      if (kept !== undefined) return answer(kept, true);
+      if (!this.#desk.taken && !this.#desk.claim("narrator")) return answer(words("second_reply"), true);
+      this.#keep?.sink.content(hadStreamed ? `${joiner}${chunk}` : chunk);
+      draft.markReleased(
+        pending.map((part) => part.name),
+        this.#c.env.clock.now(),
+      );
+      for (const part of pending) {
+        const releasedPart: ReleasedPart = {
+          part: part.name,
+          order: part.order,
+          text: part.text,
+          ...(part.beats !== undefined ? { beats: [...part.beats] } : {}),
+          ...(part.by !== undefined ? { by: part.by } : {}),
+          final: false,
+        };
+        const partBy = part.by ?? by;
+        trace.event(partBy, this.#parents.get(partBy.id), { kind: "part_released", ...releasedPart });
+        this.#tell(Promise.resolve(this.#c.env.events.partReleased?.(this.scope, releasedPart)));
+      }
+      return answer(words("released_through", { through: call.through, parts: pending.map((part) => part.name) }));
+    }
+    if (this.#desk.released || (this.#desk.taken && this.#desk.form !== "narrator")) return answer(words("second_reply"), true);
+    const parts = draft?.parts() ?? [];
+    const text = draft?.joined(joiner) ?? "";
+    if (draft === undefined || parts.length === 0 || text.trim() === "") return answer(words("no_draft"), true);
+    const hadStreamed = parts.some((part) => part.releasedAt !== undefined);
+    const remaining = parts.filter((part) => part.releasedAt === undefined);
+    const chunk = remaining.length > 0 ? draft.joinParts(remaining, joiner) : "";
     // Its writer, by the part written last; a part read back from the folder has none, and then its writer is the turn's, or whoever sends it.
-    const by = parts.findLast((part) => part.by !== undefined)?.by ?? this.#writer?.ref ?? ctx.agent;
-    const kept = await this.#heldBack(text, "narrator", by);
-    if (ctx.signal.aborted || this.#stopped) return { content: [] };
-    if (kept !== undefined) return answer(kept, true);
-    if (!this.#desk.claim("narrator")) return answer(words("second_reply"), true);
-    this.#keep?.sink.content(text);
+    const by = (remaining.length > 0 ? remaining : parts).findLast((part) => part.by !== undefined)?.by ?? this.#writer?.ref ?? ctx.agent;
+    const checkText = hadStreamed ? chunk : text;
+    if (checkText.trim() !== "") {
+      const kept = await this.#heldBack(checkText, "narrator", by);
+      if (ctx.signal.aborted || this.#stopped) return { content: [] };
+      if (kept !== undefined) return answer(kept, true);
+    }
+    if (!this.#desk.taken && !this.#desk.claim("narrator")) return answer(words("second_reply"), true);
+    if (remaining.length > 0) {
+      this.#keep?.sink.content(hadStreamed ? `${joiner}${chunk}` : chunk);
+      draft.markReleased(
+        remaining.map((part) => part.name),
+        this.#c.env.clock.now(),
+      );
+      for (const part of remaining) {
+        const releasedPart: ReleasedPart = {
+          part: part.name,
+          order: part.order,
+          text: part.text,
+          ...(part.beats !== undefined ? { beats: [...part.beats] } : {}),
+          ...(part.by !== undefined ? { by: part.by } : {}),
+          final: true,
+        };
+        const partBy = part.by ?? by;
+        trace.event(partBy, this.#parents.get(partBy.id), { kind: "part_released", ...releasedPart });
+        this.#tell(Promise.resolve(this.#c.env.events.partReleased?.(this.scope, releasedPart)));
+      }
+    }
     this.#release(text, "narrator", by, undefined, parts.map((part) => part.name), trace);
     return answer(words("released"));
   }

@@ -59,6 +59,8 @@ export interface InboxItem {
   waits?: true;
   /** The shared window it was said into, where it was. */
   window?: string;
+  /** True when the waking line came from a shared window created with `weighty: true`. */
+  weighty?: true;
   /** What the stretch is given for (`for`), and the names of its definition's list it leaves out (`leave`). */
   purpose?: string;
   leave?: string[];
@@ -180,7 +182,7 @@ export interface SessionRecord {
   /** Omits entries from this session's conversation context (e.g. off-line items placed by a boundary). */
   omitEntries?(entryIds: readonly EntryId[]): Promise<void>;
   /** Aborts a pre-first-request failed/stopped run, omits its placed `rph.said` entries, and re-submits them (waking for retry or passive for waiting). */
-  giveBackSaid?(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string }): Promise<void>;
+  giveBackSaid?(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string; why?: string; back?: boolean }): Promise<void>;
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
   take(ids: readonly string[], stretch: string): Promise<void>;
   /** Begins a stretch on the line: its start by the line rule, recorded `working`. `about`: what its run is, kept on its seat while it works, for what a host is shown of it should a restart leave it to be taken up. */
@@ -225,12 +227,14 @@ export interface SessionRecords {
   showTurn?(user: string, chat: string, turn: string): Promise<void>;
   /** Ensures a standing session's conversation (`standing:<key>`) exists on the chat's seat and returns its `ConversationId`. */
   ensureConversation?(user: string, chat: string, key: SessionKey): Promise<ConversationId>;
-  /** Signals any live parked `say` / `ask_author` tool tasks on the chat's seat that are interrupted early (`asked`) by `words` from `from`; returns interrupted caller keys. */
-  interruptParkedSay?(user: string, chat: string, match: { target?: SessionKey; window?: string; from: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]>;
-  /** Signals any live parked `say` / `ask_author` tool tasks that asked `by` directly (no new submission) when `by`'s stretch or lead ends. */
-  answerDirectParkedSay?(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string } | { by: SessionKey; off: "left" | "stopped" }): Promise<void>;
+  /** Signals any live parked `say` / `ask_author` tool tasks on the chat's seat that are interrupted early (`asked`) or answered mid-piece (`answered`) by `words` from `from`; returns signaled caller keys. */
+  interruptParkedSay?(user: string, chat: string, match: { target?: SessionKey; window?: string; askWindow?: string; from: SessionKey; onBehalfOf?: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]>;
+  /** Signals any live parked `say` / `ask_author` tool tasks that asked `by` directly (no new submission) when `by`'s stretch or lead ends; returns signaled caller keys. */
+  answerDirectParkedSay?(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: boolean } | { by: SessionKey; off: "left" | "stopped" }): Promise<SessionKey[]>;
   /** Signals `SAID_UPDATE` (`status`) on any live submission in `key`'s active run before aborting on limit/failure. */
-  signalRunStatus?(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words?: string, stretch?: string): Promise<void>;
+  signalRunStatus?(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words?: string, stretch?: string, why?: string, back?: boolean): Promise<void>;
+  /** Returns standing session keys with a parked `say` / `ask_author` task waiting on `by` (for resuming `#fromRestart` callers once `by` settles). */
+  parkedWaitersOf?(user: string, chat: string, by: SessionKey): Promise<SessionKey[]>;
   /** Waits for any running `rph.said` reporter tasks on `key`'s conversation to finish delivering late answers before opening a new stretch. */
   waitForReadyReporters?(user: string, chat: string, key: SessionKey): Promise<void>;
   /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on the chat's seat. */
@@ -292,6 +296,8 @@ export interface StretchInput {
    * Absent where that item was the owner's word, or where nothing said woke it.
    */
   woke?: { from: Speaker; window?: string };
+  /** True when woken by a line in a shared window created with `weighty: true` (`RunAs.weighty`). */
+  weighty?: true;
   /**
    * Laid before the stretch's work at each request and kept in neither its conversation nor its
    * record's view: a writer's prompt as sent (`messages`, the host's, converted for the model the
@@ -424,9 +430,17 @@ export interface Say {
   to: SessionKey | { window: string; hear: SessionKey[] };
   text: string;
   attached: { name: string; text: string }[];
+  /** Optional per-recipient attachments for window speech (when played persons receive filtered attachments). */
+  attachedBy?: ReadonlyMap<SessionKey, { name: string; text: string }[]>;
   wait: boolean;
   wake: boolean;
   urgent: boolean;
+  /** Shared window named in an `ask_author` routed directly to that window's owner (metadata only; never written into the window). */
+  askWindow?: string;
+  /** True when spoken into a shared window created with `weighty: true`. */
+  weighty?: true;
+  /** Starter session key when a helper speaks on its starter's behalf (allows answering an asker waiting on that starter). */
+  onBehalfOf?: SessionKey;
   purpose?: string;
   leave?: string[];
   signal: AbortSignal;
@@ -447,8 +461,8 @@ export type SaidStatus = StretchStatus | "reset" | "nothing_to_answer";
  * name found nobody, the answer is `off` with them alone.
  */
 export type SayAnswer = (
-  | { kind: "answered"; by: SessionKey; stretch: string; status: SaidStatus; words: string }
-  | { kind: "window"; window: string; answers: { by: SessionKey; stretch: string; status: SaidStatus; words: string }[] }
+  | { kind: "answered"; by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: true }
+  | { kind: "window"; window: string; answers: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: true }[] }
   | { kind: "asked"; by: SessionKey; words: string; window?: string }
   | { kind: "given"; item: string; became: "at-work" | "inbox" | "woken" }
   | { kind: "off"; why: "left" | "stopped" | "no-session" }
@@ -529,8 +543,8 @@ export interface StandingApi {
   prepareParkedSay?(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan>;
   /** Words said to `who`, or into the windows given it is the owner or a writer of, not yet heard. */
   listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]>;
-  /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
-  pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[] } | { ready: false }>;
+  /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard, steered? }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
+  pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }>;
   cause(run: CauseRun): CauseHandle;
   /** A turn's lead as session `<its definition>` while its run works: `waiting()`, the words said to it between its runs, laid out in its next run's first request. */
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle, conversation?: ConversationId): { waiting(): Promise<Heard[]>; end(): void };
@@ -569,4 +583,8 @@ export interface StandingApi {
   stopTurn?(user: string, chat: string, turn: string, options?: { atNextRequest?: boolean }): Promise<boolean>;
   /** Evicts per-turn in-memory state for a turn that has settled (`4.45`). */
   forgetTurn?(user: string, chat: string, turn: string): void;
+  /** The session key of the lead of the turn `scope.turn` (standing lead or open turn-run lead), or the chat's most recent lead if none. */
+  turnLead?(scope: Scope): SessionKey | undefined;
+  /** Answers a live parked `ask_author` / `say(wait: true)` task directly (e.g. `agent_message` answering an async helper's parked `ask_author`). */
+  answerParked?(scope: Scope, match: { target: SessionKey; from: SessionKey; onBehalfOf?: SessionKey; words: string }): Promise<boolean>;
 }

@@ -21,6 +21,7 @@ export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
         to: { type: "string" },
         text: { type: "string" },
         attach: names,
+        hear: names,
         wait: { type: "boolean" },
         wake: { type: "boolean" },
         urgent: { type: "boolean" },
@@ -34,6 +35,7 @@ export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
       const given: Readonly<Record<string, JsonValue>> = fieldsOf(args);
       const purpose = filled(given, "for");
       const leave = namesOf(given, "leave");
+      const hear = Array.isArray(given["hear"]) ? namesOf(given, "hear") : undefined;
       const wait = yesNo(given, "wait");
       const wake = yesNo(given, "wake");
       const urgent = yesNo(given, "urgent");
@@ -41,6 +43,7 @@ export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
         to: (text(given, "to") ?? "").trim(),
         text: text(given, "text") ?? "",
         attach: namesOf(given, "attach"),
+        ...(hear !== undefined ? { hear } : {}),
         ...(wait !== undefined ? { wait } : {}),
         ...(wake !== undefined ? { wake } : {}),
         ...(urgent !== undefined ? { urgent } : {}),

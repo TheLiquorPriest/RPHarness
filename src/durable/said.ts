@@ -18,7 +18,7 @@ import {
   type SubmissionNotify,
   type TaskId,
 } from "@earendil-works/pi-durable";
-import { arr, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, bool, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { AgentRef } from "../contract";
 import type { CauseIds, Heard, InboxItem, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
 import type { InboxEntry } from "../standing/inbox";
@@ -41,6 +41,8 @@ export interface SaidData {
   /** Whether these words are a late answer to words the recipient waited on earlier. */
   waitedBefore?: boolean;
   window?: string;
+  /** True when the waking line came from a shared window created with `weighty: true`. */
+  weighty?: true;
   purpose?: string;
   leave?: string[];
   cause?: CauseIds;
@@ -102,6 +104,7 @@ export function saidDataOf(entry: Pick<EntryRecord, "kind" | "data"> | { kind?: 
     ...(d["waits"] === true ? { waits: true } : {}),
     ...(d["waitedBefore"] === true ? { waitedBefore: true } : {}),
     ...(typeof d["window"] === "string" ? { window: d["window"] } : {}),
+    ...(d["weighty"] === true ? { weighty: true as const } : {}),
     ...(typeof d["purpose"] === "string" ? { purpose: d["purpose"] } : {}),
     ...(Array.isArray(d["leave"]) ? { leave: d["leave"].filter((one): one is string => typeof one === "string") } : {}),
     ...(isObject(d["cause"]) && typeof d["cause"]["run"] === "string" ? { cause: d["cause"] as unknown as CauseIds } : {}),
@@ -139,6 +142,7 @@ export function inboxItemOf(data: SaidData): InboxItem {
     urgent: data.urgent,
     ...(data.waits === true ? { waits: true } : {}),
     ...(data.window !== undefined ? { window: data.window } : {}),
+    ...(data.weighty === true ? { weighty: true as const } : {}),
     ...(data.purpose !== undefined ? { purpose: data.purpose } : {}),
     ...(data.leave !== undefined ? { leave: [...data.leave] } : {}),
     ...(data.cause !== undefined ? { cause: { ...data.cause } } : {}),
@@ -203,6 +207,8 @@ const ONE_ANSWER_SCHEMA = obj({
   stretch: str(),
   status: str(),
   words: str(),
+  why: opt(str()),
+  back: opt(bool()),
 });
 
 /** Signal delivered to a parked `say` / `ask_author` tool task (`key: "said"`) when its target(s) settle or interrupt early (`asked`). */
@@ -210,7 +216,7 @@ export const SAID_SIGNAL = defineSignal({
   name: "rph.said",
   version: 1,
   schema: union([
-    obj({ kind: lit("answered"), by: str(), stretch: str(), status: str(), words: str() }),
+    obj({ kind: lit("answered"), by: str(), stretch: str(), status: str(), words: str(), why: opt(str()), back: opt(bool()) }),
     obj({ kind: lit("window"), window: str(), answers: arr(ONE_ANSWER_SCHEMA) }),
     obj({ kind: lit("asked"), by: str(), words: str(), window: opt(str()) }),
     obj({ kind: lit("off"), why: union([lit("left"), lit("stopped"), lit("no-session")]) }),
@@ -223,7 +229,7 @@ export const SAID_UPDATE = defineSignal({
   version: 1,
   schema: union([
     obj({ action: lit("retry"), nextKey: str() }),
-    obj({ action: lit("status"), status: union([lit("failed"), lit("limit"), lit("stopped")]), words: str(), stretch: opt(str()) }),
+    obj({ action: lit("status"), status: union([lit("failed"), lit("limit"), lit("stopped")]), words: str(), stretch: opt(str()), why: opt(str()), back: opt(bool()) }),
   ]),
 });
 
@@ -237,6 +243,8 @@ export interface ParkedSayCheckpoint {
   /** Display address (`@key` or window name) passed to `#sayAnswer`. */
   to: string;
   window?: string;
+  /** Assigned line id (`l1`, `l2`, …) when spoken into a shared window. */
+  line?: string;
   /** Session keys waited on (used for early `asked` interruption matching). */
   waitingOn: SessionKey[];
   /** True when the wait has no new submission (target already received the words via early `asked`). */
@@ -244,6 +252,8 @@ export interface ParkedSayCheckpoint {
   /** Background `SAID_REPORTER` task id, if one was created. */
   reporterTaskId?: number;
   reports: string[];
+  /** Extra notices (`hear_nobody`, `said_not_laid`) appended to the tool's text when it wakes. */
+  notices?: string[];
   nobody?: { who: SessionKey; near?: string[] }[];
 }
 
@@ -251,11 +261,13 @@ export function isParkedSayCheckpoint(value: unknown): value is ParkedSayCheckpo
   return isObject(value) && value["rphSay"] === 1 && typeof value["callerKey"] === "string" && typeof value["to"] === "string" && Array.isArray(value["waitingOn"]);
 }
 
-/** Signal raised on parked `listen` tool tasks (`rph.heard`) whenever new words arrive, a window line lands, or a session finishes a stretch. */
+/** Signal raised on parked `listen` tool tasks (`rph.heard`) whenever new words arrive, a window line lands, a session finishes a stretch, or a waited-on agent asks a question (`asked`). */
 export const HEARD_SIGNAL = defineSignal({
   name: "rph.heard",
   version: 1,
-  schema: obj({}),
+  schema: obj({
+    asked: opt(obj({ by: str(), words: str(), window: opt(str()) })),
+  }),
 });
 
 /** Durable checkpoint held on a parked `listen` `pi.tool` task while sleeping on `HEARD_SIGNAL`. */
@@ -318,6 +330,8 @@ export interface SaidReporterAnswer {
   stretch: string;
   status: SaidStatus;
   words: string;
+  why?: string;
+  back?: true;
 }
 
 export interface SaidReporterState {
@@ -385,14 +399,28 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           if (retrySig?.kind !== "value") continue;
           const retryUpd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
           if (retryUpd?.kind === "value" && retryUpd.value.action === "status") {
-            answers[String(i)] = { by: target.key, stretch: retryUpd.value.stretch ?? "", status: retryUpd.value.status, words: retryUpd.value.words };
+            answers[String(i)] = {
+              by: target.key,
+              stretch: retryUpd.value.stretch ?? "",
+              status: retryUpd.value.status,
+              words: retryUpd.value.words,
+              ...(retryUpd.value.why !== undefined && retryUpd.value.why !== "" ? { why: retryUpd.value.why } : {}),
+              ...(retryUpd.value.back === true ? { back: true as const } : {}),
+            };
             continue;
           }
           answers[String(i)] = await settledAnswerOf(runtime, target, retrySig.value, phaseContext);
           continue;
         }
         if (upd?.kind === "value" && upd.value.action === "status") {
-          answers[String(i)] = { by: target.key, stretch: upd.value.stretch ?? "", status: upd.value.status, words: upd.value.words };
+          answers[String(i)] = {
+            by: target.key,
+            stretch: upd.value.stretch ?? "",
+            status: upd.value.status,
+            words: upd.value.words,
+            ...(upd.value.why !== undefined && upd.value.why !== "" ? { why: upd.value.why } : {}),
+            ...(upd.value.back === true ? { back: true as const } : {}),
+          };
           continue;
         }
         answers[String(i)] = await settledAnswerOf(runtime, target, sig.value, phaseContext);
@@ -495,7 +523,15 @@ async function settledAnswerOf(
     try {
       const view = await runtime.context(target.conversation, phaseContext, { at: settled.answer });
       const entry = view.entries.findLast((one) => one.id === settled.answer);
+      const msg = entry?.model?.[0];
       words = assistantTextOf(entry);
+      if (msg?.role === "assistant" && msg.stopReason === "error") {
+        const why = (msg.errorMessage ?? "").trim();
+        return { by: target.key, stretch: "", status: "failed", words, ...(why !== "" ? { why } : {}) };
+      }
+      if (msg?.role === "assistant" && msg.stopReason === "aborted") {
+        return { by: target.key, stretch: "", status: "stopped", words };
+      }
     } catch {
       words = "";
     }

@@ -689,6 +689,8 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   const tier = whole !== undefined && !usersSet("agent", "tier") ? whole.tier : text("agent", "tier");
   const lane = whole !== undefined && !usersSet("agent", "lane") ? whole.lane : text("agent", "lane");
   const standing = whole !== undefined ? whole.standing : value("agent", "standing") === true ? (true as const) : undefined;
+  const hearsRaw = value("agent", "hearsAtWork");
+  const hearsAtWork = typeof hearsRaw === "boolean" ? hearsRaw : undefined;
   const states = keys.toolStates();
   const stated = whole === undefined || moves.added.tools.size > 0 || moves.added.families.size > 0 || usersSet("tools", "tools") || usersSet("tools", "families") ? states : undefined;
   // The right to draw is closed unless a file opens it: without it the tool is not held, and no state of the tools' files reaches it. The families it keeps out stand as they were, in the section that sets it off, where no file gave states.
@@ -720,6 +722,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       ...(tier !== undefined ? { tier } : {}),
       ...(lane !== undefined ? { lane } : {}),
       ...(standing !== undefined ? { standing } : {}),
+      ...(hearsAtWork !== undefined ? { hearsAtWork } : {}),
       ...(speaks !== undefined ? { speaks } : {}),
       instructions: joinedParts(parts),
       source,

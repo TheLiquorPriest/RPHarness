@@ -89,6 +89,8 @@ export interface ToolCtx {
   reader?(question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
   /** For a tool that gives `lanes`: each lane's permission, by lane, the user's word among them where he was asked. */
   permissions?: Readonly<Record<string, CallPermission>>;
+  /** The name of the shared window whose line woke this piece of work, where one did; absent otherwise. */
+  wakingWindow?: string;
 }
 
 /** One lane a call of a tool writes to, and what of the call the user is shown for it. */

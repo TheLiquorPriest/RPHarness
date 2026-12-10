@@ -75,7 +75,18 @@ export type RecordLine = Line &
 
 export type VersionLine = Line & { by?: string; part: string; version: number; text?: string; edit?: { old: string; new: string; all: boolean }; reason?: string };
 
-export type SaidEntry = Line & { from: string; text: string };
+export type SaidEntry = Line & { id?: string; from: string; text: string };
+
+/** The next deterministic monotonic line id for a shared window (`l1`, `l2`, …), past every line ever appended to its `said.jsonl`. */
+export function nextLineId(said: readonly SaidEntry[]): string {
+  let max = 0;
+  for (const entry of said) {
+    if (entry.id === undefined) continue;
+    const match = /^l(\d+)$/.exec(entry.id);
+    if (match !== null) max = Math.max(max, Number(match[1]));
+  }
+  return `l${Math.max(max, said.length) + 1}`;
+}
 
 /** A window's three files read. */
 export interface Raw {
@@ -194,13 +205,14 @@ export function viewOf(name: string, raw: Raw, inside: string[], reply?: { turn:
   return {
     name,
     life: made?.life ?? "turn",
+    ...(made?.weighty === true ? { weighty: true as const } : {}),
     members,
     lock,
     parts: [...parts.values()].sort((a, b) => a.order - b.order).map((part) => {
       const locked = partLocks.get(part.name);
       return lock === null && locked !== undefined ? { ...part, lock: locked } : part;
     }),
-    conversation: raw.said.map((line): SaidLine => ({ from: line.from, text: line.text, at: line.at, turn: line.turn ?? "" })),
+    conversation: raw.said.map((line): SaidLine => ({ ...(line.id !== undefined ? { id: line.id } : {}), from: line.from, text: line.text, at: line.at, turn: line.turn ?? "" })),
     inside,
   };
 }
@@ -242,7 +254,7 @@ export function changesSince(name: string, raw: Raw, seen: number): WindowChange
     });
   }
   for (const line of raw.said) {
-    if (line.n > seen) out.push({ n: line.n, change: { window: name, from: seen, to: line.n, by: line.from, said: [{ from: line.from, text: line.text, at: line.at, turn: line.turn ?? "" }] } });
+    if (line.n > seen) out.push({ n: line.n, change: { window: name, from: seen, to: line.n, by: line.from, said: [{ ...(line.id !== undefined ? { id: line.id } : {}), from: line.from, text: line.text, at: line.at, turn: line.turn ?? "" }] } });
   }
   for (const record of raw.records) {
     if (record.n <= seen || record.op !== "members") continue;
@@ -280,7 +292,7 @@ export function windowFields(view: SharedWindowView, role: MemberRole | undefine
         const newest = one.versions.at(-1);
         return { name: one.name, order: one.order, text: newest?.text ?? "", version: newest?.version ?? 0, by: newest?.by ?? "", ...(one.lock !== undefined ? { locked: true, locked_by: one.lock.by } : {}) };
       }),
-      ...(part === undefined && view.conversation.length > 0 ? { said: view.conversation.map((line) => ({ from: line.from, text: line.text })), said_count: view.conversation.length } : {}),
+      ...(part === undefined && view.conversation.length > 0 ? { said: view.conversation.map((line) => ({ ...(line.id !== undefined ? { id: line.id } : {}), from: line.from, text: line.text })), said_count: view.conversation.length } : {}),
       ...(part === undefined && view.inside.length > 0 ? { inside: view.inside } : {}),
     },
   };

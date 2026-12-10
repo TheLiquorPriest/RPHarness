@@ -323,6 +323,8 @@ export interface AgentDefinition {
    * keeps an inbox. Absent where its header says `false` or nothing: its agents are one-off.
    */
   standing?: true;
+  /** Whether words that someone waits on reach this agent's standing session at its next request while it is at work (`agent.yml`'s `hearsAtWork`; absent defaults to true). */
+  hearsAtWork?: boolean;
   /**
    * Its header's `speaks:`: whom its agents may speak to with `say`, each a pattern as written
    * (`@character:*`, `@gm`, a shared window's name). Absent where its header has no such line: every

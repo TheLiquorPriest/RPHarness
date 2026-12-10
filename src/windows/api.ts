@@ -55,11 +55,15 @@ export interface SharedWindows {
   /** The owner's alone; the owner stays (`owner_stays`). */
   members(by: AgentRef, name: string, change: { add?: WindowMember[]; remove?: string[] }): Promise<WindowAnswer>;
   /**
-   * Into its conversation; `hear`: the sessions its words go to, its owner and its writers that are
-   * sessions, never a reader and never the speaker. The user's words (`{ owner: true }`, through
-   * `LiveApi.tell`) may be said into any window, member or not.
+   * Into its conversation; `line`: monotonic id assigned to the line (`l1`, `l2`, …); `hear`: the
+   * sessions its words go to, its owner and its writers that are sessions, never a reader and never
+   * the speaker; `members`: the window's members as they stood when the line landed; `weighty`: set
+   * where the window was made weighty. The user's words (`{ owner: true }`, through `LiveApi.tell`)
+   * may be said into any window, member or not.
    */
-  say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: SessionKey[] } | WindowAnswer>;
+  say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ line: string; hear: SessionKey[]; members: SharedWindowView["members"]; weighty?: true } | WindowAnswer>;
+  /** The owner of shared window `name` as it stands on the line, or undefined where there is no such window. */
+  owner?(name: string): Promise<string | undefined>;
   role(agent: AgentRef, name: string): MemberRole | undefined;
   /** The names of the windows `agent` owns or writes, from each window's own record of its members as the line stands: those whose words reach it, which `listen` follows. */
   writes(agent: AgentRef): Promise<string[]>;

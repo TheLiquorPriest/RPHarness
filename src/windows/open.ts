@@ -25,7 +25,7 @@ import type { Moves } from "../files/moved";
 import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft, readReleased } from "../reply/draft";
 import type { LineOf } from "../standing/api";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
-import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isCarryableTurnWindow, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
+import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isCarryableTurnWindow, isWindowName, laidOut, load, type MemberNow, memberOf, newest, nextLineId, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
 /** Where a window is kept: its life and its folder, ending in "/"; `kept`, the name it bore before where its folder is kept under that one. */
 interface Where {
@@ -550,7 +550,7 @@ class Opened implements SharedWindows {
     });
   }
 
-  async say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: string[] } | WindowAnswer> {
+  async say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ line: string; hear: string[]; members: SharedWindowView["members"]; weighty?: true } | WindowAnswer> {
     const where = await this.#locate(name);
     if (where === undefined) return { refused: "no_window", window: name };
     return this.#serial(where.folder, async () => {
@@ -559,12 +559,23 @@ class Opened implements SharedWindows {
       const owner = "owner" in by;
       if (!owner && roleIn(fresh.view.members, by, this.#now) === undefined) return { refused: "not_member", window: name };
       const nextN = newest(fresh.raw) + 1;
-      await this.#append(where.folder, SAID, [{ n: nextN, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
+      const id = nextLineId(fresh.raw.said);
+      await this.#append(where.folder, SAID, [{ n: nextN, ...this.#stamp(), id, from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
       this.#s.noteTurnN(name, where.life, nextN);
       // The user's words are told by `LiveApi.tell`, on a record of the host's word.
       if (!owner) this.#tell(by, { window: name, life: where.life, op: "said", length: text.length });
-      return { hear: hearers(fresh.view.members, owner ? undefined : by.key, this.#now) };
+      return {
+        line: id,
+        hear: hearers(fresh.view.members, owner ? undefined : by.key, this.#now),
+        members: fresh.view.members,
+        ...(fresh.view.weighty === true ? { weighty: true as const } : {}),
+      };
     });
+  }
+
+  async owner(name: string): Promise<string | undefined> {
+    const fresh = await this.#fresh(name);
+    return fresh?.view.members.owner || undefined;
   }
 
   async writes(agent: AgentRef): Promise<string[]> {
@@ -663,8 +674,12 @@ class Moving implements SharedWindows {
     return this.#inner.members(by, this.#moves.window(name), change);
   }
 
-  say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: string[] } | WindowAnswer> {
+  say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ line: string; hear: string[]; members: SharedWindowView["members"]; weighty?: true } | WindowAnswer> {
     return this.#inner.say(by, this.#moves.window(name), text);
+  }
+
+  owner(name: string): Promise<string | undefined> {
+    return this.#inner.owner?.(this.#moves.window(name)) ?? Promise.resolve(undefined);
   }
 
   role(agent: AgentRef, name: string): MemberRole | undefined {

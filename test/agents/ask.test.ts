@@ -84,7 +84,7 @@ test("a message to a name no agent goes by, and a question from the run's own fi
 
   expect(outcome).toMatchObject({ status: "done", text: "Settled." });
   const results = s.models["lead-model"]!.requests[1]!.messages.filter((message) => message.role === "toolResult").map(textOf);
-  expect(results).toEqual(["No agent you started this turn goes by gm-4.", "There is no one above you to ask."]);
+  expect(results).toEqual(["No agent you started this turn goes by gm-4.", "@lead is you: say speaks to another session, or into a shared window."]);
   expect(s.models["gm-model"]!.requests).toHaveLength(0);
 });
 

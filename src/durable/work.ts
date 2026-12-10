@@ -625,14 +625,29 @@ export class SeatWork implements AgentWork {
    * of the try and the tries before it in this row, as Pi's record of the run keeps them (`earlier`,
    * oldest first). A request whose hook failed (`fail`), or a run stopped, is made no more.
    */
-  async failed(earlier: readonly AssistantMessage[], compactable: boolean): Promise<RetryDecision> {
-    if (this.#failed !== undefined || this.#aborted) return { retry: false };
-    try {
-      return (await this.#o.failedAttempt?.(earlier, compactable)) ?? { retry: false };
-    } catch (error) {
-      this.#failed = { error };
-      return { retry: false };
+  async failed(earlier: readonly AssistantMessage[], compactable: boolean, failureMessage?: string): Promise<RetryDecision> {
+    if (this.#aborted) return { retry: false };
+    let decision: RetryDecision = { retry: false };
+    if (this.#failed === undefined) {
+      try {
+        decision = (await this.#o.failedAttempt?.(earlier, compactable)) ?? { retry: false };
+      } catch (error) {
+        this.#failed = { error };
+        decision = { retry: false };
+      }
     }
+    if (!decision.retry) {
+      const why =
+        this.#failed !== undefined
+          ? this.#failed.error instanceof Error
+            ? this.#failed.error.message
+            : String(this.#failed.error)
+          : (failureMessage?.trim() || earlier[earlier.length - 1]?.errorMessage?.trim());
+      if (why !== undefined && why !== "") {
+        await this.#seat.signalRunStatus(this.conversation, "failed", "", undefined, why).catch(() => undefined);
+      }
+    }
+    return decision;
   }
 
   /**

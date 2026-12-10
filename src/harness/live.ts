@@ -240,7 +240,7 @@ export class LiveHub implements LiveApi {
     const said = await (await live.windows(user, chat, at))?.say({ owner: true }, to, words);
     if (said === undefined || !("hear" in said)) return false;
     const life = (await live.life(user, chat, to, at)) ?? "turn";
-    return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
+    return await live.standing.tellWindow(user, chat, to, life, said.hear, words, { ...options, ...(said.weighty === true ? { weighty: true as const } : {}) });
   }
 
   async pauseSession(user: string, chat: string, key: string): Promise<boolean> {

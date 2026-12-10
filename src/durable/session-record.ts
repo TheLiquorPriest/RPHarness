@@ -159,6 +159,8 @@ export interface StoredTurnRecord {
   release?: TurnReleasePoint;
   /** For a non-contiguous `turnShown` turn copied into a branch: inline projected entries. */
   copiedEntries?: SessionEntry[];
+  /** True when this turn's `TurnEntry` and earlier work already stand in `legacyEntries` and only new Pi entries after `firstEntryId` are projected. */
+  legacyContinued?: true;
 }
 
 export interface StoredCompactionRecord {
@@ -359,8 +361,8 @@ export function projectTurnEntries(
     ...(turn.follows !== undefined ? { follows: turn.follows } : {}),
     ...(turn.played !== undefined ? { played: { ...turn.played } } : {}),
   };
-  out.push(turnEntry);
-  let tip = turnEntry.id;
+  if (turn.legacyContinued !== true) out.push(turnEntry);
+  let tip = turn.legacyContinued === true ? (parentEntryId ?? turnEntry.id) : turnEntry.id;
   const tipByPiEntry: { piId: number; id: string }[] = [{ piId: turn.firstEntryId, id: tip }];
 
   const slice = convEntries.filter((entry) => (entry.id as number) > turn.firstEntryId && (entry.id as number) <= effectiveEndId);
@@ -1271,6 +1273,7 @@ export class PiSessionStore {
     doc: StoredSessionDoc;
   }> {
     let seededLegacyCache = false;
+    const carriedConv = input.continued || input.resuming ? await seat.find(scope.session, seat.own) : undefined;
     const res = await this.mutate(
       scope,
       async ({ tx, doc, nextSeq, legacy }) => {
@@ -1307,6 +1310,55 @@ export class PiSessionStore {
             firstEntryId: existing.firstEntryId,
             parentEntryId: existing.parentTurn !== null ? (doc.turns[existing.parentTurn]?.id ?? legacyLog.tip(existing.parentTurn) ?? null) : (doc.opened?.id ?? legacyLog.opened?.id ?? null),
             forked,
+            doc: cloneDoc(doc),
+          };
+        }
+
+        const legacyTurn = input.continued || input.resuming ? legacyLog.turn(scope.turn) : undefined;
+        if (legacyTurn !== undefined) {
+          let targetConv: ConversationId;
+          let firstEntryId = 0;
+          if (carriedConv !== undefined) {
+            targetConv = carriedConv;
+            const latest = await tx.latestEntryId(carriedConv);
+            firstEntryId = (latest as number | undefined) ?? 0;
+          } else {
+            const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+            targetConv = created.id;
+          }
+          const legacyTip = legacyLog.tip(scope.turn) ?? legacyTurn.id;
+          const parentTurn = legacyTurn.parent !== null ? ((legacyLog.path(legacyTurn.parent).findLast((e) => e.type === "turn") as TurnEntry | undefined)?.turn ?? null) : null;
+          const record: StoredTurnRecord = {
+            id: legacyTurn.id,
+            turn: scope.turn,
+            kind: legacyTurn.kind,
+            lead: legacyTurn.lead,
+            parentTurn,
+            ...(legacyTurn.follows !== undefined ? { follows: legacyTurn.follows } : {}),
+            ...(legacyTurn.played !== undefined ? { played: { ...legacyTurn.played } } : {}),
+            legacyParent: legacyTip,
+            legacyContinued: true,
+            conversationId: targetConv as number,
+            firstEntryId,
+            lastEntryId: firstEntryId,
+            at: legacyTurn.at,
+            seq: nextSeq(),
+          };
+          doc.turns[scope.turn] = record;
+          if (!doc.turnOrder.includes(scope.turn)) doc.turnOrder.push(scope.turn);
+          doc.leafTurn = scope.turn;
+          doc.newestRun = scope.turn;
+          doc.activeConversation = targetConv as number;
+          if (!doc.conversations.includes(targetConv as number)) doc.conversations.push(targetConv as number);
+          const keyDoc = await tx.doc(KEYS, scope.session, targetConv as number);
+          keyDoc.id = targetConv as number;
+          seededLegacyCache = true;
+          return {
+            conversationId: targetConv,
+            turnId: legacyTurn.id,
+            firstEntryId,
+            parentEntryId: legacyTurn.parent,
+            forked: false,
             doc: cloneDoc(doc),
           };
         }

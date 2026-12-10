@@ -52,9 +52,9 @@ test("a turn's window: its parts and their versions, a lock the owner alone writ
   expect(amended.parts.find((part) => part.name === "fire")!.versions.map((version) => version.text)).toEqual(["The fire is low.", "The fire is roaring."]);
 
   // Words said go to the owner and the writers that are sessions, never to a reader, and never to the speaker.
-  expect(await shared.say(MARA, "camp", "Who has the flint?")).toEqual({ hear: ["gm"] });
-  expect(await shared.say(GM, "camp", "I do.")).toEqual({ hear: ["character:c-1"] });
-  expect(await shared.say({ owner: true }, "camp", "Rain begins.")).toEqual({ hear: ["gm", "character:c-1"] });
+  expect(await shared.say(MARA, "camp", "Who has the flint?")).toMatchObject({ line: "l1", hear: ["gm"] });
+  expect(await shared.say(GM, "camp", "I do.")).toMatchObject({ line: "l2", hear: ["character:c-1"] });
+  expect(await shared.say({ owner: true }, "camp", "Rain begins.")).toMatchObject({ line: "l3", hear: ["gm", "character:c-1"] });
   expect(await shared.say(SCOUT, "camp", "Hello?")).toMatchObject({ refused: "not_member" });
 
   // The owner adds and removes members, and stays.
@@ -62,7 +62,7 @@ test("a turn's window: its parts and their versions, a lock the owner alone writ
   expect(await shared.members(GM, "camp", { remove: ["@gm"] })).toMatchObject({ refused: "owner_stays", owner: "@gm" });
   const changed = ok(await shared.members(GM, "camp", { add: [{ who: "@character:c-2", as: "writer" }], remove: ["@character:c-1"] }));
   expect(changed.members).toEqual({ owner: "@gm", writers: ["@character:c-2"], readers: [] });
-  expect(await shared.say(GM, "camp", "Rook, the fire.")).toEqual({ hear: ["character:c-2"] });
+  expect(await shared.say(GM, "camp", "Rook, the fire.")).toMatchObject({ line: "l4", hear: ["character:c-2"] });
 
   const view = ok(await shared.read(ROOK, "camp"));
   expect(view.conversation.map((line) => [line.from, line.text, line.turn])).toEqual([
@@ -254,9 +254,9 @@ test("a window kept before a name moved: a member written by the old name is the
   ok(await shared.write(NEW, "lock", "gate", { text: "The gate is open." }));
   ok(await shared.write(NAVIGATOR, "lock", "gate", { old: "open", new: "wide open", all: false }));
   // A line wakes the session by the new name, and never the speaker, by either name.
-  expect(await shared.say(CHIEF, "lock", "Who opened the gate?")).toEqual({ hear: ["lockkeeper"] });
-  expect(await shared.say(KEPT, "lock", "I did.")).toEqual({ hear: ["chief"] });
-  expect(await shared.say(NEW, "lock", "I did.")).toEqual({ hear: ["chief"] });
+  expect(await shared.say(CHIEF, "lock", "Who opened the gate?")).toMatchObject({ line: "l1", hear: ["lockkeeper"] });
+  expect(await shared.say(KEPT, "lock", "I did.")).toMatchObject({ line: "l2", hear: ["chief"] });
+  expect(await shared.say(NEW, "lock", "I did.")).toMatchObject({ line: "l3", hear: ["chief"] });
   // A change of members names a member by either name.
   ok(await shared.members(CHIEF, "lock", { add: [{ who: "@lockkeeper", as: "reader" }] }));
   expect(ok(await shared.read(KEPT, "lock")).members).toEqual({ owner: "@chief", writers: ["navigator"], readers: ["@lockkeeper"] });
@@ -277,7 +277,7 @@ test("a window kept under a name that moved is found under the name it bears now
   const before = windows(f, "t1", () => ["t1", "t2"]);
   ok(await before.shared.make(GM, "campfire", { life: "scene", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "fire", text: "The fire is low." }] }));
   ok(await before.shared.make(GM, "campfire/tent", { life: "scene" }));
-  expect(await before.shared.say(GM, "campfire", "Keep it lit.")).toEqual({ hear: ["character:c-1"] });
+  expect(await before.shared.say(GM, "campfire", "Keep it lit.")).toMatchObject({ line: "l1", hear: ["character:c-1"] });
   await f.settled();
   const table = { windows: { campfire: "hearth" } };
   const files = { ...f.files, moved: async () => table };
@@ -310,7 +310,7 @@ test("a member written by a name that moved twice is the end of it: its session 
   const WARDEN: AgentRef = { id: "warden-1", definition: "warden", key: "warden" };
   expect(ok(await shared.read(BEACON, "lamp")).members).toEqual({ owner: "@gm", writers: ["@beacon"], readers: [] });
   expect([shared.role(BEACON, "lamp"), shared.role(KEEPER, "lamp"), shared.role({ ...WARDEN, definition: "beacon" }, "lamp")]).toEqual(["writer", "writer", "writer"]);
-  expect(await shared.say(GM, "lamp", "Light it.")).toEqual({ hear: ["beacon"] });
+  expect(await shared.say(GM, "lamp", "Light it.")).toMatchObject({ line: "l1", hear: ["beacon"] });
 });
 
 test("a window made weighty keeps that in its record, for a piece woken through it to run on its purpose's weighty profile; one made plainly keeps nothing of it", async () => {

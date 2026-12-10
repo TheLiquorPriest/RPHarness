@@ -7,7 +7,7 @@
   "license": "MIT",
   "repository": "github:TheLiquorPriest/RPHarness",
   "engines": {
-    "bun": ">=1.4"
+    "bun": ">=1.4.4"
   },
   "bin": {
     "rph-folder": "./src/hosts/folder/cli.ts"
@@ -16,6 +16,7 @@
     ".": "./src/index.ts",
     "./contract": "./src/contract/index.ts",
     "./helpers": "./src/helpers.ts",
+    "./pi": "./src/pi.ts",
     "./hosts/folder": "./src/hosts/folder/index.ts",
     "./testing/rig": "./src/testing/rig/index.ts",
     "./testing/kit": "./src/testing/kit/index.ts",
@@ -28,7 +29,6 @@
   },
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
-    "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-codemode": "1.8.0",
     "@earendil-works/pi-durable": "1.8.0",

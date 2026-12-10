@@ -5,8 +5,7 @@
 // while it ran) is answered with the runner's text for a call left unfinished: it may have done its
 // work, or not. Its thinking is never kept, so none comes back; a tool found through `tool_use` comes
 // back as the call of that tool the file names.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, Model, ThinkingContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ThinkingContent, ToolResultMessage, Message } from "@earendil-works/pi-ai";
 import type { JsonObject, ResumePoint } from "../contract";
 import { assistantMessage, userMessage } from "../harness/prompt";
 import type { CallEntry, ResultEntry, SessionEntry, SessionLog } from "./file";
@@ -37,12 +36,12 @@ function workEntries(log: SessionLog, turn: string, after: string | undefined): 
  * that entry (where the work a run went on with began). `thinking`: what was kept of a message's
  * thinking beside the file, by the message's entry, put back before its text.
  */
-export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfinished: (tool: string) => string | undefined, after?: string, thinking?: ReadonlyMap<string, ThinkingContent[]>): AgentMessage[] {
+export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfinished: (tool: string) => string | undefined, after?: string, thinking?: ReadonlyMap<string, ThinkingContent[]>): Message[] {
   const found = workEntries(log, turn, after);
   if (found === undefined) return [];
   const summary = found[0]?.type === "compacted" ? found[0] : undefined;
   const entries = summary === undefined ? found : found.slice(1);
-  const messages: AgentMessage[] = summary !== undefined ? [userMessage(summary.summary, summary.at)] : [];
+  const messages: Message[] = summary !== undefined ? [userMessage(summary.summary, summary.at)] : [];
   let open: { message: AssistantMessage; results: Map<string, ToolResultMessage> } | undefined;
   const close = (): void => {
     if (open === undefined) return;

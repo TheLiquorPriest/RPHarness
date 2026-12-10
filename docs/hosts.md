@@ -9,14 +9,37 @@ beside this page.
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
 `renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff`, `FIRST_MARK`, `marksOff` and `AT_HAND_MARK`,
-the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`, and the disk a host's
-files stand on: `machineEnv`, `hostDisk`, `sameFile` and Pi's file types, [below](#a-hosts-files-on-pis-environment)),
-`rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`, the disk a host's
+files stand on: `machineEnv`, `hostDisk`, `sameFile` and Pi's file types, [below](#a-hosts-files-on-pis-environment),
+and `readList`), `rp-harness/pi`, `rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+
+`rp-harness/pi` is what of Pi a host takes through the harness, at the version the harness pins, so
+that it never pins a second Pi: `pi-mcp`'s protocol layer (the content of a tool's result, JSON-RPC's
+messages with `parseJsonRpcMessage`, their guards, error codes and errors, and the protocol's types
+and versions; no client and no transport), for a host's own MCP server, and Pi's ranker
+`rankDocuments` with the `SearchDocument` it ranks (BM25, as the harness's `tool_search` ranks), for a
+host's own search. It is Pi's code unchanged; a thing is added to it only when a host's task names it.
+
+A list a model sends as text is read as the list before Pi checks the call, for every tool, a host's
+as well as the harness's own: where the tool's schema refuses a string and takes a list, a text that
+is, trimmed, the JSON text of a list and nothing else is that list (parsed by pi-ai's
+`parseJsonWithRepair`, which only escapes a raw control character between quotes and doubles a
+backslash before a character that is no escape; it never adds quotes or brackets). Any other text,
+and any text where the schema takes text, reaches Pi's coercion as it was sent, which makes a single
+value a list of one. A host's tool so gets a declared list as the list. For an argument its tool
+leaves unchecked, a host reads a list by `readList(value)` from `rp-harness/helpers`: the same parse,
+a list as it is, the JSON text of one as that list, anything else `undefined`.
 
 RPH runs on Pi's packages as this repository patches them (`patchedDependencies` in its
 `package.json`, the files in `patches/`). A patch reaches only the project whose `package.json` names
 it, so a host that installs RPH carries the same entries and the same patch files, Pi's code mode
 (`@earendil-works/pi-codemode`) among them, at the versions RPH pins.
+
+RPH runs on Bun 1.4.4 or later (`engines` in its `package.json`). Where a host gives the `durable`
+port, `createHarness` refuses an earlier Bun at once, before any database is opened, with an error
+that says what RPH needs, what it runs on and that updating Bun mends it (`code` `bun_too_old`): in
+Bun 1.4.0 to 1.4.3 `node:sqlite` leaves a database it has closed locked. A host
+with no `durable` port, every agent on a seat in memory, is not held to it.
 
 A host that reads guidance parts of its own (the answers of its tools, the layouts of its views) for
 an agent words them as RPH words the agent's own ([files.md](files.md), a definition's own
@@ -154,6 +177,15 @@ that time takes the file as it was.
   with already let go (`letGo`: `lore:<id>`, `briefing:<block>` and the rest, each one line from the
   lead's first request until it brings it back). The reply streams to the sink (`content`, with
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
+- `harness.models.pass(user, request, sink, signal)`: a request that is no turn, passed through to
+  the user's connection, its answer streamed to the sink. A call that failed before any of its
+  answer came is made again as `calls.*` says. An answer its provider cut to fit (a stop at its
+  length with no text or tool call written, thinking alone being none, the request past the model's window) is no answer: the sink is told
+  `error` with the code `provider` and `failure: "too-long"`, with no `detail` (the provider gave no
+  words) and never `finish`. Every `provider` error names in `failure` the kind of failure the
+  layer judged its last try to have ended in, as the trace's `call_failed` names it for an agent's
+  call; word it for your user in your own files by that kind, beside the provider's own words in
+  `detail` where there are any. `detail` is absent wherever there are no words.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
 - **A turn that ended unfinished** (failed after its tries, stopped, at one of the turn's limits, or
@@ -244,7 +276,11 @@ that time takes the file as it was.
 - **At start,** list each user's jobs (`harness.jobs.list({ user })`): a job a restart cut off goes
   on where the host gives the `durable` port and `durable.resumeJobs` is on, and is otherwise kept as
   interrupted and told; one that only waited is queued again, and one that was asking still asks,
-  its question kept, with no call until it is answered. A job started with
+  its question kept, with no call until it is answered. Either way its `usage` and `counted` are put
+  right from RPH's own record of the job's spend (`jobs/spent/<job>` in your store, `docs/files.md`),
+  where the restart came between the two writes of its last call. A host that removes a job's
+  record by its own means removes `jobs/spent/<job>` with it, or forgets the job through the
+  harness, which removes both. A job started with
   `JobStart.afterRestart: "interrupted"` (for a host whose own record of it does not outlast the
   process) is always kept as interrupted, with Resume, and nothing of it runs. A job that failed or
   was cancelled can be gone on with too (`harness.jobs.resume(user, id, options)`, its points from
@@ -302,7 +338,9 @@ that time takes the file as it was.
   on a database is left where it stands, as a restart leaves it, never stopped. Its model call is
   cut, its run is kept parked in the database, and the next start lists it (`live.waiting`,
   `resumable` with `parked: true`) and takes it up whole: the turn gone on with, the thread's next
-  message, the session's next words. A question its call waits on stays kept and is told again by
+  message, the session's next words. The model call the close or a restart cut is made again at once
+  as the run is taken up, outside the retries and whatever their switches say; the trace says it as
+  a `call_failed` of the kind `restarted`, and a turn's chat as its progress line `restarting`. A question its call waits on stays kept and is told again by
   the same id. The turn's caller and the talk's sink are told `closed`, never waited for to an
   answer. A run the owner stops while the close goes on stays stopped. A run on a seat in memory, or
   not yet at work, is stopped. A running or asking job goes on at the next start, as after a crash,
@@ -395,6 +433,12 @@ What the harness gives for them:
   members, its lock, each part with every version whole, its conversation, the windows inside it), as
   the line of the scope's turn stands, at the chat's head where the scope names no turn; undefined
   where there is none. `name` `reply` is the turn's reply draft.
+- A window's name may hold `/` (`play/table`, a window inside `play/table` named
+  `play/table/knot`), and an agent is given one by name as `window:<name>` or
+  `window:<name>/<part>`. Such a name is read first as the part after its last `/` of the window
+  before it, and where that hands nothing as the window the whole name names, each as the agent
+  given it may read it ([files.md](files.md), Shared windows). Under one window, then, a part hides a
+  window inside it of the same name: a host names no two alike.
 - On `live`, the owner's presses alone (`OWNER_ONLY`): `tell(user, chat, to, words, {wake?,
   urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name,
   answering what became of them (`at-work`, heard at its next request; `inbox`, taken at its next
@@ -412,6 +456,16 @@ What the harness gives for them:
 the kit's seed (`KIT_SEED`: a user, a chat, its files, messages, lore) into a fresh place in your
 host's own way and makes the environment over it. A host whose ports are built apart runs one area
 against one port with `runKitPart(name, area, make)`.
+
+A host that gives the `durable` port is held to Pi's own conformance suite for a storage
+(`registerStorageConformance`) at the places it gives: each of Pi's cases runs on a fresh database
+opened as a seat opens its own, once at `file({ user, session })` for a new root session of no chat
+(its folder removed after the case) and once in the folder `file({ user, chat })` gives the kit's
+chat, on a file of the kit's own, `kit-pi-storage-<n>.sqlite`, beside the chat's database and never
+the chat's database itself (that file, its `-wal` and its `-shm` removed after the case, and the folder
+too where the case made it; the case fails if any is left, and holds nothing more of your folder).
+So a disk, a path or a lock of yours that breaks SQLite where you keep databases is found by the
+kit. A host that gives no `durable` port is not asked for it.
 
 Then it plays the harness over the whole host, in three parts, each case on a host made again over a
 place of its own holding the play seed (`kitPlaySeed()`: the kit's chat, RPH's shipped files as its
@@ -441,6 +495,11 @@ either the name or your id to reach it.
   stretch made, wrote in and spoke into found whole after one; the chat's windows kept in your
   `Places.windows`; a scene's window read as the line stands; the reply as the window `reply` under
   the reply tools; `window:<name>` given to a member and not to another.
+
+Every run of the kit, whole or of one part, also plays a turn whose first model call's stream drops:
+the call is made again inside the same run, as Pi's retries make it, and the turn's reply is
+released. A host whose install leaves out the patches RPH runs Pi with (`patchedDependencies` and
+the files in `patches/`, above) fails it.
 
 The kit does not check that a branched chat's sessions begin as its source's stood: that needs a host
 that makes a branch, and no host the kit plays makes one. Its `source` case asks only that a chat made

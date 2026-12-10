@@ -6,6 +6,7 @@
 // limit on the connection; calls past the count at once wait in line, first come first served, and
 // one stopped in line leaves it holding nothing. Everything here is invented.
 
+import { factsOn } from "../../src/model/failure";
 import { afterEach, expect, test } from "bun:test";
 import type { AssistantMessage, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { Scope } from "../../src/contract";
@@ -92,9 +93,9 @@ test("on the fake clock the requests and tokens per minute hold across the agent
   const estimate = hit.hit.value;
   expect(refused).toEqual([
     { kind: "limit", hit: { limit: "tokensPerMinute", per: "connection", max: 1, value: estimate, connection: "Writer" } },
-    { kind: "call_facts", facts: { unmade: true } },
     { kind: "call_unmade" },
   ]);
+  expect(factsOn(big)).toEqual({ unmade: true });
   expect(big.errorMessage).toBe(`This call comes to about ${estimate} tokens, more than the 1 a minute the connection "Writer" takes, so it was not made. The setting "Tokens a minute on a connection" on the Settings page says how many it takes.`);
   expect(made.sent).toHaveLength(3);
 

@@ -5,7 +5,7 @@
 // anything of the chat is at work, and the answer names the chat's sessions at work; a session an
 // earlier build kept in a database its chat's could not carry is said so. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,10 +30,10 @@ afterEach(async () => {
 async function readBack(s: Stage): Promise<{ free: number; keys: string[] }> {
   const copy = join(s.dir, "read-copy.sqlite");
   await cp(join(s.dir, CHAT_DATABASE), copy);
-  const db = new Database(copy);
+  const db = new DatabaseSync(copy);
   try {
-    const free = (db.query("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
-    const keys = (db.query("SELECT key_value FROM documents WHERE kind = 'rph.key' AND retired_at IS NULL ORDER BY key_value").all() as { key_value: string }[]).map((row) => row.key_value);
+    const free = (db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
+    const keys = (db.prepare("SELECT key_value FROM documents WHERE kind = 'rph.key' AND retired_at IS NULL ORDER BY key_value").all() as { key_value: string }[]).map((row) => row.key_value);
     return { free, keys };
   } finally {
     db.close();
@@ -120,10 +120,10 @@ test("the press compacts the chat's database whole, refused where the chat has n
 function rowsOf(path: string): Record<string, number> {
   const copy = `${path}.read-copy`;
   copyFileSync(path, copy);
-  const db = new Database(copy);
+  const db = new DatabaseSync(copy);
   try {
-    const tables = (db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map((row) => row.name);
-    return Object.fromEntries(tables.map((table) => [table, (db.query(`SELECT COUNT(*) AS n FROM "${table}"`).get() as { n: number }).n]));
+    const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map((row) => row.name);
+    return Object.fromEntries(tables.map((table) => [table, (db.prepare(`SELECT COUNT(*) AS n FROM "${table}"`).get() as { n: number }).n]));
   } finally {
     db.close();
     rmSync(copy, { force: true });

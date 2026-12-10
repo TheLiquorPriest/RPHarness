@@ -9,7 +9,7 @@
 // not be found, in the place of the copy before it as a changed one is; one that comes back after is
 // handed again, marked new.
 
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { Scope } from "../contract";
 import { headed } from "../agents/attachments";
 import type { TemplatePart } from "../files/api";
@@ -32,7 +32,7 @@ export interface PinsAgainOptions {
   /** Reads the items named as the holder read them at its start: those found, and the names of those nothing could be found for. */
   find(names: readonly string[]): Promise<{ found: HandedText[]; missing: readonly string[] }>;
   /** Lays what changed for the holder (`Again`): the message that goes into its work, placed in its window where it has one. */
-  lay(again: Again): Promise<AgentMessage>;
+  lay(again: Again): Promise<Message>;
 }
 
 /** What is handed again: the items that changed, those of them that come back after they were gone (`back`, by name), and the names of those now gone. */
@@ -43,7 +43,7 @@ export interface Again {
 }
 
 /** The runner's `again`: before each request after its first, its pinned files that changed, handed again; none where it has no pinned file. */
-export function pinsAgain(o: PinsAgainOptions): (() => Promise<AgentMessage | undefined>) | undefined {
+export function pinsAgain(o: PinsAgainOptions): (() => Promise<Message | undefined>) | undefined {
   if (o.pins.length === 0) return undefined;
   const pathOf = (name: string) => name.slice(FILE.length);
   const changed = o.watches.pinned(o.scope, o.pins.map(pathOf));
@@ -74,7 +74,7 @@ export function pinsAgain(o: PinsAgainOptions): (() => Promise<AgentMessage | un
  * which leaves under the window's `replaced` line: an item by its text, one gone by the line that
  * names it.
  */
-export async function layAgain(again: Again, part: TemplatePart | undefined, window: Window | undefined, at: number): Promise<AgentMessage> {
+export async function layAgain(again: Again, part: TemplatePart | undefined, window: Window | undefined, at: number): Promise<Message> {
   const attachments = headed(again.items).map((item) => ({ ...item, ...(again.back.has(item.name) ? { new: true } : { changed: true }) }));
   const text = part?.render({ again: true, ...(attachments.length > 0 ? { attachments } : {}), ...(again.gone.length > 0 ? { missing: [...again.gone] } : {}) }).text ?? again.items.map((item) => item.text).join("\n\n");
   const message = madeAs(userMessage(text.trimEnd(), at), "brief");

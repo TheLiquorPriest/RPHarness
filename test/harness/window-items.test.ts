@@ -3,7 +3,7 @@
 // answer still carried is listed in a later stretch at the size it was first counted at, though its
 // connection's ratio moved between. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
@@ -486,8 +486,8 @@ test("a thing whose kept text cannot be read back from a damaged store stays lis
   await play("t1", null);
   await s.restart(true);
   // The store loses the texts its windows keep.
-  const db = new Database(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite"));
-  db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = 'rph.window-text')`);
+  const db = new DatabaseSync(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "rph.sqlite"));
+  db.exec(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = 'rph.window-text')`);
   db.close();
   await play("t2", "t1");
   const row = `${NAME}: an item given by name, `;
@@ -525,17 +525,17 @@ test("a kept text the store cannot give for one stretch is not lost: read again 
   await play("t1", null);
   await s.restart(true);
   // The store cannot give the texts for a while: their rows are set aside.
-  let db = new Database(store);
-  const kept = db.query(`SELECT document_id, seq, content FROM document_revisions WHERE document_id IN (${TEXTS})`).all() as { document_id: number; seq: number; content: string }[];
+  let db = new DatabaseSync(store);
+  const kept = db.prepare(`SELECT document_id, seq, content FROM document_revisions WHERE document_id IN (${TEXTS})`).all() as { document_id: number; seq: number; content: string }[];
   expect(kept.length).toBeGreaterThan(0);
-  db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (${TEXTS})`);
+  db.exec(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (${TEXTS})`);
   db.close();
   await play("t2", "t1");
   expect(resultText(s.model.requests[7]!, "w-2")).toContain("call:r-1 cannot be brought back: its text could not be read");
   await s.restart(true);
   // Then it can give them again.
-  db = new Database(store);
-  for (const row of kept) db.run("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?", [row.content, row.document_id, row.seq]);
+  db = new DatabaseSync(store);
+  for (const row of kept) db.prepare("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?").run(row.content, row.document_id, row.seq);
   db.close();
   await play("t3", "t2");
   expect(resultText(s.model.requests[11]!, "w-3")).toContain("call:r-1 comes back whole");

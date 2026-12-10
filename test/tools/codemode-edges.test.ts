@@ -103,7 +103,8 @@ test("a script is ended at the user's time for scripts, and fails past his memor
   const from = performance.now();
   await s.turn(request("t1", { lead: "lead" }));
   expect(performance.now() - from).toBeGreaterThanOrEqual(900);
-  expect(lastResult(s.model.requests[1]?.messages ?? [])).toMatch(/^The script failed after 1\.\d seconds\.\nOutput:\nWhat ended it:\nThe script did not finish in time\. It was ended after \d+ ms\.\n\nIt had called no tool\.$/);
+  // How long it ran is said by the host's clock, which Pi runs on: the rig's, which does not move while the script spins.
+  expect(lastResult(s.model.requests[1]?.messages ?? [])).toMatch(/^The script failed after \d+\.\d seconds\.\nOutput:\nWhat ended it:\nThe script did not finish in time\. It was ended after \d+ ms\.\n\nIt had called no tool\.$/);
   await s.close();
 
   s = await scripted("const kept = []; while (true) kept.push(new Array(1e6).fill(1));", { config: "codemode:\n  heapBytes: 16777216\n" });

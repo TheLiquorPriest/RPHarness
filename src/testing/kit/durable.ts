@@ -9,19 +9,28 @@
 // chat is carried into the chat's database at its open, read through a copy, and not again; and a
 // session forgotten in the chat's database is found there no more, the chat's other sessions whole.
 // Resumable: what going on with a turn reads from there (its lead's work, its ended batches) is found
-// again after a close. A host that gives no such place runs every agent in memory, and these cases
-// ask nothing of it.
+// again after a close. And Pi Durable's own conformance suite for a storage (task 4.92,
+// `registerStorageConformance`) is run on a database at the places the host gives, each case on a
+// fresh one opened as a seat opens its own (`openSeatStore`, whatever the seat's adapter is): at a
+// root session of no chat's place, a new session for each case, its folder removed after; and at the
+// chat's place, on a file of the kit's own in the chat's folder beside the chat's database, never the
+// chat's database itself, with that file, its `-wal` and its `-shm` removed after, and the folder too
+// where the case made it, which the case holds and nothing more of the folder. A host that gives no
+// such place runs every agent in memory, and these cases ask nothing of it.
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, rmdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import { expect, test } from "bun:test";
+import { describe, expect, it, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Seat } from "../../durable/seat";
+import type { Storage } from "@earendil-works/pi-durable";
+import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
+import { openSeatStore, Seat, type SeatStoreOptions } from "../../durable/seat";
 import { Seats } from "../../durable/seats";
+import { DEFAULT_SETTINGS } from "../../harness/settings";
 import type { KitContext } from "./context";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { KeptBatch } from "../../agents/team";
 import { carriedLinesKey } from "../../durable/carry";
 import { SESSION_LINES } from "../../durable/sessions";
@@ -248,10 +257,10 @@ export function durableCases(ctx: KitContext<"durable">): void {
     const port = ctx.env.durable;
     if (port === undefined) return;
     const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat });
-    const asked: AgentMessage = { role: "user", content: "Light the lamp.", timestamp: 1 };
-    const answer: AgentMessage = { role: "assistant", content: [{ type: "thinking", thinking: "The lamp is above the stair." }, { type: "toolCall", id: "kit-call-1", name: "kit_light", arguments: {} }], api: "kit", provider: "kit", model: "kit", usage: KIT_USAGE, stopReason: "toolUse", timestamp: 2 };
-    const result: AgentMessage = { role: "toolResult", toolCallId: "kit-call-1", toolName: "kit_light", content: [{ type: "text", text: "The lamp is lit." }], isError: false, timestamp: 3 };
-    const failed: AgentMessage = { ...answer, content: [], stopReason: "error", errorMessage: "Kit: the provider failed.", timestamp: 4 };
+    const asked: Message = { role: "user", content: "Light the lamp.", timestamp: 1 };
+    const answer: Message = { role: "assistant", content: [{ type: "thinking", thinking: "The lamp is above the stair." }, { type: "toolCall", id: "kit-call-1", name: "kit_light", arguments: {} }], api: "kit", provider: "kit", model: "kit", usage: KIT_USAGE, stopReason: "toolUse", timestamp: 2 };
+    const result: Message = { role: "toolResult", toolCallId: "kit-call-1", toolName: "kit_light", content: [{ type: "text", text: "The lamp is lit." }], isError: false, timestamp: 3 };
+    const failed: Message = { ...answer, content: [], stopReason: "error", errorMessage: "Kit: the provider failed.", timestamp: 4 };
     const first = await seatAt(file);
     const made = await first.conversation("kit-lead-resume", BACKGROUND_CONTEXT);
     await (await first.harness.conversation(made, BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: INPUT, model: [asked, answer, result, failed] } }, BACKGROUND_CONTEXT);
@@ -286,6 +295,62 @@ export function durableCases(ctx: KitContext<"durable">): void {
       await again.close();
     }
   });
+
+  // Pi's own cases for a storage, on a database at the places the host gives: what the host's disk does with SQLite (its locks, its journal, a rename) is held to Pi's contract where the host keeps its databases. Each case gets a database of its own, so a database one case made is never another's.
+  let made = 0;
+  const runner = { describe, expect, it: (name: string, run: () => Promise<void>) => it(name, run, 30_000) };
+
+  registerStorageConformance(runner, "Pi's storage suite on a database at the place the host gives a root session of no chat", async (use) => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const file = await port.file({ user: ctx.scope.user, session: `kit-pi-storage-${++made}` });
+    try {
+      await onDatabase(storeAt(file, DEFAULT_SETTINGS.durable.ownPageBytes), use);
+    } finally {
+      await rm(dirname(file), { recursive: true, force: true });
+    }
+  });
+
+  registerStorageConformance(runner, "Pi's storage suite on a database in the folder the host gives a chat's database, a file of the kit's own beside the chat's", async (use) => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const folder = dirname(await port.file({ user: ctx.scope.user, chat: ctx.scope.chat }));
+    const file = join(folder, `kit-pi-storage-${++made}.sqlite`);
+    const there = existsSync(folder);
+    const leavings = [file, `${file}-wal`, `${file}-shm`];
+    try {
+      await onDatabase(storeAt(file, DEFAULT_SETTINGS.durable.pageBytes), use);
+    } finally {
+      await Promise.all(leavings.map((path) => rm(path, { force: true })));
+      // A folder the case made, where the host makes the chat's on its first write, goes as it came.
+      if (!there) await rmdir(folder).catch(() => undefined);
+    }
+    // The kit's own leavings and nothing else: what a host keeps in its own folder is its own.
+    expect(leavings.filter((path) => existsSync(path))).toEqual([]);
+    if (!there) expect(existsSync(folder)).toBe(false);
+  });
+}
+
+/** How the kit opens a database for Pi's storage suite: as a seat opens a chat's (`Seats`), with the settings' defaults, and `pageBytes` as that kind of database is given. */
+function storeAt(file: string, pageBytes: number | undefined): SeatStoreOptions {
+  const kept = DEFAULT_SETTINGS.durable;
+  return {
+    file,
+    synchronous: kept.synchronous,
+    ...(pageBytes !== undefined ? { pageBytes } : {}),
+    ...(kept.busyTimeout !== undefined ? { busyTimeoutMs: kept.busyTimeout } : {}),
+    ...(kept.checkpointPages !== undefined ? { checkpointPages: kept.checkpointPages } : {}),
+  };
+}
+
+/** A new database as a seat opens its own, handed to one of Pi's cases and closed after, whatever the case did. */
+async function onDatabase(options: SeatStoreOptions, use: (storage: Storage) => Promise<void>): Promise<void> {
+  const { db, storage } = await openSeatStore(options);
+  try {
+    await use(storage);
+  } finally {
+    await db.close();
+  }
 }
 
 /** A model call's usage, as pi gives it, and as RPH counts it. */

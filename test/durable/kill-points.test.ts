@@ -11,7 +11,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunScope, TraceRecord } from "../../src/contract";
-import { DurableLoop } from "../../src/durable/loop";
+import { SeatWork } from "../../src/durable/work";
 import type { RecordedRequest } from "../../src/testing/rig";
 import { CHAT, type HostToolFixture, request, stageAt, textOf, USER, WatchedSink } from "../harness/support";
 import { all } from "../standing/support";
@@ -34,8 +34,8 @@ if (process.env.POINTS_CHILD !== undefined) {
   };
   if (shape === "rounds") {
     // Killed once the round's tool results are kept, before the next request.
-    const afterTools = DurableLoop.prototype.afterTools;
-    DurableLoop.prototype.afterTools = async function () {
+    const afterTools = SeatWork.prototype.afterTools;
+    SeatWork.prototype.afterTools = async function () {
       const ends = await afterTools.call(this);
       process.kill(process.pid, "SIGKILL");
       return ends;

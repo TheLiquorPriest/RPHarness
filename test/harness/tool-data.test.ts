@@ -5,7 +5,7 @@
 // that fits their own schemas. Everything here is invented.
 import { afterEach, expect, spyOn, test } from "bun:test";
 import type { JsonObject, JsonValue, SearchHit, StoresPort, ToolResult, WebSearchPort } from "../../src/contract";
-import { DurableLoop } from "../../src/durable/loop";
+import { SeatWork } from "../../src/durable/work";
 import { LEAD_FILE } from "../lead-file";
 import { type ChatFixture, type HostToolFixture, request, type Stage, stage, textOf } from "./support";
 
@@ -21,8 +21,8 @@ afterEach(async () => {
 /** The data each call's answer carried to Pi, by the call's id, as the seat handed it on: none where it was dropped. */
 function dataHanded(): Map<string, JsonValue | undefined> {
   const handed = new Map<string, JsonValue | undefined>();
-  const after = DurableLoop.prototype.after;
-  watching = spyOn(DurableLoop.prototype, "after").mockImplementation(async function (this: DurableLoop, ...args: Parameters<typeof after>) {
+  const after = SeatWork.prototype.after;
+  watching = spyOn(SeatWork.prototype, "after").mockImplementation(async function (this: SeatWork, ...args: Parameters<typeof after>) {
     const made = await after.apply(this, args);
     handed.set(args[0], made.structuredOutput);
     return made;

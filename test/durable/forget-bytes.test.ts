@@ -13,7 +13,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Seat } from "../../src/durable/seat";
-import { BunSqliteDatabase } from "../../src/durable/sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { RecordedRequest, Reply } from "../../src/testing/rig";
 import { CHAT, piForgetAnswers, request, type Stage, stageAt, USER, WatchedSink } from "../harness/support";
 
@@ -181,9 +181,9 @@ if (process.env.FORGET_BYTES_CHILD !== undefined) {
   const s = await stageAt(at, { durable: true, answers: [] });
   const file = await s.env.durable!.file({ user: USER, chat: CHAT });
   let armed = false;
-  const transaction = BunSqliteDatabase.prototype.transaction;
-  BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
-    if (!armed || (this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+  const transaction = NodeSqliteDatabase.prototype.transaction;
+  NodeSqliteDatabase.prototype.transaction = function <T>(this: NodeSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+    if (!armed || (this as unknown as { database: { location(): string | null } }).database.location() !== file) return transaction.call(this, callback as never) as Promise<T>;
     armed = false;
     return transaction.call(this, (async (inside: never) => {
       const result = await callback(inside);

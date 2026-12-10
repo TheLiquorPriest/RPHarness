@@ -2505,25 +2505,28 @@ index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..c0006e5daf09b8d3e42c884e8c1d3bac
          recursive?: boolean;
          force?: boolean;
 diff --git a/dist/tools/index.d.ts b/dist/tools/index.d.ts
-index 4f1294e2b296c824441264407edd77f8e4889c01..0d9791fd93ec038c12f1e36b7258e781cbc15dae 100644
+index 4f1294e2b296c824441264407edd77f8e4889c01..f1cd000fb99f51c1b9d894bdc7f69bd948b88642 100644
 --- a/dist/tools/index.d.ts
 +++ b/dist/tools/index.d.ts
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  import { type ReadToolOptions } from "./read.ts";
  export { type BashExecution, type BashPrepare, type BashToolInput, type BashToolOptions, createBashTool, createPowerShellTool, type PowerShellToolInput, type PowerShellToolOptions, } from "./bash.ts";
- export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
+-export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
++export { createEditTool, type EditToolDetails, type EditToolInput, type EditToolOptions } from "./edit.ts";
++export { EditMatchError, type EditMatchErrorCode } from "./edit-diff.ts";
 +export { withFileMutationQueue } from "./file-mutation-queue.ts";
  export { DEFAULT_IMAGE_LIMITS, type ImageLimits, type ImageProcessor, imageLimits, type PreparedImage, } from "./image-processor.ts";
  export { createReadTool, type ReadToolDetails, type ReadToolInput, type ReadToolOptions } from "./read.ts";
  export { createWriteTool, type WriteToolInput } from "./write.ts";
 diff --git a/dist/tools/index.js b/dist/tools/index.js
-index 82f975a763f2069281a68ab9a6039778215b5c7d..97141cbc8e07e9b03c92925932dcf7dd48cbb9c4 100644
+index 82f975a763f2069281a68ab9a6039778215b5c7d..160bc082accb770efbaf0fe8f5f9482733427508 100644
 --- a/dist/tools/index.js
 +++ b/dist/tools/index.js
-@@ -5,6 +5,7 @@ import { createReadTool } from "./read.js";
+@@ -5,6 +5,8 @@ import { createReadTool } from "./read.js";
  import { createWriteTool } from "./write.js";
  export { createBashTool, createPowerShellTool, } from "./bash.js";
  export { createEditTool } from "./edit.js";
++export { EditMatchError } from "./edit-diff.js";
 +export { withFileMutationQueue } from "./file-mutation-queue.js";
  export { DEFAULT_IMAGE_LIMITS, imageLimits, } from "./image-processor.js";
  export { createReadTool } from "./read.js";
@@ -3587,3 +3590,317 @@ index 83571ac4fc60e7675e73267a30a2c77ea23c9e91..1ba865d1414aa1199d23e2a1d1b3414d
          wake: resumed.wake,
          checkpoint: resumed.checkpoint,
          registry: runtime.registry,
+diff --git a/dist/tools/read.d.ts b/dist/tools/read.d.ts
+index bd0e5597b775a3c1d8ccf271de96b669d2ac710a..d8397e9f99087705f6d1a4cbdd5854b168a5bb74 100644
+--- a/dist/tools/read.d.ts
++++ b/dist/tools/read.d.ts
+@@ -20,6 +20,12 @@ export type ReadToolDetails = {
+ export type ReadToolOptions = {
+     /** Resizes and converts images; without one, images within `DEFAULT_IMAGE_LIMITS.maxBytes` pass through as they are. */
+     readonly images?: ImageProcessor;
++    /**
++     * Most lines of a text file one call shows; default `DEFAULT_MAX_LINES`. `Infinity`: no limit, the selection whole.
++     */
++    readonly maxLines?: number;
++    /** Most UTF-8 bytes of a text file one call shows; default `DEFAULT_MAX_BYTES`. `Infinity`: no limit. */
++    readonly maxBytes?: number;
+ };
+ /**
+  * Reads text files and images. Remarks about truncation, continuation, and image processing are diagnostics; the content
+diff --git a/dist/tools/read.js b/dist/tools/read.js
+index b87c2692791ca0aaf0966a08cde718aa0b8877f7..90a6b8c5f4a6c86f5b0a98d2673b8539c5d5c941 100644
+--- a/dist/tools/read.js
++++ b/dist/tools/read.js
+@@ -27,9 +27,9 @@ function sliceIndex(value) {
+ }
+ /**
+  * The decoded start of bytes `[start, end)` of the file, decoded as part of the whole file: all of it, or enough for
+- * `truncateHeadOf` (more than `DEFAULT_MAX_BYTES + 1` bytes, or `DEFAULT_MAX_LINES` newlines).
++ * `truncateHeadOf` with `limits` (more than `limits.maxBytes + 1` bytes, or `limits.maxLines` newlines).
+  */
+-async function readHead(reader, start, end, skipBom, context) {
++async function readHead(reader, start, end, skipBom, limits, context) {
+     const decoder = rangeDecoder();
+     let text = "";
+     let newlines = 0;
+@@ -42,7 +42,7 @@ async function readHead(reader, start, end, skipBom, context) {
+         text += decoded;
+         for (let index = decoded.indexOf("\n"); index !== -1; index = decoded.indexOf("\n", index + 1))
+             newlines++;
+-        if (newlines >= DEFAULT_MAX_LINES || utf8ByteLength(text) > DEFAULT_MAX_BYTES + 1)
++        if (newlines >= limits.maxLines || utf8ByteLength(text) > limits.maxBytes + 1)
+             return text;
+     }
+     return text + decoder.decode();
+@@ -53,9 +53,10 @@ async function readHead(reader, start, end, skipBom, context) {
+  */
+ export function createReadTool(options = {}) {
+     const formats = options.images === undefined ? "jpg, png, gif, webp" : "jpg, png, gif, webp, bmp";
++    const limits = { maxLines: options.maxLines ?? DEFAULT_MAX_LINES, maxBytes: options.maxBytes ?? DEFAULT_MAX_BYTES };
+     return defineTool({
+         name: "read",
+-        description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
++        description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${limits.maxLines} lines or ${limits.maxBytes / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+         parameters: readSchema,
+         structuredOutputSchema: readStructuredOutputSchema,
+         async execute(args, api, context) {
+@@ -73,7 +74,7 @@ export function createReadTool(options = {}) {
+                         read: async (position, length) => getOrThrow(await reader.read(position, length, context)),
+                     });
+                     const result = mimeType === undefined
+-                        ? await readText(reader, path, offset, limit, context)
++                        ? await readText(reader, path, offset, limit, limits, context)
+                         : await readImage(reader, before, path, mimeType, options.images, await imageModel(api, context), context);
+                     const after = getOrThrow(await reader.info(context));
+                     const unchanged = after.size === before.size && after.mtimeMs === before.mtimeMs;
+@@ -151,9 +152,10 @@ function imageError(message) {
+ }
+ /**
+  * The read result for the opened file. It equals decoding the whole file with `TextDecoder`, splitting it on `\n`,
+- * and bounding the selected lines with `truncateHead`, while reading only one scan's worth of the file plus the head.
++ * and bounding the selected lines with `truncateHead` at `limits`, while reading only one scan's worth of the file plus
++ * the head.
+  */
+-async function readText(reader, path, offset, limit, context) {
++async function readText(reader, path, offset, limit, limits, context) {
+     const startLine = offset ? Math.max(0, offset - 1) : 0;
+     const startLineDisplay = startLine + 1;
+     // Lines are selected like `allLines.slice(startLine, endLine)`, which truncates fractional indices.
+@@ -190,8 +192,8 @@ async function readText(reader, path, offset, limit, context) {
+         bytes: empty ? 0 : scan.selectedBytes,
+     };
+     const firstBytes = getOrThrow(await reader.read(0, 3, context));
+-    const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), context);
+-    const { content: headText, ...truncation } = truncateHeadOf(head, totals);
++    const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), limits, context);
++    const { content: headText, ...truncation } = truncateHeadOf(head, totals, limits);
+     const diagnostics = [];
+     let outputText = headText;
+     let details;
+@@ -201,19 +203,19 @@ async function readText(reader, path, offset, limit, context) {
+         const integral = Number.isInteger(startLine);
+         const lineBytes = new TextEncoder().encode(integral ? (head.split("\n")[0] ?? "") : "");
+         const lineSize = integral ? scan.firstLineBytes : 0;
+-        const end = characterEnd(lineBytes, DEFAULT_MAX_BYTES);
++        const end = characterEnd(lineBytes, limits.maxBytes);
+         outputText = new TextDecoder().decode(lineBytes.subarray(0, end));
+         diagnostics.push({
+             severity: "warn",
+             code: "truncated",
+-            message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(DEFAULT_MAX_BYTES)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
++            message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(limits.maxBytes)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
+         });
+         details = { truncation: { ...truncation, outputBytes: end, outputLines: 1 } };
+     }
+     else if (truncation.truncated) {
+         const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
+         const nextOffset = endLineDisplay + 1;
+-        const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(DEFAULT_MAX_BYTES)} limit)`;
++        const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(limits.maxBytes)} limit)`;
+         diagnostics.push({
+             severity: "info",
+             code: "truncated",
+diff --git a/dist/tools/edit-diff.d.ts b/dist/tools/edit-diff.d.ts
+index cc63eec031d9d7c0b3f5ded3250f0ba6f155fe35..ed556fc9894d973f4f75f31a7cec51e2ffc09d55 100644
+--- a/dist/tools/edit-diff.d.ts
++++ b/dist/tools/edit-diff.d.ts
+@@ -65,6 +65,24 @@ export declare function stripBom(content: string): {
+     bom: string;
+     text: string;
+ };
++/** What kept edits from applying: an empty old text, one not found, one found more than once, two that overlap, or no change. */
++export type EditMatchErrorCode = "empty_old_text" | "not_found" | "duplicate" | "overlap" | "no_change";
++/**
++ * Why edits could not be applied, for programs: `code`, and the edit it is about (`editIndex`, 0-based as `edits[]`
++ * numbers them), the two that overlap (`overlapping`), or how often an old text was found (`occurrences`). The message
++ * is the one the model reads.
++ */
++export declare class EditMatchError extends Error {
++    readonly code: EditMatchErrorCode;
++    readonly editIndex?: number;
++    readonly overlapping?: readonly [number, number];
++    readonly occurrences?: number;
++    constructor(code: EditMatchErrorCode, message: string, facts?: {
++        editIndex?: number;
++        overlapping?: readonly [number, number];
++        occurrences?: number;
++    });
++}
+ /**
+  * Apply one or more exact-text replacements to LF-normalized content.
+  *
+@@ -72,9 +90,16 @@ export declare function stripBom(content: string): {
+  * then applied in reverse order so offsets remain stable. If any edit needs
+  * fuzzy matching, the operation runs in fuzzy-normalized content space and then
+  * overlays those line-level changes onto the original content so unchanged line
+- * blocks keep their original bytes.
++ * blocks keep their original bytes. With `options.fuzzyMatch` false, every edit
++ * is found and counted in the content as it is, and nothing runs in the
++ * normalized space.
+  */
+-export declare function applyEditsToNormalizedContent(normalizedContent: string, edits: Edit[], path: string): AppliedEditsResult;
++export declare function applyEditsToNormalizedContent(normalizedContent: string, edits: Edit[], path: string, options?: ApplyEditsOptions): AppliedEditsResult;
++/** How edits are found. */
++export interface ApplyEditsOptions {
++    /** Find an old text that is not in the content as it is in the fuzzy-normalized content; default true. */
++    readonly fuzzyMatch?: boolean;
++}
+ /** Generate a standard unified patch. */
+ export declare function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines?: number): string;
+ /**
+diff --git a/dist/tools/edit-diff.js b/dist/tools/edit-diff.js
+index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..499db4b60b55c053d81e7e586cd5268dbc19f4b9 100644
+--- a/dist/tools/edit-diff.js
++++ b/dist/tools/edit-diff.js
+@@ -179,29 +179,54 @@ function countOccurrences(content, oldText) {
+     const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+     return fuzzyContent.split(fuzzyOldText).length - 1;
+ }
++/**
++ * Why edits could not be applied, for programs: `code`, and the edit it is about (`editIndex`, 0-based as `edits[]`
++ * numbers them), the two that overlap (`overlapping`), or how often an old text was found (`occurrences`). The message
++ * is the one the model reads.
++ */
++export class EditMatchError extends Error {
++    constructor(code, message, facts = {}) {
++        super(message);
++        this.name = "EditMatchError";
++        this.code = code;
++        if (facts.editIndex !== undefined)
++            this.editIndex = facts.editIndex;
++        if (facts.overlapping !== undefined)
++            this.overlapping = facts.overlapping;
++        if (facts.occurrences !== undefined)
++            this.occurrences = facts.occurrences;
++    }
++}
+ function getNotFoundError(path, editIndex, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`);
++        return new EditMatchError("not_found", `Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`, { editIndex });
+     }
+-    return new Error(`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`);
++    return new EditMatchError("not_found", `Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`, { editIndex });
+ }
+ function getDuplicateError(path, editIndex, totalEdits, occurrences) {
+     if (totalEdits === 1) {
+-        return new Error(`Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`);
++        return new EditMatchError("duplicate", `Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`, { editIndex, occurrences });
+     }
+-    return new Error(`Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`);
++    return new EditMatchError("duplicate", `Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`, { editIndex, occurrences });
+ }
+ function getEmptyOldTextError(path, editIndex, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`oldText must not be empty in ${path}.`);
++        return new EditMatchError("empty_old_text", `oldText must not be empty in ${path}.`, { editIndex });
+     }
+-    return new Error(`edits[${editIndex}].oldText must not be empty in ${path}.`);
++    return new EditMatchError("empty_old_text", `edits[${editIndex}].oldText must not be empty in ${path}.`, { editIndex });
+ }
+ function getNoChangeError(path, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`No changes made to ${path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.`);
++        return new EditMatchError("no_change", `No changes made to ${path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.`);
+     }
+-    return new Error(`No changes made to ${path}. The replacements produced identical content.`);
++    return new EditMatchError("no_change", `No changes made to ${path}. The replacements produced identical content.`);
++}
++/**
++ * `oldText` found in `content` as it is, with no fuzzy match: the shape `fuzzyFindText` gives, `usedFuzzyMatch` false.
++ */
++function exactFindText(content, oldText) {
++    const index = content.indexOf(oldText);
++    return { found: index !== -1, index, matchLength: index === -1 ? 0 : oldText.length, usedFuzzyMatch: false, contentForReplacement: content };
+ }
+ /**
+  * Apply one or more exact-text replacements to LF-normalized content.
+@@ -210,9 +235,13 @@ function getNoChangeError(path, totalEdits) {
+  * then applied in reverse order so offsets remain stable. If any edit needs
+  * fuzzy matching, the operation runs in fuzzy-normalized content space and then
+  * overlays those line-level changes onto the original content so unchanged line
+- * blocks keep their original bytes.
++ * blocks keep their original bytes. With `options.fuzzyMatch` false, every edit
++ * is found and counted in the content as it is, and nothing runs in the
++ * normalized space.
+  */
+-export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
++export function applyEditsToNormalizedContent(normalizedContent, edits, path, options = {}) {
++    const fuzzy = options.fuzzyMatch !== false;
++    const find = fuzzy ? fuzzyFindText : exactFindText;
+     const normalizedEdits = edits.map((edit) => ({
+         oldText: normalizeToLF(edit.oldText),
+         newText: normalizeToLF(edit.newText),
+@@ -222,17 +251,17 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+             throw getEmptyOldTextError(path, i, normalizedEdits.length);
+         }
+     }
+-    const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
++    const initialMatches = normalizedEdits.map((edit) => find(normalizedContent, edit.oldText));
+     const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
+     const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
+     const matchedEdits = [];
+     for (let i = 0; i < normalizedEdits.length; i++) {
+         const edit = normalizedEdits[i];
+-        const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
++        const matchResult = find(replacementBaseContent, edit.oldText);
+         if (!matchResult.found) {
+             throw getNotFoundError(path, i, normalizedEdits.length);
+         }
+-        const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
++        const occurrences = fuzzy ? countOccurrences(replacementBaseContent, edit.oldText) : replacementBaseContent.split(edit.oldText).length - 1;
+         if (occurrences > 1) {
+             throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
+         }
+@@ -248,7 +277,7 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+         const previous = matchedEdits[i - 1];
+         const current = matchedEdits[i];
+         if (previous.matchIndex + previous.matchLength > current.matchIndex) {
+-            throw new Error(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`);
++            throw new EditMatchError("overlap", `edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`, { overlapping: [previous.editIndex, current.editIndex] });
+         }
+     }
+     const baseContent = normalizedContent;
+diff --git a/dist/tools/edit.d.ts b/dist/tools/edit.d.ts
+index f6fa9ce3d11d572617eb2f1eaed276e3d4f735dd..40f0b65299a0d00dc7626d80311136c47b1c5045 100644
+--- a/dist/tools/edit.d.ts
++++ b/dist/tools/edit.d.ts
+@@ -13,6 +13,14 @@ export type EditToolDetails = {
+     patch: string;
+     firstChangedLine?: number;
+ };
+-export declare function createEditTool(): ToolRegistration<typeof editSchema, EditToolDetails>;
++export type EditToolOptions = {
++    /**
++     * Find an old text the file does not hold as it is in the file normalized (trailing spaces cut, quotes, dashes and
++     * special spaces made plain), and then rewrite each touched line from that normalized text; default true. False: an
++     * old text is found and counted only as the file holds it, and nothing is rewritten from the normalized text.
++     */
++    readonly fuzzyMatch?: boolean;
++};
++export declare function createEditTool(options?: EditToolOptions): ToolRegistration<typeof editSchema, EditToolDetails>;
+ export {};
+ //# sourceMappingURL=edit.d.ts.map
+\ No newline at end of file
+diff --git a/dist/tools/edit.js b/dist/tools/edit.js
+index a5dd5a1db98b8917be3005327971577b09b3554b..dc6b99d5b9d898a3dc38338b190a926e00f087e1 100644
+--- a/dist/tools/edit.js
++++ b/dist/tools/edit.js
+@@ -62,7 +62,7 @@ function validateEditInput(input) {
+ function editAccessError(path, error) {
+     return new Error(`Could not edit file: ${path}. Error code: ${error.code}.`, { cause: error });
+ }
+-export function createEditTool() {
++export function createEditTool(options = {}) {
+     return defineTool({
+         name: "edit",
+         description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+@@ -89,7 +89,7 @@ export function createEditTool() {
+                 const { bom, text: content } = stripBom(readResult.value);
+                 const originalEnding = detectLineEnding(content);
+                 const normalizedContent = normalizeToLF(content);
+-                const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path);
++                const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path, { fuzzyMatch: options.fuzzyMatch });
+                 if (context.abortSignal?.aborted)
+                     throw new Error("Operation aborted");
+                 const finalContent = bom + restoreLineEndings(newContent, originalEnding);

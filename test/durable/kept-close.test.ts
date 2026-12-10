@@ -2,7 +2,7 @@
 // chat's seat, held for the session's next stretch. When the harness closes before one comes, its
 // hold ends at the seat's close, as a kept helper of the lead's ends with its turn: none is left
 // pending in the database for its next open to end. Every text is invented.
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "bun:test";
 import type { RecordedRequest } from "../../src/testing/rig";
 import { CHAT, request, stage, USER } from "../harness/support";
@@ -14,9 +14,9 @@ const SCRIBE = "---\nname: scribe\ndescription: Fixture reader of tables.\nmodel
 
 /** Each `rph.kept` task of a database, by its status, read once nothing holds it. */
 function keptHolds(file: string): string[] {
-  const db = new Database(file);
+  const db = new DatabaseSync(file);
   try {
-    return (db.query("SELECT kind, status FROM tasks").all() as { kind: string; status: string }[]).filter((task) => task.kind === "rph.kept").map((task) => task.status);
+    return (db.prepare("SELECT kind, status FROM tasks").all() as { kind: string; status: string }[]).filter((task) => task.kind === "rph.kept").map((task) => task.status);
   } finally {
     db.close();
   }

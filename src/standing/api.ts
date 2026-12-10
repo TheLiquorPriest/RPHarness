@@ -6,7 +6,7 @@
 // (`Standing`), the team that makes a stretch's agent and the harness that puts them together meet
 // here.
 
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
 import type { PictureFit, RoleMark } from "../harness/prompt";
@@ -16,7 +16,7 @@ import type { PlaceLine } from "../loop/line";
 import type { TextChannel } from "../loop/channel";
 import type { AgentRunner, WorkOptions } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
-import type { LoopMaker, LoopToolResult } from "../loop/types";
+import type { WorkMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { RunAbout } from "../durable/seat";
@@ -105,7 +105,7 @@ export type HandedItems = Record<string, string>;
 /** `since`, `sinceAt`: the turn of the stretch whose end is the start, and when that stretch began (its items were read then). */
 export interface BegunStretch {
   record: StretchRecord;
-  loop: LoopMaker;
+  loop: WorkMaker;
   /** The loops of what the stretch's agent starts and of its runs apart from a call, on its session's seat. */
   loops: TeamLoops;
   window?: KeptWindow;
@@ -183,7 +183,7 @@ export interface StretchInput {
   plays?: { id: string; name: string };
   /** Its handle in the run: the key's safe form, `-<n>` added for the session's nth stretch in the same run. */
   handle: string;
-  loop: LoopMaker;
+  loop: WorkMaker;
   /** What its agent starts runs on its session's seat: a helper as a child of the call that starts it, a fork as a fork of its conversation (`BegunStretch.loops`). */
   loops: TeamLoops;
   parent?: ParentCall;
@@ -228,7 +228,7 @@ export interface MadeStretch {
   /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
-  input?(text: string): Promise<AgentMessage>;
+  input?(text: string): Promise<Message>;
   /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
   room?: WorkOptions["room"];
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */

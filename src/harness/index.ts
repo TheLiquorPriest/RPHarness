@@ -19,6 +19,7 @@ import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { Provider } from "@earendil-works/pi-ai";
 import type { ModelSource } from "../model/source";
+import { retryTermsOf } from "../model/failure";
 import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
@@ -32,6 +33,7 @@ import { SessionBook } from "../sessions/book";
 import { RunRecords } from "../durable/runs";
 import type { Seat } from "../durable/seat";
 import { placeOf, type SeatSettings, Seats } from "../durable/seats";
+import { requireBunFloor } from "../durable/sqlite";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
@@ -145,6 +147,8 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
 }
 
 function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
+  // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
+  if (given.durable !== undefined) requireBunFloor();
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
   const watches = new Watches(given.files, given.log);
   const files = watches.writes(given.files);
@@ -205,6 +209,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
+  seats.clock = env.clock;
+  // Pi's retries on a user's seats are given his terms for making a failed call again, read as each opens.
+  seats.retryOf = async (user) => retryTermsOf(await readModelSettings(env.files, { user }, env.log));
   seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
   seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;

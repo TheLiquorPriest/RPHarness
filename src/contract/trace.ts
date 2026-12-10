@@ -80,8 +80,9 @@ export type AgentStatus = "done" | "asked" | "limit" | "stopped" | "failed";
  * filters flagged, or words that say so) has settings of its own: it is made again as it is
  * `calls.refusalRetries` times, then, where `calls.refusalFallback` names a connection, on that one.
  * `restarted` (the host stopped while the call was in flight) is no failure of the connection: where
- * the run is taken up after the restart (`durable.resumeJobs`), the call is made again at once, going
- * on from what of the reply was shown, with no switch of its own and not counted against
+ * the run is taken up after the restart (a job's by itself, as `durable.resumeJobs` says; a turn's
+ * gone on with, a talk's next message, a standing session's next words), the call is made again at
+ * once, going on from what of the reply was shown, with no switch of its own and not counted against
  * `calls.retries`; a run cut off by restarts more times in a row than `durable.restartLimit` allows
  * ends. Each such call made again is a call against every limit.
  */

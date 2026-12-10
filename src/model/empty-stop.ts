@@ -8,7 +8,9 @@
 //
 // pi-ai 1.7.0 judged so itself; 1.8.0 errs only on `MALFORMED_RESPONSE` and lets every other empty
 // stop end the work in silence. Which native reasons are clean is the product's policy over pi-ai's
-// data, kept here alone. 4.85 moves this judging into the hook pi gives after a response.
+// data, kept here alone. It is judged in the connection's stream, where every call passes, a
+// conversation's or not: Pi's hook after a response returns nothing, so nothing after the stream could
+// change what Pi does next with the answer.
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 /**

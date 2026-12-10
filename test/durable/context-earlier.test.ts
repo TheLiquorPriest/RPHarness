@@ -9,7 +9,7 @@
 // file stays as it was. The fixture is copied out before it is opened, so the committed files are
 // never written. To make the records again: `RPH_WIRE_RECORD=1 bun test test/durable/context-earlier.test.ts`.
 // Every text is invented.
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -51,9 +51,9 @@ function shown(request: RecordedRequest): Shown {
 async function written(dir: string): Promise<Map<string, string>> {
   const kept = new Map<string, string>();
   for (const file of new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: dir })) {
-    const db = new Database(join(dir, file));
+    const db = new DatabaseSync(join(dir, file));
     try {
-      for (const row of db.query<{ id: number; record: string }, []>("SELECT id, record FROM entries ORDER BY id").all()) kept.set(`${file}#${row.id}`, row.record);
+      for (const row of db.prepare("SELECT id, record FROM entries ORDER BY id").all() as { id: number; record: string }[]) kept.set(`${file}#${row.id}`, row.record);
     } finally {
       db.close();
     }

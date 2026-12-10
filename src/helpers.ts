@@ -57,6 +57,10 @@
 // - `HarnessClosed`: the error (its `code` `harness_closed`) a harness answers once its close began,
 //   to an entry of the host's that would start or change work and to a read of a session's
 //   database after the close, so a host tells a refusal of a closing harness from any other failure.
+// - `readList`: the one reading of a list given as text (`4.01-means.md` §5.7), by which the harness
+//   reads every tool's declared lists before Pi checks a call, so a host reads an argument its tool
+//   leaves unchecked exactly as the harness reads a declared one: a list as it is, the JSON text of a
+//   list as that list, and anything else as no list.
 
 export { mergedConfig, SETTINGS } from "./harness/settings";
 export { checkSettingValue } from "./harness/settings/check";
@@ -74,3 +78,4 @@ export { AT_HAND_MARK, FIRST_MARK, firstOff, marksOff } from "./agents/attachmen
 export { type Moves, movesOf } from "./files/moved";
 export { type ExecutionEnv, type FileChange, FileError, type FileInfo, type FileSystem, type FileWatcher, hostDisk, type HostDisk, type HostDiskOptions, type Looked, machineEnv, type NodeWatchOptions, type Place, sameFile, type Turn, type WatchTarget } from "./hosts/disk";
 export { HarnessClosed } from "./harness/closed";
+export { readList } from "./loop/check";

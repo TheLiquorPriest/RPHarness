@@ -6,7 +6,7 @@ export { FakeClock } from "./clock";
 export { gate, RECEIVED_WITHIN_MS, rigModels, scriptedModel, scriptedSource } from "./scripted";
 export { type ClassifiedRequest, type ClassifierAnswer, type ScriptedClassifier, type ScriptedClassifierOptions, scriptedClassifier } from "./classifier";
 export { memoryJobs } from "./jobs";
-export { type MemorySeat, memorySeat } from "./seat";
+export { type MemorySeat, type MemorySeatOptions, memorySeat } from "./seat";
 export type { Answer, Gate, Piece, PushedPiece, RecordedOptions, RecordedRequest, Reply, ReplyUsage, RigRoute, ScriptedCall, ScriptedModel, ScriptedOptions, ScriptedSource } from "./scripted";
 export type { AgentChoice, AgentModel, ModelSource, UserChoice } from "../../model/source";
 export { createTestHarness, type TestHarnessOptions } from "../../harness/index";

@@ -5,7 +5,7 @@
 // no store answers that there is none, and none is made for it. An earlier build's store of a root
 // session is copied by its earlier place, and stays byte for byte as it was. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,9 +34,9 @@ async function backups(): Promise<string> {
 
 /** Whether the copy is a sound plain database. */
 function sound(file: string): { check: unknown; mode: unknown } {
-  const db = new Database(file, { readonly: true });
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
-    return { check: (db.query("PRAGMA integrity_check").get() as { integrity_check: unknown }).integrity_check, mode: (db.query("PRAGMA journal_mode").get() as { journal_mode: unknown }).journal_mode };
+    return { check: (db.prepare("PRAGMA integrity_check").get() as { integrity_check: unknown }).integrity_check, mode: (db.prepare("PRAGMA journal_mode").get() as { journal_mode: unknown }).journal_mode };
   } finally {
     db.close();
   }

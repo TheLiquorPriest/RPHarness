@@ -69,6 +69,7 @@ export { inPlace, keepsSystemInPlace } from "./transcript";
 export { limitsOf } from "./limits";
 export { connectionNamed } from "./runs-on";
 export { sessionKey } from "./call";
+export { supportsDeferred } from "./provider";
 export { modelTexts, type ModelTexts } from "./texts";
 
 export interface ModelLayerDeps {

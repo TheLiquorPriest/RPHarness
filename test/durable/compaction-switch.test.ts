@@ -7,14 +7,15 @@ import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
-import type { JsonValue } from "../../src/contract";
+import type { JsonValue, SwitchesPort } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
 import { keepRecentFor, Summarizer } from "../../src/sessions/compact";
+import { CODEMODE_SWITCH } from "../../src/tools/codemode";
 import { RunTrace } from "../../src/loop/trace";
 import { FakeClock, TraceRecorder } from "../loop/support";
 import type { Reply } from "../../src/testing/rig";
 import { call, REPLY } from "../harness/door-support";
-import { CHARACTER, CHAT, type RecordedRequest, request, type Stage, stage, textOf } from "../harness/support";
+import { CHARACTER, CHAT, type RecordedRequest, request, said, type Stage, stage, textOf } from "../harness/support";
 import { PI_WORDS } from "../harness/wire-record";
 import { SAVE, SAVE_RULE, SAVE_TEXT } from "../sessions/support";
 
@@ -276,4 +277,46 @@ test("piece memoization (Q12): Summarizer skips already-memoized pieces and resu
 
   expect(result).toBe("Cached summary of piece zero.");
   expect(calls).toEqual([]);
+});
+
+test("codemode nested calls (Q9): script tool calls stay out of the run's compaction summary material, which sees only the outer codemode call and what it printed", async () => {
+  const switches: SwitchesPort = {
+    state: async (_user, thing) => (thing.kind === CODEMODE_SWITCH.kind && thing.name === CODEMODE_SWITCH.name && thing.target === CODEMODE_SWITCH.target ? "on" : "waiting"),
+  };
+  const CODEMODE_LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [codemode, todo, tide_read]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n";
+  let summaryMaterial = "";
+  let step = 0;
+  const s = (open = await stage({
+    durable: true,
+    switches,
+    files: { ".agents/lead.md": CODEMODE_LEAD },
+    config: "compaction:\n  reserveTokens: 59500\n  keepRecentTokens: 400\n",
+    tools: {
+      tide_read: {
+        tier: "read",
+        description: "Fixture: reads the tide table.",
+        dataSchema: { type: "object", properties: { high: { type: "string" } }, required: ["high"] },
+        run: async () => ({ ...said("raw-nested-tide-secret-payload"), data: { high: "six" } }),
+      },
+    },
+    answers: Array.from({ length: 8 }, () => (req: RecordedRequest): Reply => {
+      if (req.tools.length === 0) {
+        summaryMaterial = all(req);
+        return { pieces: [{ text: SUMMARY }] };
+      }
+      step += 1;
+      if (step === 1) return call("codemode", { code: 'const r = await tools.tide_read({});\ntext(`script summary: high at ${r.high}`);' }, "cm-1");
+      if (step === 2) return noted(1);
+      if (step === 3) return noted(2);
+      if (step === 4) return noted(3);
+      return REPLY;
+    }),
+  }));
+
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(s.trace.of("tool_started").filter((r) => r.event.via === "codemode").map((r) => r.event.tool)).toEqual(["tide_read"]);
+  expect(s.trace.of("compacted").map((r) => [r.event.of, r.event.reason])).toEqual([["run", "would-not-fit"]]);
+  expect(summaryMaterial).toContain("codemode");
+  expect(summaryMaterial).toContain("script summary: high at six");
+  expect(summaryMaterial).not.toContain("raw-nested-tide-secret-payload");
 });

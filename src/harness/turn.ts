@@ -51,7 +51,7 @@ import { codemodeAllowed } from "../tools/codemode";
 import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { desiredSections, DELEGATION_PART, GIVEN_PART, guidanceChangedLine, leadOpening, type OpeningBlock, openingChangedShare, openingOf, openingSectionsOf, ownFolderOf, pinsOf, shouldRemakeOpening } from "./opening";
+import { desiredSections, DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingChangedShare, openingOf, openingSectionsOf, ownFolderOf, pinsOf, shouldRemakeOpening } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
@@ -1262,7 +1262,10 @@ export class Turn {
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
     } else {
-      const nowTools = await worded(registry.hold(definition.tools).tools, guidance.as(definition.name));
+      const [nowTools, sameToolsBlock] = await Promise.all([
+        worded(registry.hold(definition.tools).tools, guidance.as(definition.name)),
+        this.#leadBlock(guidance, definition, template(contract), opening),
+      ]);
       const nowOwn = await ownFolderOf(this.#env.files, this.scope, this.#lead, nowTools);
       const nowBlock = await openingOf({
         guidance,
@@ -1276,15 +1279,19 @@ export class Turn {
         ...(nowOwn !== undefined ? { own: nowOwn } : {}),
       });
       const measured = openingChangedShare(opening, nowBlock, nowTools.map(toToolDeclaration), this.#opensAt);
-      if (shouldRemakeOpening(settings.sessions.openingChangedShare, measured)) {
+      const sameChange = guidanceChange(opening, sameToolsBlock);
+      // An RPH own tool revoked by a server switch (such as code mode switched off) remakes the opening at once so its declaration does not linger behind the cache share.
+      const keptDeclared = opening.declared;
+      const ownToolRevoked = opening.snapshot.parts.some((p) => p.part.startsWith("tools/") && Object.hasOwn(keptDeclared, p.part.slice("tools/".length)) && !registry.has(p.part.slice("tools/".length)));
+      if (ownToolRevoked || shouldRemakeOpening(settings.sessions.openingChangedShare, measured)) {
         const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
         if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
         opening = opened;
         file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
-        this.#guidanceChanged = guidanceChangedLine(measured.change ?? { changed: [], off: [] }, lines(notices));
-      } else if (measured.hasChange) {
+        this.#guidanceChanged = guidanceChangedLine(sameChange ?? { changed: [definition.source.path], off: [] }, lines(notices));
+      } else if (sameChange !== undefined || (opening.workflows ?? "") !== sameToolsBlock.workflows) {
         openingUpdated = true;
-        currentLeadBlock = nowBlock;
+        currentLeadBlock = sameToolsBlock;
       }
     }
     session.openings.set(req.lead, opening);
@@ -1774,7 +1781,7 @@ export class Turn {
    */
   async #leadBlock(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, opening: Opening, situations?: readonly string[]): Promise<OpeningBlock> {
     const registry = this.#registry;
-    const tools = registry?.hold(opening.tools).tools ?? [];
+    const tools = await worded(registry?.hold(opening.tools).tools ?? [], guidance.as(this.#req.lead));
     const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
     return openingOf({
       guidance,

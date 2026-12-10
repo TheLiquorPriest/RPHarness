@@ -20,6 +20,7 @@ import type { AgentDefinition, Fields, FrontPart, Guidance, LinesPart, PromptPar
 import { skillStanding } from "../files/definitions";
 import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
+import { listOnce } from "../files/template";
 import type { OpeningSection } from "../loop/types";
 import { promptTokens, tokensOf } from "../model/tokens";
 import type { ReplyTags } from "../reply/tags";
@@ -427,7 +428,7 @@ export function shouldRemakeOpening(share: number | undefined, measured: Pick<Op
 
 /** The `notices` part's `guidance_changed` line, for an agent whose opening was made afresh after a change: what changed, by name. Empty where the part words none. */
 export function guidanceChangedLine(change: GuidanceChange, notices: LinesPart | undefined): string {
-  const fields = { ...(change.changed.length > 0 ? { changed: change.changed } : {}), ...(change.off.length > 0 ? { off: change.off } : {}), ...(change.skills === true ? { skills: true } : {}) };
+  const fields = { ...(change.changed.length > 0 ? { changed: listOnce(change.changed) } : {}), ...(change.off.length > 0 ? { off: listOnce(change.off) } : {}), ...(change.skills === true ? { skills: true } : {}) };
   return notices?.line("guidance_changed", fields)?.trimEnd() ?? "";
 }
 

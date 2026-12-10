@@ -119,14 +119,32 @@ export const DATA = {
   list: (items: JsonObject): JsonObject => ({ type: "array", items }),
 };
 
-/** An object schema for a tool's arguments, each property carrying the description its file gives, where it gives one. */
+/**
+ * An object schema for a tool's arguments, each property carrying the description its file gives, where it gives one;
+ * and of a list of objects (`edits`), each of its items' properties the one its file gives under the list's name and
+ * the property's (`edits.old`).
+ */
 export function argumentsOf(properties: Readonly<Record<string, JsonObject>>, required: readonly string[], text: ToolText | undefined): JsonSchema {
   const described: Record<string, JsonValue> = {};
   for (const [name, schema] of Object.entries(properties)) {
     const description = text?.arguments[name];
-    described[name] = description === undefined ? schema : { ...schema, description };
+    described[name] = { ...itemsDescribed(name, schema, text), ...(description !== undefined ? { description } : {}) };
   }
   return { type: "object", properties: described, ...(required.length > 0 ? { required: [...required] } : {}) };
+}
+
+/** A list's schema with its items' properties described as the tool's file gives them under `<list>.<property>`; any other schema as it is. */
+function itemsDescribed(name: string, schema: JsonObject, text: ToolText | undefined): JsonObject {
+  const items = schema["items"];
+  if (typeof items !== "object" || items === null || Array.isArray(items)) return schema;
+  const properties = items["properties"];
+  if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return schema;
+  const described: Record<string, JsonValue> = {};
+  for (const [property, inner] of Object.entries(properties)) {
+    const description = text?.arguments[`${name}.${property}`];
+    described[property] = description === undefined || typeof inner !== "object" || inner === null || Array.isArray(inner) ? inner : { ...inner, description };
+  }
+  return { ...schema, items: { ...items, properties: described } };
 }
 
 /** The arguments a model sent, as an object; anything else is no arguments. */

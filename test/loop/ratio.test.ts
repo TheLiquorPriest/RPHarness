@@ -5,7 +5,8 @@
 // are heard, and it is counted, there. One request is counted the same by the run's point and by the
 // limits, a writer's prefilled start in both. Every text is invented.
 import { expect, test } from "bun:test";
-import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
+import type { Message } from "@earendil-works/pi-ai";
 import type { RequestPoint } from "../../src/loop/types";
 import type { LayerOptions } from "../../src/model/source";
 import type { ConnectionRatios } from "../../src/model/ratio";
@@ -92,8 +93,8 @@ test("a stand-in's name holds for the call it carried: a later call the agent's 
 
 test("a writer's prefilled start is in the size the run's point weighs, as it is in the limits' count of the request that is sent", async () => {
   const seen: number[] = [];
-  const point: RequestPoint = { reserve: 0, resend: 0, check: async (request) => (seen.push(request.tokens), undefined) };
-  const prefill = { role: "assistant", content: [{ type: "text", text: "<reply>Fixture start of a long prefilled reply. ".repeat(40) }], api: "anthropic-messages", provider: "anthropic", model: "m", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 0 } as AgentMessage;
+  const point: RequestPoint = { reserve: 0, check: async (request) => (seen.push(request.tokens), undefined) };
+  const prefill = { role: "assistant", content: [{ type: "text", text: "<reply>Fixture start of a long prefilled reply. ".repeat(40) }], api: "anthropic-messages", provider: "anthropic", model: "m", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 0 } as Message;
   const { runner, scripted, clock } = await rigAgent(author, [{ pieces: [{ text: "Fixture: north." }] }], { point, instructions: "Fixture instructions.", prefill });
   expect((await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done)).status).toBe("done");
   const sent = scripted.requests[0]!.messages;

@@ -27,7 +27,7 @@ import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Uncarried } from "../durable/carry";
 import { errorWords } from "../model/words";
 import { emptyUsage, RunTrace } from "../loop";
-import { CUT_RESULTS, entriesOf, INPUT, passedOf, QUEUED, resultOf, VIEW } from "../durable/view";
+import { CUT_RESULTS, entriesOf, INPUT, ownInput, PASSED, passedOf, QUEUED, resultOf, VIEW } from "../durable/view";
 import { loadGuidance } from "../files";
 import { type JobCore, prepareJob } from "../jobs/run";
 import type { AgentOutcome } from "../loop";
@@ -39,8 +39,8 @@ import { readSettings } from "./settings";
 import { lines } from "./means";
 import { userMessage } from "./prompt";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
-import type { EntryRecord } from "@earendil-works/pi-durable";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { type EntryRecord, UserEntry } from "@earendil-works/pi-durable";
+import type { Message } from "@earendil-works/pi-ai";
 
 export interface TalksDeps {
   /** What a job's run is made with: a talk's is made the same way. */
@@ -440,7 +440,7 @@ export class Talks {
           if (id === undefined) continue;
           const conversation = await held.seat.harness.conversation(id, held.seat.own);
           if (conversation === undefined) continue;
-          entries.push(...talkEntries(await entriesOf(conversation, held.seat.own), agent, record.agents.length > 1, this.#threads.has(threadKey(scope))));
+          entries.push(...talkEntries(await entriesOf(conversation, held.seat.own), agent, record.agents.length > 1, this.#threads.has(threadKey(scope)), await held.seat.inbox(id, held.seat.own)));
         }
       } finally {
         held.release();
@@ -540,19 +540,21 @@ function timeOf(message: { timestamp?: unknown }): number {
 
 /**
  * A thread's entries from its agent's conversation, in the order of its work: the user's messages
- * (each stored before its run, and each given at work, as it joined), each answer whole with its
- * thinking, and each tool call with its answer, which pi durable's own words are left out of. A
- * message given is stored the moment it is given, which may be well before the work takes it (while
- * a run opens, or while an answer is written): it is read where the work took it, at the record of
- * the work that first holds it, which comes before the request that carries it; one no run took yet
- * is read where it was given. One passed over is read where it was given, as not sent to the agent
- * (`tooLarge`, with the size its start's request came to and the room it had): no run takes it.
- * What the user said last that nothing of the agent's followed is marked `unanswered` while the
- * thread has no run going (it was stopped before its run's first call, or the run failed or reached a
- * limit first); the thread's next run takes it, with it in view. `named`: the ids carry the agent,
- * where a thread has more than one.
+ * (each placed by Pi where the work took it: a talk's message at its run's start, one given at work
+ * as a steer or a follow-up where it joined), each answer whole with its thinking, and each tool call
+ * with its answer, which pi durable's own words are left out of. One given that no run took yet is
+ * Pi's still (`queued`, in the order given) and is read after them. One passed over (`PASSED`, the
+ * edit that left it out of the context) is read where it stands, as not sent to the agent
+ * (`tooLarge`, with the size its start's request came to and the room it had): no run takes it. An
+ * earlier build's records are read as that build kept them: each message given as data
+ * (`rph.queued`), read where the work took it, at the record of the work that first holds it, which
+ * comes before the request that carries it; one no run took yet where it was given. The run's fixed
+ * context and an empty start are none of the thread's. What the user said last that nothing of the
+ * agent's followed is marked `unanswered` while the thread has no run going (it was stopped before
+ * its run's first call, or the run failed or reached a limit first); the thread's next run takes it,
+ * with it in view. `named`: the ids carry the agent, where a thread has more than one.
  */
-export function talkEntries(records: readonly EntryRecord[], agent: string, named: boolean, going: boolean): TalkEntry[] {
+export function talkEntries(records: readonly EntryRecord[], agent: string, named: boolean, going: boolean, queued: readonly { id: number | string; message: Message; as: string }[] = []): TalkEntry[] {
   const ref: AgentRef = { id: agent, definition: agent };
   const idOf = (entry: EntryRecord, i: number): string => `${named ? `${agent}:` : ""}${entry.id}.${i}`;
   const out: TalkEntry[] = [];
@@ -561,20 +563,35 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
   const given = new Map<string, TalkEntry>();
   const takenAt = new Map<string, number>();
   const passed = passedOf(records);
+  // Each entry passed over by an edit, with what its start's request came to and the room it had.
+  const passedOver = new Map<number, { size: number; room: number }>();
   for (const entry of records) {
     const data = entry.data;
-    if (entry.kind !== VIEW || typeof data !== "object" || data === null || Array.isArray(data) || !Array.isArray(data["placed"])) continue;
+    if (typeof data !== "object" || data === null || Array.isArray(data)) continue;
+    if (entry.kind === PASSED && typeof data["size"] === "number" && typeof data["room"] === "number") for (const edit of entry.edits ?? []) passedOver.set(edit.target as number, { size: data["size"], room: data["room"] });
+    if (entry.kind !== VIEW || !Array.isArray(data["placed"])) continue;
     for (const id of data["placed"]) if (typeof id === "string" && !takenAt.has(id)) takenAt.set(id, entry.id);
   }
+  const asOf = (as: unknown): Partial<TalkEntry & { kind: "user" }> => (as === "follow-up" ? { followUp: true as const } : as === "steer" ? { steer: true as const } : {});
   for (const entry of records) {
     if (entry.kind === INPUT) {
+      const data = typeof entry.data === "object" && entry.data !== null && !Array.isArray(entry.data) ? entry.data : {};
+      if (!ownInput(entry)) continue;
+      const notSent = passedOver.get(entry.id);
       (entry.model ?? []).forEach((message, i) => {
-        if (message.role === "user") out.push({ id: idOf(entry, i), at: timeOf(message), kind: "user", text: textOf(message.content) });
+        if (message.role !== "user" || (Array.isArray(message.content) && message.content.length === 0)) return;
+        out.push({ id: idOf(entry, i), at: timeOf(message), kind: "user", text: textOf(message.content), ...asOf(data["as"]), ...(notSent !== undefined ? { tooLarge: notSent } : {}) });
+      });
+    } else if (entry.kind === UserEntry.kind) {
+      // What was followed up, taken back from Pi's queue as an answer's continuation: Pi places it as a user's message of its own.
+      (entry.model ?? []).forEach((message, i) => {
+        if (message.role !== "user" || (Array.isArray(message.content) && message.content.length === 0)) return;
+        out.push({ id: idOf(entry, i), at: timeOf(message), kind: "user", text: textOf(message.content), followUp: true });
       });
     } else if (entry.kind === QUEUED) {
       const data = entry.data;
       if (typeof data !== "object" || data === null || Array.isArray(data) || typeof data["id"] !== "string") continue;
-      const message = data["message"] as unknown as AgentMessage | undefined;
+      const message = data["message"] as unknown as Message | undefined;
       if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "user") continue;
       const as = data["as"];
       const taken = takenAt.has(data["id"]);
@@ -615,6 +632,9 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (result.isError || CUT_RESULTS.has(result)) call.error = true;
     }
   }
+  // What was given that no run took yet is Pi's still: read after everything, in the order given.
+  const at = out.at(-1)?.at ?? 0;
+  for (const one of queued) if (one.message.role === "user") out.push({ id: `${named ? `${agent}:` : ""}q.${one.id}`, at, kind: "user", text: textOf(one.message.content), ...asOf(one.as) });
   // What the user said last that nothing of the agent's followed, with no run going: no run answered it. One passed over is no run's to answer.
   if (!going) {
     for (let at = out.length - 1; at >= 0; at -= 1) {

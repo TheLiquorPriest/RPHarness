@@ -668,7 +668,7 @@ export interface CompactionView {
   of: "turns" | "run";
   /** The turns it stands for (of earlier turns), oldest first; empty where the entry was written before they were kept. */
   turns: string[];
-  reason?: "would-not-fit" | "refused" | "asked" | "fold";
+  reason?: "would-not-fit" | "background" | "refused" | "asked" | "fold";
   /** The request's size as counted, before and after, in tokens. */
   before?: number;
   after?: number;
@@ -1136,6 +1136,7 @@ export interface RunsOnResolved {
   model: { value: string | null; from: RunSource };
   effort: { value: Effort | null; from: RunSource };
   cacheRetention?: { value: "none" | "short" | "long" | "auto"; from: RunSource };
+  deferred?: { value: "on" | "off" | null; from: RunSource };
   sampling: Record<string, { value: number; from: RunSource }>;
   limits: Partial<Record<keyof DefinitionLimitsView, { value: number | null; from: RunSource }>>;
   jobsAtOnce?: { value: number; from: RunSource };

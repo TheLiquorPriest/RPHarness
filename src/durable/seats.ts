@@ -25,6 +25,7 @@
 // a seat in memory one in memory that goes with it. A file that cannot be opened or written leaves the
 // work going on with none kept there, and is logged; records dropped are logged at the seat's close.
 // A chat's database has one beside it, for the chat; the carry's copies of earlier databases have none.
+import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { openTelemetryStore } from "@earendil-works/chord/telemetry-sqlite/node";
 import { InMemoryTelemetryContext, type TelemetryContext, type TelemetryStore } from "@earendil-works/pi-telemetry";
@@ -37,10 +38,11 @@ import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, Durabl
 import type { DataMisfit } from "../loop/check";
 import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
-import { type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
-import type { SpentAside } from "../loop/types";
+import { type DeadRun, type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
+import type { CompactionTerms, LoopClock, SpentAside } from "../loop/types";
+import type { RetryTerms } from "../model/failure";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
-import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
+import { copyDatabase, copyEarlier, copyShared, openSeatDatabase, SeatHeld } from "./sqlite";
 import { causeWords, errorWords } from "../model/words";
 
 /** A wait for a database a stop ended: an `AbortError` with the code a stopped run carries, and no words of its own. */
@@ -211,6 +213,14 @@ export class Seats {
   latest: SeatSettings;
   /** Reads a user's own settings to open by, each time a database opens: absent, each holder's are taken. */
   settingsOf: ((user: string) => Promise<SeatSettings>) | undefined;
+  /** Reads a user's own terms for making a failed call again (`calls.*`), each time a seat of his opens: what Pi's retries on it are given. Absent: the shipped ones. */
+  retryOf: ((user: string) => Promise<RetryTerms>) | undefined;
+  /** Each user's terms as `retryOf` last read them. */
+  readonly #retries = new Map<string, RetryTerms>();
+  /** Reads a user's own compaction settings (`compaction.*`), each time a seat of his opens (`4.86`). */
+  compactionOf: ((user: string) => Promise<CompactionTerms>) | undefined;
+  /** Each user's compaction terms as `compactionOf` last read them. */
+  readonly #compactions = new Map<string, CompactionTerms>();
 
   /**
    * The chat's earlier root sessions, as the host's store names them: what each open of a chat's
@@ -236,6 +246,34 @@ export class Seats {
   carrying: ((chat: { user: string; chat: string }, progress: CarryProgress) => void) | undefined;
   /** The host's clock, in milliseconds: what a carry stamps. */
   now: () => number = () => Date.now();
+  /** The user's terms for making a failed call again as a seat of his reads them (`SeatOptions.retry`): read again as it opens, and as they were last read meanwhile. */
+  #retryFor(user: string): () => RetryTerms | undefined {
+    const read = this.retryOf;
+    if (read !== undefined)
+      void read(user).then(
+        (terms) => this.#retries.set(user, terms),
+        () => undefined,
+      );
+    return () => this.#retries.get(user);
+  }
+
+  /** The user's compaction terms as a seat of his reads them (`SeatOptions.compaction`): read again as it opens, and as they were last read meanwhile. */
+  #compactionFor(user: string): () => CompactionTerms | undefined {
+    const read = this.compactionOf;
+    if (read !== undefined)
+      void read(user).then(
+        (terms) => this.#compactions.set(user, terms),
+        () => undefined,
+      );
+    return () => this.#compactions.get(user);
+  }
+
+  /** The host's clock, which every seat opens Pi with (`SeatOptions.clock`): what Pi's waits and wakes run on. None: Pi's own. */
+  clock: LoopClock | undefined;
+  /** Default token sizing for estimating cut requests on a user's seats (`charsPerToken`, `pictureTokens`). */
+  tokensOf?: ((user: string) => Promise<{ charsPerToken: number; pictureTokens: number }> | { charsPerToken: number; pictureTokens: number }) | undefined;
+  /** Told whenever a dead run (or a dead job run ended rather than resumed) is made up from Pi's record (`SeatOptions.dead`). */
+  dead?: ((dead: DeadRun, seat: Seat) => Promise<void> | void) | undefined;
   /** The earlier databases these seats tried to carry and could not, since the harness started: each is tried again only where its file or its log changed. */
   readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
@@ -301,6 +339,7 @@ export class Seats {
     this.named = undefined;
     this.outside = undefined;
     this.settingsOf = undefined;
+    this.retryOf = undefined;
     this.ancestors = undefined;
     this.carrying = undefined;
     this.#models = means.models;
@@ -345,10 +384,10 @@ export class Seats {
       }
       const path = telemetryFile(file);
       const log = this.#log;
-      let db: ReturnType<typeof openBunSqlite> | undefined;
+      let db: NodeSqliteDatabase | undefined;
       try {
         // Paced as its database is (`durable.*`), and never held alone, so that a host that only looks reads it while it is written.
-        db = openBunSqlite(path, { synchronous: settings.synchronous, shared: true, ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}), ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}) });
+        db = openSeatDatabase(path, { synchronous: settings.synchronous, shared: true, ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}), ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}) });
         const recorder = await createSqliteTelemetry(db, { retentionMs: kept.keepDays * DAY, maxQueuedSpans: kept.queuedSpans });
         const opened = db;
         // Said once, when it fails: nothing more is stored in the file until the harness starts again.
@@ -812,6 +851,9 @@ export class Seats {
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        retry: this.#retryFor(owner.user),
+        compaction: this.#compactionFor(owner.user),
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
@@ -887,6 +929,7 @@ export class Seats {
       stops = await this.records.stopsOf(owner);
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     }
+    const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
     let open = OPEN.get(file);
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
@@ -902,6 +945,12 @@ export class Seats {
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        user: owner.user,
+        ...(tokens !== undefined ? { tokens } : {}),
+        ...(this.dead !== undefined ? { dead: this.dead } : {}),
+        retry: this.#retryFor(owner.user),
+        compaction: this.#compactionFor(owner.user),
         synchronous: settings.synchronous,
         ...(pageBytes !== undefined ? { pageBytes } : {}),
         ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}),

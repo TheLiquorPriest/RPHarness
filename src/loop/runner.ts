@@ -1,4 +1,4 @@
-// The agent runner: one agent on a seat's loop (§13.2, §13.3), with what RPH adds around pi's loop.
+// The agent runner: one agent on a seat's work (§13.2, §13.3), whose run is Pi Durable's, with what RPH adds as the extension of that run.
 // Per request, in pi's request hook (`prepareRequest`): the run's point before it, which may put
 // something in place of part of what the request carries, and is asked again when the provider
 // refuses the call as too long (§11); the request's context, the same for every request of the work
@@ -19,7 +19,14 @@
 // the moment the work would end, the rules due then as follow-ups. A message that makes no tool call
 // ends the work, unless a rule is due then. A call that failed is made again where trying again can
 // help, as the settings say: what the broken call produced leaves the transcript, and the next try
-// goes on from the end of what the player was shown. Every event goes to the
+// goes on from the end of what the player was shown. Each try is an attempt of Pi Durable's one run
+// of the conversation, whose `onFailedAttempt` asks this runner what follows a failed try: its wait
+// is Pi's durable sleep, so a restart keeps it, and the line the next try goes on under is that
+// try's input in Pi's record; a refused call is carried to the connection for refusals by
+// configuring the conversation inside the same run; a rule's cut ends the call alone, and the run
+// goes on under the rule's line. Pi fixes in its code whether a failure is tried again and how its
+// wait grows, and asks no hook; the hook is given to Pi by a patch of the pinned package, and the
+// policy it answers by (`model/failure.ts`) is the user's settings. Every event goes to the
 // run's trace with the agent and the run it belongs to, and every time the runner writes is the
 // host's clock's; after a stop, nothing but the agent's end. Its start says what its calls are for
 // (`operation`) and what it was handed; each call's start, its request by part (each message
@@ -31,25 +38,52 @@
 // arguments cut short by the length limit, a call its hook blocked, a tool or the gate that threw),
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
-import type { AgentEvent, AgentMessage, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../model/source";
+import type { AgentEvent, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision } from "./types";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
+import type { RetryDecision } from "@earendil-works/pi-durable";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
-import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
+import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { type ToolChanges, toolChangesOf } from "../model/tool-changes";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
+import { type CallStamp, stamp, stampOf } from "../durable/spent";
 import { PlaceLine } from "./line";
 import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
+import { sentOf } from "../durable/edits";
+import type { RunCompactor } from "../sessions/compact";
+
+/** Sentinel error thrown from `#gate` when an asked overflow compaction placed no summary and rescue made no room: ends the stint cleanly as provider-refused (`failure: "model"`). */
+class ProviderRefused extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+/** Normalizes `RunnerOptions.opening` / `instructions` into the `LoopOpening` stored in Pi's `SystemEntry` `sections`. */
+function loopOpeningOf(o: Pick<RunnerOptions, "instructions" | "opening">): LoopOpening {
+  if (o.opening !== undefined) return o.opening;
+  const trimmed = o.instructions?.trimEnd() ?? "";
+  return { first: true, baseline: trimmed.trim() === "" ? [] : [{ key: "opening", text: trimmed }] };
+}
+
+/** The joined baseline text of a `LoopOpening`, matching Pi's `getSystemMessageText` byte-for-byte. */
+function openingTextOf(opening: LoopOpening): string {
+  return opening.baseline
+    .map((s) => s.text.trimEnd())
+    .filter((t) => t.trim() !== "")
+    .join("\n\n");
+}
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
 export function openingBlock(instructions: string | undefined, tools: readonly LoopTool[]): SystemMessage | undefined {
@@ -64,13 +98,17 @@ export function openingBlock(instructions: string | undefined, tools: readonly L
  * for one already made); a start that goes on from earlier work is weighed as its first request is
  * about to go (`WorkOptions.room`).
  */
-export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): number {
-  return requestOf(openingBlock(o.instructions, o.tools ?? []), o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
+export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "opening" | "tools" | "context" | "prefill" | "terms">, start: readonly Message[], charsPerToken: number): number {
+  const loopOpening = loopOpeningOf(o);
+  const text = openingTextOf(loopOpening);
+  return requestOf(openingBlock(text === "" ? undefined : text, o.tools ?? []), loopOpening.first, o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
 }
 
 /** A first request's tokens, from its parts as a runner lays them. */
-function requestOf(opening: SystemMessage | undefined, context: readonly AgentMessage[], start: readonly AgentMessage[], prefill: AgentMessage | undefined, charsPerToken: number, pictureTokens: number): number {
-  const request = [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])];
+function requestOf(opening: SystemMessage | undefined, first: boolean, context: readonly Message[], start: readonly Message[], prefill: Message | undefined, charsPerToken: number, pictureTokens: number): number {
+  const request = first
+    ? [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])]
+    : [...context, ...(opening !== undefined ? [opening] : []), ...start, ...(prefill !== undefined ? [prefill] : [])];
   return requestTokens(request as Message[], charsPerToken, pictureTokens);
 }
 
@@ -147,24 +185,26 @@ export interface RunnerOptions {
    */
   cacheSession?: string;
   /** The effort each request is made with, where its settings give none. */
-  thinkingLevel?: ThinkingLevel;
+  thinkingLevel?: ModelThinkingLevel;
   /** The level its effort is set to (its definition's, a setting's or its connection's), which its model is sent, or the nearest it has (`thinkingLevel`) where it has none so high: for the record. */
   effortSet?: Effort;
   /** Its instructions, as its definition and the files it reads give them: with its tools, the opening block every request carries first. */
   instructions?: string;
+  /** Structured opening sections stored in Pi's `SystemEntry` `sections` (over `instructions`). */
+  opening?: LoopOpening;
   /**
    * The run's fixed context (§10.2), which every request carries right after the opening block and
    * ahead of the agent's own work: a lead's prompt, what its session carries and its briefing; a
    * sub-agent's or a job's brief. The same for every request of its work, but where the run's point
    * puts something in place of part of it.
    */
-  context?: AgentMessage[];
+  context?: Message[];
   /**
    * A prefilled start the model goes on from (§10.2), laid after the agent's own work in each request
    * of a stretch that holds no answer of the model's yet, and kept in neither its transcript nor its
    * fixed context: a standing writer's, whose session keeps no turn's prompt.
    */
-  prefill?: AgentMessage;
+  prefill?: Message;
   tools?: LoopTool[];
   /** Whether a tool it does not hold is within its reach through `tool_use`, by its name: a call of it by name is answered so. None: no name is. */
   reachable?(name: string): boolean;
@@ -173,8 +213,12 @@ export interface RunnerOptions {
   texts: RunnerTexts;
   /** The model, effort, sampling and longest answer of each model call, decided before that request alone. */
   settings?(request: CallRequest): CallSettings | undefined;
-  /** The run's point before each request (§11). None: each request goes out as set, and nothing waits. */
+  /** The run's point before each request (window changes and rescue). None: each request goes out as set, and nothing waits. */
   point?: RequestPoint;
+  /** Pi Durable compaction for this agent's run (`4.86`). Absent on uncompacted runs (`Q9`). */
+  compaction?: RunCompactor;
+  /** Overflow retry limit for unit tests using a custom `point` without `compaction`. */
+  overflowTries?: number;
   /** Its own limits, counted afresh for each stretch of its work (each a `delegate` or an `agent_message` starts); the run's limits (`turn`) count over all of them. */
   limits?: AgentLimits;
   /** The budget it counts against besides its own: its turn's or its job's, with every budget above that one. */
@@ -196,19 +240,11 @@ export interface RunnerOptions {
   /** Keeps what its calls are sent, where the user's setting asks for it; none keeps nothing. */
   keep?: KeepRequest;
   /**
-   * What of its opening block no longer stands, in the words it is told it (§5.2, R-128): asked
-   * before each request once it has made a call. When that is something other than it last said, it
-   * goes into the agent's work as a message, so an agent that goes on past an edit (a job's agent, a
-   * sub-agent continued) is told the file's new text in its next message, as the lead is in its next
-   * briefing.
-   */
-  changed?(): Promise<string>;
-  /**
    * What is handed to it again before a request, once it has made a call (a file pinned for it that
    * changed since it was handed it, 4.103): a message that goes into its work after all its work so
    * far, so that the start of its requests does not move; none where nothing is.
    */
-  again?(): Promise<AgentMessage | undefined>;
+  again?(): Promise<Message | undefined>;
   /** A judging model's run (§5.4): the question rule it answers and the agent whose message it judges, which its start record names. */
   judges?: { rule: string; agent: string };
   /** What its calls are for, which its start record names and its run's usage is split by (`agent_started.operation`); none in a runner made bare. */
@@ -253,13 +289,21 @@ export interface RunnerOptions {
    */
   atRunEnd?(): Promise<string | undefined>;
   /** The loop its work runs on: a seat's, over a conversation pi durable keeps or holds in memory (`src/durable/`). */
-  loop: LoopMaker;
+  loop: WorkMaker;
   /**
    * What its calls go on once one was refused under its provider's policy and its retries are spent
    * (`calls.refusalFallback`): another connection, its model, its effort; or why none could be had.
    * Asked once in the agent's life: from then on every call of its goes there. None: a refused call
    * whose retries are spent ends the work.
    */
+  /** Whether this run's calls may ask for a lower-price deferred answer when nothing waits right away (`4.111`). */
+  deferred?: boolean;
+  /** Per-agent definition deferred override (`config.yml` `deferred`), resolved for this run (`4.111`). */
+  agentDeferred?: "on" | "off";
+  /** Whether the initial underlying model/provider supports `fetchDeferred` (`AgentModel.canDefer`). */
+  canDefer?: boolean;
+  /** Optional job clock pause callback (`pauseClock`), paused while a deferred call waits in `poll` (`4.111 (d)`). */
+  pauseClock?: () => () => void;
   fallback?(): Promise<RunsOn | { error: string }>;
 }
 
@@ -268,16 +312,16 @@ export interface ForkSource {
   /** What the agent was made with: its model, its instructions, its tools and the rest, which make a fork's opening block the same. */
   options: RunnerOptions;
   /** Its run's fixed context, as the run's point last left it. */
-  context: AgentMessage[];
+  context: Message[];
   /** Its own work up to and with the answer that made the call. */
-  work: AgentMessage[];
+  work: Message[];
   /** Every call that answer made, by its id and tool, in order: a fork's request answers each, as a provider needs every call answered. */
   calls: { id: string; tool: string }[];
 }
 
 export type WorkInput =
   /** Messages a run's first work starts from, as its own: each request carries them after the run's fixed context. None where that context is all the agent is given. */
-  | { messages: AgentMessage[] }
+  | { messages: Message[] }
   /** A message for an agent that stopped: the answer to its question when it asked one, else a message of its own. */
   | { message: string }
   /** The work goes on from its transcript as it stands, a run of its loop already under way included: a seat's agent after its storage was opened again. */
@@ -316,7 +360,7 @@ export interface StartRoom {
    * staying). None: the start adds nothing (a helper gone on with starts from its work as its
    * session kept it).
    */
-  added?: "start" | readonly AgentMessage[];
+  added?: "start" | readonly Message[];
 }
 
 export interface Work {
@@ -361,6 +405,8 @@ interface Stint {
   callStartedAt: number;
   /** What the call under way was sent: the request a provider's count of it is a count of. */
   callSent: readonly Message[];
+  /** Whether the run was taken up under its own run id (`resume` input): numbering continues on it. */
+  readonly resumed: boolean;
   /** The limit on one call's time, while the call is under way. */
   callTimer?: unknown;
   /** Tokens of what the model reads of this batch's calls, not yet in the transcript, by call id. */
@@ -447,7 +493,7 @@ interface Stint {
   resent: number;
   /** How many times in a row a call that failed was made again: an answer that ends whole ends the row. */
   retried: number;
-  /** What the model layer knew of the call under way's failure (`call_facts`), until the run sorts it. */
+  /** What the model layer knew of the call under way's failure, as its failed answer carries it (`FACTS`), until the run sorts it. */
   facts?: FailureFacts;
   /**
    * Pi's verdict on the answer the last call ended with (`isContextOverflow`, given its model's
@@ -483,6 +529,24 @@ interface Stint {
    */
   failure?: string;
   asked?: { call: string; question: JsonValue };
+  /** Remaining run time ceiling (`limits.seconds`), active milliseconds elapsed, and when the active timer last resumed (`4.111`). */
+  timeBudget?: number;
+  timeActiveMs: number;
+  timerStartedAt: number;
+  /** Releases the outer job clock pause while waiting on a deferred poll (`4.111 (d)`). */
+  resumeClock?: () => void;
+  /** Set while the current call is queued asynchronously with the provider (`call_deferred` -> terminal poll or fallback). */
+  deferring?: { since: number };
+  /** Set once a deferred poll resolved terminally, for `call_ended.deferred` (`4.111`). */
+  deferredResolved?: { waitedMs: number; billed: boolean };
+  /** Set once a timed-out deferred call fell back to an immediate request, for `call_ended.deferred` (`4.111 (c)`). */
+  deferredFallback?: { waitedMs: number };
+  /** Set when `#overflow` asked Pi Durable for `compact: true`, cleared at `#gate` once compaction settles. */
+  overflowAsked?: { rescued: boolean; refused: string; failure: CallFailure; stop?: string };
+  /** True when `beforeCompact` placed a summary or made room (rescue / earlier turns) during an asked overflow compaction. */
+  overflowMadeRoom?: boolean;
+  /** Set when `#overflow` deferred Call-1 earlier-turns compaction until `#gate` after Pi's `delayMs` sleep. */
+  overflowEarlier?: { rescued: boolean; refused: string; failure: CallFailure; stop?: string };
   last?: AssistantMessage;
   timer?: unknown;
 }
@@ -490,7 +554,7 @@ interface Stint {
 export class AgentRunner {
   readonly agent: AgentRef;
   readonly #o: RunnerOptions;
-  readonly #pi: AgentLoop;
+  readonly #pi: AgentWork;
   readonly #clock: LoopClock;
   /** Its own limits' count, for the stretch of work under way (or the next). */
   #budget: Budget;
@@ -510,6 +574,8 @@ export class AgentRunner {
   readonly #claimed = new Set<string>();
   /** Whether the tools its work holds as loaded were found again in this process (`#reload`). */
   #reloaded = false;
+  /** Run-level compaction adopted from Pi Durable, awaiting emission at the first request actually carrying it (`Q11`). */
+  #pendingCompaction: { summary: string; reason: "would-not-fit" | "background" | "refused" | "asked"; before: number } | undefined;
   /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
   #rowRead = false;
   /** Its tools by name, as the model was told them. */
@@ -523,14 +589,16 @@ export class AgentRunner {
   readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
-  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentLoop.declared`). The run's point never touches it (R-119). */
+  /** The normalized opening sections stored in Pi's `SystemEntry` `sections`. */
+  readonly #loopOpening: LoopOpening;
+  /** The opening block laid first by Pi (`first: true`), updated when Pi lays the baseline `SystemEntry`. The run's point never touches it (R-119). */
   #opening: SystemMessage | undefined;
+  /** For a `first: false` writer, its opening block for token estimation (`startTokens`, `#atPoint`). */
+  readonly #writerOpening: SystemMessage | undefined;
   /** Its opening declares the tools as its loop's engine resolves them. */
   #declared = false;
   /** The run's fixed context (`RunnerOptions.context`), as the run's point last left it. */
-  readonly #context: AgentMessage[];
-  /** What `changed` last said: the same is not told twice. */
-  #told = "";
+  readonly #context: Message[];
   /** The settings decided for the request being prepared, which its call goes out with. */
   #settings: CallSettings = {};
   /** The provider's count of the last request it counted: an estimate of a later request starts from it. */
@@ -567,7 +635,7 @@ export class AgentRunner {
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
-    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
+    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}), ...(options.canDefer !== undefined ? { canDefer: options.canDefer } : {}) };
     this.#clock = options.trace.clock;
     this.#count = { terms: options.terms, connection: options.connection };
     options.trace.counts(options.agent.id, this.#count);
@@ -588,17 +656,39 @@ export class AgentRunner {
         alongside.push(heldOf(more));
       }
     }
-    this.#opening = openingBlock(options.instructions, options.tools ?? []);
+    this.#loopOpening = loopOpeningOf(options);
+    const openingText = openingTextOf(this.#loopOpening);
+    const initialBlock = openingBlock(openingText === "" ? undefined : openingText, options.tools ?? []);
+    this.#opening = this.#loopOpening.first ? initialBlock : undefined;
+    this.#writerOpening = this.#loopOpening.first ? undefined : initialBlock;
     this.#context = [...(options.context ?? [])];
-    // Its opening block, its tools and the run's fixed context go with each request from pi's request
-    // hook (`#prepare`), never through pi's state: pi's transcript holds only the agent's own work, and
-    // pi declares no tool into it.
+    // Its opening block lives in Pi's `SystemEntry` `sections`, and the run's fixed context and work
+    // go with each request as its seat lays them (`LoopOptions.laid`): a seat writes the baseline
+    // `SystemEntry`, fixed context and what the gate put in place into its conversation's record,
+    // and lays each request directly from it.
     const made: LoopOptions = {
-      initialState: {
-        model: options.model,
-        ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
-      },
+      model: options.model,
+      ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
+      opening: this.#loopOpening,
       prepareRequest: () => this.#prepare(),
+      failedAttempt: (earlier, compactable) => this.#failedAttempt(earlier, compactable),
+      ...(options.compaction !== undefined
+        ? {
+            compaction: {
+              terms: options.compaction.terms,
+              beforeCompact: (input) => this.#beforeCompact(input),
+              adopted: (info) => this.#adoptCompaction(info),
+              unplaced: (info) => options.compaction!.unplaced(info.of, info.reason, info.before),
+            } satisfies LoopCompaction,
+          }
+        : {}),
+      gate: () => this.#gate(),
+      laid: () => ({ fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
+      laidOpening: (opening) => {
+        if (this.#loopOpening.first) this.#opening = opening;
+      },
+      kept: () => this.#o.point?.kept?.(),
+      restarted: (partial) => this.#restarted(partial),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
       // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
       sessionId: options.cacheSession ?? options.session,
@@ -607,6 +697,20 @@ export class AgentRunner {
       identity: { attribution: null },
       // The count its requests are made at, as it stands when asked: a seat gives it Pi Durable with the model its conversation is configured to.
       estimate: () => estimateAt(this.#ratio(), this.#o.terms.pictureTokens),
+      stamp: {
+        run: options.trace.run,
+        scope: options.trace.scope,
+        agent: options.agent,
+        ...(options.operation !== undefined ? { operation: options.operation } : {}),
+        connection: options.connection,
+        ...(this.#opening !== undefined ? { openingTokens: requestTokens([this.#opening], options.terms.charsPerToken, options.terms.pictureTokens) } : {}),
+      },
+      deferred: {
+        policy: () => this.#deferredPolicy(),
+        onDeferred: (message) => this.#onDeferred(message),
+        onResolved: (message) => this.#onDeferredResolved(message),
+        onFallback: (info) => this.#onDeferredFallback(info),
+      },
     };
     const calls: LoopCalls = {
       before: (callId, tool, args, signal, pass) => this.#before(callId, tool, args, signal, pass),
@@ -683,7 +787,7 @@ export class AgentRunner {
   }
 
   /** Its own work as it stands: pi's transcript, which holds neither the opening block nor the run's fixed context. */
-  get transcript(): readonly AgentMessage[] {
+  get transcript(): readonly Message[] {
     return this.#pi.state.messages;
   }
 
@@ -708,8 +812,8 @@ export class AgentRunner {
    * prefilled start. What a writer's later part, which nothing sums up, is checked against before it
    * is started.
    */
-  startTokens(start: readonly AgentMessage[]): number {
-    return requestOf(this.#opening, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
+  startTokens(start: readonly Message[]): number {
+    return requestOf(this.#opening ?? this.#writerOpening, this.#loopOpening.first, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
   }
 
   /** Whether pi's loop has settled: nothing streaming, no tool running. */
@@ -725,13 +829,17 @@ export class AgentRunner {
       const asked = this.#asked;
       if (asked !== undefined) {
         this.#answer(asked, input.message);
-        first = () => this.#pi.continue();
+        first = () => this.#pi.run();
       } else {
         const message = this.#message([input.message], "brief");
         first = () => this.#open(stint, [message]);
       }
     } else if ("resume" in input) {
-      first = () => this.#pi.continue();
+      first = async () => {
+        const past = await this.#pi.stampedCalls?.(this.#o.trace.run, this.agent.id);
+        if (past !== undefined) this.#calls = Math.max(this.#calls, past);
+        await this.#pi.run();
+      };
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#open(stint, input.messages);
@@ -757,6 +865,7 @@ export class AgentRunner {
       callText: "",
       callThinking: "",
       callStartedAt: 0,
+      resumed: "resume" in input,
       callSent: [],
       reading: new Map(),
       callFrom: 0,
@@ -799,8 +908,12 @@ export class AgentRunner {
       hooked: false,
       estimated: false,
       unreported: undefined,
+      timeActiveMs: 0,
+      timerStartedAt: 0,
       ...(options.room !== undefined ? { room: options.room } : {}),
     };
+    if (this.#o.limits?.time !== undefined) stint.timeBudget = this.#o.limits.time;
+    stint.timerStartedAt = stint.startedAt;
     this.#stint = stint;
     this.#begun.resolve();
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
@@ -826,12 +939,7 @@ export class AgentRunner {
       // Its work goes on where its database kept it, after RPH started again (build 2), or where a run the host went on with left it.
       ...("resume" in input || options.resumed === true ? { resumed: true as const } : {}),
     });
-    const time = this.#o.limits?.time;
-    if (time !== undefined) {
-      stint.timer = this.#clock.setTimeout(() => {
-        this.#halt(stint, { status: "limit", hit: { limit: "time", per: "agent", max: time, value: this.#clock.now() - stint.startedAt, agent: this.agent } });
-      }, time);
-    }
+    if (stint.timeBudget !== undefined) this.#resumeRunTimer(stint);
     void this.#drive(stint, first);
     return { done: promise, stop: () => this.#halt(stint, { status: "stopped" }) };
   }
@@ -847,11 +955,11 @@ export class AgentRunner {
   }
 
   /** A stretch's first call: what starts it, then the text of each rule due at a run's start (`at: run-start`), each as a rule's message. */
-  async #open(stint: Stint, messages: AgentMessage[]): Promise<void> {
+  async #open(stint: Stint, messages: Message[]): Promise<void> {
     const due = (await this.#o.runStart?.due({ agent: this.agent, call: this.#calls })) ?? [];
     if (stint.halt !== undefined) return;
     for (const fired of due) this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "remind" } });
-    await this.#pi.prompt([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
+    await this.#pi.run([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
   }
 
   /** A fresh count of its own limits, counted into the run's budget too. */
@@ -875,48 +983,128 @@ export class AgentRunner {
     if (stint !== undefined) this.#halt(stint, { status: "limit", hit });
   }
 
+  /**
+   * A stretch of work: its first call, and Pi's run that it starts, to its end. Every try of a call is
+   * inside that run (`#failedAttempt`): nothing here starts a second run after a failure or a cut.
+   */
   async #drive(stint: Stint, first: () => Promise<void>): Promise<void> {
-    let next: (() => Promise<void>) | undefined = first;
     let failure: string | undefined;
-    while (next !== undefined) {
-      try {
-        await this.#follow();
-        await next();
-      } catch (error) {
-        failure = error instanceof Error ? error.message : String(error);
-      }
-      failure ??= stint.failure;
-      next = undefined;
+    try {
+      await this.#follow();
+      await first();
+    } catch (error) {
+      if (!(error instanceof ProviderRefused)) failure = error instanceof Error ? error.message : String(error);
+    }
+    this.#finish(stint, failure ?? stint.failure);
+  }
+
+  /**
+   * After a failed try of its run (Pi's `onFailedAttempt`), what follows it, with the tries before it
+   * in this row as Pi's record of the run keeps them (`earlier`, oldest first): what the try produced
+   * leaves the work, and the next try is made after the wait Pi sleeps, under the line its input
+   * carries. A call a rule cut goes on at once under the rule's text and the line that says where the
+   * player's view ends (§5.4); a request too long for its model is the run's point's to make room for
+   * (`#resend`); any other failure, and one too long that is not sent again, is made again as the
+   * settings say, or carried to the connection for refusals, or ends the work under its kind
+   * (`#retry`). Nothing follows a stopped work, or one whose request hook failed.
+   */
+  async #failedAttempt(earlier: readonly AssistantMessage[], compactable: boolean): Promise<RetryDecision> {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined || stint.failure !== undefined) return { retry: false };
+    try {
       const cut = stint.cut;
-      if (cut === undefined) {
-        try {
-          if (failure === undefined && stint.halt === undefined) {
-            // What broke the call, judged once: a request too long for its model (refused, or cut to fit) is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind.
-            const broke = this.#broke(stint);
-            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure, broke.stop) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop)));
-          }
-        } catch (error) {
-          failure = error instanceof Error ? error.message : String(error);
-        }
+      if (cut !== undefined) {
+        // The call a rule stopped leaves no trace in the work, whatever the provider had sent before the match was read: its words, its calls.
+        stint.cut = undefined;
+        this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
+        const shown = this.#o.channel?.tail() ?? "";
+        const goOn = this.#o.texts.continueAfterRule({ shown, ...this.#o.channel?.marks });
+        return await this.#again(stint, 0, this.#message(goOn === "" ? [cut.text] : [cut.text, goOn], "rule"));
+      }
+      const broke = this.#broke(stint);
+      if (broke === undefined) return { retry: false };
+      // The row's counts as Pi's record of the run's tries says them: a restart that took the run up in the middle of its row counts on from where it stood.
+      const row = this.#rowOf(earlier);
+      stint.retried = row.retried;
+      stint.resent = row.resent;
+      stint.before = row.before;
+      if (row.fellBack) this.#fellBack = true;
+      const overflowed = broke.failure.kind === "too-long" ? await this.#overflow(stint, broke.failure, broke.stop, compactable) : undefined;
+      return overflowed ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop));
+    } catch (error) {
+      stint.failure = error instanceof Error ? error.message : String(error);
+      return { retry: false };
+    }
+  }
+
+  /**
+   * A request a restart cut is made again now, at once, by the run taken up after the restart: told as
+   * a failed call of its own kind (`restarted`), made again with no wait, outside the count of retries
+   * and with no switch; where in it the restart cut it, by what Pi kept of its answer (none: before any
+   * of it came). It is numbered as the call made again in its place.
+   */
+  #restarted(partial: AssistantMessage | undefined): void {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined) return;
+    const piece = partial?.content.at(-1);
+    const at: CallBreakPoint = piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
+    const prior = partial !== undefined ? stampOf(partial) : undefined;
+    const call = stint.resumed ? (partial !== undefined && prior !== undefined ? (this.#calls = Math.max(this.#calls, prior.call)) : (this.#calls += 1)) : this.#calls + 1;
+    this.#emit(stint, { kind: "call_failed", call, failure: "restarted", words: "", at, tries: 1, retries: 0, retried: true, wait: 0 });
+  }
+
+  /**
+   * The counts of a row of tries, from the tries before the one that just failed, as Pi's record of the
+   * run keeps them (each failed answer with what the model layer knew of it, `FACTS`), each sorted as
+   * the decision after it sorted it: how many were sent again as too long (`resent`), how many times
+   * the call was made again on the connection it is on now (`retried`) and on the one before it
+   * (`before`), and whether a refusal carried it to the connection for refusals (`fellBack`). A call
+   * a rule cut and one a restart cut (each ended `aborted`) count in none of them.
+   */
+  #overflowTries(): number {
+    return this.#o.overflowTries ?? this.#o.compaction?.terms.overflowTries ?? 0;
+  }
+
+  #rowOf(earlier: readonly AssistantMessage[]): { retried: number; resent: number; before: number; fellBack: boolean } {
+    const terms = this.#o.terms.retry;
+    const triesLimit = this.#overflowTries();
+    let retriedCount = 0;
+    let resent = 0;
+    let before = 0;
+    let fellBack = false;
+    for (const answer of earlier) {
+      if (answer.stopReason !== "error") continue;
+      const failure = this.#failureOf(answer);
+      if (failure.kind === "too-long" && triesLimit > 0 && resent < triesLimit) {
+        resent += 1;
         continue;
       }
-      // The call a rule stopped leaves no trace in the transcript, whatever the provider had sent
-      // before pi's loop read the match: its words, its calls, and pi's answers to them.
-      stint.cut = undefined;
-      this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-      if (stint.halt !== undefined || failure !== undefined) continue;
-      // The agent goes on under the rule's text and the line that says where the player's view ends (§5.4).
-      const shown = this.#o.channel?.tail() ?? "";
-      const goOn = this.#o.texts.continueAfterRule({ shown, ...this.#o.channel?.marks });
-      const message = this.#message(goOn === "" ? [cut.text] : [cut.text, goOn], "rule");
-      next = () => this.#pi.prompt(message);
+      if (terms === undefined) continue;
+      const retries = retriesOf(terms, failure, factsOn(answer)?.retries);
+      if (retried(terms, failure, retriedCount, retries)) retriedCount += 1;
+      else if (failure.kind === "refused" && !fellBack && this.#o.fallback !== undefined) {
+        before += retriedCount + 1;
+        retriedCount = 0;
+        fellBack = true;
+      }
     }
-    this.#finish(stint, failure);
+    return { retried: retriedCount, resent, before, fellBack };
+  }
+
+  /** What broke a failed answer, as `#broke` sorts the one the last call ended with: by its words, what the model layer knew of it, and Pi's verdict on it. */
+  #failureOf(answer: AssistantMessage): CallFailure {
+    const facts = factsOn(answer) ?? {};
+    const model = this.#settings.model ?? this.#on.model;
+    const overflow = factsOn(answer) !== undefined ? facts.overflow === true : isContextOverflow(answer, model.contextWindow > 0 ? model.contextWindow : undefined);
+    const stop = answer.rawStopReason ?? facts.stop;
+    return failureOf(answer.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(overflow ? { overflow: true } : {}) }, this.#o.terms.retry);
   }
 
   #finish(stint: Stint, failure: string | undefined): void {
     if (stint.timer !== undefined) this.#clock.clearTimeout(stint.timer);
     if (stint.callTimer !== undefined) this.#clock.clearTimeout(stint.callTimer);
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
     // pi's own words for calls the work ended before their step finished: recorded as they are.
     for (const [id, { tool, made, ms }] of stint.reworded) this.#ended(stint, id, tool, made, true, ms);
     stint.reworded.clear();
@@ -1104,17 +1292,20 @@ export class AgentRunner {
   }
 
   /**
-   * pi's request hook, before every request (§13.3): the run's point first, where it has one; then
-   * the request's context, the same for every request of the work (the opening block, the run's fixed
-   * context, the agent's own work), and the call's model, effort, sampling and longest answer,
-   * decided for this request alone.
+   * pi's gate before every request (a seat's `beforeTurn`, §13.3): every step that changes what the
+   * request carries, done before the request is laid from the conversation's record, so that what
+   * it put in place is written there first: the owner's hold and words, a change told, what is handed
+   * again, the run's point, the room of a start, and the tools its model is offered now.
    */
-  async #prepare(): Promise<AgentRequestUpdate> {
+  async #gate(): Promise<void> {
     const stint = this.#stint;
     try {
       // The tools its requests declare are its loop's, as its engine resolves them; they never change over its life.
       if (!this.#declared && this.#pi.declared !== undefined) {
-        this.#opening = createInitialSystemMessage(this.#o.instructions, await this.#pi.declared());
+        if (this.#loopOpening.first) {
+          const text = openingTextOf(this.#loopOpening);
+          this.#opening = createInitialSystemMessage(text === "" ? undefined : text, await this.#pi.declared());
+        }
         this.#declared = true;
       }
       const hold = this.#o.trace.hold;
@@ -1124,12 +1315,45 @@ export class AgentRunner {
         const own = stint.halt === undefined ? hold.agent?.(this.agent, this.#o.trace.scope) : undefined;
         if (own !== undefined) await this.#held(stint, own);
       }
-      const changed = this.#o.changed;
-      if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
       const again = this.#o.again;
       if (stint !== undefined && again !== undefined && stint.halt === undefined && this.#calls > 0) {
         const handed = await again();
         if (handed !== undefined) this.#pi.state.messages = [...this.#pi.state.messages, handed];
+      }
+      // Asked overflow compaction that placed no summary and had no rescue room: end cleanly as provider-refused (`Q2`).
+      if (stint !== undefined && stint.overflowAsked !== undefined && stint.halt === undefined) {
+        const asked = stint.overflowAsked;
+        stint.overflowAsked = undefined;
+        const madeRoom = stint.overflowMadeRoom === true;
+        stint.overflowMadeRoom = false;
+        if (!madeRoom && !asked.rescued) {
+          stint.broke = { failure: asked.failure.kind, tries: stint.before + stint.resent };
+          throw new ProviderRefused(asked.refused);
+        }
+      }
+      // Call-1 overflow with earlier turns: deferred here so Pi's `delayMs` sleep finishes before any summary call.
+      if (stint !== undefined && stint.overflowEarlier !== undefined && stint.halt === undefined) {
+        const earlierAsk = stint.overflowEarlier;
+        stint.overflowEarlier = undefined;
+        const tokens = requestTokens(this.#prefilled(stint, this.#request()), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
+        const done = await untilAborted(
+          this.#o.compaction?.compactEarlier({
+            fixed: this.#context,
+            work: this.#pi.state.messages,
+            tokens,
+            ...(this.#o.point?.window !== undefined ? { window: this.#o.point.window } : {}),
+            signal: stint.stopped.signal,
+          }) ?? Promise.resolve(undefined),
+          stint.stopped.signal,
+        );
+        if (stint.halt === undefined) {
+          if (done !== undefined) {
+            this.#replaceFixed(done.replaces, done.message);
+          } else if (!earlierAsk.rescued) {
+            stint.broke = { failure: earlierAsk.failure.kind, tries: stint.before + stint.resent };
+            throw new ProviderRefused(earlierAsk.refused);
+          }
+        }
       }
       const point = this.#o.point;
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
@@ -1147,8 +1371,6 @@ export class AgentRunner {
           throw new Error(room.refused(start));
         }
       }
-      // The rules on what it writes, as the files stand at the start of this call.
-      await this.#o.stream?.fresh?.();
       // The tools loaded by search that its model is offered now are what its work declares: one loaded or brought back since its last request, or one a handoff or a summary left out, is declared after its work so far; one let go is taken away there; one whose declaration is no longer what the work declares (its host changed it) is taken away and declared again as it stands now.
       if (this.#loads) {
         const declared = this.#declaredInWork();
@@ -1163,11 +1385,27 @@ export class AgentRunner {
         const notes = removed.flatMap((name) => this.#letGo.get(name)?.line ?? []).join("\n");
         if (added.length > 0 || removed.length > 0) this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: notes, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed.map((name) => ({ name })) } : {}), timestamp: this.#clock.now() }];
       }
+    } catch (error) {
+      if (!(error instanceof ProviderRefused) && stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  }
+
+  /**
+   * pi's request hook, before every request, after its gate (`#gate`): the call's model, effort,
+   * sampling and longest answer, decided for this request alone; and the request's context, the same
+   * for every request of the work (the opening block, the run's fixed context, the agent's own work).
+   */
+  async #prepare(): Promise<AgentRequestUpdate> {
+    const stint = this.#stint;
+    try {
+      // The rules on what it writes, as the files stand at the start of this call.
+      await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
       return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
-      if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
+      if (!(error instanceof ProviderRefused) && stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
     }
   }
@@ -1192,16 +1430,8 @@ export class AgentRunner {
     }
   }
 
-  /** What of its opening block no longer stands, when it is news: a message in its work. */
-  async #tellChanged(changed: () => Promise<string>): Promise<void> {
-    const text = await changed();
-    if (text === this.#told) return;
-    this.#told = text;
-    if (text !== "") this.#pi.state.messages = [...this.#pi.state.messages, this.#message([text], "reminder")];
-  }
-
   /** The request as it would go now: the opening block, the run's fixed context, then the agent's own work. */
-  #request(): AgentMessage[] {
+  #request(): Message[] {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
   }
 
@@ -1216,7 +1446,7 @@ export class AgentRunner {
   }
 
   /** The request with the prefilled start after it, while the stretch under way holds no answer of the model's: what the model's first answer of the stretch goes on from. */
-  #prefilled(stint: Stint | undefined, messages: AgentMessage[]): AgentMessage[] {
+  #prefilled(stint: Stint | undefined, messages: Message[]): Message[] {
     const prefill = this.#o.prefill;
     if (prefill === undefined || stint === undefined || this.#pi.state.messages.slice(stint.from).some((message) => message.role === "assistant")) return messages;
     return [...messages, prefill];
@@ -1232,7 +1462,7 @@ export class AgentRunner {
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
     // The model layer's own estimate of the whole request as it is sent, the tools its opening block declares and a prefilled start it goes on from included, as its limits count it.
-    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -1261,7 +1491,7 @@ export class AgentRunner {
    * the request, crosses from the fixed context into the agent's own work, overlaps another, or parts
    * a tool call from its result puts nothing in place: the work fails on it.
    */
-  #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly AgentMessage[], from: number, to: number): void {
+  #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly Message[], from: number, to: number): void {
     // From the end of the request back: of two that begin together (an empty fixed context's span, and one of the work after it), the one that reaches further first.
     const ordered = [...spans].sort((a, b) => b.from - a.from || b.to - a.to);
     let end = messages.length;
@@ -1274,7 +1504,7 @@ export class AgentRunner {
     }
     const work = this.#pi.state.messages.slice();
     // What a span puts in place that the request did not hold stands for the agent's older work, unless whoever made it marked it otherwise.
-    const held = new Set<AgentMessage>(messages);
+    const held = new Set<Message>(messages);
     for (const span of ordered) {
       if (span.to <= to) {
         this.#context.splice(span.from - from, span.to - span.from, ...span.messages);
@@ -1294,9 +1524,10 @@ export class AgentRunner {
   /**
    * What broke the stint's last call, judged once for its resend or its retry, its connection's own
    * count of retries, and its provider's own reason for the stop, where it gave one (the answer's, else
-   * the model layer's): a failure, by `failureOf` with what the model layer knew of it and Pi's verdict
-   * on the answer (`Stint.overflow`); an answer its provider cut to fit and stopped at length with
-   * nothing written, a request too long whose refusal names no number. Undefined for any other answer.
+   * the model layer's): a failure, by `failureOf` with what the model layer knew of it (the facts the
+   * failed answer carries, `FACTS`) and Pi's verdict on the answer (`Stint.overflow`), an answer its
+   * provider cut to fit among them, which the connection's stream ended as a request too long with no
+   * words. Undefined for any other answer.
    */
   #broke(stint: Stint): { failure: CallFailure; retries: number | undefined; stop?: string } | undefined {
     const last = stint.last;
@@ -1305,7 +1536,6 @@ export class AgentRunner {
     if (last === undefined) return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
     const stop = last.rawStopReason ?? facts.stop;
-    if (last.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined, ...(stop !== undefined ? { stop } : {}) };
     if (last.stopReason !== "error") return undefined;
     return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }, this.#o.terms.retry), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
@@ -1320,10 +1550,10 @@ export class AgentRunner {
    * policy is kept whole where the settings ask it, and once its own tries are spent goes on the
    * connection for refusals where one is named (`#fallBack`). Gives the work that sends it again.
    */
-  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
+  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined, stop: string | undefined): Promise<RetryDecision> {
     const terms = this.#o.terms.retry;
     const last = stint.last;
-    if (terms === undefined || last === undefined) return undefined;
+    if (terms === undefined || last === undefined) return { retry: false };
     const words = last.errorMessage ?? "";
     const retries = retriesOf(terms, failure, connectionRetries);
     const wait = retried(terms, failure, stint.retried, retries) ? retryWait(terms, stint.retried, failure.asked) : undefined;
@@ -1351,34 +1581,40 @@ export class AgentRunner {
         stint.before += tries;
         stint.retried = 0;
         this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-        return this.#again();
+        return this.#again(stint, 0);
       }
       stint.broke = { failure: failure.kind, tries: stint.before + tries, ...(failure.category !== undefined ? { category: failure.category } : {}), ...(refused !== undefined ? { connection: refused.connection } : {}) };
-      return undefined;
+      return { retry: false };
     }
     stint.retried = tries;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-    if (!(await this.#pause(stint, wait))) return undefined;
-    return this.#again();
+    return this.#again(stint, wait);
   }
 
-  /** The work that makes a broken call again: on from what of the reply was shown, under the line that says so; else as it was. */
-  #again(): () => Promise<void> {
-    const shown = this.#o.channel?.tail() ?? "";
-    const goOn = shown === "" ? "" : (this.#o.texts.continueAfterBreak?.({ shown, ...this.#o.channel?.marks }) ?? "");
-    if (goOn !== "") {
-      const message = this.#message([goOn], "reminder");
-      return () => this.#pi.prompt(message);
+  /**
+   * The decision that makes a broken call again after `delayMs`, which Pi sleeps: under `given` (a
+   * rule's line), else on from what of the reply was shown, under the line that says so, else as it
+   * was. The line joins the work, and is the next try's input in Pi's record; the conversation follows
+   * the model its next call goes on first (`#follow`).
+   */
+  async #again(stint: Stint, delayMs: number, given?: UserMessage): Promise<RetryDecision> {
+    let message = given;
+    if (message === undefined) {
+      const shown = this.#o.channel?.tail() ?? "";
+      const goOn = shown === "" ? "" : (this.#o.texts.continueAfterBreak?.({ shown, ...this.#o.channel?.marks }) ?? "");
+      if (goOn !== "") message = this.#message([goOn], "reminder");
     }
-    // A first call has nothing of the agent's own to go on from.
-    return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
+    if (message !== undefined) this.#pi.state.messages = [...this.#pi.state.messages, message];
+    await this.#follow();
+    if (stint.halt !== undefined) return { retry: false };
+    return { retry: true, delayMs, ...(message !== undefined ? { input: typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content } : {}) };
   }
 
   /** What its loop's conversation was last configured to (`#configure`). */
-  #configured: { provider: string; id: string; level: ThinkingLevel | null } | undefined;
+  #configured: { provider: string; id: string; level: ModelThinkingLevel | null } | undefined;
 
   /** Configures its loop's conversation to `model` at `level`, where it is not configured so already: no change, no write. */
-  #configure(model: Model<Api>, level: ThinkingLevel | null): Promise<void> {
+  #configure(model: Model<Api>, level: ModelThinkingLevel | null): Promise<void> {
     const was = this.#configured;
     if (was !== undefined && was.provider === model.provider && was.id === model.id && was.level === level) return Promise.resolve();
     this.#configured = { provider: model.provider, id: model.id, level };
@@ -1397,7 +1633,7 @@ export class AgentRunner {
     const on = this.#on;
     const setting = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: on.model.id });
     let model = setting?.model;
-    let level: ThinkingLevel | null = setting?.effort ?? levelOf(on.thinkingLevel, on.effortSet);
+    let level: ModelThinkingLevel | null = setting?.effort ?? levelOf(on.thinkingLevel, on.effortSet);
     if (model === undefined) {
       let next: NextModel | undefined;
       try {
@@ -1407,6 +1643,7 @@ export class AgentRunner {
       }
       model = next?.model ?? on.model;
       if (next !== undefined && setting?.effort === undefined) level = levelOf(next.thinkingLevel, next.asked);
+      if (next?.canDefer !== undefined) this.#on = { ...on, canDefer: next.canDefer };
     }
     await this.#configure(model, level);
   }
@@ -1447,46 +1684,232 @@ export class AgentRunner {
     return piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
   }
 
-  /** Waits `ms` on the host's clock, or until the work stops or reaches a limit: whether it may go on. */
-  async #pause(stint: Stint, ms: number): Promise<boolean> {
-    if (ms > 0 && stint.halt === undefined) {
-      const { promise: waited, resolve } = Promise.withResolvers<void>();
-      const timer = this.#clock.setTimeout(resolve, ms);
-      await Promise.race([waited, stint.halted.promise]);
-      this.#clock.clearTimeout(timer);
+  /** Replaces a fixed-context message (e.g. `session:carry`) in `#context` and notifies the window. */
+  #replaceFixed(replaces: Message, message: Message): void {
+    let at = this.#context.indexOf(replaces);
+    if (at < 0) {
+      const target = sentOf(replaces);
+      at = this.#context.findIndex((candidate) => sentOf(candidate) === target);
     }
-    return stint.halt === undefined;
+    if (at < 0) return;
+    const prev = this.#context[at]!;
+    this.#context[at] = message;
+    this.#fixed += 1;
+    this.#o.point?.replaceFixed?.(prev, message);
+  }
+
+  /**
+   * Pi Durable's `CompactionTask.beforeCompact` handler: rescue-first on blocking threshold (`Q13`),
+   * then fork-based save, earlier turns, and `Summarizer` via `RunCompactor`. Never returns
+   * `undefined`, so Pi's built-in `PI_WORDS` summarizer never runs.
+   */
+  async #beforeCompact(input: BeforeCompactInput): Promise<BeforeCompactDecision> {
+    const compaction = this.#o.compaction;
+    const stint = this.#stint;
+    if (compaction === undefined) return { kind: "decline" };
+    // Rescue first on blocking threshold compaction if rescuable tool results bring the request within room (`Q13`).
+    if (input.blocking && input.piReason === "threshold" && this.#o.point?.rescue !== undefined && stint !== undefined && stint.halt === undefined) {
+      const rescued = await this.#rescuePoint(stint, this.#o.point, undefined, input.before);
+      if (stint.halt !== undefined) return { kind: "decline" };
+      if (rescued?.fits === true) {
+        stint.overflowMadeRoom = true;
+        return { kind: "decline", madeRoom: true };
+      }
+    }
+    // Map `input.start` back to live `#context` references where `sentOf` matches so `session:carry` replacement keeps exact identity.
+    const start = input.start.map((msg, i) => {
+      const live = this.#context[i];
+      return live !== undefined && sentOf(live) === sentOf(msg) ? live : msg;
+    });
+    const decision = await compaction.beforeCompact({ ...input, start });
+    if (decision.earlierUpdated !== undefined) this.#replaceFixed(decision.earlierUpdated.replaces, decision.earlierUpdated.message);
+    if (stint !== undefined && (decision.kind === "summary" || decision.madeRoom === true)) stint.overflowMadeRoom = true;
+    return decision;
+  }
+
+  /**
+   * Adopts Pi Durable's `CompactionEntry` into `#context`, `#pi.state.messages`, and `Window` at
+   * `beforeTurn`, preserving live object identity for fixed context and kept work (`Q3`) and
+   * queueing `compacted` emission for the first request actually carrying it (`Q11`).
+   */
+  #adoptCompaction(info: { headId: number; fixed: Message[]; work: Message[]; data: JsonObject }): void {
+    const oldFixed = this.#context;
+    const fixed = info.fixed.map((msg, i) => {
+      const live = oldFixed[i];
+      if (live !== undefined && sentOf(live) === sentOf(msg)) return live;
+      const bySent = oldFixed.find((candidate) => sentOf(candidate) === sentOf(msg));
+      return bySent ?? msg;
+    });
+    const oldWork = this.#pi.state.messages;
+    const oldBySent = new Map<string, Message[]>();
+    for (const msg of oldWork) {
+      const key = sentOf(msg);
+      const list = oldBySent.get(key) ?? [];
+      list.push(msg);
+      oldBySent.set(key, list);
+    }
+    const rescuedPending = this.#stint?.overflowAsked?.rescued === true;
+    const oldResults = new Map<string, ToolResultMessage>();
+    if (rescuedPending) {
+      for (const msg of oldWork) if (msg.role === "toolResult") oldResults.set(msg.toolCallId, msg);
+    }
+    const work = info.work.map((msg, idx) => {
+      if (idx === 0) return madeAs(msg, "summary");
+      if (rescuedPending && msg.role === "toolResult") {
+        const liveResult = oldResults.get(msg.toolCallId);
+        if (liveResult !== undefined && sentOf(liveResult) !== sentOf(msg)) return liveResult;
+      }
+      const list = oldBySent.get(sentOf(msg));
+      const matched = list?.shift();
+      return matched ?? msg;
+    });
+    // Preserve any un-synced rescue notice appended in memory during `#overflow`.
+    if (rescuedPending) {
+      const lastOld = oldWork.at(-1);
+      if (lastOld !== undefined && made.get(lastOld) === "reminder" && !work.some((m) => sentOf(m) === sentOf(lastOld))) {
+        work.push(lastOld);
+      }
+    }
+    this.#context.splice(0, this.#context.length, ...fixed);
+    this.#fixed += 1;
+    this.#pi.state.messages = work;
+    this.#counted = undefined;
+    if (this.#stint !== undefined && this.#stint.from > work.length) this.#stint.from = work.length;
+    this.#o.point?.adopted?.(fixed, work);
+    const summary = typeof info.data["summary"] === "string" ? info.data["summary"] : undefined;
+    if (summary !== undefined) {
+      const rawReason = info.data["rphReason"] ?? info.data["reason"];
+      const reason: "would-not-fit" | "background" | "refused" | "asked" =
+        rawReason === "background" || rawReason === "refused" || rawReason === "asked" || rawReason === "would-not-fit"
+          ? rawReason
+          : rawReason === "overflow"
+            ? "refused"
+            : rawReason === "manual"
+              ? "asked"
+              : "would-not-fit";
+      const before = typeof info.data["before"] === "number" ? info.data["before"] : 0;
+      this.#pendingCompaction = { summary, reason, before };
+    }
+  }
+
+  /** Runs rescue alone on `point` and applies any rescued spans to `#context` / `#pi.state.messages`. */
+  async #rescuePoint(stint: Stint, point: RequestPoint, refused: string | undefined, overrideTokens?: number): Promise<{ fits: boolean } | undefined> {
+    if (point.rescue === undefined) return undefined;
+    const messages = this.#request();
+    const from = this.#opening !== undefined ? 1 : 0;
+    const to = from + this.#context.length;
+    const estimate = overrideTokens ?? requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
+    const request: PendingRequest = {
+      agent: this.agent,
+      call: this.#calls + 1,
+      messages,
+      context: { from, to },
+      window: point.window,
+      reserve: point.reserve,
+      tokens: estimate,
+      ...(refused !== undefined ? { refused } : {}),
+      signal: stint.stopped.signal,
+      ...(stint.parent !== undefined ? { parent: stint.parent } : {}),
+    };
+    const rescued = await untilAborted(point.rescue(request), stint.stopped.signal);
+    if (rescued === undefined || rescued.spans.length === 0 || stint.halt !== undefined) return undefined;
+    this.#apply(stint, rescued.spans, messages, from, to);
+    return { fits: rescued.fits };
   }
 
   /**
    * After the provider refused a call as too long (§11, `failureOf`'s `too-long`), or cut its request
-   * to fit and wrote nothing: the answer leaves the transcript, and the run's point is asked about the
-   * request again, with the provider's words (none for a cut). Where it puts something in place, the
-   * call goes out again on it, as many times in a row as the run's setting says; else the work ends
-   * on the provider's answer. The run is told at every resend (`call_failed`, made again). Where the
-   * provider asked for a wait (`CallFailure.asked`), it is told at once, with the wait (`wait`), and
-   * the wait is made as a retry makes it before anything is sent to that provider, a call to make
-   * room included; then room is made. Where none was asked, room is made first and the run is told
-   * once it is. Gives the work that sends it again.
+   * to fit and wrote nothing: past `compaction.overflowTries`, falls through to `#retry`; otherwise
+   * runs rescue first (`Q13`), retrying without `compact: true` if rescue brought the request within
+   * room, or asking Pi Durable for `{ retry: true, compact: true, delayMs }` (letting Pi sleep any
+   * provider-asked wait durably). Call-1 overflows with earlier turns defer earlier-turns compaction
+   * to `#gate` after Pi's `delayMs` sleep.
    */
-  async #resend(stint: Stint, failure: CallFailure, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
-    const point = this.#o.point;
+  async #overflow(stint: Stint, failure: CallFailure, stop: string | undefined, compactable: boolean): Promise<RetryDecision | undefined> {
+    const triesLimit = this.#overflowTries();
     const last = stint.last;
-    if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
-    stint.resent += 1;
+    if (last === undefined || triesLimit <= 0 || stint.resent >= triesLimit) return undefined;
+    const point = this.#o.point;
+    const compaction = this.#o.compaction;
+    if (point === undefined && compaction === undefined) return undefined;
+    const nextTry = stint.resent + 1;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
     const terms = this.#o.terms.retry;
     const wait = terms !== undefined ? askedWaitOf(terms, failure.asked) : undefined;
-    const tell = () => this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}), ...(stop !== undefined ? { stop } : {}) });
-    // A wait asked for is told and made first: nothing goes to the provider inside it. Where room then cannot be made, the work ends as the provider answered, the line said all the same.
-    if (wait !== undefined) {
-      tell();
-      if (!(await this.#pause(stint, wait))) return undefined;
+    const delayMs = wait ?? 0;
+    const tell = (): void =>
+      this.#emit(stint, {
+        kind: "call_failed",
+        call: this.#calls,
+        failure: failure.kind,
+        words: last.errorMessage ?? "",
+        at: this.#brokeAt(stint, last),
+        ...(failure.status !== undefined ? { status: failure.status } : {}),
+        tries: nextTry,
+        retries: triesLimit,
+        retried: true,
+        ...(wait !== undefined ? { wait } : {}),
+        ...(failure.asked !== undefined ? { asked: failure.asked } : {}),
+        ...(stop !== undefined ? { stop } : {}),
+      });
+    // Rescue first (`Q13`): if rescue answers the refusal within room, retry without asking Pi to compact.
+    if (point?.rescue !== undefined) {
+      const rescued = await this.#rescuePoint(stint, point, last.errorMessage ?? "");
+      if (stint.halt !== undefined) return { retry: false };
+      if (rescued?.fits === true) {
+        stint.resent = nextTry;
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+      }
+      if (compactable && compaction !== undefined) {
+        stint.resent = nextTry;
+        stint.overflowAsked = { rescued: rescued !== undefined, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+        stint.overflowMadeRoom = false;
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs, compact: true };
+      }
+      if (compaction?.earlier?.left() === true) {
+        stint.resent = nextTry;
+        stint.overflowEarlier = { rescued: rescued !== undefined, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+      }
+      if (rescued !== undefined) {
+        stint.resent = nextTry;
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+      }
+      return undefined;
     }
-    if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
-    if (wait === undefined) tell();
-    // A first call has nothing of the agent's own to go on from.
-    return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
+    // Custom `RequestPoint` without `rescue` (unit tests).
+    if (point !== undefined && compaction === undefined) {
+      if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
+      if (stint.halt !== undefined) return { retry: false };
+      stint.resent = nextTry;
+      tell();
+      await this.#follow();
+      return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+    }
+    if (compactable && compaction !== undefined) {
+      stint.resent = nextTry;
+      stint.overflowAsked = { rescued: false, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+      stint.overflowMadeRoom = false;
+      tell();
+      await this.#follow();
+      return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs, compact: true };
+    }
+    if (compaction?.earlier?.left() === true) {
+      stint.resent = nextTry;
+      stint.overflowEarlier = { rescued: false, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+      tell();
+      await this.#follow();
+      return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+    }
+    return undefined;
   }
 
   /**
@@ -1503,16 +1926,159 @@ export class AgentRunner {
     return this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
   }
 
+  #pauseRunTimer(stint: Stint): void {
+    if (stint.timer === undefined) return;
+    this.#clock.clearTimeout(stint.timer);
+    stint.timer = undefined;
+    stint.timeActiveMs += Math.max(0, this.#clock.now() - stint.timerStartedAt);
+  }
+
+  #resumeRunTimer(stint: Stint): void {
+    if (stint.timeBudget === undefined || stint.timer !== undefined || stint.halt !== undefined) return;
+    const max = stint.timeBudget;
+    const left = Math.max(0, max - stint.timeActiveMs);
+    stint.timerStartedAt = this.#clock.now();
+    stint.timer = this.#clock.setTimeout(() => {
+      this.#halt(stint, { status: "limit", hit: { limit: "time", per: "agent", max, value: max, agent: this.agent } });
+    }, left);
+  }
+
+  #deferredPolicy(): { maxWaitMs?: number; pollIntervalMs?: number } {
+    const d = this.#o.terms.deferred;
+    return {
+      ...(d?.waitMs !== undefined ? { maxWaitMs: d.waitMs } : {}),
+      ...(d?.pollMs !== undefined ? { pollIntervalMs: d.pollMs } : {}),
+    };
+  }
+
+  #deferAsk(): true | "15m" | "1h" | "24h" | undefined {
+    if (this.#o.deferred !== true || this.#on.canDefer !== true) return undefined;
+    const own = this.#o.agentDeferred;
+    let enabled: boolean;
+    if (own !== undefined) enabled = own === "on";
+    else {
+      const conn = this.#o.terms.deferred?.connections[this.#on.connection];
+      enabled = conn !== undefined && conn !== null ? conn === "on" : (this.#o.terms.deferred?.enabled === true);
+    }
+    if (!enabled) return undefined;
+    return this.#o.terms.deferred?.window ?? true;
+  }
+
+  #onDeferred(message: AssistantMessage): void {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined) return;
+    if (stint.callTimer !== undefined) {
+      this.#clock.clearTimeout(stint.callTimer);
+      stint.callTimer = undefined;
+    }
+    this.#pauseRunTimer(stint);
+    stint.resumeClock ??= this.#o.pauseClock?.();
+    const at = this.#clock.now();
+    stint.deferring = { since: at };
+    const pollMs = this.#o.terms.deferred?.pollMs ?? message.deferred?.pollAfterMs ?? 5000;
+    this.#emit(stint, {
+      kind: "call_deferred",
+      call: this.#calls,
+      model: message.model,
+      pollAt: at + pollMs,
+      ...(message.deferred?.expiresAt !== undefined ? { expiresAt: message.deferred.expiresAt } : {}),
+    });
+  }
+
+  #onDeferredResolved(message: AssistantMessage): void {
+    const stint = this.#stint;
+    if (stint === undefined) return;
+    const at = this.#clock.now();
+    if (!stint.calling) {
+      this.#calls += 1;
+      stint.usage.calls += 1;
+      stint.countedIn = this.#budget.begin();
+      stint.callText = "";
+      stint.callThinking = "";
+      stint.callStartedAt = at;
+      stint.callSent = this.#pi.state.messages;
+      stint.facts = undefined;
+      stint.shownAt = this.#o.channel?.shown.length ?? 0;
+      stint.unmade = false;
+      stint.price = undefined;
+      stint.estimated = false;
+      stint.unreported = undefined;
+      stint.callCache = undefined;
+      stint.callLayout = undefined;
+      stint.callFront = `${this.#on.model.id}\n${this.#fixed}`;
+      stint.callFrontSent = this.#fronts.has(stint.callFront);
+      stint.callFrom = this.#pi.state.messages.length;
+      stint.calling = true;
+      stint.writing.clear();
+      stint.sent.clear();
+      this.#emit(stint, {
+        kind: "call_started",
+        call: this.#calls,
+        connection: this.#on.connection,
+        model: this.#on.model.id,
+        deferred: this.#deferAsk() ?? true,
+        messages: this.#pi.state.messages.length,
+        tools: this.#tools.size,
+      });
+    }
+    const waitedMs = stint.deferring !== undefined ? Math.max(0, at - stint.deferring.since) : 0;
+    stint.deferring = undefined;
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
+    this.#resumeRunTimer(stint);
+    stint.callStartedAt = at;
+    const billed = message.usage.cost.totalFromProvider === true;
+    stint.deferredResolved = { waitedMs, billed };
+    if (!billed) {
+      stint.price = undefined;
+      message.usage = {
+        ...message.usage,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+      };
+    }
+    this.#complete(stint, this.#on.model, message);
+    if (!billed) {
+      message.usage = {
+        ...message.usage,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 },
+      };
+    }
+  }
+
+  #onDeferredFallback(info: { waitedMs: number; reason: "wait" | "expired" }): void {
+    const stint = this.#stint;
+    if (stint === undefined) return;
+    const waitedMs = stint.deferring !== undefined ? Math.max(0, this.#clock.now() - stint.deferring.since) : info.waitedMs;
+    stint.deferring = undefined;
+    stint.resumeClock?.();
+    stint.resumeClock = undefined;
+    this.#resumeRunTimer(stint);
+    stint.deferredFallback = { waitedMs };
+    this.#emit(stint, {
+      kind: "call_deferred_fallback",
+      call: stint.calling ? this.#calls : this.#calls + 1,
+      waitedMs,
+      reason: info.reason,
+    });
+  }
+
   /** The model call pi's loop makes, wrapped: limits first, then the settings decided for its request, then a stream that ends the moment the work stops. */
   #call(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions | undefined): AssistantMessageEventStream {
     const out = createAssistantMessageEventStream();
     const stint = this.#stint;
     const signal = options?.signal;
+    const isFallback = stint !== undefined && stint.calling && stint.deferredFallback !== undefined && options?.deferred === false;
     let room: number | undefined;
-    if (stint !== undefined && stint.halt === undefined) {
+    if (stint !== undefined && stint.halt === undefined && !isFallback) {
       const before = this.#limitsBefore(model, context.messages);
       if ("hit" in before) this.#halt(stint, { status: "limit", hit: before.hit });
       else room = before.room;
+    } else if (stint !== undefined && stint.halt === undefined && isFallback) {
+      const limits = this.#o.limits ?? {};
+      const prompt = requestTokens(context.messages, this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+      const checked = this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
+      if ("hit" in checked) this.#halt(stint, { status: "limit", hit: checked.hit });
+      else room = checked.room;
     }
     const now = (): number => this.#clock.now();
     if (stint === undefined || stint.halt !== undefined || signal?.aborted === true) {
@@ -1520,10 +2086,12 @@ export class AgentRunner {
       endAborted(out, emptyAnswer(model, now()), () => {});
       return out;
     }
-    this.#calls += 1;
-    // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
-    stint.usage.calls += 1;
-    stint.countedIn = this.#budget.begin();
+    if (!isFallback) {
+      this.#calls += 1;
+      // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
+      stint.usage.calls += 1;
+      stint.countedIn = this.#budget.begin();
+    }
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1547,45 +2115,70 @@ export class AgentRunner {
     stint.calling = true;
     stint.writing.clear();
     stint.sent.clear();
-    this.#o.channel?.begin();
-    // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
-    try {
-      const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
-      const tools = getCurrentTools(context.messages);
-      const declared = JSON.stringify(tools);
-      stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
-      this.#emit(stint, {
-        kind: "call_started",
-        call: this.#calls,
-        connection: this.#on.connection,
-        model: model.id,
-        ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
-        ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
-        messages: context.messages.length,
-        tools: this.#tools.size,
-        ...(request !== undefined ? { request } : {}),
-        // The model layer's own estimate, so these weigh as its counts of a whole request do.
-        toolTokens: tokensOf(declared, this.#ratio()),
-        openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
-        parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
-        ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
-      });
-    } catch (error) {
-      stint.failure = error instanceof Error ? error.message : String(error);
-      throw error;
+    if (!isFallback) {
+      // Emit run-level compaction trace and session entry at the first request actually carrying Pi's summary entry (`Q11`).
+      const pendingCompaction = this.#pendingCompaction;
+      if (pendingCompaction !== undefined) {
+        this.#pendingCompaction = undefined;
+        const after = requestTokens(context.messages, this.#ratio(), this.#o.terms.pictureTokens);
+        this.#o.compaction?.written(pendingCompaction.summary, { reason: pendingCompaction.reason, before: pendingCompaction.before, after });
+        this.#o.compaction?.report("run", pendingCompaction.reason, pendingCompaction.before, after);
+      }
+      this.#o.channel?.begin();
+      // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
+      try {
+        const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
+        const tools = getCurrentTools(context.messages);
+        const declared = JSON.stringify(tools);
+        stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
+        const openingText = this.#loopOpening.first ? (this.#opening !== undefined ? contentText(this.#opening.content) : openingTextOf(this.#loopOpening)) : "";
+        const deferredAsk = options?.deferred === false ? undefined : this.#deferAsk();
+        this.#emit(stint, {
+          kind: "call_started",
+          call: this.#calls,
+          connection: this.#on.connection,
+          model: model.id,
+          ...(deferredAsk !== undefined ? { deferred: deferredAsk } : {}),
+          ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
+          ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
+          messages: context.messages.length,
+          tools: this.#tools.size,
+          ...(request !== undefined ? { request } : {}),
+          // The model layer's own estimate, so these weigh as its counts of a whole request do.
+          toolTokens: tokensOf(declared, this.#ratio()),
+          openingTokens: tokensOf(openingText, this.#ratio()),
+          parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
+          ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
+        });
+      } catch (error) {
+        stint.failure = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
     }
+    let stampedDetails: Record<string, unknown> | undefined;
+    const stampCall = (message: AssistantMessage): void => {
+      const info: CallStamp = { run: this.#o.trace.run, agent: this.agent, call: callNo, connection: this.#count.connection, model: model.id, ...(this.#o.operation !== undefined ? { operation: this.#o.operation } : {}), ...(stint.price !== undefined ? { priced: true as const } : {}) };
+      stampedDetails = stamp(message, stint.callStartedAt, info);
+    };
+    const callNo = this.#calls;
     let source: Promise<AssistantMessageEventStream>;
     try {
+      const deferEligible = this.#o.deferred === true && options?.deferred !== false;
       const layered: SimpleStreamOptions & LayerOptions = {
         ...options,
         ...streamSettings(settings),
+        ...(deferEligible ? { deferEligible: true } : {}),
+        ...(options?.deferred === false ? { deferred: false } : {}),
         heard: (event) => {
-          if (event.kind === "call_facts") stint.facts = event.facts;
-          else if (event.kind === "call_unmade") stint.unmade = true;
-          else if (event.kind === "priced") stint.price = event.price;
+          if (event.kind === "call_unmade") stint.unmade = true;
+          else if (event.kind === "priced") {
+            stint.price = event.price;
+            if (stampedDetails !== undefined) stampedDetails["priced"] = true;
+          }
           // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
           else if (event.kind === "connection_stand_in") {
             this.#count.connection = event.used;
+            if (stampedDetails !== undefined) stampedDetails["connection"] = event.used;
             this.#emit(stint, event);
           } else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
@@ -1595,11 +2188,14 @@ export class AgentRunner {
           else if (event.kind === "warm_judged" && event.made) this.#o.trace.event({ ...this.agent, id: `${this.agent.id}-warm`, parent: this.agent.id }, stint.parent, event);
           else this.#emit(stint, event);
         },
-        // The run makes a failed call again itself, each try a call of its own (`#retry`).
+        // Each try of the call is an attempt of Pi Durable's run, which this runner decides (`#failedAttempt`): the layer makes it once. pi-ai's own tries inside a request stay at none, or a try would be made that no one counts, traces or sees, and the count spent twice.
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
-        cache: { ...this.#o.cache?.(), ...(this.#o.instructions !== undefined && this.#o.instructions !== "" ? { opening: this.#o.instructions } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
+        cache: (() => {
+          const text = this.#loopOpening.first ? (this.#opening !== undefined ? contentText(this.#opening.content) : openingTextOf(this.#loopOpening)) : "";
+          return { ...this.#o.cache?.(), ...(text !== "" ? { opening: text } : {}), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id };
+        })(),
         // The call is fitted at this agent's ratio, as every count of its own is: read once the layer has said which connection carries it, so a stand-in's call is fitted at the stand-in's.
         ratio: () => this.#ratio(),
       };
@@ -1607,7 +2203,10 @@ export class AgentRunner {
     } catch (error) {
       source = Promise.reject(error);
     }
-    void pump(source, out, signal, model, now, (message) => this.#complete(stint, model, message));
+    void pump(source, out, signal, model, now, (message) => {
+      stampCall(message);
+      this.#complete(stint, model, message);
+    }, stampCall);
     return out;
   }
 
@@ -1765,13 +2364,15 @@ export class AgentRunner {
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
-        // A failure the model layer told of (`call_facts`) is judged there, once, on the answer as pi-ai gave it, before its words were rewritten: its verdict stands. Any other answer, its words pi-ai's own, is judged here.
+        // A failure the model layer ended carries its facts (`FACTS`): it was judged there, once, on the answer as pi-ai gave it, before its words were rewritten, and its verdict stands. Any other answer, its words pi-ai's own, is judged here.
         const model = this.#settings.model ?? this.#on.model;
-        const told = message.stopReason === "error" ? stint.facts : undefined;
+        // What the model layer knew of a failure rides on the failed answer (`FACTS`).
+        stint.facts = message.stopReason === "error" ? factsOn(message) : undefined;
+        const told = stint.facts;
         const overflow = !stint.unmade && (told !== undefined ? told.overflow === true : isContextOverflow(message, model.contextWindow > 0 ? model.contextWindow : undefined));
-        // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words.
-        const cutToFit = overflow && message.stopReason === "length";
-        // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`DurableLoop`).
+        // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words, which the connection's stream ended as the failed call it is.
+        const cutToFit = told?.cutToFit === true;
+        // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`SeatWork`).
         if (cutToFit) this.#pi.state.messages = this.#pi.state.messages.filter((one) => one !== message);
         // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
         if (!cutToFit && !stint.estimated && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
@@ -1805,6 +2406,14 @@ export class AgentRunner {
           if (message.stopReason === "error" || message.stopReason === "aborted" || cutToFit) this.#o.channel?.cut();
           else this.#o.channel?.end(message);
         }
+        const deferredInfo =
+          stint.deferredResolved !== undefined
+            ? { waitedMs: stint.deferredResolved.waitedMs, ...(stint.deferredResolved.billed ? { billed: true as const } : {}) }
+            : stint.deferredFallback !== undefined
+              ? { waitedMs: stint.deferredFallback.waitedMs, ...(message.usage.cost.totalFromProvider === true ? { billed: true as const } : {}), fallback: true as const }
+              : undefined;
+        stint.deferredResolved = undefined;
+        stint.deferredFallback = undefined;
         const thinking = thinkingOf(message);
         this.#emit(stint, {
           kind: "call_ended",
@@ -1817,9 +2426,10 @@ export class AgentRunner {
             const began = stint.writing.get(at);
             return [{ id: part.id, name: part.name, args: part.arguments as JsonValue, ...(began !== undefined ? { began } : {}) }];
           }),
-          stop: stint.cut !== undefined ? "cut" : message.stopReason,
+          stop: stint.cut !== undefined ? "cut" : cutToFit ? "length" : message.stopReason,
           usage: used,
           ms: this.#clock.now() - stint.callStartedAt,
+          ...(deferredInfo !== undefined ? { deferred: deferredInfo } : {}),
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
           ...(parts !== undefined ? { parts } : {}),
@@ -1980,7 +2590,8 @@ export class AgentRunner {
     stint.cut = fired;
     const dropped = this.#o.channel !== undefined ? this.#o.channel.cut() : stint.callText;
     this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "cut", ...(dropped !== "" ? { dropped } : {}) } });
-    this.#pi.abort();
+    // The call alone ends: the run goes on under the rule's line (`#failedAttempt`).
+    this.#pi.cut();
     return true;
   }
 
@@ -2145,7 +2756,7 @@ export class AgentRunner {
 
   /**
    * Counts an answer's calls in its order (`#countsOf`). Where the loop counts the same call in a row
-   * (`limits.repeats`), the row is kept (`AgentLoop.repeats`) before any call of the answer is decided:
+   * (`limits.repeats`), the row is kept (`AgentWork.repeats`) before any call of the answer is decided:
    * an answer a dead process counted is found counted, each call as it was; the row a run taken up
    * goes on from is the one the dead process kept; and the writes it kept break a row as the run's
    * writes do in one process.
@@ -2650,7 +3261,7 @@ export class AgentRunner {
   /**
    * Runs the tool a carrier's call names (`tool_use`, §6.8) as itself, from inside that call: its
    * arguments checked against its own schema, then a call nested under the carrier's, which its
-   * loop's engine runs by its own steps for a call (`AgentLoop.found`), asking the runner's steps
+   * loop's engine runs by its own steps for a call (`AgentWork.found`), asking the runner's steps
    * before and after it under its own name and the carrier's call id. It gives what the model reads
    * of the call. Outside a carrier's call of the work in flight it runs nothing.
    */
@@ -3022,7 +3633,7 @@ function endAborted(out: AssistantMessageEventStream, partial: AssistantMessage,
  * it has to make up itself carries the host's clock's time (`now`). Every answer it ends with is
  * first given what its call spent (`complete`), so that pi records what the harness counts.
  */
-async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void): Promise<void> {
+async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void, onPartial?: (partial: AssistantMessage) => void): Promise<void> {
   let partial: AssistantMessage | undefined;
   let open = true;
   const abort = (): void => {
@@ -3039,20 +3650,21 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
       if (event.type === "done" || event.type === "error") {
         open = false;
         const message = event.type === "done" ? event.message : event.error;
-        complete(message);
+        if (message.stopReason !== "deferred") complete(message);
         out.push(event);
         out.end(message);
         return;
       }
+      onPartial?.(event.partial);
       partial = event.partial;
       out.push(event);
     }
     if (!open) return;
     const message = await inner.result();
     open = false;
-    complete(message);
+    if (message.stopReason !== "deferred") complete(message);
     if (message.stopReason === "error" || message.stopReason === "aborted") out.push({ type: "error", reason: message.stopReason, error: message });
-    else out.push({ type: "done", reason: message.stopReason === "pending" ? "stop" : message.stopReason, message });
+    else out.push({ type: "done", reason: message.stopReason === "pending" || message.stopReason === "deferred" ? "stop" : message.stopReason, message });
     out.end(message);
   } catch (error) {
     if (!open) return;
@@ -3087,7 +3699,7 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pro
 }
 
 /** Whether putting something in place of `messages` from `from` up to `to` would part a tool call from its result. */
-function partsCall(messages: readonly AgentMessage[], from: number, to: number): boolean {
+function partsCall(messages: readonly Message[], from: number, to: number): boolean {
   const calls = new Set<string>();
   for (const message of messages.slice(from, to)) {
     if (message.role === "assistant") for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
@@ -3114,7 +3726,7 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
 }
 
 /** The level an agent's conversation is configured to: the one its calls are sent at, or none (the provider's own default) where nothing was set and nothing is sent. */
-function levelOf(sent: ThinkingLevel | undefined, set: Effort | ModelThinkingLevel | undefined): ThinkingLevel | null {
+function levelOf(sent: ModelThinkingLevel | undefined, set: Effort | ModelThinkingLevel | undefined): ModelThinkingLevel | null {
   const level = sent ?? "off";
   return set === undefined && level === "off" ? null : level;
 }

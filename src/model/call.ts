@@ -12,9 +12,10 @@
 // whole call (`retryAssistantCall`, its decision and its wait the user's, the wait on the layer's
 // clock), as many times as its connection says (`calls.retries` where it says nothing), after a wait
 // that starts at `calls.retryWaitSeconds` and grows each time, unless its caller says it makes it
-// again itself: an agent's run (the runner) does, counting each try as a call against its limits and going on
-// from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
-// once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
+// again itself: an agent's run does, each try an attempt of Pi Durable's run of its conversation,
+// which its runner decides (`onFailedAttempt`), counting each try as a call against its limits and
+// going on from what of the reply was shown, whenever in the call it broke. For it the layer makes
+// the call once, and its failed answer carries what the layer knew of the failure (`FACTS`: the status, that no server was
 // reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
 // for a refusal on Anthropic's API the category its stream gave, which pi-ai's answer does not carry:
 // it is read from the provider's own events as pi-ai hands them over, `onProviderStreamEvent`; the
@@ -62,7 +63,7 @@
 
 import { createHash } from "node:crypto";
 
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "./source";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
@@ -85,8 +86,9 @@ import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
-import { askedWait, type CallFailure, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
+import { askedWait, type CallFailure, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait, withFacts, cutToFitOf } from "./failure";
 import { emptyStopFailure } from "./empty-stop";
+import { supportsDeferred } from "./provider";
 import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
@@ -233,7 +235,9 @@ export interface CallAsk {
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
   toolsAs?: ToolsAs;
-  /** How many times a call that failed before any piece of its answer came is made again here; absent: the connection's own count, else `calls.retries`. An agent's run that makes it again itself sets 0. */
+  /** Whether the call asks the provider for an async deferred answer (`4.111`); omitted when off or unsupported. */
+  deferred?: SimpleStreamOptions["deferred"];
+  /** How many times a call that failed before any piece of its answer came is made again here; absent: the connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, sets 0. */
   retries?: number;
   /** What the loop's options carry to pi-ai as they are. */
   carried: Pick<SimpleStreamOptions, "identity" | "transport" | "maxRetryDelayMs" | "timeoutMs" | "metadata" | "onResponse" | "onProviderStreamEvent" | "onPayload">;
@@ -269,6 +273,21 @@ export function retentionOf(settings: ModelSettings, connection: Connection, own
     if (named !== undefined && named !== null) return named;
   }
   return settings.cacheRetention;
+}
+
+/**
+ * Whether an eligible background call asks for a deferred answer (`4.111`): its agent's own
+ * setting (`config.yml` `deferred`), else its connection's (`connections.<connection>.deferred`),
+ * else `calls.deferred`.
+ */
+export function deferredSettingOf(settings: ModelSettings, connection: Pick<Connection, "id" | "name">, own: "on" | "off" | undefined): boolean {
+  if (own !== undefined) return own === "on";
+  const set = settings.deferredConnections;
+  for (const key of [connection.id, connection.name]) {
+    const named = Object.hasOwn(set, key) ? set[key] : undefined;
+    if (named !== undefined && named !== null) return named === "on";
+  }
+  return settings.deferred;
 }
 
 /** What a keyless call carries as its key: pi-ai's OpenAI and Anthropic clients need one, and a server that asks for none ignores it. */
@@ -577,7 +596,7 @@ function changeOpenAI(payload: Record<string, unknown>, uncapped: boolean, seria
 }
 
 /** What a failed call says, in plain words. */
-function failedWith(message: AssistantMessage): string {
+export function failedWith(message: AssistantMessage): string {
   return failureWords(message.errorMessage ?? "The model's answer ended in an error, with no words for it.");
 }
 
@@ -703,7 +722,7 @@ function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEven
  * With `now`, it notes the wait a failed response asked for too, where pi-ai hands its headers over to
  * no hook (Google's API).
  */
-function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
+export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {
@@ -783,8 +802,10 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   const secrets = (): Promise<string[]> => deps.book.secretValues().catch(() => []);
   /** Pi's verdict on the answer the latest try ended with, as pi-ai gave it, before any of its words are rewritten or cut (`isContextOverflow`, given the model's window): a request too long for its model. Handed on with the facts (`FailureFacts.overflow`). */
   let overflow = false;
+  /** The latest try's answer was one its provider cut to fit (`cutToFitOf`): judged too long whatever its words. */
+  let cutToFit = false;
   const judge = (answer: AssistantMessage): void => {
-    overflow = answer.stopReason === "error" && isContextOverflow(answer, model.contextWindow > 0 ? model.contextWindow : undefined);
+    overflow = cutToFit || (answer.stopReason === "error" && isContextOverflow(answer, model.contextWindow > 0 ? model.contextWindow : undefined));
   };
   /** How an answer that ended in an error or a stop goes on: in the words of whatever ended it. */
   const failure = async (message: AssistantMessage): Promise<AssistantMessage> => {
@@ -812,12 +833,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(stop !== undefined ? { stop } : {}),
       ...(category !== undefined ? { category } : {}),
       ...(overflow ? { overflow: true } : {}),
+      ...(cutToFit ? { cutToFit: true } : {}),
     };
   };
-  /** Just before its answer ends in a failure, the run is told what the layer knew of it (`call_facts`), so it can sort it and decide whether to make it again. */
-  const report = (ending: AssistantMessage): void => {
-    if (ending.stopReason === "error") ask.heard?.({ kind: "call_facts", facts: factsOf(ending) });
-  };
+  /** An answer that ends in a failure carries what the layer knew of it (`FACTS`, `withFacts`), by which its run sorts it and decides whether to make it again: kept with the answer wherever it is kept, so a decision read later from the record of a run's tries reads it too. */
+  const withItsFacts = (ending: AssistantMessage): AssistantMessage => (ending.stopReason === "error" ? withFacts(ending, factsOf(ending), deps.now()) : ending);
   try {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Its run is told the call is priced, where anybody knows the model's price: the cost pi-ai reckons of it is then a cost, not a nothing.
@@ -948,8 +968,10 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       }
       return going;
     };
+    const deferred = ask.deferred !== undefined && ask.deferred !== false && supportsDeferred(deps.pi, kind) ? ask.deferred : undefined;
     const options: SimpleStreamOptions = {
       ...ask.carried,
+      ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
       fetch: callFetch(deps.fetch, wire, watching.alive, model.api === "google-generative-ai" ? deps.now : undefined),
       onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
@@ -979,7 +1001,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         const going = await shaped(payload, sent, changes);
         const { soonest, ...asks } = cacheAsked(ask.cacheRetention, going, sentTo, options);
         ask.heard?.(asks);
-        if (soonest !== undefined) warmed(soonest);
+        if (soonest !== undefined && deferred === undefined) warmed(soonest);
         return going;
       },
     };
@@ -1058,13 +1080,19 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     const close = (ending: AssistantMessage): void => {
       watching.stop();
       spending(ending);
-      report(ending);
-      endWith(out, ending);
+      endWith(out, withItsFacts(ending));
+    };
+    /** The answer as the failed call it is where its provider cut its request to fit (`cutToFitOf`), noted so for the facts it carries; none for any other. */
+    const cutOf = (answer: AssistantMessage): AssistantMessage | undefined => {
+      const cut = cutToFitOf(answer, model.contextWindow);
+      if (cut !== undefined) cutToFit = true;
+      return cut;
     };
     /** One go at the call: `out` ended, or the failure of a go that received nothing, which may be made again. */
     const attempt = async (): Promise<AssistantMessage | undefined> => {
       // Each try is judged on its own answer.
       overflow = false;
+      cutToFit = false;
       watching.sent();
       const events = deps.request(sentTo, { messages }, options);
       const iterator = events[Symbol.asyncIterator]();
@@ -1090,8 +1118,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         watching.alive();
         // The answer has begun: a piece of text, of thinking or of a tool call, or a tool call given whole.
         if (event.type === "toolcall_start" || ((event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") && event.delta !== "")) watching.begun();
-        // An answer that stopped empty for a reason its upstream calls a failure is the failed call it is (empty-stop.ts).
-        const failed = event.type === "error" ? event.error : event.type === "done" ? emptyStopFailure(event.message) : undefined;
+        // An answer that stopped empty for a reason its upstream calls a failure is the failed call it is (empty-stop.ts), and so is one its provider cut to fit (`cutToFitOf`).
+        const failed = event.type === "error" ? event.error : event.type === "done" ? (emptyStopFailure(event.message) ?? cutOf(event.message)) : undefined;
         if (failed !== undefined) {
           if (!received) return failed;
           judge(failed);
@@ -1107,7 +1135,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         if (event.type === "done") {
           watching.stop();
           // Tools as text: the calls the answer's text holds are made its calls.
-          const answer = toolsAsText ? withWrittenCalls(event.message, context.messages, deps.id) : event.message;
+          const answer = toolsAsText && event.message.stopReason !== "deferred" ? withWrittenCalls(event.message, context.messages, deps.id) : event.message;
           spending(answer);
           out.push(answer === event.message ? event : { ...event, reason: "toolUse", message: answer });
           return undefined;
@@ -1115,7 +1143,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         out.push(event);
       }
       const answered = await events.result();
-      const result = emptyStopFailure(answered) ?? answered;
+      const result = emptyStopFailure(answered) ?? cutOf(answered) ?? answered;
       if (result.stopReason === "error" || result.stopReason === "aborted") {
         if (!received) return result;
         judge(result);
@@ -1125,7 +1153,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       receive();
       watching.stop();
       spending(result);
-      out.end(toolsAsText ? withWrittenCalls(result, context.messages, deps.id) : result);
+      out.end(toolsAsText && result.stopReason !== "deferred" ? withWrittenCalls(result, context.messages, deps.id) : result);
       return undefined;
     };
 
@@ -1205,9 +1233,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const { broke, retries } = brokeOf(last);
       tell(broke, retries, undefined);
     }
-    const ending = await failure(last);
-    report(ending);
-    return endWith(out, ending);
+    return endWith(out, withItsFacts(await failure(last)));
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.
@@ -1215,9 +1241,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A call its connection could not sign says why by its code too.
     const thrown = error instanceof UnmadeCall ? { ...made, diagnostics: [{ type: error.unmade.code, timestamp: made.timestamp, details: error.unmade.data }] } : made;
     judge(thrown);
-    const ending = { ...thrown, errorMessage: redact(thrown.errorMessage ?? "", await secrets(), settings) };
-    report(ending);
-    endWith(out, ending);
+    endWith(out, withItsFacts({ ...thrown, errorMessage: redact(thrown.errorMessage ?? "", await secrets(), settings) }));
   } finally {
     watch?.stop();
     unhook?.();
@@ -1311,6 +1335,11 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
+    ...(options.deferred !== undefined && options.deferred !== false
+      ? { deferred: options.deferred }
+      : options.deferred !== false && options.deferEligible === true && deferredSettingOf(settings, shape.connection, choice.deferred)
+        ? { deferred: settings.deferredWindow !== null && settings.deferredWindow !== undefined ? { window: settings.deferredWindow } : true }
+        : {}),
     ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
   };

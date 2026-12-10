@@ -13,12 +13,14 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
-import type { LoopMaker } from "../../src/loop";
+import type { WorkMaker } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
-import { gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
+import { fired, gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
+import { memorySeat } from "../../src/testing/rig";
+import { entriesOf, INPUT } from "../../src/durable/view";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
 /** A seat over `file`, with pi durable's own defaults for its pacing and limits: a cut-off run of a conversation a key names waits there to be taken up. */
@@ -27,7 +29,7 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes; where `safe`, is declared safe to run again), its brief, and the answers it is given. */
-async function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void, safe = process.env.SEAT_CHILD_SAFE === "1") {
+async function killedAgent(seatLoop: WorkMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void, safe = process.env.SEAT_CHILD_SAFE === "1") {
   const tools = [tool("note_read", async () => {
     runs.count += 1;
     if (hang !== undefined) {
@@ -217,7 +219,6 @@ if (process.env.SEAT_CHILD !== undefined) {
       let once = true;
       return {
         reserve: 0,
-        resend: 0,
         check: () => {
           if (!once) return undefined;
           once = false;
@@ -244,9 +245,9 @@ if (process.env.SEAT_CHILD !== undefined) {
     const file = join(dir, "sessions", "s1", "rph.sqlite");
     seat = await open(file);
     // Asked again after the cut, the point never answers: the process stops there, before the request goes again.
-    const holding: RequestPoint = { window: 64_000, reserve: 0, resend: 1, check: (request) => (request.refused === undefined ? undefined : new Promise(() => undefined)) };
+    const holding: RequestPoint = { window: 64_000, reserve: 0, check: (request) => (request.refused === undefined ? undefined : new Promise(() => undefined)) };
     const cut = scriptedModel([{ pieces: [], end: "length", usage: { input: 64_000, output: 0 } }], { contextWindow: 64_000, id: "lead-model" });
-    const first = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) });
+    const first = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, overflowTries: 1, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) });
     void first.runner.start({ messages: [user("Count the crates.")] }).done;
     // The cut is in: its end is traced, and the point is asked again.
     while (!first.recorder.records.some((record) => record.event.kind === "call_ended")) await Bun.sleep(5);
@@ -255,7 +256,7 @@ if (process.env.SEAT_CHILD !== undefined) {
 
     seat = await open(file);
     const again = scriptedModel([{ pieces: [{ text: "Fixture: forty crates." }] }], { contextWindow: 64_000, id: "lead-model" });
-    const going = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, resend: 1, check: () => undefined }, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT) });
+    const going = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, check: () => undefined }, overflowTries: 1, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT) });
     return { outcome: await going.runner.start(input).done, requests: again.requests };
   }
 
@@ -289,6 +290,29 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(await work.done).toMatchObject({ status: "stopped" });
     await seat.close();
     seat = undefined;
+  });
+
+  test("a steer given as a round of calls ends (an after-message rule's line) is placed by Pi at that round's end, as an input of its own after the round's result, and the next request carries it there", async () => {
+    const rigged = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+    try {
+      const conversation = await rigged.seat.side("steered");
+      const due = [fired("mind-the-lamp", "after-message", "Fixture rule: mind the lamp.")];
+      const rig = await rigAgent({ id: "lead-1", definition: "lead" }, [{ pieces: [{ call: "note_read", args: {}, id: "n-1" }] }, { pieces: [{ text: "Done." }] }], {
+        tools: [tool("note_read", async () => said("The lamp is lit."))],
+        afterMessage: { due: () => due.splice(0) },
+        loop: await rigged.seat.loop(conversation, { fresh: true }, rigged.seat.own),
+      });
+      expect(await rig.runner.start({ messages: [user("Fixture: check the lamp.")] }).done).toMatchObject({ status: "done" });
+      const second = rig.scripted.requests[1]!.messages.filter((message) => message.role !== "system");
+      expect(second.slice(-2).map((message) => message.role)).toEqual(["toolResult", "user"]);
+      expect(textOf(second.at(-1)!)).toContain("Fixture rule: mind the lamp.");
+      // In the record: the result's entry, then the steer's, given as a steer.
+      const handle = await rigged.seat.harness.conversation(conversation, rigged.seat.own);
+      const placed = (await entriesOf(handle!, rigged.seat.own)).flatMap((entry) => (entry.kind === "pi.tool-result" ? ["result"] : entry.kind === INPUT && (entry.data as { as?: unknown } | undefined)?.as === "steer" ? ["steer"] : []));
+      expect(placed).toEqual(["result", "steer"]);
+    } finally {
+      await rigged.close();
+    }
   });
 }
 

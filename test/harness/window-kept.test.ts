@@ -1,8 +1,8 @@
-// What a run's windows keep of an agent's window, and read back (`src/harness/window.ts`): a session
-// gone on with inside the run that kept its window reads what was last kept, never a write still on
-// its way. Every text is invented.
+// What a run's windows keep of an agent's window in files where its seat keeps nothing, and read back
+// (`src/harness/window.ts`): a session gone on with inside the run that kept its window reads what was
+// last kept, never a write still on its way. Every text is invented.
 import { expect, test } from "bun:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { FilesPort, Places } from "../../src/contract";
 import { Windows } from "../../src/harness/window";
 import { RunTrace } from "../../src/loop";
@@ -14,12 +14,12 @@ const BRIEF = `Fixture brief: find out whether the supply boat came.\n\n${LORE}`
 
 /** The brief, with the lore in it as a thing of the window. */
 function placed() {
-  const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
+  const brief = { role: "user", content: BRIEF, timestamp: 0 } as Message;
   const start = BRIEF.indexOf(LORE);
   return { brief, placed: { homes: [{ message: brief, part: "brief" as const }], things: [{ name: "lore:bell", kind: "lore" as const, what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [[start, start + LORE.length] as [number, number]] }] }] } };
 }
 
-test("a session gone on with in the run that kept its window reads what it last kept, once that write has landed", async () => {
+test("a session on a seat in memory gone on with in the run that kept its window reads what it last kept, once that write has landed", async () => {
   // Files kept in memory: each write lands only when the test lets it; each read says what it found.
   const texts = new Map<string, string>();
   const held: (() => void)[] = [];
@@ -50,12 +50,12 @@ test("a session gone on with in the run that kept its window reads what it last 
     log: { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined } as never,
   });
   const first = placed();
-  const window = await windows.open(agent, { session: "scout-s", placed: first.placed, ratio: () => terms.charsPerToken });
+  const window = await windows.open(agent, { session: "scout-s", placed: first.placed, ratio: () => terms.charsPerToken, files: true });
   // The lore let go before the first request: kept now, its write still on its way.
   await window.start(["lore:bell"], [first.brief]);
   expect(held).toHaveLength(1);
   const again = placed();
-  const reading = windows.open(agent, { session: "scout-s", placed: again.placed, ratio: () => terms.charsPerToken, again: true });
+  const reading = windows.open(agent, { session: "scout-s", placed: again.placed, ratio: () => terms.charsPerToken, again: true, files: true });
   // The write lands only once everything the open could do without it has run.
   const turned = Promise.withResolvers<void>();
   setImmediate(turned.resolve);

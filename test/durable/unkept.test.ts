@@ -6,7 +6,7 @@
 // (`seat_behind`), one pi durable refused to move on (`seat_migration_refused`), and any other failed
 // open (`seat_unopened`); and one on a job. The fixture database (pi durable 1.7.0's schema) is copied
 // out before it is opened. Every text is invented.
-import { constants, Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "bun:test";
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -44,10 +44,9 @@ async function blocked(path: string): Promise<void> {
 
 /** The schema a database nothing holds stands at. */
 function versionOf(file: string): number | undefined {
-  const db = new Database(file);
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  const db = new DatabaseSync(file);
   try {
-    return db.query<{ version: number }, []>("SELECT version FROM durable_schema WHERE singleton = 1").get()?.version;
+    return (db.prepare("SELECT version FROM durable_schema WHERE singleton = 1").get() as { version: number } | undefined)?.version;
   } finally {
     db.close();
   }
@@ -109,9 +108,8 @@ test("a database pi durable refuses to move on: the turn's trace says seat_migra
   const s = await stage({ durable: true, files: FIXTURE_FILES, answers: ANSWER });
   const file = await laid(s);
   // A key an earlier build kept with a lone surrogate, as a JSON literal: plain text cannot keep it.
-  const db = new Database(file);
-  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-  db.run(`UPDATE documents SET key_value = '"\\ud800"' WHERE id = (SELECT min(id) FROM documents)`);
+  const db = new DatabaseSync(file);
+  db.exec(`UPDATE documents SET key_value = '"\\ud800"' WHERE id = (SELECT min(id) FROM documents)`);
   db.close();
 
   const { outcome } = await s.turn(request("t2", { lead: "chief" }));

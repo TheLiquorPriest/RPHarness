@@ -53,7 +53,7 @@ index c50f7d233be7a6470a9e98bf4c85fa062065bf12..e79c972f51999228e1b6b1e7340cce72
          (typeof process !== "undefined" ? process.env[name] : undefined) ||
          getBunSandboxEnvValue(name) ||
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index 3d11ef451d1a88367a662ebabea20e3947f4fd61..9fa930224b3596c53287376fa08655bae1f102d3 100644
+index 3d11ef451d1a88367a662ebabea20e3947f4fd61..2359da71c496762dc1a2140b4c1f2d4211fd11ce 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
 @@ -11,6 +11,7 @@ import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
@@ -90,16 +90,36 @@ index 3d11ef451d1a88367a662ebabea20e3947f4fd61..9fa930224b3596c53287376fa08655ba
  /** Authentication, HTTP transport, and lifecycle callbacks shared by provider requests. */
  export interface ProviderRequestOptions<TModel = Model<Api>> {
      signal?: AbortSignal;
-@@ -164,6 +184,8 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
+@@ -164,6 +184,12 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
       * For example, Anthropic uses `user_id` for abuse tracking and rate limiting.
       */
      metadata?: Record<string, unknown>;
 +    /** Tokens always left for the answer when a thinking budget shares the response ceiling; default `MIN_ANSWER_TOKENS` (1024). */
 +    minAnswerTokens?: number;
++    /** Ask a capable provider to return a durable handle and continue the request asynchronously. */
++    deferred?: boolean | {
++        window?: "15m" | "1h" | "24h";
++    };
  }
  export type ProviderStreamOptions = StreamOptions & Record<string, unknown>;
  export interface DeferredFetchOptions extends ProviderRequestOptions<Model<Api>> {
-@@ -258,6 +280,16 @@ export interface SimpleStreamOptions extends StreamOptions {
+@@ -172,9 +198,14 @@ export interface DeferredFetchOptions extends ProviderRequestOptions<Model<Api>>
+      * Defaults to 0, which performs one status check.
+      */
+     wait?: number;
++    /** Optional session identifier for host routing. */
++    sessionId?: string;
+ }
+ /** Request options for best-effort deferred-response cancellation. */
+-export type DeferredCancelOptions = ProviderRequestOptions<Model<Api>>;
++export interface DeferredCancelOptions extends ProviderRequestOptions<Model<Api>> {
++    /** Optional session identifier for host routing. */
++    sessionId?: string;
++}
+ /**
+  * Maps known APIs to their full provider-specific stream option types.
+  * Type-only imports from API implementation modules are erased at emit, so
+@@ -258,6 +289,16 @@ export interface SimpleStreamOptions extends StreamOptions {
      };
      /** Custom token budgets for thinking levels (token-based providers only) */
      thinkingBudgets?: ThinkingBudgets;
@@ -116,7 +136,7 @@ index 3d11ef451d1a88367a662ebabea20e3947f4fd61..9fa930224b3596c53287376fa08655ba
  }
  export type StreamFunction<TApi extends Api = Api, TOptions extends StreamOptions = StreamOptions> = (model: Model<TApi>, context: TranscriptContext, options?: TOptions) => AssistantMessageEventStream;
  export type ImagesFunction<TOptions extends ImagesOptions = ImagesOptions> = (model: ImageModel<ImageApi>, context: ImagesContext, options?: TOptions) => Promise<AssistantImages>;
-@@ -333,6 +365,11 @@ export interface Usage {
+@@ -333,6 +374,11 @@ export interface Usage {
          total: number;
          /** True when `total` is the billed cost reported by the provider. False when it is a catalog estimate; absent also means false. */
          totalFromProvider?: boolean;
@@ -128,7 +148,7 @@ index 3d11ef451d1a88367a662ebabea20e3947f4fd61..9fa930224b3596c53287376fa08655ba
      };
  }
  export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred";
-@@ -696,6 +733,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
+@@ -696,6 +742,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
      promptCache?: ModelPromptCache;
      contextWindow: number;
      maxTokens: number;
@@ -447,7 +467,7 @@ index ae328766e609bc0390b31687c86ecc9d2c637a09..a773cacf4a1dab0050f33e98f77d12af
      thinkingBudget: number;
  };
 diff --git a/dist/api/simple-options.js b/dist/api/simple-options.js
-index a119bf912008e77ec051af6d9701e24c9f2b468b..8021554cf465c70ce75d37bb90c5117596d75865 100644
+index a119bf912008e77ec051af6d9701e24c9f2b468b..6bf94604a7aa67fd8d32872648de0d2322fea025 100644
 --- a/dist/api/simple-options.js
 +++ b/dist/api/simple-options.js
 @@ -1,23 +1,36 @@
@@ -511,15 +531,16 @@ index a119bf912008e77ec051af6d9701e24c9f2b468b..8021554cf465c70ce75d37bb90c51175
          signal: options?.signal,
          telemetry: options?.telemetry,
          apiKey: apiKey || options?.apiKey,
-@@ -53,6 +66,7 @@ export function buildBaseOptions(model, context, options, apiKey) {
+@@ -53,6 +66,8 @@ export function buildBaseOptions(model, context, options, apiKey) {
          maxRetryDelayMs: options?.maxRetryDelayMs,
          metadata: options?.metadata,
          env: options?.env,
 +        minAnswerTokens: options?.minAnswerTokens,
++        ...(options?.deferred !== undefined ? { deferred: options.deferred } : {}),
      };
  }
  /** Tokens always left for the answer when a thinking budget shares the response ceiling. */
-@@ -71,17 +85,21 @@ export function thinkingBudgetForLevel(reasoningLevel, customBudgets) {
+@@ -71,17 +86,21 @@ export function thinkingBudgetForLevel(reasoningLevel, customBudgets) {
      const level = clampReasoning(reasoningLevel);
      return budgets[level];
  }

@@ -38,8 +38,10 @@ refused_link: {{path}} passes through a link, and links are never followed. Note
 refused_invalid: {{path}} is not a path. Notes go in {{writable}}.
 no_file: There is no file at {{path}} to change.
 not_file: {{path}} is a folder, not a file.
-no_match: The text to replace is not in {{path}}.
-several: The text to replace is in {{path}} {{matches}} times. Give more of the text around it, or replace them all.
+no_match: The text{{#edit}} of edit {{edit}}{{/edit}} to replace is not in {{path}}.
+several: The text{{#edit}} of edit {{edit}}{{/edit}} to replace is in {{path}} {{matches}} times. Give more of the text around it{{^edit}}, or replace them all{{/edit}}.
+overlap: Two of the edits ({{edits}}) cover the same text in {{path}}, so none was made.
+unchanged: Nothing changed in {{path}}: the new text is the same as what it replaces.
 wrote: Wrote {{path}} ({{bytes}} bytes).
 appended: Added to {{path}} ({{bytes}} bytes now).
 edited: Changed {{path}} ({{bytes}} bytes now).

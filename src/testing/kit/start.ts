@@ -48,6 +48,7 @@ export function startProblems(requests: readonly RecordedRequest[], turns: reado
     if (before !== undefined && turns[at - 1] === turn) {
       const kept = shared(before, request);
       if (kept < before.messages.length) problems.push(`call ${at + 1} of turn ${turn + 1} keeps ${kept} of the ${before.messages.length} messages of the call before it`);
+      else if (request.messages.slice(before.messages.length).some((message) => message.role === "system")) problems.push(`call ${at + 1} of turn ${turn + 1} carries an opening update after call ${at}, though no file was changed`);
       continue;
     }
     const last = firsts.get(turn - 1);
@@ -61,6 +62,7 @@ export function startProblems(requests: readonly RecordedRequest[], turns: reado
     const through = request.messages.findLastIndex((message) => endsWith(message, front));
     if (through < 0) problems.push(`turn ${turn + 1}'s first call holds no message that ends with its front`);
     else if (shared(last, request) <= through) problems.push(`turn ${turn + 1}'s first call keeps ${shared(last, request)} messages of turn ${turn}'s, where its history through the front is ${through + 1}`);
+    else if (request.messages.slice(through + 1).some((message) => message.role === "system")) problems.push(`turn ${turn + 1}'s first call carries an opening update after its front, though no file was changed`);
   }
   return problems;
 }

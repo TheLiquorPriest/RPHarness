@@ -8,6 +8,7 @@
 // thinking and the task's batches the turn's folder kept. Invented words and tools only.
 import { expect, test } from "bun:test";
 import type { Answer } from "../../src/testing/rig";
+import { Seat } from "../../src/durable/seat";
 import { CHARACTER, CHAT, gate, request, said, stage, textOf, WatchedSink } from "./support";
 
 const WHOLE = process.env.RPH_TEST_DURABLE !== "0";
@@ -316,9 +317,17 @@ test("going back to a point, an answer counted before it keeps the size it was f
   /** A call whose provider counts a token for every `per` characters sent, so the connection's ratio is heard at `per`. */
   const at = (per: number, id: string): Answer => (req) => ({ pieces: [{ call: "ledger", args: {}, id }], usage: { input: Math.ceil(JSON.stringify(req.messages).length / per), output: 5 } });
   const s = await stage({ config: CONFIG, tools, files: { ".agents/clerk.md": clerk }, answers: [at(6, "l-1"), at(1, "l-2"), REFUSED, REPLY] });
+  // What the lead's window kept in its conversation's record, read once nothing holds the chat's database: the stage started again over it.
   const sizes = async (): Promise<Record<string, number>> => {
-    const [kept] = (await Array.fromAsync(new Bun.Glob("**/cache/window/*.json").scan({ cwd: s.dir, absolute: true }))).filter((path) => !path.includes("@"));
-    return ((await Bun.file(kept!).json()) as { sizes?: Record<string, number> }).sizes ?? {};
+    await s.restart(true);
+    const [file] = [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+    const seat = await Seat.open({ file: file!, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+    try {
+      const conversation = await seat.find(request("t1").scope.session, seat.own);
+      return (conversation === undefined ? undefined : (await seat.windowKept(conversation, undefined, seat.own))?.sizes) ?? {};
+    } finally {
+      await seat.close();
+    }
   };
   await s.turn(request("t1", { lead: "clerk" }));
   // Counted at the next request after it came, at the ratio heard then; the next call's report moves the ratio.

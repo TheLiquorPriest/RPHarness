@@ -31,7 +31,6 @@
 // team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
 // whoever woke it, and waits.
 import { createHash } from "node:crypto";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
@@ -41,9 +40,9 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type WorkMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
-import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
+import { type CompactFacts, type CompactionSettingsTerms, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { type GateOwn, leavesOf, ownOf, rescueOf } from "../harness/door";
@@ -54,7 +53,7 @@ import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import type { Watches } from "../harness/watches";
 import { layAgain, pinsAgain } from "../harness/pins";
-import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
+import { desiredSections, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
@@ -80,18 +79,18 @@ const QUESTION_MARK = "question";
 /** Where the agents a call starts run, on a seat (`TeamDeps.loops`). `child`, `fork` and `kept` answer none outside a seat's tool call. */
 export interface TeamLoops {
   /** A sub-agent's or an instance's loop, on a conversation of its own that the call owns. */
-  child(): Promise<LoopMaker | undefined>;
+  child(): Promise<WorkMaker | undefined>;
   /** A fork's loop, on a fork of its caller's conversation at the answer that made `callId`: it starts holding its caller's work up to that answer. */
-  fork(callId: string): Promise<LoopMaker | undefined>;
+  fork(callId: string): Promise<WorkMaker | undefined>;
   /** A kept agent's loop (`keep: true`), on a conversation of its own that a background task the call makes owns, which ends with the turn or job that kept it (`KeptLoop.end`). None: it runs as any sub-agent does. */
   kept?(): Promise<KeptLoop | undefined>;
   /** The loop of a run of `agent` apart from any call (an agent started outside one, a writer, a judge, a compaction's save or summary, a tag check): a conversation of its own, owned by nobody, on the run's seat. */
-  own(agent: AgentRef): Promise<LoopMaker>;
+  own(agent: AgentRef): Promise<WorkMaker>;
 }
 
 /** A kept agent's loop on a seat, and the end of the task that holds it, once its turn's or job's work is over. */
 export interface KeptLoop {
-  loop: LoopMaker;
+  loop: WorkMaker;
   end(): Promise<void>;
 }
 
@@ -178,8 +177,8 @@ export interface TeamDeps {
   draft?(name: string): string | undefined;
   /** What keeps a sub-agent's requests, as the user's setting asks (`trace.requests`); `save`, its save call's at the moment before compaction; none keeps nothing. */
   keep?(agent: AgentRef, kind?: "call" | "save"): KeepRequest | undefined;
-  /** The run's compaction settings (§11): each agent the team makes is compacted at any call that would not fit, as the lead is. None: its requests go out as set. */
-  compaction?(): { reserveTokens: number; overflowTries: number; keepRecentTokens: number; saveCalls: number };
+  /** The run's compaction settings (§11): each agent the team makes is compacted on Pi Durable at any call that would not fit, as the lead is. None: its requests go out as set. */
+  compaction?(): CompactionSettingsTerms;
   /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
   session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void;
   /** The characters to a token a session's start was laid at, as its opening names it (`SessionHeader.laidAt`); `standing` for a standing session's. Undefined where it names none. */
@@ -200,6 +199,10 @@ export interface TeamDeps {
   hooks?: Hooks;
   /** Each agent's window this run (series 1.2's plan, its section 7.2): every agent the team makes has one, over its brief; and a start may hand over a thing of its caller's by its name there. None: no agent has one. */
   windows?: Windows;
+  /** Whether agents started in this run are eligible for deferred provider execution (detached background jobs and work owed with no open turn). Never set for foreground turns or talks. */
+  deferred?(): boolean;
+  /** Pauses the run's clock while an agent waits for a deferred provider answer. */
+  pauseClock?(): () => void;
   /** The runner of an agent of the run the team did not make (the lead, a job's first agent), which a fork of it starts from; none: such an agent has no fork. */
   runnerOf?(agent: AgentRef): AgentRunner | undefined;
   /**
@@ -333,7 +336,7 @@ interface Made {
   /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
   handed?: { text: string; items: HandedItems };
   /** A stretch's: its input as its first message, what it is handed in it things of its window (`MadeStretch.input`). */
-  input?: (text: string) => Promise<AgentMessage>;
+  input?: (text: string) => Promise<Message>;
 }
 
 /** Who an agent is made for: the agent whose call starts it, and the call its work hangs under; neither for a job the user started. */
@@ -352,11 +355,13 @@ interface Origin {
   /** The agent the user talks with (`Team.talker`): no brief, so no frame; what its definition gives it is its fixed context, and the user's messages its work. */
   talk?: true;
   /** The loop its work runs on, where it is given one (a job's first agent on its seat, a talk's on its thread's); else a seat's child, or none. */
-  loop?: LoopMaker;
+  loop?: WorkMaker;
   /** Where a run that goes on with an earlier one at the owner's press puts it (`JobResumeOptions`): another connection, model or effort than its definition gives. */
   on?: { connection?: string; model?: string; effort?: Effort };
   /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
   opening?(block: OpeningBlock): void;
+  /** Replace the conversation's existing baseline `SystemEntry` (a talk whose opening block was made afresh between messages). */
+  replaceBaseline?(block: OpeningBlock): boolean;
   /**
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
@@ -386,7 +391,7 @@ export interface FirstAgent {
   /** Its model's limits: what a start of it that goes on from earlier work is weighed against as its first request is about to go (`room`). */
   limits: ModelLimits;
   /** A talk's agent's first message after the user's, where what its opening block is made from changed since the thread's last message (`guidance_changed`). */
-  told?: AgentMessage;
+  told?: Message;
 }
 
 /**
@@ -616,7 +621,7 @@ const FILE_READ = "file_read";
 const FILES_FAMILY = "files";
 
 /** A call of the answer a fork starts from, answered with `text`. */
-function answeredCall(id: string, tool: string, text: string, at: number): AgentMessage {
+function answeredCall(id: string, tool: string, text: string, at: number): Message {
   const result: ToolResultMessage = { role: "toolResult", toolCallId: id, toolName: tool, content: [{ type: "text", text }], isError: false, timestamp: at };
   return result;
 }
@@ -734,7 +739,7 @@ export class Team implements TeamWork {
    * None where it cannot be made again (its definition or model is gone), or the run was stopped
    * before it could start: the call stays cut off.
    */
-  async goOn(call: DelegateCall, was: { id: string; session: string }, by: AgentRef, parent: ParentCall, signal: AbortSignal, work: (model: Made["model"]) => Promise<AgentMessage[]>): Promise<LoopToolResult | undefined> {
+  async goOn(call: DelegateCall, was: { id: string; session: string }, by: AgentRef, parent: ParentCall, signal: AbortSignal, work: (model: Made["model"]) => Promise<Message[]>): Promise<LoopToolResult | undefined> {
     const loaded = await this.#load(by.definition);
     this.#started += 1;
     const hands = await this.#hands(by);
@@ -1021,7 +1026,7 @@ export class Team implements TeamWork {
    * is carried on or resumed; `loop`, the loop it runs on where it has one (its job's on a seat).
    * Gives it ready to start, or the answer that says why none can be made.
    */
-  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
+  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: WorkMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
     const hands = by === undefined ? undefined : await this.#hands(by);
     const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
@@ -1049,16 +1054,17 @@ export class Team implements TeamWork {
    * made from at the thread's last message and that changed, its work is told so after the user's
    * message, as a lead's briefing tells it (`guidance_changed`).
    */
-  async talker(agent: string, session: string, loop: LoopMaker, opened?: TalkOpened): Promise<FirstAgent | LoopToolResult> {
+  async talker(agent: string, session: string, loop: WorkMaker, opened?: TalkOpened): Promise<FirstAgent | LoopToolResult> {
     const seen: { block?: OpeningBlock } = {};
     const opening = (block: OpeningBlock): void => {
       seen.block = block;
     };
-    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening }, await this.#load());
+    const replaceBaseline = (block: OpeningBlock): boolean => opened?.last !== undefined && guidanceChange(opened.last, block) !== undefined;
+    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening, replaceBaseline }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "talk", undefined, made.laidAt);
-    let told: AgentMessage | undefined;
+    let told: Message | undefined;
     const { block } = seen;
     if (opened !== undefined && block !== undefined) {
       const change = opened.last === undefined ? undefined : guidanceChange(opened.last, block);
@@ -1177,7 +1183,11 @@ export class Team implements TeamWork {
     const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     // Its window counts at its connection's ratio; where a request would not fit its model, or its provider refused it as too long, its largest answers are turned into their door's lines first (release 3.2.2's means, section 2.3).
     const rescue = rescueOf(gate, ref);
-    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined });
+    // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
+    const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
+    const loop = origin.loop ?? anchor?.loop ?? (await d.loops.child()) ?? (await d.loops.own(ref));
+    // One that goes on in its conversation is made again from what its window kept there (`WorkMaker.window`).
+    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}) }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined, ...(loop.window !== undefined ? { kept: loop.window } : {}), ...(loop.inMemory === true ? { files: true } : {}) });
     // Its brief as it is laid: each item given at hand a line in it.
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
@@ -1186,7 +1196,7 @@ export class Team implements TeamWork {
     const fit = fixed?.fit;
     const laid = made === undefined || fit === undefined ? made : { ...made, messages: await fit(made.messages, model.model) };
     if (laid !== undefined && laid.pictures.length > 0) d.trace.event(ref, origin.parent, { kind: "prompt_notices", notices: [], pictures: [...laid.pictures] });
-    const promptAt = new Map<AgentMessage, number>();
+    const promptAt = new Map<Message, number>();
     const promptContext = (laid?.messages ?? []).map((message, index) => {
       promptAt.set(message, index);
       return placed(message, "prompt");
@@ -1194,6 +1204,8 @@ export class Team implements TeamWork {
     const prefill = laid !== undefined && fixed?.prefill !== undefined && fixed.prefill !== "" ? placed(assistantMessage(fixed.prefill, model.model, at), "prompt") : undefined;
     if (prefill !== undefined) promptAt.set(prefill, laid?.messages.length ?? 0);
     const openingLaid = laid !== undefined && instructions !== "";
+    const notices = await d.guidance.as(definition.name).part("notices");
+    const replaceBaseline = origin.replaceBaseline?.(block) === true;
     const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
     const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
     // Each file pinned for it, handed again before its next request where it changed (4.103): read as it was at its start, through its door, laid by its given part after its work so far, in the place of the copy before it in its window.
@@ -1220,13 +1232,29 @@ export class Team implements TeamWork {
       model: model.model,
       streamFn: model.streamFn,
       ...(model.next !== undefined ? { next: model.next } : {}),
+      ...(model.canDefer === true ? { canDefer: true } : {}),
+      ...(connection.choice.deferred !== undefined ? { agentDeferred: connection.choice.deferred } : {}),
+      ...(d.deferred?.() === true ? { deferred: true } : {}),
+      ...(d.deferred?.() === true && d.pauseClock !== undefined ? { pauseClock: d.pauseClock } : {}),
       connection: connection.label,
       session,
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms,
-      ...(instructions !== "" && !openingLaid ? { instructions } : {}),
-      context: [...promptContext, ...(openingLaid ? [placed(systemMessage(instructions, at), "opening")] : []), ...(inBrief ? [briefLaid] : [])],
+      opening: {
+        first: !openingLaid,
+        baseline: block.sections,
+        ...(notices !== undefined ? { notices } : {}),
+        ...(replaceBaseline ? { replaceBaseline: true } : {}),
+        // An ongoing run (a job, a continued sub-agent, a standing stretch, a talk) updates its opening via Pi's `PromptSection`s after its work so far without invalidating the cached opening.
+        current: this.#kept(async () => {
+          const now = loadGuidance(d.env.files, d.trace.scope);
+          const [current, forRun, curNotices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
+          const nowBlock = await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
+          return { sections: desiredSections(block, nowBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
+        }),
+      },
+      context: [...promptContext, ...(inBrief ? [briefLaid] : [])],
       ...(prefill !== undefined ? { prefill } : {}),
       ...(settings !== undefined ? { settings: () => settings } : {}),
       ...(stand?.channel !== undefined ? { channel: stand.channel } : {}),
@@ -1248,13 +1276,6 @@ export class Team implements TeamWork {
       ...(keep !== undefined ? { keep } : {}),
       ...(fallback !== undefined ? { fallback } : {}),
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
-      // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
-      // longer stands, against its block made again from the files as they stand (R-128).
-      changed: this.#kept(async () => {
-        const now = loadGuidance(d.env.files, d.trace.scope);
-        const [current, forRun, notices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
-      }),
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
       reader: (ctx, question, read) => this.reader(question, read, ctx),
@@ -1267,13 +1288,12 @@ export class Team implements TeamWork {
     const start = inBrief ? [] : [userMessage(joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), d.trace.clock.now())];
     const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, start, per), asLaid, per, loaded);
     if (tooLarge !== undefined) return tooLarge;
-    // What it asks of its window first at the point before each request, then compaction where it asks nothing.
-    const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
-    const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
-    const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
-    const loop = origin.loop ?? anchor?.loop ?? (await d.loops.child()) ?? (await d.loops.own(ref));
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
+    // Window changes and rescue at the point before each request; Pi Durable handles run compaction (`4.86`).
+    const compactor = this.#compactor(ref, model, connection.label, session, options);
+    const modelWindow = model.limits.contextWindow?.tokens;
+    const room = compactor !== undefined ? { ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: compactor.terms.reserveTokens } : undefined;
+    const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(compactor !== undefined ? { compaction: compactor } : {}), loop });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
@@ -1288,8 +1308,8 @@ export class Team implements TeamWork {
     const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, ratio(), terms.pictureTokens) + tokensOf(fixed?.prefill ?? "", ratio()), from: "definition" }));
     const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ thing, hash }) => [thing, hash])) } } : {};
     // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line.
-    const input = async (text: string): Promise<AgentMessage> => {
-      const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: d.trace.clock.now() } as AgentMessage, "brief");
+    const input = async (text: string): Promise<Message> => {
+      const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: d.trace.clock.now() } as Message, "brief");
       if (agentWindow === undefined || blocks.length === 0) return message;
       const homes: PlacedHome[] = [];
       agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
@@ -1342,13 +1362,13 @@ export class Team implements TeamWork {
     return [...given.missing.map((ref) => words(marksOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
   }
 
-  /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
-  #compactor(ref: AgentRef, model: AgentModel, connection: string, session: string, options: Omit<RunnerOptions, "loop">): Compactor | undefined {
+  /** An agent's compaction on Pi Durable (`4.86`): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
+  #compactor(ref: AgentRef, model: AgentModel, connection: string, session: string, options: Omit<RunnerOptions, "loop">): RunCompactor | undefined {
     const d = this.#d;
     const compaction = d.compaction?.();
     if (compaction === undefined) return undefined;
     const rules = d.rules();
-    return new Compactor({
+    return new RunCompactor({
       agent: ref,
       trace: d.trace,
       model,
@@ -1371,9 +1391,9 @@ export class Team implements TeamWork {
       stopped: () => false,
       written: (summary, facts) => d.compacted?.(ref, summary, facts),
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
-      before: (request) => {
+      before: (ctx) => {
         const saving = d.keep?.(ref, "save");
-        return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), loop: (agent) => d.loops.own(agent), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
+        return saveBeforeCompaction(ctx, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), loop: (agent) => d.loops.own(agent), track: (entry) => d.track(entry), stopped: () => false });
       },
     });
   }
@@ -1442,9 +1462,15 @@ export class Team implements TeamWork {
     const theirs = source.options.describe;
     const describe: DescribeMessage = (message, made) => (message === briefMessage || message === briefLaid || theirs === undefined ? own(message, made) : (theirs(message, made) ?? own(message, made)));
     // Its caller's loop is its caller's conversation, whose run is the call that starts it: a fork on it would wait on that call for good. It gets its own below.
-    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, loop: _loop, ...same } = source.options;
+    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, compaction: _compaction, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, opening: callerOpening, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, canDefer: _canDefer, agentDeferred: _agentDeferred, deferred: _deferred, pauseClock: _pauseClock, loop: _loop, ...same } = source.options;
+    const defer = d.deferred?.() === true;
     const options: Omit<RunnerOptions, "loop"> = {
       ...same,
+      ...(callerOpening !== undefined ? { opening: { first: callerOpening.first, baseline: callerOpening.baseline, ...(callerOpening.notices !== undefined ? { notices: callerOpening.notices } : {}) } } : {}),
+      ...(model.canDefer === true ? { canDefer: true } : {}),
+      ...(connection.choice.deferred !== undefined ? { agentDeferred: connection.choice.deferred } : {}),
+      ...(defer ? { deferred: true } : {}),
+      ...(defer && d.pauseClock !== undefined ? { pauseClock: d.pauseClock } : {}),
       agent: ref,
       session,
       cacheSession: cacheSession ?? source.options.session,
@@ -1461,15 +1487,17 @@ export class Team implements TeamWork {
       ...(start.for !== undefined ? { purpose: start.for } : {}),
       describe: agentWindow !== undefined ? windowed(agentWindow, describe) : describe,
     };
-    const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
-    const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
+    const compactor = this.#compactor(ref, model, connection.label, session, options);
+    const modelWindow = model.limits.contextWindow?.tokens;
+    const room = compactor !== undefined ? { ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: compactor.terms.reserveTokens } : undefined;
+    const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
     // Its first request holds everything its caller's did up to the call, its answers to the calls and its brief, which its run's point does not sum up: weighed whole, as every fresh start is, before its conversation is made.
     const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, [...source.work, ...answered, briefLaid], ratio()), attachments, ratio(), loaded);
     if (tooLarge !== undefined) return tooLarge;
     // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
     const forked = await d.loops.fork(ctx.callId);
     const loop = forked ?? (await d.loops.own(ref));
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(compactor !== undefined ? { compaction: compactor } : {}), loop });
     const reports = this.#lost(given, fields, loaded);
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
     const laidText = await this.#laidTexts(attachments, ratio());
@@ -1717,7 +1745,7 @@ export class Team implements TeamWork {
   }
 
   /** A read of the run's guidance kept by the watches (`Watches.fresh`): read again only where they say a file changed; read every time where there are none, or no chat. */
-  #kept(read: () => Promise<string>): () => Promise<string> {
+  #kept<T>(read: () => Promise<T>): () => Promise<T> {
     const scope = this.#d.trace.scope;
     const watches = this.#d.watches;
     return watches !== undefined && scope.chat !== undefined ? watches.fresh({ user: scope.user, chat: scope.chat, session: scope.session }, read) : read;
@@ -2185,7 +2213,7 @@ export class Team implements TeamWork {
   async #continuing(member: Member, text: string, atHand: readonly HandedText[] | undefined): Promise<WorkInput> {
     const window = this.#d.windows?.of(member.ref);
     if (window === undefined || atHand === undefined || atHand.length === 0 || member.runner.asking) return { message: text };
-    const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
+    const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: this.#d.trace.clock.now() } as Message, "brief");
     const homes: PlacedHome[] = [];
     window.place(homes, givenThings(message, atHand, homes, "brief").map((thing) => ({ ...thing, replaces: true as const })));
     return { messages: [await window.lay(message)] };

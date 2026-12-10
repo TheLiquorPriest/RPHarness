@@ -22,7 +22,7 @@ import type { Owners } from "../../src/durable/forget";
 import { Seat, sideKey } from "../../src/durable/seat";
 import { Seats, type SeatSettings } from "../../src/durable/seats";
 import { SESSION_LINES } from "../../src/durable/sessions";
-import { BunSqliteDatabase } from "../../src/durable/sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "../../src/durable/standing";
 import { PICTURES, TURNS, turnKey } from "../../src/durable/turns";
 import { entriesOf } from "../../src/durable/view";
@@ -168,9 +168,9 @@ if (process.env.FORGET_KILL_CHILD !== undefined) {
   const where = process.env.FORGET_KILL_AT;
   const file = fileOf(at);
   let armed = false;
-  const transaction = BunSqliteDatabase.prototype.transaction;
-  BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
-    if (!armed || (this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+  const transaction = NodeSqliteDatabase.prototype.transaction;
+  NodeSqliteDatabase.prototype.transaction = function <T>(this: NodeSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+    if (!armed || (this as unknown as { database: { location(): string | null } }).database.location() !== file) return transaction.call(this, callback as never) as Promise<T>;
     armed = false;
     return transaction.call(this, (async (inside: never) => {
       const result = await callback(inside);

@@ -321,7 +321,9 @@ test("the workflows' index is in the opening of an agent whose fixed list holds 
   expect(first![0]).toContain("the lamp is kept through a storm");
   expect(second![0]).toBe(first![0]!);
   const briefing = second!.find((text) => text.startsWith("# Briefing for this turn"))!;
-  expect(briefing).toContain("The list of workflows in the opening block no longer stands.");
-  expect(briefing).toContain("night-watch: the lamp is kept through a calm");
+  expect(briefing).not.toContain("list of workflows");
+  const update = second!.at(-1)!;
+  expect(update).toContain("The list of workflows in the opening block no longer stands.");
+  expect(update).toContain("night-watch: the lamp is kept through a calm");
   expect(first!.find((text) => text.startsWith("# Briefing for this turn"))).not.toContain("list of workflows");
 });

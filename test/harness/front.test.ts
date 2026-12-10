@@ -31,7 +31,7 @@ function turn(id: string, parent?: string): TurnRequest {
 
 /** The lead's first request of each of two turns of one session, with `between` done after the first. */
 async function twoTurns(files: Record<string, string>, between: (dir: string) => Promise<void>): Promise<{ first: RecordedRequest; second: RecordedRequest }> {
-  const s = (open = await stage({ files, answers: [REPLY, REPLY] }));
+  const s = (open = await stage({ config: "sessions:\n  openingChangedShare: 0\n", files, answers: [REPLY, REPLY] }));
   expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
   await between(join(s.dir, "files"));
   expect((await s.turn(turn("t2", "t1"))).outcome.status).toBe("released");
@@ -69,6 +69,7 @@ test("Apply now while the lead's run is going: that run's next request still car
   // What the session file keeps is read off its `.jsonl`: the session in memory and its file, as before build 2.
   s = open = await stage({
     durable: false,
+    config: "sessions:\n  openingChangedShare: 0\n",
     files: { ".agents/lead.md": lead("the old words.") },
     answers: [
       read,

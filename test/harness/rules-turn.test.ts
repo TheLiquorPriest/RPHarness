@@ -123,8 +123,8 @@ test("thinking reaches the live view as it streams", async () => {
   expect(thought).toBeLessThan(ended);
 });
 
-test("an edited instruction file makes the next turn's opening block afresh in a real turn, and its briefing names the file", async () => {
-  const s = (open = await stage({ files: { ".agents/lead.md": LEAD, "TURN.md": TURN_FILE }, answers: [REPLY, REPLY] }));
+test("an edited instruction file makes the next turn's opening block afresh in a real turn when openingChangedShare is 0, and its briefing names the file", async () => {
+  const s = (open = await stage({ config: "sessions:\n  openingChangedShare: 0\n", files: { ".agents/lead.md": LEAD, "TURN.md": TURN_FILE }, answers: [REPLY, REPLY] }));
   expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
   await writeFile(join(s.dir, "files", "TURN.md"), "Fixture turn: the record is closed tonight.\n");
   expect((await s.turn(turn("t2", { parent: "t1" }))).outcome.status).toBe("released");

@@ -307,9 +307,11 @@ export function caseNeeding(gives: KitGives, needs: readonly (keyof KitGives)[],
 }
 
 /**
- * The case every run of a part asks: the host gives what its run of the kit declares, and nothing
- * of these ports it does not declare, so a host that has one is held to it. A host that gives
- * `durable` gives standing sessions, since the harness runs them on any host that gives it.
+ * The cases every run of a part asks: the host gives what its run of the kit declares, and nothing
+ * of these ports it does not declare, so a host that has one is held to it (a host that gives
+ * `durable` gives standing sessions, since the harness runs them on any host that gives it); and a
+ * call that failed is made again inside the run it failed in, as Pi's retries make it, which an
+ * install of RPH without the patches it ships for Pi does not do.
  */
 export function gaveCases(make: KitFactory, gives: KitGives): void {
   test("the host gives the optional ports its run of the kit declares, and none it does not", async () => {
@@ -335,6 +337,45 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
       await host.close();
       await rm(place, { recursive: true, force: true });
     }
+  });
+
+  test("a call whose stream dropped is made again in the same run, and the turn's reply is released", () =>
+    played(make, { "kit-chief": [{ pieces: [], end: "cut" }, { pieces: [{ text: "<reply>Carried on.</reply>" }] }] }, async (play) => {
+      const outcome = await play.turn("kit-play-1", "kit-chief");
+      expect([outcome.status, play.models["kit-chief"]?.requests.length]).toEqual(["released", 2]);
+      expect(play.of("call_failed").map((record) => [record.event.failure, record.event.retried, record.event.tries])).toEqual([["connection", true, 1]]);
+    }),
+  );
+
+  test("an overflow compacts older work through Pi's CompactionTask with RPH's summary framing and none of Pi's own words", () => {
+    const firstNote = "Kit note one: the harbor bell was checked. ".repeat(20);
+    // Large enough to exceed the shipped `keepRecentTokens` (20,000) so Pi's `selectCut` keeps this round verbatim and compacts the earlier round.
+    const secondNote = "Kit note two: the tide log was inspected. ".repeat(1_600);
+    const summary = "Kit summary: the harbor bell was checked.";
+    let step = 0;
+    const script: Answer = (req) => {
+      if (req.tools.length === 0) return { pieces: [{ text: summary }] };
+      step += 1;
+      if (step === 1) return { pieces: [{ text: firstNote }, { call: "window", args: { list: true }, id: "kit-w-1" }] };
+      if (step === 2) return { pieces: [{ text: secondNote }, { call: "window", args: { list: true }, id: "kit-w-2" }] };
+      if (step === 3) return { pieces: [], end: { error: "prompt is too long: 70000 tokens > 64000 maximum" } };
+      return { pieces: [{ text: "<reply>Compacted and carried on.</reply>" }] };
+    };
+    return played(make, { "kit-chief": Array.from({ length: 6 }, () => script) }, async (play) => {
+      const outcome = await play.turn("kit-play-compact", "kit-chief");
+      expect(outcome.status).toBe("released");
+      expect(play.of("compacted").map((record) => [record.event.of, record.event.reason])).toEqual([["run", "refused"]]);
+      const model = play.models["kit-chief"]!;
+      const last = requestText(model, model.requests.length - 1);
+      expect(last).toContain(summary);
+      expect(last).toContain("# Your earlier work in this run, in short");
+      expect(last).not.toContain("Kit note one: the harbor bell was checked.");
+      for (let i = 0; i < model.requests.length; i += 1) {
+        const text = requestText(model, i);
+        expect(text).not.toContain("You are a context summarization assistant");
+        expect(text).not.toContain("The conversation history before this point was compacted");
+      }
+    });
   });
 }
 

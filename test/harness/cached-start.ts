@@ -407,8 +407,13 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
         : moment.kind === "compaction" ? (frontText === undefined ? before.opening : holding(before.parts, frontText) + 1)
         : Math.min(
             ...moment.items.map((item) => {
-              const call = item.startsWith("call:") ? before.parts.findIndex((part) => part.text.includes(JSON.stringify(item.slice("call:".length)))) : -1;
-              return call < 0 ? -1 : call + 1;
+              if (item.startsWith("call:")) {
+                const call = before.parts.findIndex((part) => part.text.includes(JSON.stringify(item.slice("call:".length))));
+                return call < 0 ? -1 : call + 1;
+              }
+              // An `at-hand:` item brought back leaves its line untouched and lands after the work, so every part of `before` must stay shared.
+              if (moment.kind === "bring-back" && before.parts.some((part) => part.text.includes(`At hand: ${item}`))) return before.parts.length;
+              return -1;
             }),
           );
       if (upTo < 0) found("extends", `request ${base} holds none of the things the moment before it names`);

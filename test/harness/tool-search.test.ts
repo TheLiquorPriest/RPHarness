@@ -435,8 +435,8 @@ test("the reply tools are out of reach of a sub-agent whose definition keeps the
   expect(answerTo(s, "use-1")).toBe("There is no tool named reply_release that you can use.");
   expect(answerTo(s, "use-2")).toBe("There is no tool named write_reply that you can use.");
 });
-test("the tool list holds through a session while its tools' files stand; a tool's file changed between turns has the opening made afresh and the tool declared again at the next turn", async () => {
-  const s = (open = await stage({ answers: Array.from({ length: 4 }, () => ({ pieces: [{ text: "<reply>The tide turns.</reply>" }] })) }));
+test("the tool list holds through a session while its tools' files stand; with openingChangedShare at 0, a tool's file changed between turns has the opening made afresh and the tool declared again at the next turn", async () => {
+  const s = (open = await stage({ config: "sessions:\n  openingChangedShare: 0\n", answers: Array.from({ length: 4 }, () => ({ pieces: [{ text: "<reply>The tide turns.</reply>" }] })) }));
   const shipped = await Bun.file(join(SHIPPED_GUIDANCE, ".tools", "chat_read.md")).text();
   const edited = shipped.replace(/^Reads messages of the chat.*$/m, "Fixture: reads the chat, edited mid-session.");
   expect(edited).not.toBe(shipped);

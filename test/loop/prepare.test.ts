@@ -7,7 +7,6 @@
 // part of it, may make calls of its own under the run's limits and stop, and is asked again when
 // the provider refuses a call as too long. Everything here is invented.
 import { describe, expect, test } from "bun:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { type AgentOutcome, Budget, RunTrace } from "../../src/loop";
@@ -20,7 +19,7 @@ const OPENING = "Fixture lead: you tell the story of the harbour at Saltmere.";
 const look = tool("look", async () => said("Fixture: the quay is empty."));
 
 /** The run's fixed context, as a lead's is laid out: the prompt's frame, the prompt, what the session carries, the briefing. */
-const BLOCKS: AgentMessage[] = [
+const BLOCKS: Message[] = [
   { role: "system", content: "Fixture frame: the chat's own prompt follows.", timestamp: 1_000 },
   { role: "user", content: "Fixture prompt: the player asks what moves on the quay.", timestamp: 1_000 },
   { role: "system", content: "Fixture carried: two earlier turns, as they were.", timestamp: 1_000 },
@@ -35,7 +34,7 @@ function fiveCalls(): Reply[] {
 }
 
 /** A request's messages copied as JSON, as the scripted model keeps what it receives. */
-function asSent(messages: readonly AgentMessage[]): unknown {
+function asSent(messages: readonly Message[]): unknown {
   return JSON.parse(JSON.stringify(messages));
 }
 
@@ -122,7 +121,6 @@ describe("the run's point before each request", () => {
     const point: RequestPoint = {
       window: 64_000,
       reserve: 4_000,
-      resend: 1,
       check: (request) => {
         shown.push(request);
         if (request.call !== 4) return undefined;
@@ -153,7 +151,6 @@ describe("the run's point before each request", () => {
   test("a span that would part a tool call from its result puts nothing in place: the work fails in the harness before the request goes out", async () => {
     const point: RequestPoint = {
       reserve: 0,
-      resend: 0,
       check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 1, messages: [user("Fixture summary: one look.")] }] : undefined),
     };
     const { runner, scripted, clock } = await rigAgent(lead, fiveCalls(), { instructions: OPENING, tools: [look], context: BLOCKS, point });
@@ -174,7 +171,6 @@ describe("the run's point before each request", () => {
     const saver = await rigAgent({ id: "saver", definition: "lead" }, [{ pieces: [{ text: "Fixture: noted what matters." }] }], { clock, recorder, trace, turn });
     const point: RequestPoint = {
       reserve: 0,
-      resend: 0,
       check: async (request) => {
         if (request.call !== 2) return undefined;
         await saver.runner.start({ messages: [user("Fixture rule: save what matters before the summary.")] }).done;
@@ -199,7 +195,6 @@ describe("the run's point before each request", () => {
     let saving: Promise<AgentOutcome> | undefined;
     const point: RequestPoint = {
       reserve: 0,
-      resend: 0,
       check: async (request) => {
         if (request.call !== 2) return undefined;
         const work = saver.runner.start({ messages: [user("Fixture rule: save what matters before the summary.")] });
@@ -223,7 +218,7 @@ describe("the run's point before each request", () => {
 
   test("with none, or one that puts nothing in place, each request goes out as set the moment the one before it is answered: the rig's clock shows no wait", async () => {
     const sent: unknown[] = [];
-    for (const point of [undefined, { reserve: 0, resend: 0, check: () => undefined }]) {
+    for (const point of [undefined, { reserve: 0, check: () => undefined }]) {
       const { runner, scripted, clock } = await rigAgent(lead, [{ pieces: [{ wait: 30 }, { call: "look", id: "c1" }] }, { pieces: [{ wait: 20 }, { text: "Fixture: the quay is quiet." }] }], {
         instructions: OPENING,
         tools: [look],
@@ -244,7 +239,6 @@ describe("the run's point before each request", () => {
     const point: RequestPoint = {
       window: 64_000,
       reserve: 4_000,
-      resend: 2,
       check: (request) => {
         if (request.refused === undefined) return undefined;
         refused.push(request.refused);
@@ -258,6 +252,7 @@ describe("the run's point before each request", () => {
       tools: [look],
       context: BLOCKS,
       point,
+      overflowTries: 2,
     });
 
     const outcome = await clock.settle(runner.start({ messages: [] }).done);

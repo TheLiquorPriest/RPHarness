@@ -28,7 +28,7 @@ import type { AgentRef, ClassifyFailure, Environment, ModelsApi, RuleView, Trace
 import type { Guidance, PromptPart, Question, RuleRun, TemplatePart } from "../files/api";
 import { AgentRunner, type Budget, type Finished, type Judged, type Judgment, type KeepRequest, type QuestionRules, type RunTrace, type Work } from "../loop";
 import { emptyUsage } from "../loop/budget";
-import type { LoopMaker } from "../loop/types";
+import type { WorkMaker } from "../loop/types";
 import { classifierPartOf } from "../model/classify";
 import type { AgentModel, ModelSource } from "../model/source";
 import { connectionNamed } from "../model/runs-on";
@@ -62,7 +62,7 @@ export interface JudgeDeps {
   /** Keeps what a judge's call is sent, as the run keeps every agent's (`trace.requests`). */
   keep?(agent: AgentRef): KeepRequest | undefined;
   /** The loop a judge's call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). */
-  loop(agent: AgentRef): Promise<LoopMaker>;
+  loop(agent: AgentRef): Promise<WorkMaker>;
   /** The runner of an agent the run has run, at work or done: a classifier's spend on a question about what it wrote is kept with its conversation's, and observed under its span. Absent, or none: kept in the run's records alone. */
   runner?(agent: AgentRef): AgentRunner | undefined;
   /** The run's stop: a classifier's call ends with it. */

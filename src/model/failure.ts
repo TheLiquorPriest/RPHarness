@@ -15,8 +15,16 @@
 //
 // Pi's list of the limits no try helps (pi-ai's `isProviderLimitError`) is read beside the
 // product's own words for a call refused for want of credit.
+//
+// What the layer knew of a failure rides on the failed answer itself, as a diagnostic (pi-ai's place
+// for a code and its data on an answer, `FACTS`): wherever the answer is kept, its facts are kept with
+// it, so a run's decision about its next try (Pi's `onFailedAttempt`, `loop/runner.ts`) sorts each
+// earlier try of the row as it sorts the one that just failed. The engines that make the tries are
+// Pi's: Pi Durable's attempts for a conversation's call, pi-ai's two for every other; what is here is
+// the policy they are given.
 
 import type { CallFailureKind } from "../contract";
+import { type AssistantMessage, isContextOverflow } from "@earendil-works/pi-ai";
 import { isProviderLimitError } from "@earendil-works/pi-ai/utils/retry";
 
 /** The kinds of failure making a call again can help, each with its own switch. */
@@ -42,6 +50,35 @@ export interface FailureFacts {
   category?: string;
   /** Pi's verdict on the answer the call ended with (`isContextOverflow`, given the model's window): a request too long for its model. */
   overflow?: boolean;
+  /** Its provider cut its request to fit and stopped at its length with nothing written (`cutToFitOf`): too long, with no words of its own. */
+  cutToFit?: boolean;
+}
+
+/**
+ * An answer its provider cut its request to fit and stopped at its length with nothing written (Pi's
+ * verdict with the model's window, `isContextOverflow`): no answer, but a request too long for its
+ * model, ended as the failed call it is, with no words of its own, so that whoever makes the call
+ * sorts it as too long (`FailureFacts.cutToFit`). None for any other answer.
+ */
+export function cutToFitOf(answer: AssistantMessage, contextWindow: number): AssistantMessage | undefined {
+  if (answer.stopReason !== "length" || answer.content.some((part) => part.type === "toolCall" || (part.type === "text" && part.text.trim() !== ""))) return undefined;
+  if (!isContextOverflow(answer, contextWindow > 0 ? contextWindow : undefined)) return undefined;
+  return { ...answer, content: [...answer.content], stopReason: "error", errorMessage: "" };
+}
+
+/** The code of the diagnostic a failed answer carries its facts under (`withFacts`): the layer's own, read by nobody but the harness. */
+export const FACTS = "rph.callFacts";
+
+/** The answer with what the layer knew of its failure on it (`FACTS`), in place of any it carried before. */
+export function withFacts<M extends { diagnostics?: { type: string; timestamp: number; details?: object }[] }>(answer: M, facts: FailureFacts, at: number): M {
+  const kept = (answer.diagnostics ?? []).filter((diagnostic) => diagnostic.type !== FACTS);
+  return { ...answer, diagnostics: [...kept, { type: FACTS, timestamp: at, details: { ...facts } }] };
+}
+
+/** What the layer knew of the failure a failed answer ended in, as it carries it (`withFacts`); none where it carries none. */
+export function factsOn(answer: { diagnostics?: readonly { type: string; details?: object }[] }): FailureFacts | undefined {
+  const details = answer.diagnostics?.find((diagnostic) => diagnostic.type === FACTS)?.details;
+  return details === undefined ? undefined : (details as FailureFacts);
 }
 
 /** What broke a call: its kind, the HTTP status where there was one, the wait its provider asked for where it asked one, in milliseconds, and the category a provider gave its refusal. */

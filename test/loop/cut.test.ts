@@ -26,7 +26,8 @@ test("a request cut to fit whose tries are spent is recorded failed with its pro
     const events = await scripted.streamFn(model, context, options);
     const out = createAssistantMessageEventStream();
     void (async () => {
-      for await (const event of events) out.push(event.type === "done" ? { ...event, message: { ...event.message, rawStopReason: "max_tokens" } } : event);
+      // The rig ends an answer cut to fit as the model layer's stream does: the failed call it is.
+      for await (const event of events) out.push(event.type === "error" ? { ...event, error: { ...event.error, rawStopReason: "max_tokens" } } : event);
     })();
     return out;
   };

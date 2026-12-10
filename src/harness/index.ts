@@ -10,7 +10,9 @@
 // restart cut off is found in the host's store.
 import { existsSync } from "node:fs";
 import { guardedLive } from "../loop/telemetry-guard";
-import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, UserScope } from "../contract";
+import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, Usage, UserScope } from "../contract";
+import { jobSpentKey, type JobSpent, readJobSpent } from "../jobs/run";
+import { addUsage, costless, emptyUsage } from "../loop/budget";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
@@ -19,6 +21,7 @@ import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { Provider } from "@earendil-works/pi-ai";
 import type { ModelSource } from "../model/source";
+import { retryTermsOf } from "../model/failure";
 import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
@@ -32,6 +35,7 @@ import { SessionBook } from "../sessions/book";
 import { RunRecords } from "../durable/runs";
 import type { Seat } from "../durable/seat";
 import { placeOf, type SeatSettings, Seats } from "../durable/seats";
+import { requireBunFloor } from "../durable/sqlite";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
@@ -58,7 +62,7 @@ import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registr
 import { CODEMODE, codemodeAllowed, codemodeState } from "../tools/codemode";
 import { codemodeNotOn } from "../files/folder";
 import { problemAt } from "../files/header";
-import { UsageBook } from "./usage";
+import { emitDeadTrace, flushTurnDead, UsageBook } from "./usage";
 import { StandingRecords, standingSession } from "../durable/standing";
 import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
 import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
@@ -145,6 +149,8 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
 }
 
 function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
+  // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
+  if (given.durable !== undefined) requireBunFloor();
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
   const watches = new Watches(given.files, given.log);
   const files = watches.writes(given.files);
@@ -205,9 +211,26 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
+  seats.clock = env.clock;
+  // Pi's retries on a user's seats are given his terms for making a failed call again, read as each opens.
+  seats.retryOf = async (user) => retryTermsOf(await readModelSettings(env.files, { user }, env.log));
+  seats.compactionOf = async (user) => {
+    const s = await readSettings(loadGuidance(env.files, { user }), env, { user });
+    return {
+      reserveTokens: s.compaction.reserveTokens,
+      keepRecentTokens: s.compaction.keepRecentTokens,
+      keepRecentShare: s.compaction.keepRecentShare,
+      backgroundTokens: s.compaction.backgroundTokens,
+      overflowTries: s.compaction.overflowTries,
+    };
+  };
   seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
   seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;
+  seats.tokensOf = async (user) => {
+    const s = await readSettings(loadGuidance(env.files, { user }), env, { user });
+    return { charsPerToken: s.tokens.charsPerToken, pictureTokens: s.tokens.pictureTokens };
+  };
   // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.
   const keeping = {
     env,
@@ -253,6 +276,38 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
     ...(env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
+  // Make up dead runs from crashed processes into RunUsage, the user's day book, the host trace, and jobs/spent/<job>.
+  // (Turn SpentEntry marks are recorded in Turn.run / endParkedTurn outside Seat.open() so SessionBook never re-enters Seat.open().)
+  seats.dead = async (dead) => {
+    const { scope } = dead;
+    const jobId = dead.agent.job ?? ("job" in scope && typeof scope.job === "string" ? scope.job : undefined);
+    if (jobId !== undefined && (dead.what === "job" || dead.agent.job !== undefined)) {
+      const keptSpent = await readJobSpent(env.store, scope.user, jobId);
+      const past = keptSpent?.through;
+      const untold = await usage.madeUp(scope.user, dead.run, dead.calls, past);
+      emitDeadTrace(dead, untold, (record) => hub.tee(env.trace, scope).event(record), env.clock.now());
+      const nextThrough: Record<string, number> = { ...(past ?? {}) };
+      const added = emptyUsage();
+      for (const call of dead.calls) {
+        if (call.key.call <= (past?.[call.key.agent] ?? 0)) continue;
+        addUsage(added, call.usage);
+        nextThrough[call.key.agent] = Math.max(nextThrough[call.key.agent] ?? 0, call.key.call);
+      }
+      if (added.calls > 0 || keptSpent === undefined) {
+        const storedJob = keptSpent === undefined ? await env.store.jobs.get({ user: scope.user }, jobId) : undefined;
+        const nextUsage: Usage = { ...(keptSpent?.usage ?? storedJob?.usage ?? emptyUsage()) };
+        const baseCounted = keptSpent?.counted ?? storedJob?.counted ?? storedJob?.usage ?? emptyUsage();
+        const nextCounted: Usage = costless(baseCounted);
+        addUsage(nextUsage, added);
+        addUsage(nextCounted, costless(added));
+        const nextSpent: JobSpent = { usage: nextUsage, counted: nextCounted, through: nextThrough };
+        await env.store.set({ user: scope.user }, jobSpentKey(jobId), nextSpent as unknown as JsonObject);
+      }
+      return;
+    }
+    const untold = await usage.madeUp(scope.user, dead.run, dead.calls);
+    emitDeadTrace(dead, untold, (record) => hub.tee(env.trace, scope).event(record), env.clock.now());
+  };
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
   const machine = machineEnv();
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
@@ -440,6 +495,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const about = await seat.about(conversation, seat.own);
       if (about?.what !== "turn" || !("turn" in about.scope) || about.scope.turn !== turn) return;
       if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run left parked by a restart was ended: its turn left the chat's path.", { session: scope.session, turn });
+      await flushTurnDead(book, seat, seat.takeTurnDead());
     });
   };
   const answering = new Set<Promise<unknown>>();

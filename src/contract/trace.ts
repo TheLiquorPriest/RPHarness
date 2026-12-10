@@ -80,8 +80,9 @@ export type AgentStatus = "done" | "asked" | "limit" | "stopped" | "failed";
  * filters flagged, or words that say so) has settings of its own: it is made again as it is
  * `calls.refusalRetries` times, then, where `calls.refusalFallback` names a connection, on that one.
  * `restarted` (the host stopped while the call was in flight) is no failure of the connection: where
- * the run is taken up after the restart (`durable.resumeJobs`), the call is made again at once, going
- * on from what of the reply was shown, with no switch of its own and not counted against
+ * the run is taken up after the restart (a job's by itself, as `durable.resumeJobs` says; a turn's
+ * gone on with, a talk's next message, a standing session's next words), the call is made again at
+ * once, going on from what of the reply was shown, with no switch of its own and not counted against
  * `calls.retries`; a run cut off by restarts more times in a row than `durable.restartLimit` allows
  * ends. Each such call made again is a call against every limit.
  */
@@ -346,7 +347,19 @@ export type TraceEvent =
    * characters add up to the whole request the model layer was handed; `sinceLast`: milliseconds
    * since this agent's last request ended, absent on its first.
    */
-  | { kind: "call_started"; call: number; connection: string; model: string; sampling?: Sampling; maxTokens?: number; messages: number; tools: number; request?: string; toolTokens?: number; openingTokens?: number; parts?: RequestPart[]; sinceLast?: number }
+  | { kind: "call_started"; call: number; connection: string; model: string; deferred?: true | "15m" | "1h" | "24h"; sampling?: Sampling; maxTokens?: number; messages: number; tools: number; request?: string; toolTokens?: number; openingTokens?: number; parts?: RequestPart[]; sinceLast?: number }
+  /**
+   * A model call asked the provider for a deferred answer and was queued asynchronously (`4.111`):
+   * the host sleeps until `pollAt` (and no longer than `calls.deferredWaitSeconds` or `expiresAt`).
+   * Emitted once when the call enters deferred polling, never again on intermediate polls or restarts.
+   */
+  | { kind: "call_deferred"; call: number; model: string; pollAt: number; expiresAt?: number }
+  /**
+   * A deferred call waited past `calls.deferredWaitSeconds` (`wait`) or past its provider handle's
+   * expiration (`expired`) without a terminal answer, so the deferred handle was cancelled and the
+   * same call is sent immediately as an ordinary request (`4.111 (c)`).
+   */
+  | { kind: "call_deferred_fallback"; call: number; waitedMs: number; reason: "wait" | "expired" }
   /**
    * A model call's answer, whole: its text, its thinking where the provider gave it, its tool calls,
    * why it stopped, its tokens, its time; or its failure. `cache`: what it asked of its provider's
@@ -361,7 +374,7 @@ export type TraceEvent =
    * its stream last said it spent, which may be less than it did: `cutShort`, so a page can say "at
    * least".
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; answerCost?: number; pastWindow?: true; cutToFit?: true; cutShort?: true }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; answerCost?: number; pastWindow?: true; cutToFit?: true; cutShort?: true; deferred?: { waitedMs: number; billed?: true; fallback?: true } }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.
@@ -555,12 +568,18 @@ export type TraceEvent =
   /**
    * A run was compacted (§11, S-9): `session`, the session of the run compacted (a lead's scene, a
    * sub-agent's or a job's own); why (`would-not-fit`, a call would not fit its model's window less
-   * the reserve; `refused`, the provider refused one as too long; `asked`, the host asked; `fold`, the
-   * records mode's records passed their size); what it summarized (`turns`, the session's earlier
-   * turns, with how many of the newest it kept as they were; `run`, the run's own older calls); and
-   * the request's size as counted before and after, in tokens.
+   * the reserve; `background`, a summary started ahead of the threshold landed; `refused`, the
+   * provider refused one as too long; `asked`, the host asked; `fold`, the records mode's records
+   * passed their size); what it summarized (`turns`, the session's earlier turns, with how many of
+   * the newest it kept as they were; `run`, the run's own older calls); and the request's size as
+   * counted before and after, in tokens.
    */
-  | { kind: "compacted"; session: string; reason: "would-not-fit" | "refused" | "asked" | "fold"; of: "turns" | "run"; before: number; after: number; keptTurns?: number }
+  | { kind: "compacted"; session: string; reason: "would-not-fit" | "background" | "refused" | "asked" | "fold"; of: "turns" | "run"; before: number; after: number; keptTurns?: number }
+  /**
+   * A background compaction finished its summary, but the conversation moved on before the summary
+   * could be placed (a reset or a newer compaction passed its cut), so it was dropped stale.
+   */
+  | { kind: "compaction_unplaced"; session: string; reason: "background"; of: "turns" | "run"; before: number }
   /**
    * What an agent did to its own window: let things go (`let_go`), put its own note in their place
    * (`note`), brought them back whole (`restore`), or went on in a fresh window with what it kept

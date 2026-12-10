@@ -34,16 +34,30 @@ async function rig(shared: SharedWindows, answers: readonly Answer[], between: (
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, { user: "u1", chat: "c1", session: "s1", turn: "t1" }, "run-1", clock);
+  // What the window held to keep, taken as a seat's loop takes it: before each request, and at the run's end.
   const keptAll: KeptWindow[] = [];
-  const window = new Window({ agent: SCOUT, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => keptAll.push(state), shared }, [], [], kept);
+  const window = new Window({ agent: SCOUT, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, shared }, [], [], kept);
+  const point = window.point();
+  const take = (): void => {
+    const held = point.kept?.();
+    if (held !== undefined) keptAll.push(held.state as unknown as KeptWindow);
+  };
   const tools: LoopTool[] = [
     { name: "open", description: "Fixture open.", parameters: { type: "object", properties: {} }, run: async (args) => said(JSON.stringify(await window.open(String((args as JsonObject)["name"]))).slice(0, 20)) },
     { name: "wait", description: "Fixture wait.", parameters: { type: "object", properties: {} }, run: async () => (await between.shift()?.(), said("Waited.")) },
     { name: "speak", description: "Fixture speak.", parameters: { type: "object", properties: {} }, run: async () => (await shared.say(SCOUT, "camp", "I see smoke."), said("Said.")) },
     { name: "drop", description: "Fixture drop.", parameters: { type: "object", properties: {} }, run: async (args, ctx) => (await window.ask({ letGo: [{ name: String((args as JsonObject)["name"]) }], bringBack: [] }, ctx.callId), said("Dropped.")) },
   ];
-  const rigged = await rigAgent(SCOUT, answers, { clock, recorder, trace, instructions: "Fixture opening.", context: [], tools, point: window.point() });
-  return { run: clock.settle(rigged.runner.start({ messages: [user("Go.")] }).done), requests: rigged.scripted.requests, kept: keptAll, recorder };
+  const rigged = await rigAgent(SCOUT, answers, { clock, recorder, trace, instructions: "Fixture opening.", context: [], tools, point: { ...point, check: async (request) => {
+    const spans = await point.check(request);
+    take();
+    return spans;
+  } } });
+  const run = clock.settle(rigged.runner.start({ messages: [user("Go.")] }).done).then((outcome) => {
+    take();
+    return outcome;
+  });
+  return { run, requests: rigged.scripted.requests, kept: keptAll, recorder };
 }
 
 test("an opened window is laid out after the work at the next request; what others change reaches the agent at its next request once, what it says itself never; a part lets go as any thing", async () => {

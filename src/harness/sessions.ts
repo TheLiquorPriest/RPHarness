@@ -10,6 +10,7 @@
 // session is open, and the rules' memory only for the turns a later turn can still follow.
 import type { JsonObject, JsonSchema, JsonValue, Log, Scope, StorePort } from "../contract";
 import type { RuleMemory, StackSnapshot, ToolStates } from "../files/api";
+import type { OpeningSection } from "../loop/types";
 import { isMapping } from "../files/header";
 import { textHash } from "../prompt/text";
 import type { ReplyTags } from "../reply/tags";
@@ -53,6 +54,8 @@ export interface Opening {
   intentFile?: string;
   /** The reply contract as this block holds it, rendered for its form: the briefing's `reply_contract`. */
   contract?: string;
+  /** The opening's sections in order, as stored in Pi's `SystemEntry` `sections`; absent in an opening kept by an earlier build. */
+  sections?: OpeningSection[];
 }
 
 export interface SessionState {

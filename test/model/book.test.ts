@@ -7,6 +7,7 @@
 // own address; a hand edit made while the layer runs used from the next turn and kept by the next
 // save; and a document a hand edit broke said in words and never written over.
 
+import { FACTS } from "../../src/model/failure";
 import { afterEach, describe, expect, test } from "bun:test";
 import { placeOf } from "rp-harness/helpers";
 import type { ConnectionInput, SecretsDoc, UserScope } from "../../src/contract";
@@ -171,7 +172,7 @@ describe("what was stored for one server goes to no other", () => {
     expect(await r.layer.api.save(USER, { ...fields, id: saved.id, baseUrl: "https://proxy.example.com/v2" })).toMatchObject({ key: { set: true, waiting: true }, headers: [{ name: "x-gateway-token", set: true }] });
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const waited = await call(agent, ASK);
-    expect([waited.errorMessage, waited.diagnostics?.map((d) => [d.type, d.details])]).toEqual([MOVED_WAITS, [["connection_waits", { connection: "Proxy" }]]]);
+    expect([waited.errorMessage, waited.diagnostics?.filter((d) => d.type !== FACTS).map((d) => [d.type, d.details])]).toEqual([MOVED_WAITS, [["connection_waits", { connection: "Proxy" }]]]);
     await expect(r.layer.api.models(USER, saved.id)).rejects.toThrow(MOVED_WAITS);
     expect(r.sent).toEqual([]);
     expect(r.store.secretsDoc).toMatchObject({ keys: { [saved.id]: SERVER_KEY }, headers: { [saved.id]: { "x-gateway-token": GATEWAY } }, places: { [saved.id]: placeOf("openai-compatible", "https://proxy.example.com/v1") } });

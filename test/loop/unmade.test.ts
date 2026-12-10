@@ -2,10 +2,11 @@
 // waited for its connection, or refused before it was sent) was no call: the work's usage, the budget
 // above it and its trace count none, so a job cancelled before it ran reports no call. It is given
 // back where it was counted as it began, though what its budget counts into changed in between.
-import type { StreamFn } from "@earendil-works/pi-agent-core";
+import type { StreamFn } from "../../src/model/source";
 import { type AssistantMessage, createAssistantMessageEventStream, type Model, type Api } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import { Budget } from "../../src/loop/budget";
+import { withFacts } from "../../src/model/failure";
 import type { LayerOptions } from "../../src/model/source";
 import { rigAgent, user } from "./support";
 
@@ -47,9 +48,8 @@ test("a call refused before it was sent (no key) was no call either, and is not 
     const out = createAssistantMessageEventStream();
     queueMicrotask(() => {
       const layer = options as LayerOptions;
-      layer.heard?.({ kind: "call_facts", facts: { unmade: true } });
       layer.heard?.({ kind: "call_unmade" });
-      out.push({ type: "error", reason: "error", error: ended(model, "error", "The connection has no key.") });
+      out.push({ type: "error", reason: "error", error: withFacts(ended(model, "error", "The connection has no key."), { unmade: true }, 0) });
     });
     return out;
   };

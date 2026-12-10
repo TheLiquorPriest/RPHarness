@@ -3,8 +3,7 @@
 // gives one for a connection's model (index.ts); the scripted-model rig gives one for a script
 // (testing/rig), in the same shape, so a runner takes either.
 
-import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessageEventStream, Message, Model, Models, ModelThinkingLevel, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { CacheLifetime, CacheMark, ClassifyFailure, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
 import type { Classified, ClassifiedWhole, ClassifyAsk, ClassifyCall, ClassifyWholeAsk } from "./classify";
 import type { FailureFacts } from "./failure";
@@ -30,6 +29,8 @@ export interface AgentChoice {
   effort?: ModelEffort;
   toolsAs?: ToolsAs;
   cacheRetention?: CacheSetting;
+  /** Per-definition deferred override (`config.yml` `deferred`), resolved for this run (`4.111`). */
+  deferred?: "on" | "off";
 }
 
 /**
@@ -46,15 +47,20 @@ export interface UserChoice extends AgentChoice {
 /** The model an agent's next call goes on, and its level (`AgentModel.next`). */
 export interface NextModel {
   model: Model<Api>;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: ModelThinkingLevel;
   asked?: ModelThinkingLevel;
+  /** Whether the underlying Pi provider implements `fetchDeferred` (`4.111 (a)`). */
+  canDefer?: boolean;
 }
 
+/** A model call as an agent's calls are made: on a model, with a request's messages and tools, its answer streamed as it comes (settled first where the call waits before it is made). */
+export type StreamFn = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
+
 export interface AgentModel {
-  /** `initialState.model` of the agent's loop: the model as the user's pi-ai models list it (`models`), under its connection's provider (`connection:<id>`), which a seat's conversation is configured to. */
+  /** The model of the agent's loop (`LoopOptions.model`): the model as the user's pi-ai models list it (`models`), under its connection's provider (`connection:<id>`), which a seat's conversation is configured to. */
   model: Model<Api>;
-  /** `initialState.thinkingLevel`. */
-  thinkingLevel: ThinkingLevel;
+  /** The level of the agent's loop (`LoopOptions.thinkingLevel`). */
+  thinkingLevel: ModelThinkingLevel;
   /** The level its choice set (its definition's, a setting's or its connection's), before it was fitted to the levels the model has (`thinkingLevel` is what it is sent); absent where the provider's own default stands. */
   asked?: ModelThinkingLevel;
   /** The agent's `streamFn`. */
@@ -68,15 +74,15 @@ export interface AgentModel {
   limits: ModelLimits;
   /** How long its provider keeps a prompt it is asked to keep for the long lifetime, in milliseconds, where the layer knows it: what a chat is judged to be in play by (series 1.2's plan, its section 5.1). */
   cacheLong?: number;
+  /** Whether the underlying Pi provider implements `fetchDeferred` (`4.111 (a)`). */
+  canDefer?: boolean;
 }
 
 /**
  * What the layer tells the run an agent's call is made in, beside the call's answer (§13.2): a wait
  * for its connection's throttle, a stand-in connection, a thinking level its provider refused and the
  * level sent instead, or the limit a call cannot be made within (bigger than its connection's whole
- * minute), at which the work ends; just before a call's answer ends in a failure, what the layer
- * knew of it (`call_facts`), by which the run sorts it and decides whether to make it again: the run
- * traces that as `call_failed`; and, as a call ends, failed or stopped, before its request ever went
+ * minute), at which the work ends; and, as a call ends, failed or stopped, before its request ever went
  * out (`call_unmade`: stopped while it waited for its connection, no key, too big for the minute), that
  * it was no call: the run gives back the call it counted as it began. As each request goes out, what
  * it asked of its provider's cache (`cache`): the lifetime asked, the marks it placed, and how long
@@ -87,7 +93,6 @@ export interface AgentModel {
  */
 export type LayerEvent =
   | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
-  | { kind: "call_facts"; facts: FailureFacts }
   | { kind: "call_unmade" }
   /** The call is priced: the price of the model it is sent to is known (`ModelLimits.cost`), so the cost pi-ai reckons of its answer is what it cost; `price` is that model's, in pi-ai's terms, which a cost the run reckons itself is reckoned on. */
   | { kind: "priced"; price: Model<Api>["cost"] }
@@ -120,9 +125,11 @@ export interface CacheShape {
 /** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), how many times the layer makes a call that failed before any of its answer came again, and what the run knows that the cache's marks and warm read go by. */
 export interface LayerOptions {
   heard?(event: LayerEvent): void;
-  /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
+  /** Absent: its connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, says 0. */
   retries?: number;
   cache?: CacheShape;
+  /** Whether the active run is eligible for async deferred answers (`4.111 (b)`: background jobs and work owed, never waited-on runs). */
+  deferEligible?: boolean;
   /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`), read as the call is shaped, after the layer said which connection carries it (`connection_stand_in`): what the call's throttle estimate and reply room are made at. Absent: its connection's own reports', else `tokens.charsPerToken`. */
   ratio?(): number;
 }

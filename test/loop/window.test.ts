@@ -5,7 +5,6 @@
 // where nothing is asked the run's own point (compaction) is asked, and what it summarized is gone
 // from the window; and what was let go is kept whole, so a window made again puts it back in place.
 // The opening block is never touched. Every text is invented; the words are fixtures.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import type { JsonObject } from "../../src/contract";
@@ -46,12 +45,12 @@ interface Rig {
   requests: readonly { messages: Message[] }[];
   recorder: TraceRecorder;
   window: Window;
-  brief: AgentMessage;
+  brief: Message;
   /** What each `window` call was answered, in order. */
   answers: Asked[];
   /** The ledger as each `window` call found it, before it asked anything. */
   ledgers: LedgerRow[][];
-  /** What the window gave to keep, latest last. */
+  /** What the window held to keep, taken as a seat's loop takes it (before each request, and at the run's end), latest last. */
   kept: KeptWindow[];
 }
 
@@ -60,18 +59,23 @@ interface Rig {
  * the window what the call's arguments say; `inner` stands for compaction, `kept` for what a window
  * made before kept, `words` for the words other than the fixture's, `tools` for more of them.
  */
-async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: AgentMessage[]; things?: (brief: AgentMessage) => PlacedThing[]; words?: WindowWords; tools?: LoopTool[] } = {}): Promise<Rig> {
+async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: Message[]; things?: (brief: Message) => PlacedThing[]; words?: WindowWords; tools?: LoopTool[] } = {}): Promise<Rig> {
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, "run-1", clock);
-  const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
+  const brief = { role: "user", content: BRIEF, timestamp: 0 } as Message;
   const kept: KeptWindow[] = [];
   const things: PlacedThing[] = options.things?.(brief) ?? [
     { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
     { name: "given:map", kind: "given", places: [{ message: brief, ranges: [at(MAP)] }], piece: { part: "given", name: "map" } },
   ];
   const words = options.words ?? WORDS;
-  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
+  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words }, [{ message: brief, part: "brief" }], things, options.kept);
+  const point = window.point(options.inner);
+  const take = (): void => {
+    const held = point.kept?.();
+    if (held !== undefined) kept.push(held.state as unknown as KeptWindow);
+  };
   const asked: Asked[] = [];
   const ledgers: LedgerRow[][] = [];
   const windowTool: LoopTool = {
@@ -90,8 +94,15 @@ async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; 
   const weather: LoopTool = { name: "weather", description: "Fixture weather.", parameters: { type: "object", properties: {} }, run: async () => said(WEATHER) };
   // An answer with a report after it: the model reads two parts of text.
   const sound: LoopTool = { name: "sound", description: "Fixture sounding.", parameters: { type: "object", properties: {} }, run: async () => ({ ...said(SOUNDING), reports: [FRAYED] }) };
-  const rigged = await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool, ...(options.tools ?? [])], point: window.point(options.inner) });
-  const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done);
+  const rigged = await rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool, ...(options.tools ?? [])], point: { ...point, check: async (request) => {
+    const spans = await point.check(request);
+    take();
+    return spans;
+  } } });
+  const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done).then((outcome) => {
+    take();
+    return outcome;
+  });
   return { run, requests: rigged.scripted.requests, recorder, window, brief, answers: asked, ledgers, kept };
 }
 
@@ -274,11 +285,10 @@ test("a handoff leaves the opening block and one message, its note and the thing
 });
 
 test("where nothing is asked the run's own point is asked; what it summarizes is gone from the window, and comes back after the work", async () => {
-  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as Message;
   // At the fourth request, the first call and its result (let go) become a summary, as compaction makes one.
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => (request.call === 4 ? [{ from: request.context.to + 1, to: request.context.to + 3, messages: [summary] }] : undefined),
   };
   const r = await rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "call:c1" }] }), call("weather", "c2"), call("window", "w2", { bringBack: ["call:c1"] }), done], { inner });
@@ -303,7 +313,7 @@ test("what was let go is kept whole: a window made again from it puts the same c
   ]);
   expect(kept.things.find((thing) => thing.name === "call:c1")?.text).toBe(TIDES);
   // The work as a session's file keeps it: every message as it came.
-  const work = [...before.requests[1]!.messages.slice(2), ...before.requests[2]!.messages.slice(-2)] as AgentMessage[];
+  const work = [...before.requests[1]!.messages.slice(2), ...before.requests[2]!.messages.slice(-2)] as Message[];
   expect(textOf(result({ messages: work as Message[] }, "c1")!)).toBe(TIDES);
 
   const after = await rig([done], { kept, start: work });
@@ -316,11 +326,10 @@ test("what was let go is kept whole: a window made again from it puts the same c
 });
 
 test("a change and a compaction at one request go in one step: the run's own point is asked of the request as the change leaves it", async () => {
-  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as Message;
   let seen: string | undefined;
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => {
       if (request.call !== 4) return undefined;
       seen = textOf(request.messages[request.context.from]!);
@@ -351,11 +360,10 @@ test("a result's parts of text stand on lines of their own in its thing: an answ
 });
 
 test("a stretch let go inside a stretch let go is followed through a compaction: what stood in the inner one is gone with the outer one's line, and comes back after the work", async () => {
-  const summary = { role: "user", content: "Fixture summary: the tides and the weather were read.", timestamp: 0 } as AgentMessage;
+  const summary = { role: "user", content: "Fixture summary: the tides and the weather were read.", timestamp: 0 } as Message;
   // At the seventh request the outer stretch's line, and the message before it, become a summary.
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => (request.call === 7 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined),
   };
   const r = await rig(
@@ -419,8 +427,8 @@ test("the ledger lists a stretch of work the window holds as text: one kept by a
   expect(kept.ledgers[1]!.filter((row) => row.state === "carried").map((row) => [row.name, row.kind])).toEqual([["work:c1..c2", "work"]]);
 
   // A stretch whose line a compaction summarized, brought back, stands after the work as itself.
-  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
-  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 4 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as Message;
+  const inner: RequestPoint = { reserve: 0, check: (request) => (request.call === 4 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
   const back = await rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "work:c1..c1" }] }), call("weather", "c2"), call("window", "w2", { bringBack: ["work:c1..c1"] }), call("window", "w3"), done], { inner });
   await back.run;
   expect(back.ledgers[1]!.find((row) => row.name === "work:c1..c1")).toMatchObject({ state: "gone", left: "summary" });
@@ -437,10 +445,10 @@ test("after a restart the handoff the window kept goes in place of the work up t
   expect(kept.things.find((thing) => thing.name === "call:c2")).toMatchObject({ state: "let_go" });
   // The work as the session's file keeps it: each message as it came, the call that asked the handoff and its answer among them, none of the window's own.
   const [, second, , fourth, fifth] = before.requests;
-  const [go, looked, tides] = second!.messages.slice(2) as AgentMessage[];
-  const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as AgentMessage;
-  const handed = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as AgentMessage;
-  const work = [go!, looked!, tides!, handing, handed, ...(fourth!.messages.slice(2) as AgentMessage[]), ...(fifth!.messages.slice(-2) as AgentMessage[])];
+  const [go, looked, tides] = second!.messages.slice(2) as Message[];
+  const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as Message;
+  const handed = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as Message;
+  const work = [go!, looked!, tides!, handing, handed, ...(fourth!.messages.slice(2) as Message[]), ...(fifth!.messages.slice(-2) as Message[])];
   expect(textOf(result({ messages: work as Message[] }, "c2")!)).toBe(WEATHER);
 
   const after = await rig([call("window", "w3"), call("window", "w4", { letGo: [{ name: "call:c2" }] }), done], { kept, start: work });
@@ -465,7 +473,7 @@ test("after a restart the handoff the window kept goes in place of the work up t
 });
 
 test("what a change spares, and what a thing comes back as, are what the request holds of it: a thing let go around one let go already spares what is left of it, the size the trace's record gives; brought back, it says what inside it stays a line", async () => {
-  const nested = (brief: AgentMessage): PlacedThing[] => [
+  const nested = (brief: Message): PlacedThing[] => [
     { name: "given:brief", kind: "given", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] },
     { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
   ];
@@ -514,18 +522,17 @@ test("a handoff keeps only what the window can give whole: a stretch named by ca
 });
 
 test("a message the window made is none a compaction may make afresh: after a handoff that keeps what the session carries, no message holds it as itself, and a compaction of earlier turns leaves the note and what else is kept", async () => {
-  const carry = (brief: AgentMessage): PlacedThing[] => [{ name: "carry", kind: "carry", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] }];
+  const carry = (brief: Message): PlacedThing[] => [{ name: "carry", kind: "carry", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] }];
   const untouched = await rig([done], { things: carry });
   await untouched.run;
   expect(untouched.window.carried("carry")).toBe(untouched.brief);
 
   const note = "Fixture note: what the session carries, kept.";
-  const afresh = { role: "user", content: "Fixture carry, made afresh.", timestamp: 0 } as AgentMessage;
+  const afresh = { role: "user", content: "Fixture carry, made afresh.", timestamp: 0 } as Message;
   let made: Rig | undefined;
   // As the lead's compaction of earlier turns does: a fresh block in place of the message that holds what the session carries as itself.
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => {
       const replaces = made?.window.carried("carry");
       const at = replaces === undefined ? -1 : request.messages.indexOf(replaces);
@@ -572,11 +579,11 @@ test("after a restart a thing brought back after the work stands where it stood,
   await handed.run;
   const [, second, , fourth, fifth] = handed.requests;
   expect(handed.kept.at(-1)!.things.find((thing) => thing.name === "call:c1")).toEqual({ name: "call:c1", kind: "call", what: { tool: "look" }, text: TIDES, tokens: expect.any(Number), since: 1, state: "carried", back: { after: "w2" }, at: expect.any(Object) });
-  const [go, looked, tides] = second!.messages.slice(2) as AgentMessage[];
-  const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as AgentMessage;
-  const answered = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as AgentMessage;
+  const [go, looked, tides] = second!.messages.slice(2) as Message[];
+  const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as Message;
+  const answered = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as Message;
   // The session's file keeps each message as it came, and none of the window's own.
-  const work = [go!, looked!, tides!, handing, answered, ...(fourth!.messages.slice(2, 4) as AgentMessage[]), ...(fifth!.messages.slice(-2) as AgentMessage[])];
+  const work = [go!, looked!, tides!, handing, answered, ...(fourth!.messages.slice(2, 4) as Message[]), ...(fifth!.messages.slice(-2) as Message[])];
   const again = await rig([call("window", "w3"), done], { kept: handed.kept.at(-1)!, start: work });
   await again.run;
   expect(again.requests[0]!.messages.map((message) => textOf(message))).toEqual(fifth!.messages.map((message) => textOf(message)));
@@ -584,13 +591,13 @@ test("after a restart a thing brought back after the work stands where it stood,
   expect(again.recorder.of("window")).toEqual([]);
 
   // A compaction summarized its place; the session's file then keeps the work from the summary on.
-  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
-  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 3, messages: [summary] }] : undefined) };
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as Message;
+  const inner: RequestPoint = { reserve: 0, check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 3, messages: [summary] }] : undefined) };
   const summarized = await rig([call("look", "c1"), call("weather", "c2"), call("window", "w1", { bringBack: ["call:c1"] }), done], { inner });
   await summarized.run;
   const last = summarized.requests[3]!;
   expect(textOf(last.messages.at(-1)!)).toBe(`## call:c1\n\n${TIDES}`);
-  const resumed = await rig([call("window", "w2"), done], { kept: summarized.kept.at(-1)!, start: [summary, ...(last.messages.slice(3, -1) as AgentMessage[])] });
+  const resumed = await rig([call("window", "w2"), done], { kept: summarized.kept.at(-1)!, start: [summary, ...(last.messages.slice(3, -1) as Message[])] });
   await resumed.run;
   expect(resumed.requests[0]!.messages.map((message) => textOf(message))).toEqual(last.messages.map((message) => textOf(message)));
   expect(resumed.ledgers[0]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
@@ -598,15 +605,15 @@ test("after a restart a thing brought back after the work stands where it stood,
 
 test("after a restart a handoff keeps what it kept though the work the restart goes on from no longer holds it: a result kept whole, its call summarized since", async () => {
   const note = "The tides are read; the weather is next.";
-  const summary = { role: "user", content: "Fixture summary: the weather was read.", timestamp: 0 } as AgentMessage;
+  const summary = { role: "user", content: "Fixture summary: the weather was read.", timestamp: 0 } as Message;
   // At the fifth request the first call after the handoff, and its result, become a summary.
-  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 5 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
+  const inner: RequestPoint = { reserve: 0, check: (request) => (request.call === 5 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
   const before = await rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("weather", "c2"), call("sound", "c3"), done], { inner });
   await before.run;
   const fifth = before.requests[4]!;
   expect(fifth.messages.slice(1).map((message) => textOf(message))).toEqual([`Note: ${note}\n\n## call:c1\n\n${TIDES}`, "Fixture summary: the weather was read.", "", `${SOUNDING}${FRAYED}`]);
   // The session's file keeps the work from the summary on: the call kept is no longer in it.
-  const after = await rig([call("window", "w2"), done], { kept: before.kept.at(-1)!, start: [summary, ...(fifth.messages.slice(3) as AgentMessage[])] });
+  const after = await rig([call("window", "w2"), done], { kept: before.kept.at(-1)!, start: [summary, ...(fifth.messages.slice(3) as Message[])] });
   await after.run;
   expect(after.requests[0]!.messages.map((message) => textOf(message))).toEqual(fifth.messages.map((message) => textOf(message)));
   expect(after.ledgers[0]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
@@ -620,7 +627,7 @@ test("a thing whose kept text cannot be read back stays listed at its size, and 
   // A damaged store: the text of what was let go is not there to read.
   const kept: KeptWindow = { ...saved, things: saved.things.map(({ text: _text, ...thing }) => ({ ...thing, unreadable: true as const })) };
   // The work as the session's record keeps it: the result's line in its place.
-  const work = before.requests[2]!.messages.slice(2) as AgentMessage[];
+  const work = before.requests[2]!.messages.slice(2) as Message[];
   const after = await rig([call("window", "w2", {}), call("window", "w3", { bringBack: ["call:c1"] }), done], { kept, start: work });
   await after.run;
   expect(after.ledgers[0]?.find((row) => row.name === "call:c1")).toMatchObject({ tokens, state: "let_go" });

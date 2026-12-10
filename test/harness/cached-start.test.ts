@@ -244,6 +244,36 @@ for (const MARKS of MARKED) describe(`on ${MARKS.name}, where the provider keeps
     expect(findings(sent)).toEqual([]);
   });
 
+  test("an at-hand item brought back keeps the entire cached prefix through the work so far untouched and lays the item whole after the work", async () => {
+    const chart = `${CHARACTER}/${CHAT}/persistent-workspace/chart.md`;
+    const CHART = `Fixture chart: ${"the reef lies a cable east of the rock; ".repeat(20)}`.trim();
+    const atHandChief = CHIEF.replace("  - briefing\n", "  - briefing\n  - at-hand:file:persistent-workspace/chart.md\n");
+    const steps: Step[] = [
+      { call: "todo", args: { items: [{ text: "check the chart", done: false }] } },
+      { call: "window", args: { bring_back: ["given:file:persistent-workspace/chart.md"] } },
+      { text: REPLY },
+      ...TURN,
+    ];
+    const { play, played } = await on(MARKS, steps, { files: { ".agents/chief.md": atHandChief, [`chats/${chart}`]: `${CHART}\n` } });
+    await play(led("t1", 0, undefined, { lead: "chief" }));
+    await play(led("t2", 1, "t1", { lead: "chief" }));
+    const sent = played();
+    expect(sent.requests[2]!.body).toContain("At hand: given:file:persistent-workspace/chart.md");
+    expect(sent.requests[2]!.body).toContain(CHART);
+    expect(findings(sent)).toEqual([]);
+  });
+
+  test("a small edit to an opening file between turns keeps the cached opening block unchanged and sends file_changed after the briefing", async () => {
+    const writingChief = CHIEF.replace("tools: [todo, window, task]\n", "tools: [todo, window, task]\nreads: [WRITING]\n");
+    const { s, play, played } = await on(MARKS, [...TURN, ...TURN], { files: { ".agents/chief.md": writingChief, "WRITING.md": "# Writing\n\nFixture: keep it brief.\n" } });
+    await play(led("t1", 0, undefined, { lead: "chief" }));
+    await writeFile(join(s.dir, "files", "WRITING.md"), "# Writing\n\nFixture: keep it brief and clear.\n");
+    await play(led("t2", 1, "t1", { lead: "chief" }));
+    const sent = played();
+    expect(sent.requests[3]!.body).toContain("@global/WRITING.md was changed since this session opened.");
+    expect(findings(sent)).toEqual([]);
+  });
+
   test("a pinned file changed in the middle of a run is handed again after the work: the call after extends the call before up to the old copy, whose place holds its `replaced` line; a start moved before it, or a new copy left out, is refused", async () => {
     const plan = `${CHARACTER}/${CHAT}/persistent-workspace/plan.md`;
     const ear = heard();

@@ -103,6 +103,7 @@ const CONFIG: Readonly<Record<string, Takes>> = {
   effort: setting("effort"),
   sampling: { type: "keys", keys: Object.fromEntries(SAMPLING.map((key) => [key, setting(`sampling.${key}`)])) },
   cacheRetention: setting("cacheRetention"),
+  deferred: setting("deferred"),
   toolsAs: { type: "state", states: ["auto", "native", "text"] },
   limits: { type: "keys", keys: Object.fromEntries(LIMITS.map((key) => [key, setting(`limits.${key}`)])) },
   jobs: { type: "keys", keys: { atOnce: setting("jobs.atOnce") } },

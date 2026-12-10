@@ -12,7 +12,7 @@
 // root, and the next open carries it whole; and no earlier file of the chat's sessions is changed by any of it,
 // byte for byte. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { chmod, cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -21,7 +21,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { carriedLinesKey } from "../../src/durable/carry";
 import { Seat } from "../../src/durable/seat";
 import { Seats, type SeatSettings } from "../../src/durable/seats";
-import { BunSqliteDatabase } from "../../src/durable/sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { DurablePort, Log, SeatUnkept } from "../../src/contract";
 import { entriesOf } from "../../src/durable/view";
 import type { Answer } from "../../src/testing/rig";
@@ -76,9 +76,9 @@ function sent(s: Stage, at: number): string {
 async function documents(dir: string, kind: string): Promise<{ key: string; record: string }[]> {
   const copy = join(dir, "read-copy.sqlite");
   await cp(join(dir, CHAT_DATABASE), copy);
-  const db = new Database(copy);
+  const db = new DatabaseSync(copy);
   try {
-    return db.query("SELECT key_value AS key, record FROM documents WHERE kind = ? ORDER BY key_value").all(kind) as { key: string; record: string }[];
+    return db.prepare("SELECT key_value AS key, record FROM documents WHERE kind = ? ORDER BY key_value").all(kind) as { key: string; record: string }[];
   } finally {
     db.close();
     await rm(copy, { force: true });
@@ -352,7 +352,7 @@ test("a host that reads alone, beside a process that holds the chat's database, 
   await s.restart("read");
   const file = join(dir, CHAT_DATABASE);
   // Another process holds the chat's database, as a host that writes does.
-  const child = Bun.spawn([process.execPath, "-e", `const { Database } = require("bun:sqlite"); const db = new Database(${JSON.stringify(file)}, { readwrite: true }); db.exec("PRAGMA locking_mode = EXCLUSIVE"); db.exec("BEGIN EXCLUSIVE"); db.exec("COMMIT"); console.log("held"); setInterval(() => undefined, 60000);`], { stdout: "pipe", stderr: "inherit" });
+  const child = Bun.spawn([process.execPath, "-e", `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(${JSON.stringify(file)}); db.exec("PRAGMA locking_mode = EXCLUSIVE"); db.exec("BEGIN EXCLUSIVE"); db.exec("COMMIT"); console.log("held"); setInterval(() => undefined, 60000);`], { stdout: "pipe", stderr: "inherit" });
   try {
     const reader = child.stdout.getReader();
     let heard = "";
@@ -523,14 +523,14 @@ test("a branched chat opened before the chat it was branched from begins as that
 
 test("a carry the disk refuses mid-way says each root it could not carry with the disk's own words, where the chat's database cannot hold them too, and carries them once it can", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
-  const transaction = BunSqliteDatabase.prototype.transaction;
+  const transaction = NodeSqliteDatabase.prototype.transaction;
   try {
     await cp(FIXTURE, dir, { recursive: true });
     const file = join(dir, CHAT_DATABASE);
     // From the chat's database's third commit on, the disk is full: each commit writes and is refused.
     let commits = 0;
-    BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
-      if ((this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+    NodeSqliteDatabase.prototype.transaction = function <T>(this: NodeSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+      if ((this as unknown as { database: { location(): string | null } }).database.location() !== file) return transaction.call(this, callback as never) as Promise<T>;
       commits += 1;
       if (commits < 3) return transaction.call(this, callback as never) as Promise<T>;
       return transaction.call(this, (async (inside: never) => {
@@ -548,7 +548,7 @@ test("a carry the disk refuses mid-way says each root it could not carry with th
       expect(seats.uncarriedNow(USER, CHAT, one.session)).toMatchObject({ code: "seat_uncarried", cause: "database or disk is full" });
     }
     await seats.close();
-    BunSqliteDatabase.prototype.transaction = transaction;
+    NodeSqliteDatabase.prototype.transaction = transaction;
     const again = seatsOver(dir, counting().log);
     const whole = await again.hold(OWNER, SEAT_SETTINGS);
     try {
@@ -558,21 +558,21 @@ test("a carry the disk refuses mid-way says each root it could not carry with th
       await again.close();
     }
   } finally {
-    BunSqliteDatabase.prototype.transaction = transaction;
+    NodeSqliteDatabase.prototype.transaction = transaction;
     await rm(dir, { recursive: true, force: true });
   }
 });
 
 test("a carry refused by a failure that storage wrapped says the failure beneath first, in its own words, and the wrapper's after", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
-  const transaction = BunSqliteDatabase.prototype.transaction;
+  const transaction = NodeSqliteDatabase.prototype.transaction;
   try {
     await cp(FIXTURE, dir, { recursive: true });
     const file = join(dir, CHAT_DATABASE);
     // From the chat's database's third commit on, a file-size limit refuses each write, beneath a transaction's own failure.
     let commits = 0;
-    BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
-      if ((this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+    NodeSqliteDatabase.prototype.transaction = function <T>(this: NodeSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+      if ((this as unknown as { database: { location(): string | null } }).database.location() !== file) return transaction.call(this, callback as never) as Promise<T>;
       commits += 1;
       if (commits < 3) return transaction.call(this, callback as never) as Promise<T>;
       return transaction.call(this, (async (inside: never) => {
@@ -588,7 +588,7 @@ test("a carry refused by a failure that storage wrapped says the failure beneath
     for (const one of untold) expect(one.unkept).toMatchObject({ code: "seat_uncarried", cause: "EFBIG: file too large, write\nA transaction failed and could not be rolled back." });
     await seats.close();
   } finally {
-    BunSqliteDatabase.prototype.transaction = transaction;
+    NodeSqliteDatabase.prototype.transaction = transaction;
     await rm(dir, { recursive: true, force: true });
   }
 });

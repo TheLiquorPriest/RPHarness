@@ -17,7 +17,11 @@
 // counted at its own 3.5), so pi-ai fits a reply's room to the request as the harness counts it. Four
 // records were made again for it, `mistral` and the three of `compaction-run`: in each, the number of
 // the reply's room moved on the requests whose room the window bounds, and no other byte of any
-// request.
+// request. When compaction switched onto Pi Durable's `CompactionTask` (4.86), the three
+// `compaction-run` records updated the reply ceiling on requests 1 and 2 because the counted mock
+// server now reports realistic output tokens for the tool calls so Pi Durable's `estimateContext`
+// reflects the tool call's size; requests 0, 3 (save fork), 4 (summary), and 5 (post-compaction)
+// remained byte-for-byte identical.
 //
 // Four of the records of a turn of calls answered every way a call is (4.84) were made again with the
 // one count too, `tools-anthropic`, `tools-anthropic-capable`, `tools-openai` and `tools-google`: the
@@ -105,8 +109,8 @@ const TURN: readonly Step[] = [{ call: "todo", args: { items: [{ text: "look at 
 const NARRATED: readonly Step[] = [{ call: "write_reply", args: { brief: "Wren says the boat has not come." } }, { text: " has not come, Wren says." }, { call: "reply_release", args: {} }, { text: "Released." }];
 
 /** An answer as Anthropic's Messages API streams it. */
-function anthropicAnswer(step: Step, n: number, input?: number): string {
-  const usage = input !== undefined ? { usage: { input, output: 5 } } : {};
+function anthropicAnswer(step: Step, n: number, input?: number, output = 5): string {
+  const usage = input !== undefined ? { usage: { input, output } } : {};
   if (!("call" in step)) return anthropicStream(anthropicTurn({ text: step.text, ...usage }));
   const events = anthropicTurn({ tool: { id: `toolu_${n}`, name: step.call, input: "args" in step ? step.args : {} }, ...usage });
   // Arguments sent as text the model wrote that is not JSON: the stream's one piece of them is that text.
@@ -115,14 +119,14 @@ function anthropicAnswer(step: Step, n: number, input?: number): string {
 }
 
 /** An answer as a chat-completions server streams it (OpenAI-compatible, OpenRouter, DeepSeek, Groq, and Mistral's own). */
-function chatAnswer(step: Step, n: number, input?: number): string {
-  const usage = input !== undefined ? [{ choices: [], usage: { prompt_tokens: input, completion_tokens: 3, total_tokens: input + 3 } }] : [];
+function chatAnswer(step: Step, n: number, input?: number, output = 3): string {
+  const usage = input !== undefined ? [{ choices: [], usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output } }] : [];
   if ("text" in step) return chatStream([chunk({ role: "assistant", content: step.text }), chunk({}, "stop"), ...usage]);
   return chatStream([chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${n}`, type: "function", function: { name: step.call, arguments: "raw" in step ? step.raw : JSON.stringify(step.args) } }] }), chunk({}, "tool_calls"), ...usage]);
 }
 
 /** An answer as OpenAI's Responses API streams it. */
-function responsesAnswer(step: Step, n: number, input = 10): string {
+function responsesAnswer(step: Step, n: number, input = 10, output = 3): string {
   const events: JsonObject[] = [{ type: "response.created", response: { id: `resp_${n}`, object: "response", status: "in_progress", output: [] } }];
   if ("text" in step) {
     const item = { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: step.text, annotations: [] }] };
@@ -135,7 +139,7 @@ function responsesAnswer(step: Step, n: number, input = 10): string {
     const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: step.call, arguments: "raw" in step ? step.raw : JSON.stringify(step.args), status: "completed" };
     events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "", status: "in_progress" } }, { type: "response.function_call_arguments.done", output_index: 0, item_id: `fc_${n}`, arguments: item.arguments }, { type: "response.output_item.done", output_index: 0, item });
   }
-  events.push({ type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: [], usage: { input_tokens: input, output_tokens: 3, total_tokens: input + 3 } } });
+  events.push({ type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: [], usage: { input_tokens: input, output_tokens: output, total_tokens: input + output } } });
   return events.map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 }
 
@@ -166,7 +170,9 @@ function server(steps: readonly Step[], classes: readonly StepClass[] = [], coun
     taken.set(owner, at + 1);
     const step = (owner?.steps ?? steps)[at] ?? { text: REPLY };
     const reported = counted?.(body);
-    const text = sent.url.includes("/messages") ? anthropicAnswer(step, n, reported) : sent.url.endsWith("/responses") ? responsesAnswer(step, n, reported) : sent.url.includes(":streamGenerateContent") ? geminiAnswer(step, reported) : chatAnswer(step, n, reported);
+    const stepText = "text" in step ? step.text : "raw" in step ? step.raw : JSON.stringify(step.args);
+    const outTokens = reported !== undefined ? Math.max(5, Math.ceil(stepText.length / 4)) : undefined;
+    const text = sent.url.includes("/messages") ? anthropicAnswer(step, n, reported, outTokens) : sent.url.endsWith("/responses") ? responsesAnswer(step, n, reported, outTokens) : sent.url.includes(":streamGenerateContent") ? geminiAnswer(step, reported) : chatAnswer(step, n, reported, outTokens);
     return new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   return { fetch: Object.assign(answer, { preconnect: (): void => undefined }), wired };

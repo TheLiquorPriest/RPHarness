@@ -14,11 +14,11 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DurablePort, Log, Scope } from "../../src/contract";
+import type { DurablePort, JsonObject, Log, Scope } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
 import { machineClock } from "../../src/hosts/folder/basics";
-import type { RequestPoint } from "../../src/loop/types";
+import type { KeptHeld, RequestPoint } from "../../src/loop/types";
 import type { KeptWindow } from "../../src/loop/window";
 import type { HandedItems, LineOf, SessionRecord } from "../../src/standing/api";
 import { rigAgent, said, textOf, tool, user } from "../loop/support";
@@ -42,12 +42,26 @@ function line(...turns: string[]): LineOf {
   return async (asked) => asked.map((turn) => (turns.includes(turn) ? turns.indexOf(turn) : null));
 }
 
-/** Words given to the session under `turn` and one stretch that takes them, is handed `handed`, and answers `answer`: its start, and its first request's messages after the system's, as `role:text`. */
-async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string, handed: HandedItems = {}) {
+/** A point that holds `state` once for its loop to keep, as a window holds what it changed. */
+function keeping(state: KeptWindow): RequestPoint {
+  let held: KeptHeld | undefined = { state: state as unknown as JsonObject, sizesOnly: false };
+  return {
+    reserve: 0,
+    check: () => undefined,
+    kept: () => {
+      const one = held;
+      held = undefined;
+      return one;
+    },
+  };
+}
+
+/** Words given to the session under `turn` and one stretch that takes them, is handed `handed`, and answers `answer`, its window holding `window` to keep: its start, and its first request's messages after the system's, as `role:text`. */
+async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string, handed: HandedItems = {}, window?: KeptWindow) {
   const given = await record.give({ to: KEY, from: { owner: true }, text: words, attached: [], turn, wake: true, urgent: false });
   const begun = await record.begin({ turn, cause: { run: `run-${turn}`, turn }, line: on, took: [given.id] });
   await record.handed(begun.record.id, handed);
-  const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop });
+  const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop, ...(window !== undefined ? { point: keeping(window) } : {}) });
   const outcome = await rig.runner.start({ messages: [user(words)] }).done;
   expect(outcome).toMatchObject({ status: "done", text: answer });
   await record.end(begun.record.id, "done", { usage: USAGE, words: answer });
@@ -63,12 +77,11 @@ if (process.env.STANDING_CHILD !== undefined) {
   const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
   await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
   const begun = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: line("t1"), took: [first.id] });
-  record.keepWindow(begun.record.id, { things: [], opened: [{ name: "log", seen: 0 }] } as KeptWindow);
   const tools = [tool("note_read", async () => said("The oil is low."))];
   const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "oil" }, id: "n-1" }] }, () => {
     process.stdout.write("asked\n");
     return new Promise(() => undefined);
-  }], { loop: begun.loop, tools });
+  }], { loop: begun.loop, tools, point: keeping({ things: [], opened: [{ name: "log", seen: 0 }] } as KeptWindow) });
   rig.runner.start({ messages: [user("Light the lamp.")] });
 } else {
   let dir: string | undefined;
@@ -100,12 +113,11 @@ if (process.env.STANDING_CHILD !== undefined) {
     const record = await records.open(scope, KEY);
     expect(await records.exists(scope, KEY)).toBe(true);
 
-    const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
+    // Its window keeps a state, which comes back whole, whatever it holds.
+    const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.", {}, { things: [], opened: [{ name: "lamp", seen: 0 }] } as KeptWindow);
     expect(one.begun).toMatchObject({ first: true });
     expect(one.begun.since).toBeUndefined();
     expect(one.sent).toEqual(["user:Light the lamp."]);
-    // A kept window comes back whole, whatever it holds.
-    record.keepWindow(one.begun.record.id, { things: [], opened: [{ name: "lamp", seen: 0 }] } as KeptWindow);
     await record.give({ to: KEY, from: { owner: true }, text: "The gulls are back.", attached: [], turn: "t2", wake: false, urgent: false });
 
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
@@ -315,7 +327,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     await record.handed(two.record.id, { "file:scene.md": "h-scene" });
     // At its first request the first stretch's work, its input with it, is summarized; its own input stays.
     const summary = user("Fixture summary: the lamp was lit.");
-    const point: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 1 ? [{ from: request.context.to, to: request.messages.length - 1, messages: [summary] }] : undefined) };
+    const point: RequestPoint = { reserve: 0, check: (request) => (request.call === 1 ? [{ from: request.context.to, to: request.messages.length - 1, messages: [summary] }] : undefined) };
     const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: two.loop, point });
     await rig.runner.start({ messages: [user("Trim the wick.")] }).done;
     expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Fixture summary: the lamp was lit.", "user:Trim the wick."]);

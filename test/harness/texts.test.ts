@@ -14,8 +14,9 @@
 // stretch of the chat read, and a gap check whose evidence is kept in the turn's folder.
 import { afterEach, expect, test } from "bun:test";
 import type { ApprovalsPort, JsonObject, JsonValue, TurnRequest } from "../../src/contract";
-import { renderSystemMessageUpdate } from "@earendil-works/pi-ai";
-import { madeUpWorded, type OpeningKey, updatesWorded } from "../../src/durable/context";
+import { type Message, renderSystemMessageUpdate } from "@earendil-works/pi-ai";
+import type { ContextView } from "@earendil-works/pi-durable";
+import { madeUpWorded, type OpeningKey, requestLaid, updatesWorded } from "../../src/durable/context";
 import { chunk } from "../model/support";
 import { CHARACTER, CHAT, type ChatFixture, PROMPT, request, said, type Stage, stage, USER, type WatchedSink } from "./support";
 
@@ -103,7 +104,7 @@ function pieces(file: string): string[] {
     .split(/\{\{[^}]*\}\}/)
     .flatMap((piece) => piece.split("\n"))
     .flatMap((piece) => {
-      const named = /^\s*[\w-]+: (.*)$/.exec(piece);
+      const named = /^\s*[\w.-]+: (.*)$/.exec(piece);
       return named?.[1] !== undefined ? [piece, named[1], piece.trim()] : [piece, piece.trim()];
     })
     .filter((piece) => piece.trim() !== "");
@@ -292,11 +293,13 @@ test("every text sent to a provider in five whole turns, as the provider receive
   });
   const one = await s.turn(first);
   expect(one.outcome.status).toBe("released");
-  // Between the turns the player changes a file the lead's opening block holds: the next turn makes the block afresh and its briefing names the file (`guidance_changed`).
+  // Between turns 1 and 2 the player makes a small change to a file the lead's opening block holds: under the default `sessions.openingChangedShare` (0.25), turn 2 keeps the cached opening and sends a Pi section update (`file_changed`) after the briefing.
   await Bun.write(`${s.dir}/files/WRITING.md`, "# Writing the reply\n\nFixture: keep it to three sentences.\n");
   const second = request("t2", { kind: "swipe", parent: "t0", prefill: "The boat", prompt: [...PROMPT, { role: "assistant", content: "The boat" }], presetSampling: { temperature: 0.8 } });
   const two = await s.turn(second);
   expect(two.outcome).toMatchObject({ status: "released", form: "narrator" });
+  // Lowering `sessions.openingChangedShare` to 0 makes turn 3 remake the opening block afresh and name the changed file in its briefing (`guidance_changed`).
+  await Bun.write(`${s.dir}/files/config.yml`, "results:\n  clipChars: 90\nsessions:\n  openingChangedShare: 0\n");
   const third = request("t3", { parent: "t2" });
   const three = await s.turn(third);
   expect(three.outcome).toMatchObject({ status: "released", form: "narrator-live", reply: "At dawn, perhaps, Wren says." });
@@ -327,6 +330,7 @@ test("every text sent to a provider in five whole turns, as the provider receive
   for (const call of ["call_1_1", "call_1_2", "call_1_3", "call_1_4", "call_1_5"]) expect(answerTo(plainStage.bodies, call)).not.toBe("");
   const all = [...bodies, ...plainStage.bodies].flatMap(sentTexts).join("\n");
   for (const expected of [
+    "You changed @global/WRITING.md since this session opened.",
     "Changed: @global/WRITING.md.",
     "Fixture rule: the storm is the scene's clock.",
     "Fixture rule: that phrase is worn out.",
@@ -396,4 +400,25 @@ test("Pi's own words for an update of the opening and for a call with no result 
   const answered = madeUpWorded([{ role: "toolResult", toolCallId: "c-1", toolName: "file_read", content: [{ type: "text", text: missing }], isError: true, details: { reason: "missing_result" }, timestamp: 0 }], {});
   const laid = JSON.stringify([...worded, ...answered]);
   for (const words of ["Updated system prompt section", "Removed system prompt section", "history ends before this call completed"]) expect(laid).not.toContain(words);
+});
+
+test("Pi Durable's own words for a call it ended (cut off by a restart or a stop, parked or never started when its caller ended, a tool not offered) are found by the check, and the request hook lays none of them", () => {
+  const sentences = [
+    "Tool file_read was interrupted and may have partially run",
+    "Tool file_read was interrupted by a restart and may have partially run",
+    "Tool file_read was aborted",
+    "Tool file_read was parked: its caller ended with a restart",
+    "Tool file_read was not started: its caller ended with a restart",
+    "Tool file_read is not available",
+  ];
+  const found = unaccounted([{ messages: sentences.map((content) => ({ role: "tool", content })) }], []);
+  for (const sentence of sentences) expect(found.map(({ left }) => left).join("\n")).toContain(sentence);
+
+  const codes = ["interrupted", "interrupted", "aborted", "abandoned", "abandoned", "tool_unavailable"];
+  const answer = { role: "assistant" as const, content: sentences.map((_, i) => ({ type: "toolCall" as const, id: `c-${i}`, name: "file_read", arguments: {} })), api: "rig", provider: "rig", model: "scripted", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "toolUse" as const, timestamp: 0 };
+  const results = sentences.map((sentence, i) => ({ role: "toolResult" as const, toolCallId: `c-${i}`, toolName: "file_read", content: [{ type: "text" as const, text: `<harness>\n[error] ${sentence}\n</harness>` }], isError: true, timestamp: 0 }));
+  const rows: { id: number; kind: string; model: Message[]; data?: JsonValue }[] = [{ id: 1, kind: "pi.assistant", model: [answer] }, ...results.map((result, i) => ({ id: i + 2, kind: "pi.tool-result", model: [result], data: { diagnostics: [{ severity: "error", code: codes[i] ?? "", message: sentences[i] ?? "" }] } }))];
+  const view = { head: undefined, entries: rows.map((row) => ({ ...row, conversationId: 1 })), contributions: rows.map((row) => row.model), messages: rows.flatMap((row) => row.model) } as unknown as ContextView;
+  const laid = JSON.stringify(requestLaid(view, { first: true, keyOf: () => undefined, notices: undefined, words: {} }).messages);
+  for (const sentence of sentences) expect(laid).not.toContain(sentence);
 });

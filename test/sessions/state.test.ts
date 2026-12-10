@@ -19,8 +19,8 @@ afterEach(async () => {
 
 const lead = (words: string) => `---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [todo]\ngiven:\n  - prompt:*\n  - session:carry\n  - briefing\n---\nFixture lead: ${words}\n`;
 
-test("a session closed and opened again by its closing turn leaving the path goes on with its own opening block while its files stand, and makes it afresh where one changed in between", async () => {
-  const s = (open = await stage({ files: { ".agents/lead.md": lead("first words.") }, answers: [played(1), played(2), played(3), played(4)] }));
+test("a session closed and opened again by its closing turn leaving the path goes on with its own opening block while its files stand, lays file_changed after the briefing below openingChangedShare, and makes the block afresh past it", async () => {
+  const s = (open = await stage({ files: { ".agents/lead.md": lead("first words.") }, answers: [played(1), played(2), played(3), played(4), played(5)] }));
   expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
   expect((await s.turn(turn("t2", { parent: "t1" }))).outcome.status).toBe("released");
   expect(await s.harness.sessions!.close({ ...S1, turn: "t2" })).toMatchObject({ state: "closed" });
@@ -28,22 +28,33 @@ test("a session closed and opened again by its closing turn leaving the path goe
   expect((await s.turn(turn("t2b", { kind: "swipe", parent: "t1" }))).outcome.status).toBe("released");
 
   const opening = (n: number) => textOf(s.model.requests[n]!.messages[0]!);
-  const briefing = (n: number) => textOf(s.model.requests[n]!.messages.at(-1)!);
+  const briefing = (n: number) => s.model.requests[n]!.messages.map((m) => textOf(m)).find((t) => t.startsWith("# Briefing for this turn"))!;
+  const tail = (n: number) => textOf(s.model.requests[n]!.messages.at(-1)!);
   // Nothing changed: the block and the tools hold, byte for byte.
   expect(opening(2)).toBe(opening(1));
   expect(opening(2)).toContain("Fixture lead: first words.");
   expect(JSON.stringify(s.model.requests[2]!.tools)).toBe(JSON.stringify(s.model.requests[1]!.tools));
   expect(briefing(2)).not.toContain("Changed:");
 
+  // Small edit (below default 0.25 share): cached opening K from the session file holds, and Pi lays file_changed after the briefing.
   expect(await s.harness.sessions!.close({ ...S1, turn: "t2b" })).toMatchObject({ state: "closed" });
   await Bun.write(join(s.dir, "files", ".agents", "lead.md"), lead("second words."));
   await s.harness.turnLeft({ ...S1, turn: "t2b" });
   expect((await s.turn(turn("t2c", { kind: "swipe", parent: "t1" }))).outcome.status).toBe("released");
-  // Its definition changed: the block is made afresh from it, and the briefing names the file in place of its text.
-  expect(opening(3)).toContain("Fixture lead: second words.");
-  expect(opening(3)).not.toContain("Fixture lead: first words.");
-  expect(briefing(3)).toContain("Changed: @global/.agents/lead.md.");
-  expect(briefing(3)).not.toContain("Fixture lead: second words.");
+  expect(opening(3)).toBe(opening(1));
+  expect(briefing(3)).not.toContain("Changed:");
+  expect(tail(3)).toContain("@global/.agents/lead.md was changed since this session opened.");
+  expect(tail(3)).toContain("Fixture lead: second words.");
+
+  // Large edit (past 0.25 share): the block is made afresh from it, and the briefing names the file in place of its text.
+  expect(await s.harness.sessions!.close({ ...S1, turn: "t2c" })).toMatchObject({ state: "closed" });
+  await Bun.write(join(s.dir, "files", ".agents", "lead.md"), lead(`third words. ${"Fixture watch rule for the lantern room. ".repeat(40)}`));
+  await s.harness.turnLeft({ ...S1, turn: "t2c" });
+  expect((await s.turn(turn("t2d", { kind: "swipe", parent: "t1" }))).outcome.status).toBe("released");
+  expect(opening(4)).toContain("Fixture lead: third words.");
+  expect(opening(4)).not.toContain("Fixture lead: first words.");
+  expect(briefing(4)).toContain("Changed: @global/.agents/lead.md.");
+  expect(briefing(4)).not.toContain("Fixture lead: third words.");
 });
 
 test("the rules' memory is kept in memory for the turns given, and a turn that follows one let go, which the store does not hold either, starts from the nearest kept before it", async () => {

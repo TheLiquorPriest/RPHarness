@@ -188,7 +188,7 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..1fed8e25da97a3d9ff191e3e4e0a3681
  			"source": "./src/images/pi-images/cloudflare.ts",
  			"types": "./dist/images/pi-images/cloudflare.d.ts",
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c35efa2e6a 100644
+index cb9461c181f2aba124f5a0e57f8f45251026544f..2a06443b70dca91e99cbe675ceacf55bf11fcb3b 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
 @@ -11,7 +11,7 @@ import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvagea
@@ -233,7 +233,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
              if (model === undefined || resolved === undefined)
                  return failNoModel(runtime, model, context);
 -            const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
-+            const { attempt, compacted, overflow, threshold: blocked, asked } = task.state.checkpoint;
++            const { attempt, compacted, overflow, threshold: blocked, asked, immediate } = task.state.checkpoint;
              if (compacted !== undefined && overflow !== undefined) {
                  const [outcome] = await runtime.outcomes([compacted], context);
 -                if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
@@ -243,7 +243,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
                      return failModelError(runtime, overflow, context);
                  }
              }
-@@ -87,7 +96,7 @@ export const GenerationTask = defineTask({
+@@ -87,13 +96,13 @@ export const GenerationTask = defineTask({
              }), context);
              const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
              const threshold = compacted === undefined
@@ -252,7 +252,30 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
                  : undefined;
              if (threshold === "blocking") {
                  // Compact first and prepare again; the transcript is unchanged until the compaction appends.
-@@ -132,7 +141,7 @@ export const GenerationTask = defineTask({
+                 await runtime.commit(async (tx) => {
+                     const child = await createCompaction(tx, conversationId, { reason: "threshold" }, runtime.taskId);
+-                    const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true };
++                    const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true, ...(immediate === true ? { immediate: true } : {}) };
+                     return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
+                 }, context);
+                 return;
+@@ -114,6 +123,7 @@ export const GenerationTask = defineTask({
+                     thinkingLevel,
+                     streamOptions: settings.stream,
+                     cutoff,
++                    ...(immediate === true ? { immediate: true } : {}),
+                 };
+                 return { status: "running", checkpoint: { phase: "request", ...request } };
+             }, context);
+@@ -125,14 +135,14 @@ export const GenerationTask = defineTask({
+             // The host stopped while this request was in flight: a failed attempt, not a resend (spec §8.3).
+             if (task.restarts !== undefined)
+                 return interrupted(runtime, task.state.checkpoint, context);
+-            const { attempt, compacted, model: ref, thinkingLevel, streamOptions, cutoff } = task.state.checkpoint;
++            const { attempt, compacted, model: ref, thinkingLevel, streamOptions, cutoff, immediate } = task.state.checkpoint;
+             const conversationId = runtime.conversationId;
+             // The attempt shown is presentation, stored like progress (`PROGRESS_COMMIT`); converting a partial left by an
+             // interrupted attempt appends an entry, which makes the commit immediate.
              await runtime.commit(async (tx) => {
                  const live = await tx.doc(LiveDoc, conversationId);
                  await convertPartial(tx, live, conversationId);
@@ -261,7 +284,21 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
                  return undefined;
              }, context, PROGRESS_COMMIT);
              const model = runtime.models.getModel(ref.provider, ref.modelId);
-@@ -154,12 +163,19 @@ export const GenerationTask = defineTask({
+@@ -145,8 +155,12 @@ export const GenerationTask = defineTask({
+                 if (replaced !== undefined)
+                     messages = replaced.messages;
+             });
++            const baseOptions = immediate === true && streamOptions?.deferred !== undefined
++                ? (({ deferred: _ignored, ...rest }) => rest)(streamOptions)
++                : streamOptions;
+             const options = {
+-                ...streamOptions,
++                ...baseOptions,
++                ...(immediate === true ? { deferred: false } : {}),
+                 signal: runtime.signal,
+                 telemetry: context.telemetry,
+                 sessionId: await ensureProviderSessionId(runtime, context),
+@@ -154,12 +168,19 @@ export const GenerationTask = defineTask({
                  onPayload: (payload) => providerPayload(runtime, model, payload, context),
              };
              const message = await streamResponse(runtime, model, messages, options, attempt, context);
@@ -282,7 +319,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
              if (cutOffTooOften(task, runtime))
                  return endCutOff(runtime, task, context);
              if (until > runtime.now())
-@@ -167,6 +183,13 @@ export const GenerationTask = defineTask({
+@@ -167,6 +188,13 @@ export const GenerationTask = defineTask({
              await runtime.commit(async (tx) => {
                  const live = await tx.doc(LiveDoc, runtime.conversationId);
                  const kept = compacted === undefined ? {} : { compacted };
@@ -296,7 +333,86 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
                  // A poll the host died during polls its response again, as the next attempt.
                  if (poll !== undefined) {
                      const pollAt = runtime.now();
-@@ -313,9 +336,12 @@ export const GenerationTask = defineTask({
+@@ -182,23 +210,74 @@ export const GenerationTask = defineTask({
+         },
+         /** After the sleep until `pollAt`; a run before it (an early wake, or a record of an earlier version) sleeps again. */
+         poll: async (task, runtime, context) => {
+-            const { attempt, compacted, model: ref, thinkingLevel, cutoff, handle, pollAt } = task.state.checkpoint;
++            const { attempt, compacted, model: ref, thinkingLevel, cutoff, handle, pollAt, gated, deferredStartedAt, deferredDeadline, pollIntervalMs } = task.state.checkpoint;
+             if (cutOffTooOften(task, runtime))
+                 return endCutOff(runtime, task, context);
+             // The host stopped while the poll's fetch was in flight: a failed attempt, as for a request. Checked before the
+             // time, which may have moved backwards on a replacement host; a sleeping poll is never cut off.
+             if (task.restarts !== undefined)
+                 return interrupted(runtime, task.state.checkpoint, context);
+-            if (pollAt > runtime.now())
+-                return runtime.sleepUntil(pollAt, task.state.checkpoint, context);
++            // Park before polling if the seat has not taken up the conversation or owner held it (`4.111`).
++            const gate = await turnGate(task, runtime, context, true);
++            if (gate !== undefined)
++                return parkBeforeTurn(runtime, task.state.checkpoint, gate, context);
++            const policy = await deferredPolicyOf(runtime, attempt, context);
++            const startedAt = deferredStartedAt ?? runtime.now();
++            const policyDeadline = policy.maxWaitMs !== undefined ? startedAt + policy.maxWaitMs : Number.POSITIVE_INFINITY;
++            const handleDeadline = handle.expiresAt !== undefined ? handle.expiresAt : Number.POSITIVE_INFINITY;
++            const deadline = policy.maxWaitMs !== undefined || handle.expiresAt !== undefined
++                ? Math.min(policyDeadline, handleDeadline)
++                : (deferredDeadline ?? Number.POSITIVE_INFINITY);
++            const now = runtime.now();
++            if (now >= deadline) {
++                const reason = handle.expiresAt !== undefined && now >= handle.expiresAt ? "expired" : "wait";
++                return fallBackImmediate(runtime, task.state.checkpoint, reason, startedAt, context);
++            }
++            const nextWake = Math.min(pollAt, deadline);
++            if (nextWake > now || gated === true) {
++                if (nextWake > now) {
++                    if (gated === true) {
++                        const { gated: _cleared, ...rest } = task.state.checkpoint;
++                        return runtime.commit(async (tx) => {
++                            (await tx.doc(LiveDoc, runtime.conversationId)).generation = { attempt, deferred: { pollAt } };
++                            return { status: "sleeping", checkpoint: rest, until: nextWake };
++                        }, context);
++                    }
++                    return runtime.sleepUntil(nextWake, task.state.checkpoint, context);
++                }
++                await runtime.commit(async (tx) => {
++                    const live = await tx.doc(LiveDoc, runtime.conversationId);
++                    if (live.generation?.gate !== undefined)
++                        delete live.generation.gate;
++                    return undefined;
++                }, context);
++            }
+             const model = runtime.models.getModel(ref.provider, ref.modelId);
+             if (model === undefined)
+                 return failNoModel(runtime, ref, context);
+             const message = await runtime.models.fetchDeferred(model, handle, {
+                 signal: runtime.signal,
+                 telemetry: context.telemetry,
++                sessionId: await ensureProviderSessionId(runtime, context),
+             });
+-            const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, pollAt };
++            if (message.stopReason === "deferred") {
++                const afterNow = runtime.now();
++                if (afterNow >= deadline) {
++                    const reason = handle.expiresAt !== undefined && afterNow >= handle.expiresAt ? "expired" : "wait";
++                    return fallBackImmediate(runtime, task.state.checkpoint, reason, startedAt, context);
++                }
++            }
++            const request = {
++                attempt,
++                compacted,
++                model: ref,
++                thinkingLevel,
++                cutoff,
++                pollAt,
++                deferredStartedAt: startedAt,
++                ...(Number.isFinite(deadline) ? { deferredDeadline: deadline } : {}),
++                ...(policy.pollIntervalMs !== undefined ? { pollIntervalMs: policy.pollIntervalMs } : pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
++            };
+             await classify(runtime, request, message, context);
+         },
+         tools: async (task, runtime, context) => {
+@@ -313,9 +392,12 @@ export const GenerationTask = defineTask({
          const unstarted = checkpoint.phase === "tools"
              ? await readCalls(runtime, checkpoint.assistant, checkpoint.pending, context)
              : [];
@@ -310,7 +426,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
              for (const call of unstarted) {
                  // A call its request did not offer could not have run either way.
                  const unoffered = live.tools?.find((slot) => slot.callId === call.id)?.unoffered === true;
-@@ -346,16 +372,17 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
+@@ -346,16 +428,17 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
  /**
   * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
   * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
@@ -334,7 +450,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
          return undefined;
      return over;
  }
-@@ -385,15 +412,25 @@ async function failModelError(runtime, text, context) {
+@@ -385,15 +468,25 @@ async function failModelError(runtime, text, context) {
  }
  /**
   * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
@@ -364,7 +480,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
      const text = polled === undefined
          ? `The host stopped while the model was answering, on attempt ${attempt}`
          : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
-@@ -406,6 +443,10 @@ async function interrupted(runtime, checkpoint, context) {
+@@ -406,6 +499,10 @@ async function interrupted(runtime, checkpoint, context) {
          const live = await tx.doc(LiveDoc, runtime.conversationId);
          await convertPartial(tx, live, runtime.conversationId);
          if (failure === undefined) {
@@ -375,7 +491,70 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
              live.generation = { attempt, retry: { at: until, error: text } };
              const poll = polled === undefined
                  ? {}
-@@ -522,14 +563,16 @@ async function endFailedRun(tx, runtime, live, failure, end) {
+@@ -415,6 +512,9 @@ async function interrupted(runtime, checkpoint, context) {
+                         ...(polled.thinkingLevel === undefined ? {} : { thinkingLevel: polled.thinkingLevel }),
+                         cutoff: polled.cutoff,
+                         handle: polled.handle,
++                        ...(polled.deferredStartedAt === undefined ? {} : { deferredStartedAt: polled.deferredStartedAt }),
++                        ...(polled.deferredDeadline === undefined ? {} : { deferredDeadline: polled.deferredDeadline }),
++                        ...(polled.pollIntervalMs === undefined ? {} : { pollIntervalMs: polled.pollIntervalMs }),
+                     },
+                 };
+             const next = { phase: "retry", attempt, ...(compacted === undefined ? {} : { compacted }), until, ...poll };
+@@ -466,12 +566,52 @@ async function cancelDeferred(runtime, checkpoint, context) {
+         await runtime.models.cancelDeferred(model, checkpoint.handle, {
+             signal: runtime.signal,
+             telemetry: context.telemetry,
++            sessionId: await ensureProviderSessionId(runtime, context),
+         });
+     }
+     catch (error) {
+         runtime.report(error, { kind: "host", callback: "models" });
+     }
+ }
++/** Read `deferredPolicy` hooks (and `settings.stream` fallback) for a deferred wait bound and optional poll cadence. */
++async function deferredPolicyOf(runtime, attempt, context) {
++    let maxWaitMs;
++    let pollIntervalMs;
++    await runtime.hooks.each("deferredPolicy", async (hook) => {
++        const res = await hook({ attempt }, runtime, context);
++        if (res === undefined)
++            return;
++        if (maxWaitMs === undefined && typeof res.maxWaitMs === "number" && Number.isFinite(res.maxWaitMs))
++            maxWaitMs = res.maxWaitMs;
++        if (pollIntervalMs === undefined && typeof res.pollIntervalMs === "number" && Number.isFinite(res.pollIntervalMs))
++            pollIntervalMs = res.pollIntervalMs;
++    });
++    const stream = runtime.settings.stream;
++    if (maxWaitMs === undefined && typeof stream?.deferredWaitMs === "number" && Number.isFinite(stream.deferredWaitMs))
++        maxWaitMs = stream.deferredWaitMs;
++    if (pollIntervalMs === undefined && typeof stream?.deferredPollMs === "number" && Number.isFinite(stream.deferredPollMs))
++        pollIntervalMs = stream.deferredPollMs;
++    return { maxWaitMs, pollIntervalMs };
++}
++/** Cancel the stale deferred request and fall back to a fresh immediate preparation of the same attempt (`4.111 (c)`). */
++async function fallBackImmediate(runtime, checkpoint, reason, startedAt, context) {
++    await cancelDeferred(runtime, checkpoint, context);
++    const waitedMs = Math.max(0, runtime.now() - startedAt);
++    await runtime.hooks.each("onDeferredFallback", (hook) => hook({ attempt: checkpoint.attempt, waitedMs, reason }, runtime, context));
++    await runtime.commit(async (tx) => {
++        const live = await tx.doc(LiveDoc, runtime.conversationId);
++        live.generation = { attempt: checkpoint.attempt };
++        return {
++            status: "running",
++            checkpoint: {
++                phase: "prepare",
++                attempt: checkpoint.attempt,
++                ...(checkpoint.compacted === undefined ? {} : { compacted: checkpoint.compacted }),
++                immediate: true,
++            },
++        };
++    }, context);
++}
+ /** Settle the run's inputs `unanswered` with `no_model` and fail. */
+ async function failNoModel(runtime, ref, context) {
+     const message = ref === undefined ? "No model is configured" : `Model ${ref.provider}/${ref.modelId} is not available`;
+@@ -522,14 +662,16 @@ async function endFailedRun(tx, runtime, live, failure, end) {
  }
  /**
   * Append a committed partial left by an interrupted, aborted, faulted, or orphaned attempt as an aborted assistant
@@ -397,7 +576,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
  }
  /** The `beforeProviderRequest` replacement chain over one provider request body. */
  async function providerPayload(runtime, model, payload, context) {
-@@ -541,6 +584,25 @@ async function providerPayload(runtime, model, payload, context) {
+@@ -541,6 +683,25 @@ async function providerPayload(runtime, model, payload, context) {
      });
      return current;
  }
@@ -423,7 +602,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
  /**
   * Stream one request and return the terminal message. Partials commit as trailing writes at most every
   * `progress.partialIntervalMs` (default 100 ms) with one commit in flight, deferred (`PROGRESS_COMMIT`); `finally` stops
-@@ -610,6 +672,13 @@ async function streamResponse(runtime, model, messages, options, attempt, contex
+@@ -610,6 +771,13 @@ async function streamResponse(runtime, model, messages, options, attempt, contex
          await inFlight;
      }
  }
@@ -437,7 +616,41 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
  /** Classify a terminal provider message in one commit that also clears the partial. */
  async function classify(runtime, request, message, context) {
      // An abort mark or close: the abort invocation or the reopened run handles the committed state.
-@@ -644,49 +713,63 @@ async function classify(runtime, request, message, context) {
+@@ -621,7 +789,19 @@ async function classify(runtime, request, message, context) {
+         message.thinkingLevel = thinkingLevel;
+     if (message.stopReason === "deferred" && message.deferred !== undefined) {
+         const handle = message.deferred;
+-        const pollAt = Math.max(runtime.now() + (handle.pollAfterMs ?? DEFAULT_POLL_AFTER_MS), request.pollAt === undefined ? Number.NEGATIVE_INFINITY : request.pollAt + 1);
++        const now = runtime.now();
++        const policy = request.deferredStartedAt === undefined ? await deferredPolicyOf(runtime, attempt, context) : undefined;
++        const startedAt = request.deferredStartedAt ?? now;
++        const pollIntervalMs = request.pollIntervalMs ?? policy?.pollIntervalMs;
++        const policyDeadline = policy?.maxWaitMs !== undefined ? startedAt + policy.maxWaitMs : Number.POSITIVE_INFINITY;
++        const handleDeadline = handle.expiresAt !== undefined ? handle.expiresAt : Number.POSITIVE_INFINITY;
++        const deadline = request.deferredDeadline ?? Math.min(policyDeadline, handleDeadline);
++        if (now >= deadline) {
++            const reason = handle.expiresAt !== undefined && now >= handle.expiresAt ? "expired" : "wait";
++            return fallBackImmediate(runtime, { attempt, ...(compacted === undefined ? {} : { compacted }), model: ref, handle }, reason, startedAt, context);
++        }
++        const pollAt = Math.max(now + (pollIntervalMs ?? handle.pollAfterMs ?? DEFAULT_POLL_AFTER_MS), request.pollAt === undefined ? Number.NEGATIVE_INFINITY : request.pollAt + 1);
++        const nextWake = Math.min(pollAt, deadline);
+         await runtime.commit(async (tx) => {
+             (await tx.doc(LiveDoc, conversationId)).generation = { attempt, deferred: { pollAt } };
+             const checkpoint = {
+@@ -633,8 +813,11 @@ async function classify(runtime, request, message, context) {
+                 cutoff,
+                 handle,
+                 pollAt,
++                deferredStartedAt: startedAt,
++                ...(Number.isFinite(deadline) ? { deferredDeadline: deadline } : {}),
++                ...(pollIntervalMs !== undefined ? { pollIntervalMs } : {}),
+             };
+-            return { status: "sleeping", checkpoint, until: pollAt };
++            return { status: "sleeping", checkpoint, until: nextWake };
+         }, context);
+         return;
+     }
+@@ -644,49 +827,63 @@ async function classify(runtime, request, message, context) {
          return startToolRound(runtime, request, message, calls, context);
      }
      if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
@@ -527,7 +740,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
              };
              return { status: "sleeping", checkpoint, until };
          }
-@@ -705,7 +788,7 @@ async function classify(runtime, request, message, context) {
+@@ -705,7 +902,7 @@ async function classify(runtime, request, message, context) {
   * `afterRun` hooks selected the run waits for the tasks they ask for, in `finish` and `drain`, before the final
   * boundary; without, selected user items start the next run now.
   */
@@ -536,7 +749,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
      let decided = false;
      let continuation;
      const prepared = [];
-@@ -726,7 +809,7 @@ async function answer(runtime, message, context) {
+@@ -726,7 +923,7 @@ async function answer(runtime, message, context) {
          // The answer waits for its deciders: appended, no boundary, the inputs still open.
          await runtime.commit(async (tx) => {
              const live = await tx.doc(LiveDoc, conversationId);
@@ -545,7 +758,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
              const tasks = await createHookTasks(tx, runtime, prepared);
              delete live.generation;
              if (live.run?.taskId === runtime.taskId)
-@@ -741,7 +824,7 @@ async function answer(runtime, message, context) {
+@@ -741,7 +938,7 @@ async function answer(runtime, message, context) {
          // Queue modes are read on the Session line, when the boundary is decided.
          const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
          const live = await tx.doc(LiveDoc, conversationId);
@@ -554,7 +767,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
          return concludeAnswer(tx, runtime, live, boundary, entry.id, continuation, afterRun);
      }, context);
  }
-@@ -907,15 +990,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
+@@ -907,15 +1104,77 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
  }
  /**
   * Whether an answer's `onYield` continuation is taken (spec §8.3), decided from the inbox before the final boundary
@@ -575,23 +788,27 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
 + * Ask the `beforeTurn` hooks whether the run waits before its next request: the first `sleep` ends the chain (spec
 + * suspendable §5.2, as a tool's gates). A throw is reported against the hook's extension and passes.
 + */
-+async function turnGate(task, runtime, context) {
++async function turnGate(task, runtime, context, poll = false) {
 +    let sleep;
 +    await runtime.hooks.each("beforeTurn", async (hook) => {
 +        if (sleep !== undefined)
 +            return;
-+        sleep = (await hook({ attempt: task.state.checkpoint.attempt }, runtime, context))?.sleep;
++        sleep = (await hook({ attempt: task.state.checkpoint.attempt, ...(poll ? { poll: true } : {}) }, runtime, context))?.sleep;
 +    });
 +    return sleep;
 +}
 +/**
-+ * Park the run before its request: it sleeps in `prepare`, the checkpoint marked `gated`, so a registry change and an
-+ * open wake it as they wake a tool call's gates, and its wake prepares again from the top. The run stays busy.
++ * Park the run before its request: it sleeps in `prepare` or `poll`, the checkpoint marked `gated`, so a registry change and an
++ * open wake it as they wake a tool call's gates, and its wake prepares/polls again from the top. The run stays busy.
 + */
 +async function parkBeforeTurn(runtime, checkpoint, { until, signals }, context) {
 +    await runtime.commit(async (tx) => {
 +        const live = await tx.doc(LiveDoc, runtime.conversationId);
-+        live.generation = { attempt: checkpoint.attempt, gate: "sleeping" };
++        live.generation = {
++            attempt: checkpoint.attempt,
++            gate: "sleeping",
++            ...(checkpoint.phase === "poll" ? { deferred: { pollAt: checkpoint.pollAt } } : {}),
++        };
 +        return {
 +            status: "sleeping",
 +            checkpoint: { ...checkpoint, gated: true },
@@ -625,13 +842,13 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
 +    const checkpoint = record.state.checkpoint;
 +    return (record.kind === GenerationTask.definition.name &&
 +        record.state.status === "sleeping" &&
-+        checkpoint?.phase === "prepare" &&
++        (checkpoint?.phase === "prepare" || checkpoint?.phase === "poll") &&
 +        checkpoint.gated === true);
 +}
  /**
   * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
   * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
-@@ -932,7 +1073,7 @@ async function startToolRound(runtime, request, message, calls, context) {
+@@ -932,7 +1191,7 @@ async function startToolRound(runtime, request, message, calls, context) {
          calls.some((call) => offered.has(call.name) && tools.find((tool) => tool.name === call.name)?.executionMode === "sequential");
      await runtime.commit(async (tx) => {
          const live = await tx.doc(LiveDoc, conversationId);
@@ -640,7 +857,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
          const slots = [];
          const tools = [];
          const pending = [];
-@@ -1067,11 +1208,13 @@ async function endToolRound(runtime, assistant, tools, taskTerminates, context)
+@@ -1067,11 +1326,13 @@ async function endToolRound(runtime, assistant, tools, taskTerminates, context)
      }, context);
  }
  /**
@@ -658,7 +875,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
  }
  /**
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8e226c872 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..0ed7976aeb2f2b3dd2783e543dc565daa4f2893e 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
 @@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
@@ -694,7 +911,16 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8
      /** Why this run started after a park; undefined on a fresh call, and in `cancel`. */
      readonly wake: WakeReason | undefined;
      /** What the call last parked with; undefined on a fresh call or after a park without one. */
-@@ -942,6 +952,20 @@ export interface Harness extends Session {
+@@ -595,6 +605,8 @@ export type ConversationStreamOptions = {
+     deferred?: boolean | {
+         window?: "15m" | "1h" | "24h";
+     };
++    deferredWaitMs?: number;
++    deferredPollMs?: number;
+ };
+ /** Durable generation attempt retries; the JSON shape of pi-ai `RetryPolicy`. */
+ export type ConversationRetryPolicy = {
+@@ -942,6 +954,20 @@ export interface Harness extends Session {
      inspect(context: Context): Promise<HarnessInspection>;
      /** Reacquire a submission, for example after reopen. */
      submission(id: SubmissionId, context: Context): Promise<Submission | undefined>;
@@ -715,7 +941,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8
      /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
      abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
      /**
-@@ -1002,8 +1026,82 @@ export interface HookApi extends DocumentReader {
+@@ -1002,8 +1028,99 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -792,13 +1018,30 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8
 +     */
 +    beforeTurn(turn: {
 +        readonly attempt: number;
++        readonly poll?: true;
 +    }, api: HookApi, context: Context): HookResult<{
 +        readonly sleep: GateSleep;
 +    }>;
++    /**
++     * Policy for a deferred call's maximum wait before falling back to an immediate request, and optional poll interval
++     * override. Read when entering and checking `poll`.
++     */
++    deferredPolicy?(info: {
++        readonly attempt: number;
++    }, api: HookApi, context: Context): HookResult<{
++        readonly maxWaitMs?: number;
++        readonly pollIntervalMs?: number;
++    }>;
++    /** Called when a deferred call exceeds its wait limit or expires and falls back to an immediate request. */
++    onDeferredFallback?(info: {
++        readonly attempt: number;
++        readonly waitedMs: number;
++        readonly reason: "wait" | "expired";
++    }, api: HookApi, context: Context): void | Promise<void>;
      /** Before every request attempt, including recovery; the result is used for that request only. */
      beforeRequest(request: {
          readonly messages: readonly Message[];
-@@ -1023,6 +1121,12 @@ export interface GenerationHooks {
+@@ -1023,6 +1140,12 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
@@ -811,7 +1054,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8
      /**
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
-@@ -1085,10 +1189,13 @@ export type AfterToolsDecision = {
+@@ -1085,10 +1208,13 @@ export type AfterToolsDecision = {
  };
  /** A call as tool hooks see it; `parent` is set for a nested call, one a running tool made through `executeTool()`. */
  export type ToolHookCall = ToolCall & {
@@ -829,7 +1072,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8
  };
  /** What a `beforeTool` hook sleeps for: a deadline, signals, or both. */
  export type GateSleep = {
-@@ -1140,6 +1247,13 @@ export interface CompactionHooks {
+@@ -1140,6 +1266,13 @@ export interface CompactionHooks {
      } | {
          readonly kind: "summary";
          readonly summary: string;
@@ -2077,10 +2320,10 @@ index c403297c5dc7f4e7738f3928225ffb7baf0a7e79..85f9820cde729b48eaea75570e370ee4
      const result = current.owner === undefined
          ? {
 diff --git a/dist/harness/generation.d.ts b/dist/harness/generation.d.ts
-index ed1f22bfb64bbecaafed01395467919530ca54af..53e16120d71fdbf665f14a576d8f4312fdebd5a4 100644
+index ed1f22bfb64bbecaafed01395467919530ca54af..c8a823b8f3ec41e5f179567d36ccde863e319332 100644
 --- a/dist/harness/generation.d.ts
 +++ b/dist/harness/generation.d.ts
-@@ -14,6 +14,11 @@ export type GenerationCheckpoint = {
+@@ -14,6 +14,13 @@ export type GenerationCheckpoint = {
      overflow?: string;
      /** Set when the blocking threshold started `compacted`; its outcome is checked once when `prepare` resumes. */
      threshold?: true;
@@ -2089,10 +2332,19 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..53e16120d71fdbf665f14a576d8f4312
 +     * summary lets the attempt go ahead, since the hook made room otherwise.
 +     */
 +    asked?: true;
++    /** Set when a timed-out deferred wait fell back to an immediate request (`4.111 (c)`). */
++    immediate?: true;
  } | {
      phase: "request";
      attempt: number;
-@@ -29,6 +34,11 @@ export type GenerationCheckpoint = {
+@@ -24,11 +31,18 @@ export type GenerationCheckpoint = {
+     streamOptions: ConversationStreamOptions;
+     /** Newest entry included in the request. */
+     cutoff: EntryId;
++    /** Set when a timed-out deferred wait fell back to an immediate request (`4.111 (c)`). */
++    immediate?: true;
+ } | {
+     phase: "retry";
      attempt: number;
      compacted?: TaskId<CompactionResult>;
      until: number;
@@ -2104,6 +2356,27 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..53e16120d71fdbf665f14a576d8f4312
      /**
       * The deferred response a poll was fetching when the host died: the next attempt polls it again instead of
       * sending another request, so the provider's job is neither lost nor paid twice. Absent otherwise.
+@@ -38,6 +52,9 @@ export type GenerationCheckpoint = {
+         thinkingLevel?: ModelThinkingLevel;
+         cutoff: EntryId;
+         handle: DeferredHandle;
++        deferredStartedAt?: number;
++        deferredDeadline?: number;
++        pollIntervalMs?: number;
+     };
+ } | {
+     phase: "poll";
+@@ -49,6 +66,10 @@ export type GenerationCheckpoint = {
+     cutoff: EntryId;
+     handle: DeferredHandle;
+     pollAt: number;
++    gated?: true;
++    deferredStartedAt?: number;
++    deferredDeadline?: number;
++    pollIntervalMs?: number;
+ } | {
+     /** Waiting on the round's tool tasks, which the generation owns (spec §8.5). */
+     phase: "tools";
 diff --git a/dist/harness/usage.d.ts b/dist/harness/usage.d.ts
 index 1f87469bfc2cb54dd54d11e984ac3e1cb5af06d6..038a16a32f6dda819bcf1bd23fa8549353edcbf4 100644
 --- a/dist/harness/usage.d.ts
@@ -2505,25 +2778,28 @@ index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..c0006e5daf09b8d3e42c884e8c1d3bac
          recursive?: boolean;
          force?: boolean;
 diff --git a/dist/tools/index.d.ts b/dist/tools/index.d.ts
-index 4f1294e2b296c824441264407edd77f8e4889c01..0d9791fd93ec038c12f1e36b7258e781cbc15dae 100644
+index 4f1294e2b296c824441264407edd77f8e4889c01..f1cd000fb99f51c1b9d894bdc7f69bd948b88642 100644
 --- a/dist/tools/index.d.ts
 +++ b/dist/tools/index.d.ts
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  import { type ReadToolOptions } from "./read.ts";
  export { type BashExecution, type BashPrepare, type BashToolInput, type BashToolOptions, createBashTool, createPowerShellTool, type PowerShellToolInput, type PowerShellToolOptions, } from "./bash.ts";
- export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
+-export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
++export { createEditTool, type EditToolDetails, type EditToolInput, type EditToolOptions } from "./edit.ts";
++export { EditMatchError, type EditMatchErrorCode } from "./edit-diff.ts";
 +export { withFileMutationQueue } from "./file-mutation-queue.ts";
  export { DEFAULT_IMAGE_LIMITS, type ImageLimits, type ImageProcessor, imageLimits, type PreparedImage, } from "./image-processor.ts";
  export { createReadTool, type ReadToolDetails, type ReadToolInput, type ReadToolOptions } from "./read.ts";
  export { createWriteTool, type WriteToolInput } from "./write.ts";
 diff --git a/dist/tools/index.js b/dist/tools/index.js
-index 82f975a763f2069281a68ab9a6039778215b5c7d..97141cbc8e07e9b03c92925932dcf7dd48cbb9c4 100644
+index 82f975a763f2069281a68ab9a6039778215b5c7d..160bc082accb770efbaf0fe8f5f9482733427508 100644
 --- a/dist/tools/index.js
 +++ b/dist/tools/index.js
-@@ -5,6 +5,7 @@ import { createReadTool } from "./read.js";
+@@ -5,6 +5,8 @@ import { createReadTool } from "./read.js";
  import { createWriteTool } from "./write.js";
  export { createBashTool, createPowerShellTool, } from "./bash.js";
  export { createEditTool } from "./edit.js";
++export { EditMatchError } from "./edit-diff.js";
 +export { withFileMutationQueue } from "./file-mutation-queue.js";
  export { DEFAULT_IMAGE_LIMITS, imageLimits, } from "./image-processor.js";
  export { createReadTool } from "./read.js";
@@ -3587,3 +3863,317 @@ index 83571ac4fc60e7675e73267a30a2c77ea23c9e91..1ba865d1414aa1199d23e2a1d1b3414d
          wake: resumed.wake,
          checkpoint: resumed.checkpoint,
          registry: runtime.registry,
+diff --git a/dist/tools/read.d.ts b/dist/tools/read.d.ts
+index bd0e5597b775a3c1d8ccf271de96b669d2ac710a..d8397e9f99087705f6d1a4cbdd5854b168a5bb74 100644
+--- a/dist/tools/read.d.ts
++++ b/dist/tools/read.d.ts
+@@ -20,6 +20,12 @@ export type ReadToolDetails = {
+ export type ReadToolOptions = {
+     /** Resizes and converts images; without one, images within `DEFAULT_IMAGE_LIMITS.maxBytes` pass through as they are. */
+     readonly images?: ImageProcessor;
++    /**
++     * Most lines of a text file one call shows; default `DEFAULT_MAX_LINES`. `Infinity`: no limit, the selection whole.
++     */
++    readonly maxLines?: number;
++    /** Most UTF-8 bytes of a text file one call shows; default `DEFAULT_MAX_BYTES`. `Infinity`: no limit. */
++    readonly maxBytes?: number;
+ };
+ /**
+  * Reads text files and images. Remarks about truncation, continuation, and image processing are diagnostics; the content
+diff --git a/dist/tools/read.js b/dist/tools/read.js
+index b87c2692791ca0aaf0966a08cde718aa0b8877f7..90a6b8c5f4a6c86f5b0a98d2673b8539c5d5c941 100644
+--- a/dist/tools/read.js
++++ b/dist/tools/read.js
+@@ -27,9 +27,9 @@ function sliceIndex(value) {
+ }
+ /**
+  * The decoded start of bytes `[start, end)` of the file, decoded as part of the whole file: all of it, or enough for
+- * `truncateHeadOf` (more than `DEFAULT_MAX_BYTES + 1` bytes, or `DEFAULT_MAX_LINES` newlines).
++ * `truncateHeadOf` with `limits` (more than `limits.maxBytes + 1` bytes, or `limits.maxLines` newlines).
+  */
+-async function readHead(reader, start, end, skipBom, context) {
++async function readHead(reader, start, end, skipBom, limits, context) {
+     const decoder = rangeDecoder();
+     let text = "";
+     let newlines = 0;
+@@ -42,7 +42,7 @@ async function readHead(reader, start, end, skipBom, context) {
+         text += decoded;
+         for (let index = decoded.indexOf("\n"); index !== -1; index = decoded.indexOf("\n", index + 1))
+             newlines++;
+-        if (newlines >= DEFAULT_MAX_LINES || utf8ByteLength(text) > DEFAULT_MAX_BYTES + 1)
++        if (newlines >= limits.maxLines || utf8ByteLength(text) > limits.maxBytes + 1)
+             return text;
+     }
+     return text + decoder.decode();
+@@ -53,9 +53,10 @@ async function readHead(reader, start, end, skipBom, context) {
+  */
+ export function createReadTool(options = {}) {
+     const formats = options.images === undefined ? "jpg, png, gif, webp" : "jpg, png, gif, webp, bmp";
++    const limits = { maxLines: options.maxLines ?? DEFAULT_MAX_LINES, maxBytes: options.maxBytes ?? DEFAULT_MAX_BYTES };
+     return defineTool({
+         name: "read",
+-        description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
++        description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${limits.maxLines} lines or ${limits.maxBytes / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+         parameters: readSchema,
+         structuredOutputSchema: readStructuredOutputSchema,
+         async execute(args, api, context) {
+@@ -73,7 +74,7 @@ export function createReadTool(options = {}) {
+                         read: async (position, length) => getOrThrow(await reader.read(position, length, context)),
+                     });
+                     const result = mimeType === undefined
+-                        ? await readText(reader, path, offset, limit, context)
++                        ? await readText(reader, path, offset, limit, limits, context)
+                         : await readImage(reader, before, path, mimeType, options.images, await imageModel(api, context), context);
+                     const after = getOrThrow(await reader.info(context));
+                     const unchanged = after.size === before.size && after.mtimeMs === before.mtimeMs;
+@@ -151,9 +152,10 @@ function imageError(message) {
+ }
+ /**
+  * The read result for the opened file. It equals decoding the whole file with `TextDecoder`, splitting it on `\n`,
+- * and bounding the selected lines with `truncateHead`, while reading only one scan's worth of the file plus the head.
++ * and bounding the selected lines with `truncateHead` at `limits`, while reading only one scan's worth of the file plus
++ * the head.
+  */
+-async function readText(reader, path, offset, limit, context) {
++async function readText(reader, path, offset, limit, limits, context) {
+     const startLine = offset ? Math.max(0, offset - 1) : 0;
+     const startLineDisplay = startLine + 1;
+     // Lines are selected like `allLines.slice(startLine, endLine)`, which truncates fractional indices.
+@@ -190,8 +192,8 @@ async function readText(reader, path, offset, limit, context) {
+         bytes: empty ? 0 : scan.selectedBytes,
+     };
+     const firstBytes = getOrThrow(await reader.read(0, 3, context));
+-    const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), context);
+-    const { content: headText, ...truncation } = truncateHeadOf(head, totals);
++    const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), limits, context);
++    const { content: headText, ...truncation } = truncateHeadOf(head, totals, limits);
+     const diagnostics = [];
+     let outputText = headText;
+     let details;
+@@ -201,19 +203,19 @@ async function readText(reader, path, offset, limit, context) {
+         const integral = Number.isInteger(startLine);
+         const lineBytes = new TextEncoder().encode(integral ? (head.split("\n")[0] ?? "") : "");
+         const lineSize = integral ? scan.firstLineBytes : 0;
+-        const end = characterEnd(lineBytes, DEFAULT_MAX_BYTES);
++        const end = characterEnd(lineBytes, limits.maxBytes);
+         outputText = new TextDecoder().decode(lineBytes.subarray(0, end));
+         diagnostics.push({
+             severity: "warn",
+             code: "truncated",
+-            message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(DEFAULT_MAX_BYTES)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
++            message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(limits.maxBytes)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
+         });
+         details = { truncation: { ...truncation, outputBytes: end, outputLines: 1 } };
+     }
+     else if (truncation.truncated) {
+         const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
+         const nextOffset = endLineDisplay + 1;
+-        const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(DEFAULT_MAX_BYTES)} limit)`;
++        const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(limits.maxBytes)} limit)`;
+         diagnostics.push({
+             severity: "info",
+             code: "truncated",
+diff --git a/dist/tools/edit-diff.d.ts b/dist/tools/edit-diff.d.ts
+index cc63eec031d9d7c0b3f5ded3250f0ba6f155fe35..ed556fc9894d973f4f75f31a7cec51e2ffc09d55 100644
+--- a/dist/tools/edit-diff.d.ts
++++ b/dist/tools/edit-diff.d.ts
+@@ -65,6 +65,24 @@ export declare function stripBom(content: string): {
+     bom: string;
+     text: string;
+ };
++/** What kept edits from applying: an empty old text, one not found, one found more than once, two that overlap, or no change. */
++export type EditMatchErrorCode = "empty_old_text" | "not_found" | "duplicate" | "overlap" | "no_change";
++/**
++ * Why edits could not be applied, for programs: `code`, and the edit it is about (`editIndex`, 0-based as `edits[]`
++ * numbers them), the two that overlap (`overlapping`), or how often an old text was found (`occurrences`). The message
++ * is the one the model reads.
++ */
++export declare class EditMatchError extends Error {
++    readonly code: EditMatchErrorCode;
++    readonly editIndex?: number;
++    readonly overlapping?: readonly [number, number];
++    readonly occurrences?: number;
++    constructor(code: EditMatchErrorCode, message: string, facts?: {
++        editIndex?: number;
++        overlapping?: readonly [number, number];
++        occurrences?: number;
++    });
++}
+ /**
+  * Apply one or more exact-text replacements to LF-normalized content.
+  *
+@@ -72,9 +90,16 @@ export declare function stripBom(content: string): {
+  * then applied in reverse order so offsets remain stable. If any edit needs
+  * fuzzy matching, the operation runs in fuzzy-normalized content space and then
+  * overlays those line-level changes onto the original content so unchanged line
+- * blocks keep their original bytes.
++ * blocks keep their original bytes. With `options.fuzzyMatch` false, every edit
++ * is found and counted in the content as it is, and nothing runs in the
++ * normalized space.
+  */
+-export declare function applyEditsToNormalizedContent(normalizedContent: string, edits: Edit[], path: string): AppliedEditsResult;
++export declare function applyEditsToNormalizedContent(normalizedContent: string, edits: Edit[], path: string, options?: ApplyEditsOptions): AppliedEditsResult;
++/** How edits are found. */
++export interface ApplyEditsOptions {
++    /** Find an old text that is not in the content as it is in the fuzzy-normalized content; default true. */
++    readonly fuzzyMatch?: boolean;
++}
+ /** Generate a standard unified patch. */
+ export declare function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines?: number): string;
+ /**
+diff --git a/dist/tools/edit-diff.js b/dist/tools/edit-diff.js
+index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..499db4b60b55c053d81e7e586cd5268dbc19f4b9 100644
+--- a/dist/tools/edit-diff.js
++++ b/dist/tools/edit-diff.js
+@@ -179,29 +179,54 @@ function countOccurrences(content, oldText) {
+     const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+     return fuzzyContent.split(fuzzyOldText).length - 1;
+ }
++/**
++ * Why edits could not be applied, for programs: `code`, and the edit it is about (`editIndex`, 0-based as `edits[]`
++ * numbers them), the two that overlap (`overlapping`), or how often an old text was found (`occurrences`). The message
++ * is the one the model reads.
++ */
++export class EditMatchError extends Error {
++    constructor(code, message, facts = {}) {
++        super(message);
++        this.name = "EditMatchError";
++        this.code = code;
++        if (facts.editIndex !== undefined)
++            this.editIndex = facts.editIndex;
++        if (facts.overlapping !== undefined)
++            this.overlapping = facts.overlapping;
++        if (facts.occurrences !== undefined)
++            this.occurrences = facts.occurrences;
++    }
++}
+ function getNotFoundError(path, editIndex, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`);
++        return new EditMatchError("not_found", `Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`, { editIndex });
+     }
+-    return new Error(`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`);
++    return new EditMatchError("not_found", `Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`, { editIndex });
+ }
+ function getDuplicateError(path, editIndex, totalEdits, occurrences) {
+     if (totalEdits === 1) {
+-        return new Error(`Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`);
++        return new EditMatchError("duplicate", `Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`, { editIndex, occurrences });
+     }
+-    return new Error(`Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`);
++    return new EditMatchError("duplicate", `Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`, { editIndex, occurrences });
+ }
+ function getEmptyOldTextError(path, editIndex, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`oldText must not be empty in ${path}.`);
++        return new EditMatchError("empty_old_text", `oldText must not be empty in ${path}.`, { editIndex });
+     }
+-    return new Error(`edits[${editIndex}].oldText must not be empty in ${path}.`);
++    return new EditMatchError("empty_old_text", `edits[${editIndex}].oldText must not be empty in ${path}.`, { editIndex });
+ }
+ function getNoChangeError(path, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`No changes made to ${path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.`);
++        return new EditMatchError("no_change", `No changes made to ${path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.`);
+     }
+-    return new Error(`No changes made to ${path}. The replacements produced identical content.`);
++    return new EditMatchError("no_change", `No changes made to ${path}. The replacements produced identical content.`);
++}
++/**
++ * `oldText` found in `content` as it is, with no fuzzy match: the shape `fuzzyFindText` gives, `usedFuzzyMatch` false.
++ */
++function exactFindText(content, oldText) {
++    const index = content.indexOf(oldText);
++    return { found: index !== -1, index, matchLength: index === -1 ? 0 : oldText.length, usedFuzzyMatch: false, contentForReplacement: content };
+ }
+ /**
+  * Apply one or more exact-text replacements to LF-normalized content.
+@@ -210,9 +235,13 @@ function getNoChangeError(path, totalEdits) {
+  * then applied in reverse order so offsets remain stable. If any edit needs
+  * fuzzy matching, the operation runs in fuzzy-normalized content space and then
+  * overlays those line-level changes onto the original content so unchanged line
+- * blocks keep their original bytes.
++ * blocks keep their original bytes. With `options.fuzzyMatch` false, every edit
++ * is found and counted in the content as it is, and nothing runs in the
++ * normalized space.
+  */
+-export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
++export function applyEditsToNormalizedContent(normalizedContent, edits, path, options = {}) {
++    const fuzzy = options.fuzzyMatch !== false;
++    const find = fuzzy ? fuzzyFindText : exactFindText;
+     const normalizedEdits = edits.map((edit) => ({
+         oldText: normalizeToLF(edit.oldText),
+         newText: normalizeToLF(edit.newText),
+@@ -222,17 +251,17 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+             throw getEmptyOldTextError(path, i, normalizedEdits.length);
+         }
+     }
+-    const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
++    const initialMatches = normalizedEdits.map((edit) => find(normalizedContent, edit.oldText));
+     const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
+     const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
+     const matchedEdits = [];
+     for (let i = 0; i < normalizedEdits.length; i++) {
+         const edit = normalizedEdits[i];
+-        const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
++        const matchResult = find(replacementBaseContent, edit.oldText);
+         if (!matchResult.found) {
+             throw getNotFoundError(path, i, normalizedEdits.length);
+         }
+-        const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
++        const occurrences = fuzzy ? countOccurrences(replacementBaseContent, edit.oldText) : replacementBaseContent.split(edit.oldText).length - 1;
+         if (occurrences > 1) {
+             throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
+         }
+@@ -248,7 +277,7 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+         const previous = matchedEdits[i - 1];
+         const current = matchedEdits[i];
+         if (previous.matchIndex + previous.matchLength > current.matchIndex) {
+-            throw new Error(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`);
++            throw new EditMatchError("overlap", `edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`, { overlapping: [previous.editIndex, current.editIndex] });
+         }
+     }
+     const baseContent = normalizedContent;
+diff --git a/dist/tools/edit.d.ts b/dist/tools/edit.d.ts
+index f6fa9ce3d11d572617eb2f1eaed276e3d4f735dd..40f0b65299a0d00dc7626d80311136c47b1c5045 100644
+--- a/dist/tools/edit.d.ts
++++ b/dist/tools/edit.d.ts
+@@ -13,6 +13,14 @@ export type EditToolDetails = {
+     patch: string;
+     firstChangedLine?: number;
+ };
+-export declare function createEditTool(): ToolRegistration<typeof editSchema, EditToolDetails>;
++export type EditToolOptions = {
++    /**
++     * Find an old text the file does not hold as it is in the file normalized (trailing spaces cut, quotes, dashes and
++     * special spaces made plain), and then rewrite each touched line from that normalized text; default true. False: an
++     * old text is found and counted only as the file holds it, and nothing is rewritten from the normalized text.
++     */
++    readonly fuzzyMatch?: boolean;
++};
++export declare function createEditTool(options?: EditToolOptions): ToolRegistration<typeof editSchema, EditToolDetails>;
+ export {};
+ //# sourceMappingURL=edit.d.ts.map
+\ No newline at end of file
+diff --git a/dist/tools/edit.js b/dist/tools/edit.js
+index a5dd5a1db98b8917be3005327971577b09b3554b..dc6b99d5b9d898a3dc38338b190a926e00f087e1 100644
+--- a/dist/tools/edit.js
++++ b/dist/tools/edit.js
+@@ -62,7 +62,7 @@ function validateEditInput(input) {
+ function editAccessError(path, error) {
+     return new Error(`Could not edit file: ${path}. Error code: ${error.code}.`, { cause: error });
+ }
+-export function createEditTool() {
++export function createEditTool(options = {}) {
+     return defineTool({
+         name: "edit",
+         description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+@@ -89,7 +89,7 @@ export function createEditTool() {
+                 const { bom, text: content } = stripBom(readResult.value);
+                 const originalEnding = detectLineEnding(content);
+                 const normalizedContent = normalizeToLF(content);
+-                const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path);
++                const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path, { fuzzyMatch: options.fuzzyMatch });
+                 if (context.abortSignal?.aborted)
+                     throw new Error("Operation aborted");
+                 const finalContent = bom + restoreLineEndings(newContent, originalEnding);

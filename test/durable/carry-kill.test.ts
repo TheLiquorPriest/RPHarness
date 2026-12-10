@@ -14,7 +14,7 @@ import type { DurablePort, Log } from "../../src/contract";
 import { carriedLinesKey } from "../../src/durable/carry";
 import { Seat } from "../../src/durable/seat";
 import { Seats, type HeldSeat, type SeatSettings } from "../../src/durable/seats";
-import { BunSqliteDatabase } from "../../src/durable/sqlite";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { INDEX } from "../../src/durable/standing";
 import { entriesOf } from "../../src/durable/view";
 import { CHARACTER, CHAT, USER } from "../harness/support";
@@ -52,9 +52,9 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
   let commits = 0;
   let armed = false;
   // In SQLite: once the carry's commit is armed, its transaction on the chat's database stops after its rows are written, before COMMIT.
-  const transaction = BunSqliteDatabase.prototype.transaction;
-  BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
-    if (!armed || (this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+  const transaction = NodeSqliteDatabase.prototype.transaction;
+  NodeSqliteDatabase.prototype.transaction = function <T>(this: NodeSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+    if (!armed || (this as unknown as { database: { location(): string | null } }).database.location() !== file) return transaction.call(this, callback as never) as Promise<T>;
     armed = false;
     return transaction.call(this, (async (inside: never) => {
       const result = await callback(inside);

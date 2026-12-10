@@ -41,6 +41,7 @@ import type { ModelSettings } from "../harness/settings";
 import type { CallAsk, CallDeps, CallShape } from "./call";
 import { cacheOf, onConnection, shapeOf, termsOf } from "./call";
 import { unmadeCodeOf } from "./unmade";
+import { factsOn, failureOf, retryTermsOf } from "./failure";
 import { isRecord } from "../contract/json";
 import { type Sampling, samplingTaken, speaksResponses } from "./kinds";
 import type { ModelEffort } from "./source";
@@ -532,9 +533,11 @@ export function passRequest(deps: CallDeps, request: PassRequest, sink: PassSink
 }
 
 async function passed(deps: CallDeps, request: PassRequest, sink: PassSink, signal: AbortSignal, telemetry: TelemetrySpan | undefined): Promise<void> {
-  const fail = (code: PassError["code"], detail: string): void => sink.error({ code, detail });
+  const fail = (code: PassError["code"], detail: string, failure?: PassError["failure"]): void => sink.error({ code, ...(detail !== "" ? { detail } : {}), ...(failure !== undefined ? { failure } : {}) });
   const body = request.body;
   const terms = await termsOf(deps, { user: deps.user });
+  // The provider's failure, with the kind the layer judged its last try to have ended in: from the words and the facts its answer carries, as the layer judges each try.
+  const failedOn = (answer: AssistantMessage): void => fail("provider", answer.errorMessage ?? "", failureOf(answer.errorMessage ?? "", factsOn(answer), retryTermsOf(terms.settings)).kind);
   let shape: CallShape;
   try {
     shape = await shapeOf(deps, { connectionId: request.connection, model: null, effort: effortOf(body) });
@@ -556,9 +559,14 @@ async function passed(deps: CallDeps, request: PassRequest, sink: PassSink, sign
     else if (event.type === "thinking_delta") sink.reasoning(event.delta);
     else if (event.type === "done") return sink.finish(resultOf(event.message));
     // A call its connection could not sign was never sent: the connection is what failed.
-    else if (event.type === "error") return fail(event.reason === "aborted" ? "stopped" : unmadeCodeOf(event.error) !== undefined && unmadeCodeOf(event.error) !== "redirected" ? "no-connection" : "provider", event.error.errorMessage ?? "");
+    else if (event.type === "error") {
+      if (event.reason === "aborted") return fail("stopped", event.error.errorMessage ?? "");
+      if (unmadeCodeOf(event.error) !== undefined && unmadeCodeOf(event.error) !== "redirected") return fail("no-connection", event.error.errorMessage ?? "");
+      return failedOn(event.error);
+    }
   }
   const result = await out.result();
-  if (result.stopReason === "error" || result.stopReason === "aborted") return fail(result.stopReason === "aborted" ? "stopped" : "provider", result.errorMessage ?? "");
+  if (result.stopReason === "aborted") return fail("stopped", result.errorMessage ?? "");
+  if (result.stopReason === "error") return failedOn(result);
   sink.finish(resultOf(result));
 }

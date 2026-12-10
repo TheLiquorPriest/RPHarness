@@ -28,8 +28,13 @@
 // it had counted of each agent (`through`, kept with a finished run), in this process's book of the
 // run where it is at work here (a job taken up under its id), else in its kept book, made where none
 // was and kept as a finished run's.
-import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, UsageCost, WindowGauge } from "../contract";
-import { addUsage, emptyUsage, usageSince } from "../loop/budget";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceEvent, TraceRecord, Usage, UsageApi, UsageCost, WindowGauge } from "../contract";
+import type { DeadRun } from "../durable/seat";
+import type { ReadCall } from "../durable/spent";
+import { addUsage, costless, emptyUsage, usageSince } from "../loop/budget";
+import type { Seat } from "../durable/seat";
+import type { SessionFile } from "../sessions/book";
 import { callKeyText, type CallsThrough, type RunCall } from "../loop/types";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
@@ -466,6 +471,7 @@ export class UsageBook implements UsageApi {
    */
   async madeUp(user: string, run: string, calls: readonly RunCall[], past?: CallsThrough): Promise<RunCall[]> {
     const live = this.#runs.get(run);
+    if (live !== undefined) live.user ??= user;
     const stored = live === undefined ? await this.#d.store.get({ user }, runKey(run)) : undefined;
     const kept = runUsageOf(stored, run);
     const book = live ?? (kept !== undefined ? bookOf(kept, throughOf(stored)) : { run, total: emptyUsage(), agents: new Map(), operations: new Map(), connections: new Map(), through: new Map() });
@@ -668,4 +674,108 @@ export class UsageBook implements UsageApi {
     this.#writing.add(kept);
     void kept.finally(() => this.#writing.delete(kept));
   }
+}
+
+/** Emits host trace events for a made-up dead run: `call_failed (restarted)` for any non-taken-up cut call, plus `call_ended` for calls the dead process already ended that were missing from the day book. */
+export function emitDeadTrace(dead: DeadRun, untold: readonly RunCall[], emit: (record: TraceRecord) => void, atNow: number): void {
+  let seq = 0;
+  if (dead.cut !== undefined && !dead.cut.takenUp) {
+    const cutAt = dead.answers.find((a) => a.call.key.agent === dead.agent.id && a.call.key.call === dead.cut!.call)?.call.at ?? dead.answers.at(-1)?.call.at ?? atNow;
+    seq += 1;
+    emit({ seq, run: dead.run, scope: dead.scope, at: cutAt, agent: dead.agent, event: { kind: "call_failed", call: dead.cut.call, failure: "restarted", words: "", at: dead.cut.at, tries: 1, retries: 0, retried: false, wait: 0 } });
+  }
+  const byKey = new Map<string, ReadCall>();
+  for (const item of dead.answers) byKey.set(callKeyText(item.call.key), item);
+  for (const call of untold) {
+    if (dead.cut !== undefined && call.key.agent === dead.agent.id && call.key.call === dead.cut.call) continue;
+    if (call.usage.calls === 0) continue;
+    const found = byKey.get(callKeyText(call.key));
+    if (found === undefined) continue;
+    const ended = deadEndedEvent(call, found.answer);
+    seq += 1;
+    emit({ seq, run: dead.run, scope: dead.scope, at: call.at, agent: call.agent, event: ended });
+  }
+}
+
+/** Sums a `DeadRun`'s usage, tool rounds, and elapsed ms. */
+export function deadRunSummary(dead: DeadRun): { usage: Usage; rounds: number; ms: number } {
+  const usage = emptyUsage();
+  for (const call of dead.calls) addUsage(usage, call.usage);
+  const rounds = dead.answers.filter((a) => !a.call.cutShort && a.answer.content.some((part) => part.type === "toolCall")).length;
+  return { usage, rounds, ms: dead.ms ?? 0 };
+}
+
+/** Records finished dead runs' spend into their turns' `SpentEntry` marks (outside `Seat.open()`). */
+export async function flushTurnDead(book: { with<T>(scope: RunScope, work: (file: SessionFile) => T | Promise<T>): Promise<T> }, seat: Pick<Seat, "hasParkedRun">, deads: readonly DeadRun[]): Promise<void> {
+  if (deads.length === 0) return;
+  const byTurn = new Map<string, DeadRun[]>();
+  for (const dead of deads) {
+    if (!("turn" in dead.scope) || dead.scope.turn === undefined || dead.scope.turn === "") continue;
+    const key = JSON.stringify([dead.scope.user, dead.scope.chat ?? null, dead.scope.session, dead.scope.turn]);
+    const list = byTurn.get(key) ?? [];
+    list.push(dead);
+    byTurn.set(key, list);
+  }
+  for (const list of byTurn.values()) {
+    const first = list[0]!;
+    const turnId = ("turn" in first.scope ? first.scope.turn : undefined) as string;
+    await book.with(first.scope, (file) => {
+      const begun = file.log.turn(turnId);
+      if (begun === undefined) return;
+      const earlier = file.log.spent(turnId);
+      const runs = [...(earlier?.runs ?? [])];
+      const nextUsage: Usage = { ...(earlier?.usage ?? emptyUsage()) };
+      const nextLimits: Usage = costless(earlier?.limits?.usage ?? earlier?.usage ?? emptyUsage());
+      let rounds = earlier?.rounds ?? 0;
+      let limitsRounds = earlier?.limits?.rounds ?? earlier?.rounds ?? 0;
+      let ms = earlier?.ms ?? 0;
+      let changed = false;
+      for (const dead of list) {
+        if (runs.includes(dead.run)) continue;
+        const summary = deadRunSummary(dead);
+        addUsage(nextUsage, summary.usage);
+        addUsage(nextLimits, costless(summary.usage));
+        rounds += summary.rounds;
+        limitsRounds += summary.rounds;
+        ms += summary.ms;
+        if (!seat.hasParkedRun(dead.run)) runs.push(dead.run);
+        changed = true;
+      }
+      if (!changed) return;
+      file.add({
+        type: "spent",
+        parent: begun.id,
+        turn: begun.turn,
+        usage: nextUsage,
+        rounds,
+        limits: { usage: nextLimits, rounds: limitsRounds },
+        ...(runs.length > 0 ? { runs } : {}),
+        ms,
+      });
+    });
+  }
+}
+
+function deadEndedEvent(call: RunCall, answer: AssistantMessage): TraceEvent {
+  let text = "";
+  let thinking = "";
+  const toolCalls: { id: string; name: string; args: JsonValue }[] = [];
+  for (const part of answer.content) {
+    if (part.type === "text") text += part.text;
+    else if (part.type === "thinking") thinking += part.thinking;
+    else if (part.type === "toolCall") toolCalls.push({ id: part.id, name: part.name, args: part.arguments as JsonValue });
+  }
+  return {
+    kind: "call_ended",
+    call: call.key.call,
+    model: call.model,
+    text,
+    ...(thinking !== "" ? { thinking } : {}),
+    toolCalls,
+    stop: answer.stopReason,
+    usage: call.usage,
+    ms: 0,
+    ...(answer.errorMessage !== undefined ? { error: answer.errorMessage } : {}),
+    ...(call.cutShort === true ? { cutShort: true as const } : {}),
+  };
 }

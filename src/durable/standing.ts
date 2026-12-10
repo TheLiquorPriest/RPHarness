@@ -574,7 +574,11 @@ class StandingRecord implements SessionRecord {
         settled.push(stretchRecord({ ...kept, status: "cut" }));
       }
     }, seat.own);
-    if (settled.length > 0) this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work stands, with the words each took once its input was laid, and each whose input was not gave its words back to the inbox.", { session: this.session, stretches: settled.map((one) => one.id) });
+    if (settled.length > 0) {
+      const conversation = await seat.find(this.#conversationKey(), seat.own);
+      if (conversation !== undefined) await seat.stop(conversation, seat.own);
+      this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work stands, with the words each took once its input was laid, and each whose input was not gave its words back to the inbox.", { session: this.session, stretches: settled.map((one) => one.id) });
+    }
     return settled;
   }
 

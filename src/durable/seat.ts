@@ -73,16 +73,18 @@ import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { obj } from "@earendil-works/pi-schema";
-import type { AgentRef, RunScope, WaitOn } from "../contract";
+import { type CallStamp, cutCall, type ReadCall, runCalls, stampOf } from "./spent";
+import type { AgentOperation, AgentRef, ApprovalSettled, CallBreakPoint, JsonValue, RunScope, ToolContent, WaitOn } from "../contract";
+import { estimateOf, requestTokens } from "../model/tokens";
+import type { RunCall } from "../loop/types";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
 import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
-import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
 import { isEmptyAnswer, type KeptHeld, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type WorkMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
 import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
@@ -165,6 +167,12 @@ interface SeatRunOptions {
   unkept?(conversation: ConversationId, of: SpentAside["of"], error: unknown): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
+  /** The user owning this root session (`SeatOptions.user`). */
+  user?: string;
+  /** Tokens defaults on this seat for estimating cut requests (`charsPerToken`, `pictureTokens`). */
+  tokens?: { charsPerToken: number; pictureTokens: number };
+  /** Told as a dead run (or a dead job run ended rather than resumed) is made up from Pi's record (`DeadRun`). */
+  dead?(run: DeadRun, seat: Seat): Promise<void> | void;
   /** The chat whose seat it is; none for a root session's of no chat. What its log lines name. */
   chat?: string;
   /** Pi's telemetry it opens Pi with, made once its store is open (`SeatTelemetry`); none, or none made: Pi's own no-op. */
@@ -305,6 +313,32 @@ export interface RunAbout {
   what: "turn" | "job" | "talk" | "stretch";
   scope: RunScope;
   agent: AgentRef;
+  /** Harness clock when the run began on this conversation. */
+  started?: number;
+  /** Estimated tokens of the agent's opening block + declared tools, if known. */
+  openingTokens?: number;
+  /** What the agent's calls are for (`agent_started.operation`). */
+  operation?: AgentOperation;
+  /** The connection its calls start on. */
+  connection?: string;
+}
+
+/** What a dead run spent on one conversation, read from Pi's entries and active task state (`spent.ts`). */
+export interface DeadRun {
+  run: string;
+  what?: RunAbout["what"];
+  scope: RunScope;
+  agent: AgentRef;
+  calls: RunCall[];
+  answers: ReadCall[];
+  /** Present when a restart interrupted a request attempt (`call_failed` of kind `restarted`). */
+  cut?: {
+    call: number;
+    at: CallBreakPoint;
+    takenUp: boolean;
+  };
+  /** Estimated elapsed wall ms from `started` to settlement (`SpentEntry.ms`). */
+  ms?: number;
 }
 
 /** A run of the seat at work or waiting: what it is, its conversation, since when it is so, and what it waits on, where it waits. */
@@ -331,6 +365,26 @@ const SIDES = defineDocFamily<JsonObject, JsonObject>({
   scope: "session",
   family: true,
   initial: () => ({ side: true }),
+  checkpointWhen: () => true,
+});
+
+/** Run identity and timing kept for conversations without `ABOUT` (sub-agents, sides, judges, compactions). */
+const RUN_META = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.run-meta",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (meta) => ({ ...meta }),
+  checkpointWhen: () => true,
+});
+
+/** Runs and cut request attempts already made up on a conversation (`Seat`), so double crashes never double-count. */
+const MADE_UP = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.made-up",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ runs: [], cuts: [] }),
   checkpointWhen: () => true,
 });
 
@@ -520,8 +574,22 @@ export class Seat {
   readonly #dropped = new Set<TaskId>();
   /** The root session it holds (`SeatOptions.owner`). */
   #owner: SeatOptions["owner"];
+  /** The user owning this root session (`SeatOptions.user`). */
+  #user: string | undefined;
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
   #settled: SeatOptions["settled"];
+  /** Host clock for timing dead runs when present. */
+  #clock: LoopClock | undefined;
+  /** Default token sizing on this seat for estimating cut requests (`charsPerToken`, `pictureTokens`). */
+  #tokens: { charsPerToken: number; pictureTokens: number } = { charsPerToken: 4, pictureTokens: 1600 };
+  /** Listener told whenever a dead run (or a dead job run ended rather than resumed) is made up (`SeatRunOptions.dead`). */
+  #dead: SeatOptions["dead"];
+  /** Dead non-takeable runs of live `rph.job` tasks aborted at `#recover`, buffered by job id until the job resumes or ends. */
+  readonly #jobDead = new Map<string, DeadRun[]>();
+  /** Dead runs already settled on this seat instance. */
+  readonly #settledRuns = new Set<string>();
+  /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
+  readonly #turnDead: DeadRun[] = [];
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
@@ -598,7 +666,11 @@ export class Seat {
     holder.dropped = (task) => seat.#dropped.delete(task);
     seat.#unkept = options.unkept;
     seat.#owner = options.owner;
+    seat.#user = options.user;
     seat.#settled = options.settled;
+    seat.#clock = options.clock;
+    if (options.tokens !== undefined) seat.#tokens = options.tokens;
+    seat.#dead = options.dead;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
@@ -638,6 +710,12 @@ export class Seat {
     }
     const named = await this.#named(storage);
     const aborted: TaskId[] = [];
+    const parkedJobRuns = new Set<string>();
+    const preAborted: PreAbortCapture[] = [];
+    const capture = async (conversation: ConversationId, generation: (typeof generations)[number], earlier: boolean): Promise<PreAbortCapture | undefined> => {
+      if (earlier) return undefined;
+      return await this.#captureState(conversation, generation.record);
+    };
     const now = Date.now();
     for (const generation of generations) {
       const conversation = generation.record.conversationId;
@@ -647,6 +725,8 @@ export class Seat {
       const stops = stopsAtOpen?.get(conversation);
       const run = stops === undefined ? undefined : ((await this.harness.snapshot(ABOUT, String(conversation), context)) as unknown as RunAbout | undefined)?.run;
       if (run !== undefined && stops?.has(run) === true) {
+        const snap = await capture(conversation, generation, false);
+        if (snap !== undefined) preAborted.push(snap);
         this.#stoppedAtOpen.add(conversation);
         await this.harness.abortTask(generation.record.id, context);
         aborted.push(generation.record.id);
@@ -663,20 +743,38 @@ export class Seat {
         const cut = kind !== "rph.job" && tasks.some((task) => task.record.conversationId === conversation && task.record.restarts !== undefined);
         const times = cut ? await this.#counted(conversation, generation.record.id, context) : 0;
         if (times < this.#restartLimit) {
-          this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
+          const entryAbout = about as unknown as RunAbout;
+          this.#entries.set(conversation, { ...entryAbout, conversation, since: now, wait: { on: "taken-up" } });
+          if (kind === "rph.job") parkedJobRuns.add(entryAbout.run);
           continue;
         }
+        const snap = await capture(conversation, generation, earlier);
+        if (snap !== undefined) preAborted.push(snap);
         await this.harness.abortTask(generation.record.id, context);
         aborted.push(generation.record.id);
         cutOff?.(conversation, about as unknown as RunAbout, times);
         continue;
       }
+      const snap = await capture(conversation, generation, earlier);
+      if (snap !== undefined) preAborted.push(snap);
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
       // One with no record of what it is was begun by no work of this build (a build before it wrote none): it is ended as an earlier build's is, and what it was part of goes on from its own record.
       ended?.(conversation, kind, earlier || takeable);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
+    for (const snap of preAborted) {
+      const dead = await this.#collectDead(snap.conversation, snap, false);
+      if (dead === undefined) continue;
+      const jobId = dead.agent.job ?? ("job" in dead.scope && typeof dead.scope.job === "string" ? dead.scope.job : undefined);
+      if (jobId !== undefined && parkedJobRuns.has(jobId)) {
+        const list = this.#jobDead.get(jobId) ?? [];
+        list.push(dead);
+        this.#jobDead.set(jobId, list);
+      } else {
+        await this.#notifyDead(dead);
+      }
+    }
     this.harness.resume();
     await this.#changed();
   }
@@ -1214,9 +1312,11 @@ export class Seat {
       await awaitWithContext(under, context);
       return false;
     }
+    let captured: PreAbortCapture | undefined;
     const stopping = (async (): Promise<TaskId[]> => {
       await this.#recovered;
       const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+      if (runs.length > 0) captured = await this.#captureState(conversation, runs[0]!.record);
       for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
       return runs.map((run) => run.record.id);
     })();
@@ -1224,11 +1324,104 @@ export class Seat {
     try {
       const runs = await stopping;
       await Promise.all(runs.map((run) => this.harness.waitForTask(run, context)));
-      if (!this.#taken.has(conversation)) this.#ended(conversation);
+      if (!this.#taken.has(conversation)) {
+        const entry = this.#entries.get(conversation);
+        if (entry?.wait !== undefined) delete entry.wait;
+        this.#ended(conversation);
+        if (captured !== undefined) {
+          const dead = await this.#collectDead(conversation, captured, false);
+          if (dead !== undefined) await this.#notifyDead(dead);
+        }
+      }
       return runs.length > 0;
     } finally {
       this.#stopping.delete(conversation);
     }
+  }
+
+  /** Highest sequential call number stored in Pi's record for `agent` under `run`. */
+  async stampedCalls(conversation: ConversationId, run: string, agent: string): Promise<number> {
+    const handle = await this.harness.conversation(conversation, this.own);
+    if (handle === undefined) return 0;
+    const read = await runCalls((cursor) => handle.entries({}, 100, cursor, this.own), run);
+    return read.through[agent] ?? 0;
+  }
+
+  /** Whether a run of `run` is still parked waiting to be taken up on this seat. */
+  hasParkedRun(run: string): boolean {
+    for (const entry of this.#entries.values()) if (entry.wait?.on === "taken-up" && entry.run === run) return true;
+    return false;
+  }
+
+  /** Settles a parked conversation's dead run once before take-up or resume (`Turn`, `Talk`), without aborting it. */
+  async settleParked(conversation: ConversationId, takenUp: boolean, context: Context): Promise<DeadRun | undefined> {
+    await awaitWithContext(this.#recovered, context);
+    const live = await this.harness.snapshot(LiveDoc, conversation, this.own);
+    if (live?.run === undefined) return undefined;
+    if (!this.#taken.has(conversation)) await this.parked(conversation, context);
+    const gen = (await this.harness.inspect(this.own)).tasks.find((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+    const snap = gen !== undefined ? await this.#captureState(conversation, gen.record) : await this.#captureMeta(conversation);
+    if (snap === undefined) return undefined;
+    const dead = await this.#collectDead(conversation, snap, takenUp);
+    if (dead !== undefined) {
+      const entry = this.#entries.get(conversation);
+      if (entry?.wait !== undefined) delete entry.wait;
+      await this.#notifyDead(dead);
+    }
+    return dead;
+  }
+
+  /** Drains settled dead runs belonging to `turn` (or any earlier turn when `turn` is omitted). */
+  takeTurnDead(turn?: string): DeadRun[] {
+    if (turn === undefined) return this.#turnDead.splice(0);
+    const match: DeadRun[] = [];
+    for (let i = this.#turnDead.length - 1; i >= 0; i -= 1) {
+      const one = this.#turnDead[i]!;
+      if ("turn" in one.scope && one.scope.turn === turn) {
+        this.#turnDead.splice(i, 1);
+        match.unshift(one);
+      }
+    }
+    return match;
+  }
+
+  /** Drains any dead sub-agent/side runs of parked `jobRun` that `#recover` aborted on open. */
+  takeJobDead(jobRun: string): DeadRun[] {
+    const list = this.#jobDead.get(jobRun) ?? [];
+    this.#jobDead.delete(jobRun);
+    return list;
+  }
+
+  /** Reads a parked job's dead calls (sub-agents aborted at open + the job's first agent) before take-up keeps `jobRun` open. */
+  async readJobTakeUp(conversation: ConversationId, jobRun: string): Promise<DeadRun[]> {
+    await this.#recovered;
+    if (!this.#taken.has(conversation)) await this.parked(conversation, this.own);
+    const gen = (await this.harness.inspect(this.own)).tasks.find((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+    const snap = gen !== undefined ? await this.#captureState(conversation, gen.record) : await this.#captureMeta(conversation);
+    const ownDead = snap !== undefined ? await this.#collectDead(conversation, snap, true, true) : undefined;
+    const subDead = this.takeJobDead(jobRun);
+    return [...subDead, ...(ownDead !== undefined ? [ownDead] : [])];
+  }
+
+  /** Stops a job's conversation cleanly (used by `endJob`) and makes up all dead runs belonging to `jobRun`. */
+  async settleJobEnd(conversation: ConversationId, jobRun: string): Promise<DeadRun[]> {
+    await this.#recovered;
+    const out: DeadRun[] = [...this.takeJobDead(jobRun)];
+    const handle = await this.harness.conversation(conversation, this.own);
+    if (handle !== undefined) {
+      const gen = (await this.harness.inspect(this.own)).tasks.find((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+      const snap = gen !== undefined ? await this.#captureState(conversation, gen.record) : await this.#captureMeta(conversation);
+      if (gen !== undefined) {
+        await this.harness.abortTask(gen.record.id, this.own);
+        await this.harness.waitForTask(gen.record.id, this.own);
+      }
+      if (snap !== undefined) {
+        const own = await this.#collectDead(conversation, snap, false);
+        if (own !== undefined) out.push(own);
+      }
+    }
+    for (const dead of out) await this.#notifyDead(dead);
+    return out;
   }
 
   /** What the conversation's run is, as the work that ran it last said (`loop`'s `about`), kept in the database: none where no work of this build ran it. */
@@ -1300,12 +1493,30 @@ export class Seat {
     const conversation = loop.conversation;
     await this.#ready.get(loop);
     await loop.configured;
+    const about = this.#abouts.get(loop)?.();
+    const enrichedAbout: RunAbout | undefined =
+      about === undefined
+        ? undefined
+        : {
+            ...about,
+            started: about.started ?? this.#clock?.now() ?? Date.now(),
+            ...(loop.stamp !== undefined
+              ? {
+                  agent: loop.stamp.agent,
+                  ...(loop.stamp.operation !== undefined ? { operation: loop.stamp.operation } : {}),
+                  connection: loop.stamp.connection,
+                  ...(loop.stamp.openingTokens !== undefined ? { openingTokens: loop.stamp.openingTokens } : {}),
+                }
+              : {}),
+          };
+    const oldAbout = this.kept && enrichedAbout !== undefined ? await this.about(conversation, context) : undefined;
+    if (oldAbout !== undefined && enrichedAbout !== undefined && oldAbout.run !== enrichedAbout.run) await this.settleParked(conversation, true, context);
     // Its run is this process's from now: its gate lets it make its requests.
     this.#taken.set(conversation, (this.#taken.get(conversation) ?? 0) + 1);
     try {
       const handle = await this.#conversation(conversation, context);
-      const about = this.#abouts.get(loop)?.();
-      if (about !== undefined && this.kept) await this.#began(conversation, about);
+      if (enrichedAbout !== undefined && this.kept) await this.#began(conversation, enrichedAbout);
+      else if (enrichedAbout === undefined && loop.stamp !== undefined && this.kept) await this.#beganMeta(conversation, { ...loop.stamp, started: this.#clock?.now() ?? Date.now() });
       const written = (messages ?? []).filter(isMessage);
       const begin = this.#begins.get(loop);
       this.#begins.delete(loop);
@@ -1386,7 +1597,7 @@ export class Seat {
   /** A run of the conversation began in this process, of `about`: kept with its conversation, so a restart that cuts it finds what it was, and listed at work. */
   async #began(conversation: ConversationId, about: RunAbout): Promise<void> {
     const kept = await this.harness.snapshot(ABOUT, String(conversation), this.own);
-    if (kept === undefined || JSON.stringify(kept) !== JSON.stringify(about)) {
+    if (kept === undefined || kept["run"] !== about.run || kept["what"] !== about.what) {
       await this.harness.commit(async (tx) => {
         const doc = await tx.doc(ABOUT, String(conversation), JSON.parse(JSON.stringify(about)) as JsonObject);
         Object.assign(doc, JSON.parse(JSON.stringify(about)));
@@ -1394,6 +1605,190 @@ export class Seat {
     }
     this.#entries.set(conversation, { ...about, conversation, since: Date.now() });
     await this.#changed();
+  }
+
+  async #beganMeta(conversation: ConversationId, meta: NonNullable<LoopOptions["stamp"]> & { started: number }): Promise<void> {
+    const kept = await this.harness.snapshot(RUN_META, String(conversation), this.own);
+    if (kept === undefined || kept["run"] !== meta.run) {
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(RUN_META, String(conversation), JSON.parse(JSON.stringify(meta)) as JsonObject);
+        Object.assign(doc, JSON.parse(JSON.stringify(meta)));
+      }, this.own);
+    }
+  }
+
+  async #meta(conversation: ConversationId): Promise<StoredMeta | undefined> {
+    const about = await this.harness.snapshot(ABOUT, String(conversation), this.own);
+    if (about !== undefined && typeof about["run"] === "string") return about as unknown as StoredMeta;
+    const meta = await this.harness.snapshot(RUN_META, String(conversation), this.own);
+    if (meta !== undefined && typeof meta["run"] === "string") return meta as unknown as StoredMeta;
+    return undefined;
+  }
+
+  async #captureMeta(conversation: ConversationId): Promise<PreAbortCapture | undefined> {
+    const meta = await this.#meta(conversation);
+    const live = await this.harness.snapshot(LiveDoc, conversation, this.own);
+    return meta === undefined && live === undefined ? undefined : { conversation, meta, live };
+  }
+
+  async #captureState(conversation: ConversationId, task: { id: TaskId; state: unknown; memos?: Readonly<Record<string, JsonValue>> }): Promise<PreAbortCapture> {
+    const meta = await this.#meta(conversation);
+    const live = await this.harness.snapshot(LiveDoc, conversation, this.own);
+    const state = task.state as { checkpoint?: { phase?: string; attempt?: number; model?: { provider: string; modelId: string }; cutoff?: number } } | undefined;
+    return { conversation, meta, live, ...(state?.checkpoint !== undefined ? { checkpoint: state.checkpoint } : {}), ...(task.memos !== undefined ? { memos: task.memos } : {}) };
+  }
+
+  async #madeUpDoc(conversation: ConversationId): Promise<{ runs: string[]; cuts: number[] }> {
+    const doc = await this.harness.snapshot(MADE_UP, String(conversation), this.own);
+    const runs = Array.isArray(doc?.["runs"]) ? (doc!["runs"] as unknown[]).filter((x): x is string => typeof x === "string") : [];
+    const cuts = Array.isArray(doc?.["cuts"]) ? (doc!["cuts"] as unknown[]).filter((x): x is number => typeof x === "number") : [];
+    return { runs, cuts };
+  }
+
+  async #markMadeUp(conversation: ConversationId, run: string, settledCuts: readonly number[], keepRunOpen: boolean): Promise<void> {
+    if (!this.kept) return;
+    if (settledCuts.length === 0 && keepRunOpen) return;
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(MADE_UP, String(conversation), { runs: [], cuts: [] });
+      const runs = Array.isArray(doc["runs"]) ? (doc["runs"] as string[]) : [];
+      const cuts = Array.isArray(doc["cuts"]) ? (doc["cuts"] as number[]) : [];
+      if (!keepRunOpen && !runs.includes(run)) runs.push(run);
+      for (const a of settledCuts) if (!cuts.includes(a)) cuts.push(a);
+      doc["runs"] = runs;
+      doc["cuts"] = cuts;
+    }, this.own);
+  }
+
+  async #notifyDead(dead: DeadRun): Promise<void> {
+    if ("turn" in dead.scope && dead.scope.turn !== undefined && dead.scope.turn !== "" && dead.agent.job === undefined && (dead.what === "turn" || dead.what === undefined)) {
+      this.#turnDead.push(dead);
+    }
+    await this.#dead?.(dead, this);
+  }
+
+  async #collectDead(conversation: ConversationId, snap: PreAbortCapture, takenUp: boolean, keepRunOpen = false): Promise<DeadRun | undefined> {
+    const handle = await this.harness.conversation(conversation, this.own);
+    if (handle === undefined) return undefined;
+    let meta = snap.meta;
+    // If meta wasn't stored (e.g. legacy/child before RUN_META), recover from most recent stamped entry on the conversation.
+    if (meta === undefined) {
+      const page = await handle.entries({}, 50, undefined, this.own);
+      for (const entry of page.items) {
+        const msg = entry.model?.[0];
+        if (!AssistantEntry.is(entry) || msg === undefined || msg.role !== "assistant") continue;
+        const s = stampOf(msg);
+        if (s !== undefined && this.#user !== undefined) {
+          meta = { run: s.run, scope: { user: this.#user, ...(this.#owner?.chat !== undefined ? { chat: this.#owner.chat } : {}), session: this.#owner?.session ?? "", ...(s.agent.job !== undefined ? { job: s.agent.job } : {}) }, agent: s.agent, ...(s.operation !== undefined ? { operation: s.operation } : {}), connection: s.connection };
+          break;
+        }
+      }
+    }
+    if (meta === undefined) return undefined;
+    if (!keepRunOpen && this.#settledRuns.has(meta.run)) return undefined;
+    const madeUp = await this.#madeUpDoc(conversation);
+    if (!keepRunOpen && madeUp.runs.includes(meta.run)) return undefined;
+
+    const read = await runCalls((cursor) => handle.entries({}, 100, cursor, this.own), meta.run);
+    const { charsPerToken, pictureTokens } = this.#tokens;
+    const opening = meta.openingTokens ?? 0;
+
+    // Collect unhandled interrupted request attempts from memos + any pre-abort active request checkpoint.
+    const interrupted: { attempt: number; partial: boolean; at?: number; model?: string; cutoff?: number }[] = [];
+    const seenAttempts = new Set<number>();
+    if (snap.memos !== undefined) {
+      const attempts = Object.keys(snap.memos)
+        .filter((k) => k.startsWith(RESTARTED) && snap.memos![k] === true)
+        .map((k) => Number(k.slice(RESTARTED.length)))
+        .filter((n) => Number.isInteger(n) && n >= 1)
+        .sort((a, b) => a - b);
+      for (const attempt of attempts) {
+        if (madeUp.cuts.includes(attempt)) continue;
+        if (snap.memos[`${RESTARTED_POLL}${attempt}`] === true) continue;
+        const info = snap.memos[`${RESTARTED_INFO}${attempt}`] as { at?: number; model?: string; partial?: boolean } | undefined;
+        seenAttempts.add(attempt);
+        interrupted.push({ attempt, partial: info?.partial === true, ...(info?.at !== undefined ? { at: info.at } : {}), ...(info?.model !== undefined ? { model: info.model } : {}) });
+      }
+    }
+    if (snap.checkpoint?.phase === "request" && snap.checkpoint.attempt !== undefined) {
+      const attempt = snap.checkpoint.attempt;
+      if (!seenAttempts.has(attempt) && !madeUp.cuts.includes(attempt)) {
+        seenAttempts.add(attempt);
+        interrupted.push({
+          attempt,
+          partial: snap.live?.generation?.message !== undefined,
+          ...(snap.checkpoint.model?.modelId !== undefined ? { model: snap.checkpoint.model.modelId } : {}),
+          ...(snap.checkpoint.cutoff !== undefined ? { cutoff: snap.checkpoint.cutoff } : {}),
+        });
+      }
+    }
+
+    const through: Record<string, number> = { ...read.through };
+    const answers = [...read.calls];
+    const now = this.#clock?.now() ?? Date.now();
+    let cut: DeadRun["cut"];
+
+    const estimateInputBefore = async (cutoff?: number, tailCallNo?: number): Promise<number> => {
+      const view = await handle.context(this.own, cutoff !== undefined ? { at: cutoff as EntryId } : undefined).catch(() => undefined);
+      if (view === undefined) return opening;
+      let msgs = [...view.messages];
+      if (cutoff === undefined && tailCallNo !== undefined) {
+        const at = msgs.findLastIndex((m) => m.role === "assistant" && stampOf(m)?.run === meta!.run && stampOf(m)?.call === tailCallNo);
+        if (at >= 0) msgs = msgs.slice(0, at);
+      }
+      return opening + requestTokens(msgs, charsPerToken, pictureTokens);
+    };
+
+    for (const item of interrupted) {
+      if (item.partial) {
+        // Find matching aborted assistant entry converted from the partial (last cutShort answer for this agent).
+        const lastIdx = answers.findLastIndex((r) => r.call.key.agent === meta!.agent.id && r.call.cutShort === true);
+        if (lastIdx >= 0) {
+          const hit = answers[lastIdx]!;
+          const estIn = await estimateInputBefore(item.cutoff, hit.call.key.call);
+          const estOut = estimateOf([], hit.answer, charsPerToken, pictureTokens);
+          const outTokens = estOut.out + estOut.reasoningOut;
+          if (hit.call.usage.estimated === undefined) {
+            hit.call = { ...hit.call, usage: { ...hit.call.usage, estimated: { calls: 1, input: estIn, output: outTokens } } };
+            answers[lastIdx] = hit;
+          }
+          cut = { call: hit.call.key.call, at: breakPointOfAnswer(hit.answer), takenUp };
+          continue;
+        }
+      }
+      // Cut call leaving NO stored piece: zero tokens, zero cost, harness estimate only.
+      const nextCall = (through[meta.agent.id] ?? 0) + 1;
+      through[meta.agent.id] = nextCall;
+      const estIn = await estimateInputBefore(item.cutoff);
+      const lastStamp = answers.at(-1)?.call;
+      const at = item.at ?? lastStamp?.at ?? meta.started ?? now;
+      const stamp: CallStamp = {
+        run: meta.run,
+        agent: meta.agent,
+        call: nextCall,
+        connection: lastStamp?.connection ?? meta.connection ?? "",
+        model: item.model ?? lastStamp?.model ?? "",
+        ...(meta.operation !== undefined ? { operation: meta.operation } : {}),
+      };
+      const fakeCall = cutCall(stamp, at, { input: estIn, output: 0 });
+      answers.push({ call: fakeCall, answer: emptyCutMessage(stamp.model, at) });
+      cut = { call: nextCall, at: "before", takenUp };
+    }
+
+    const settledAttempts = interrupted.map((i) => i.attempt);
+    if (!keepRunOpen) this.#settledRuns.add(meta.run);
+    await this.#markMadeUp(conversation, meta.run, settledAttempts, keepRunOpen);
+
+    if (answers.length === 0 && cut === undefined) return undefined;
+    return {
+      run: meta.run,
+      ...(meta.what !== undefined ? { what: meta.what } : {}),
+      scope: meta.scope,
+      agent: meta.agent,
+      calls: answers.map((a) => a.call),
+      answers,
+      ...(cut !== undefined ? { cut } : {}),
+      ...(meta.started !== undefined ? { ms: Math.max(0, now - meta.started) } : {}),
+    };
   }
 
   /**
@@ -1924,7 +2319,18 @@ export class Seat {
               const conversation = api.conversationId;
               // A request a restart cut is no failure of its connection: it is made again at once, with no switch and outside the count of retries, and the attempt that makes it again knows it by Pi's record of its run (`RESTARTED`).
               if (failure.interrupted === true) {
-                await api.memo(`${RESTARTED}${failure.attempt}`, true, hookContext);
+                const live = await api.snapshot(LiveDoc, conversation, hookContext);
+                if (live?.generation?.deferred !== undefined) {
+                  await api.memo(`${RESTARTED_POLL}${failure.attempt}`, true, hookContext);
+                } else {
+                  await api.memo(`${RESTARTED}${failure.attempt}`, true, hookContext);
+                  const info: JsonObject = {
+                    at: api.now(),
+                    ...(live?.generation?.model?.modelId !== undefined ? { model: live.generation.model.modelId } : {}),
+                    ...(failure.message !== undefined ? { partial: true } : {}),
+                  };
+                  await api.memo(`${RESTARTED_INFO}${failure.attempt}`, info, hookContext);
+                }
                 return { retry: true, delayMs: 0 };
               }
               if (!this.#taken.has(conversation)) return { retry: true, delayMs: 0 };
@@ -2316,6 +2722,45 @@ async function rowOf(api: HookApi, context: Context): Promise<AssistantMessage[]
 
 /** The memo of a generation task, by the attempt it names, that marks that attempt as a request a restart cut: Pi's record holds no entry of such a try where nothing of its answer had come. */
 const RESTARTED = "rph.restarted.";
+const RESTARTED_POLL = "rph.restarted.poll.";
+const RESTARTED_INFO = "rph.restarted.info.";
+
+interface StoredMeta {
+  run: string;
+  what?: RunAbout["what"];
+  scope: RunScope;
+  agent: AgentRef;
+  started?: number;
+  openingTokens?: number;
+  operation?: AgentOperation;
+  connection?: string;
+}
+
+interface PreAbortCapture {
+  conversation: ConversationId;
+  meta: StoredMeta | undefined;
+  live: { generation?: { message?: unknown; model?: { provider: string; modelId: string }; deferred?: unknown } } | undefined;
+  checkpoint?: { phase?: string; attempt?: number; model?: { provider: string; modelId: string }; cutoff?: number };
+  memos?: Readonly<Record<string, JsonValue>>;
+}
+
+function breakPointOfAnswer(message: AssistantMessage): CallBreakPoint {
+  const piece = message.content.at(-1);
+  return piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
+}
+
+function emptyCutMessage(model: string, timestamp: number): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: "anthropic-messages",
+    provider: "",
+    model,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "aborted",
+    timestamp,
+  };
+}
 
 /**
  * Whether the request about to be made makes again one a restart cut (the attempt before it is

@@ -93,6 +93,8 @@ export interface AgentWork {
    * already told and `resumed` told at the end; none where nothing holds it.
    */
   heldAt?: () => GateHold | undefined;
+  /** Highest sequential call number stored in Pi's conversation record for `agent` under `run`: taken up under the same run id, `AgentRunner` continues numbering from here. */
+  stampedCalls?(run: string, agent: string): Promise<number>;
 }
 
 /** A hold the gate before a request found: why, and what settles once it is let go, or the work stopped. */
@@ -166,6 +168,8 @@ export interface LoopOptions {
   failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision>;
   /** The request about to be made makes again one a restart cut (a seat's run taken up after the restart), with what Pi kept of that request's answer, where anything of it had come. */
   restarted?(partial: AssistantMessage | undefined): void;
+  /** Run, scope, agent, operation, connection and opening size of this work: kept once per run so a crash before any piece of a call is stored still knows its key. */
+  stamp?: { run: string; scope: RunScope; agent: AgentRef; operation?: AgentOperation; connection: string; openingTokens?: number };
 }
 
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentWork.spent`). */

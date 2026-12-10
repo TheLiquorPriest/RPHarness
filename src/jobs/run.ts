@@ -19,7 +19,7 @@ import type { LiveHub } from "../harness/live";
 import { lines, refusalFallback, type RunMeans, runMeans, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
-import { type DaySpend, storedUsage, type UsageBook } from "../harness/usage";
+import { type DaySpend, emitDeadTrace, storedUsage, type UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
 import type { External } from "../external";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
@@ -1064,6 +1064,18 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
         // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
         const resumed = seated?.resumed === true;
+        if (resumed && seated?.takeUpCalls !== undefined && keepsSpent) {
+          const deadRuns = await seated.takeUpCalls();
+          if (deadRuns.length > 0) {
+            const allCalls = deadRuns.flatMap((d) => d.calls);
+            const untold = await madeUp(allCalls);
+            const byKey = new Map(untold.map((c) => [`${c.key.agent}:${c.key.call}`, c] as const));
+            for (const dead of deadRuns) {
+              const ownUntold = dead.calls.filter((c) => byKey.has(`${c.key.agent}:${c.key.call}`));
+              emitDeadTrace(dead, ownUntold, (record) => trace.port.event(record), env.clock.now());
+            }
+          }
+        }
         let messages: Message[] = first.told !== undefined ? [first.told] : [];
         // The line it goes on under: what a job that goes on adds to its earlier work, taken out again where its start is refused.
         const goesOnUnder: Message[] = [];

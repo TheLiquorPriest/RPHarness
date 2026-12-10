@@ -52,6 +52,7 @@ import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptToken
 import { ratioOn } from "../model/ratio";
 import { type ToolChanges, toolChangesOf } from "../model/tool-changes";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
+import { type CallStamp, stamp, stampOf } from "../durable/spent";
 import { PlaceLine } from "./line";
 import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
@@ -370,6 +371,8 @@ interface Stint {
   callStartedAt: number;
   /** What the call under way was sent: the request a provider's count of it is a count of. */
   callSent: readonly Message[];
+  /** Whether the run was taken up under its own run id (`resume` input): numbering continues on it. */
+  readonly resumed: boolean;
   /** The limit on one call's time, while the call is under way. */
   callTimer?: unknown;
   /** Tokens of what the model reads of this batch's calls, not yet in the transcript, by call id. */
@@ -619,6 +622,14 @@ export class AgentRunner {
       identity: { attribution: null },
       // The count its requests are made at, as it stands when asked: a seat gives it Pi Durable with the model its conversation is configured to.
       estimate: () => estimateAt(this.#ratio(), this.#o.terms.pictureTokens),
+      stamp: {
+        run: options.trace.run,
+        scope: options.trace.scope,
+        agent: options.agent,
+        ...(options.operation !== undefined ? { operation: options.operation } : {}),
+        connection: options.connection,
+        ...(this.#opening !== undefined ? { openingTokens: requestTokens([this.#opening], options.terms.charsPerToken, options.terms.pictureTokens) } : {}),
+      },
     };
     const calls: LoopCalls = {
       before: (callId, tool, args, signal, pass) => this.#before(callId, tool, args, signal, pass),
@@ -743,7 +754,11 @@ export class AgentRunner {
         first = () => this.#open(stint, [message]);
       }
     } else if ("resume" in input) {
-      first = () => this.#pi.run();
+      first = async () => {
+        const past = await this.#pi.stampedCalls?.(this.#o.trace.run, this.agent.id);
+        if (past !== undefined) this.#calls = Math.max(this.#calls, past);
+        await this.#pi.run();
+      };
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#open(stint, input.messages);
@@ -769,6 +784,7 @@ export class AgentRunner {
       callText: "",
       callThinking: "",
       callStartedAt: 0,
+      resumed: "resume" in input,
       callSent: [],
       reading: new Map(),
       callFrom: 0,
@@ -952,7 +968,9 @@ export class AgentRunner {
     if (stint === undefined || stint.halt !== undefined) return;
     const piece = partial?.content.at(-1);
     const at: CallBreakPoint = piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
-    this.#emit(stint, { kind: "call_failed", call: this.#calls + 1, failure: "restarted", words: "", at, tries: 1, retries: 0, retried: true, wait: 0 });
+    const prior = partial !== undefined ? stampOf(partial) : undefined;
+    const call = stint.resumed ? (partial !== undefined && prior !== undefined ? (this.#calls = Math.max(this.#calls, prior.call)) : (this.#calls += 1)) : this.#calls + 1;
+    this.#emit(stint, { kind: "call_failed", call, failure: "restarted", words: "", at, tries: 1, retries: 0, retried: true, wait: 0 });
   }
 
   /**
@@ -1678,6 +1696,12 @@ export class AgentRunner {
       stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
     }
+    let stampedDetails: Record<string, unknown> | undefined;
+    const stampCall = (message: AssistantMessage): void => {
+      const info: CallStamp = { run: this.#o.trace.run, agent: this.agent, call: callNo, connection: this.#count.connection, model: model.id, ...(this.#o.operation !== undefined ? { operation: this.#o.operation } : {}), ...(stint.price !== undefined ? { priced: true as const } : {}) };
+      stampedDetails = stamp(message, stint.callStartedAt, info);
+    };
+    const callNo = this.#calls;
     let source: Promise<AssistantMessageEventStream>;
     try {
       const layered: SimpleStreamOptions & LayerOptions = {
@@ -1685,10 +1709,14 @@ export class AgentRunner {
         ...streamSettings(settings),
         heard: (event) => {
           if (event.kind === "call_unmade") stint.unmade = true;
-          else if (event.kind === "priced") stint.price = event.price;
+          else if (event.kind === "priced") {
+            stint.price = event.price;
+            if (stampedDetails !== undefined) stampedDetails["priced"] = true;
+          }
           // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
           else if (event.kind === "connection_stand_in") {
             this.#count.connection = event.used;
+            if (stampedDetails !== undefined) stampedDetails["connection"] = event.used;
             this.#emit(stint, event);
           } else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
@@ -1710,7 +1738,10 @@ export class AgentRunner {
     } catch (error) {
       source = Promise.reject(error);
     }
-    void pump(source, out, signal, model, now, (message) => this.#complete(stint, model, message));
+    void pump(source, out, signal, model, now, (message) => {
+      stampCall(message);
+      this.#complete(stint, model, message);
+    }, stampCall);
     return out;
   }
 
@@ -3128,7 +3159,7 @@ function endAborted(out: AssistantMessageEventStream, partial: AssistantMessage,
  * it has to make up itself carries the host's clock's time (`now`). Every answer it ends with is
  * first given what its call spent (`complete`), so that pi records what the harness counts.
  */
-async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void): Promise<void> {
+async function pump(source: Promise<AssistantMessageEventStream>, out: AssistantMessageEventStream, signal: AbortSignal | undefined, model: Model<Api>, now: () => number, complete: (message: AssistantMessage) => void, onPartial?: (partial: AssistantMessage) => void): Promise<void> {
   let partial: AssistantMessage | undefined;
   let open = true;
   const abort = (): void => {
@@ -3150,6 +3181,7 @@ async function pump(source: Promise<AssistantMessageEventStream>, out: Assistant
         out.end(message);
         return;
       }
+      onPartial?.(event.partial);
       partial = event.partial;
       out.push(event);
     }

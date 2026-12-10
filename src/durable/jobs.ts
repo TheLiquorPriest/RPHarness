@@ -24,7 +24,7 @@ import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { WorkMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { Uncarried } from "./carry";
-import type { RunAbout, Seat } from "./seat";
+import type { DeadRun, RunAbout, Seat } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type Seats, type SeatSettings } from "./seats";
 
 /** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
@@ -242,6 +242,8 @@ export interface SeatedJob {
   batches: Batches;
   /** Its run went on after a restart: its agent's work goes on where the conversation holds it. */
   resumed: boolean;
+  /** Collects any dead calls from a resumed job (`seat.readJobTakeUp`), including buffered sub-agents. */
+  takeUpCalls?(): Promise<DeadRun[]>;
   /**
    * Where the run goes on with the job's earlier run at the owner's press (`seatJob`'s `goesOn`): that
    * run's first agent's work as its own conversation holds it, thinking and all, which this run's
@@ -311,6 +313,7 @@ export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, 
   const found = await liveJob(seats, port, owner, settings, job, "step");
   if (found === undefined) return;
   try {
+    await found.held.seat.settleJobEnd(found.conversation as ConversationId, job);
     await stop(found.held.seat, found.task, log);
   } finally {
     found.release();
@@ -376,6 +379,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
       loops: { ...seat.teamLoops(owner.session), kept: () => keptLoop(seat) },
       batches,
       resumed: found !== undefined,
+      ...(found !== undefined ? { takeUpCalls: () => seat.readJobTakeUp(conversation as ConversationId, job) } : {}),
       ...(priorWork !== undefined ? { earlier: priorWork } : {}),
       begin: () => {
         begun = true;
@@ -387,7 +391,10 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
         anchor.end();
         try {
           if (begun) await harness.waitForTask(task as TaskId, context);
-          else await stop(seat, task, log);
+          else {
+            if (found !== undefined) await seat.settleJobEnd(conversation as ConversationId, job);
+            await stop(seat, task, log);
+          }
         } catch (error) {
           log.warn("A job's task did not end in its database.", { job, error: error instanceof Error ? error.message : String(error) });
         } finally {

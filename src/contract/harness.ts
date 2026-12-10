@@ -668,7 +668,7 @@ export interface CompactionView {
   of: "turns" | "run";
   /** The turns it stands for (of earlier turns), oldest first; empty where the entry was written before they were kept. */
   turns: string[];
-  reason?: "would-not-fit" | "refused" | "asked" | "fold";
+  reason?: "would-not-fit" | "background" | "refused" | "asked" | "fold";
   /** The request's size as counted, before and after, in tokens. */
   before?: number;
   after?: number;

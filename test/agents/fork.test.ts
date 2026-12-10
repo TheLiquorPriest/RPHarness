@@ -85,7 +85,7 @@ test("a fork is started against its first request, its caller's work up to the c
   const run = async (reserve?: number) => {
     const s = (open = await stage({
       files: { ".agents/lead.md": LEAD, [`chats/${CHARACTER}/${CHAT}/persistent-workspace/ledge.md`]: LEDGE },
-      ...(reserve !== undefined ? { compaction: () => ({ reserveTokens: reserve, overflowTries: 1, keepRecentTokens: 20_000, saveCalls: 0 }) } : {}),
+      ...(reserve !== undefined ? { compaction: () => ({ reserveTokens: reserve, overflowTries: 1, keepRecentTokens: 20_000, keepRecentShare: 0.5, backgroundTokens: 0, saveCalls: 0 }) } : {}),
       models: {
         "lead-model": [
           { pieces: [{ call: "file_read", args: { path: "persistent-workspace/ledge.md", whole: true }, id: "r-1" }] },

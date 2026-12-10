@@ -289,7 +289,6 @@ test("where nothing is asked the run's own point is asked; what it summarizes is
   // At the fourth request, the first call and its result (let go) become a summary, as compaction makes one.
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => (request.call === 4 ? [{ from: request.context.to + 1, to: request.context.to + 3, messages: [summary] }] : undefined),
   };
   const r = await rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "call:c1" }] }), call("weather", "c2"), call("window", "w2", { bringBack: ["call:c1"] }), done], { inner });
@@ -331,7 +330,6 @@ test("a change and a compaction at one request go in one step: the run's own poi
   let seen: string | undefined;
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => {
       if (request.call !== 4) return undefined;
       seen = textOf(request.messages[request.context.from]!);
@@ -366,7 +364,6 @@ test("a stretch let go inside a stretch let go is followed through a compaction:
   // At the seventh request the outer stretch's line, and the message before it, become a summary.
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => (request.call === 7 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined),
   };
   const r = await rig(
@@ -431,7 +428,7 @@ test("the ledger lists a stretch of work the window holds as text: one kept by a
 
   // A stretch whose line a compaction summarized, brought back, stands after the work as itself.
   const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as Message;
-  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 4 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
+  const inner: RequestPoint = { reserve: 0, check: (request) => (request.call === 4 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
   const back = await rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "work:c1..c1" }] }), call("weather", "c2"), call("window", "w2", { bringBack: ["work:c1..c1"] }), call("window", "w3"), done], { inner });
   await back.run;
   expect(back.ledgers[1]!.find((row) => row.name === "work:c1..c1")).toMatchObject({ state: "gone", left: "summary" });
@@ -536,7 +533,6 @@ test("a message the window made is none a compaction may make afresh: after a ha
   // As the lead's compaction of earlier turns does: a fresh block in place of the message that holds what the session carries as itself.
   const inner: RequestPoint = {
     reserve: 0,
-    resend: 0,
     check: (request) => {
       const replaces = made?.window.carried("carry");
       const at = replaces === undefined ? -1 : request.messages.indexOf(replaces);
@@ -596,7 +592,7 @@ test("after a restart a thing brought back after the work stands where it stood,
 
   // A compaction summarized its place; the session's file then keeps the work from the summary on.
   const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as Message;
-  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 3, messages: [summary] }] : undefined) };
+  const inner: RequestPoint = { reserve: 0, check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 3, messages: [summary] }] : undefined) };
   const summarized = await rig([call("look", "c1"), call("weather", "c2"), call("window", "w1", { bringBack: ["call:c1"] }), done], { inner });
   await summarized.run;
   const last = summarized.requests[3]!;
@@ -611,7 +607,7 @@ test("after a restart a handoff keeps what it kept though the work the restart g
   const note = "The tides are read; the weather is next.";
   const summary = { role: "user", content: "Fixture summary: the weather was read.", timestamp: 0 } as Message;
   // At the fifth request the first call after the handoff, and its result, become a summary.
-  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 5 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
+  const inner: RequestPoint = { reserve: 0, check: (request) => (request.call === 5 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
   const before = await rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("weather", "c2"), call("sound", "c3"), done], { inner });
   await before.run;
   const fifth = before.requests[4]!;

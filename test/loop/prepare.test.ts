@@ -121,7 +121,6 @@ describe("the run's point before each request", () => {
     const point: RequestPoint = {
       window: 64_000,
       reserve: 4_000,
-      resend: 1,
       check: (request) => {
         shown.push(request);
         if (request.call !== 4) return undefined;
@@ -152,7 +151,6 @@ describe("the run's point before each request", () => {
   test("a span that would part a tool call from its result puts nothing in place: the work fails in the harness before the request goes out", async () => {
     const point: RequestPoint = {
       reserve: 0,
-      resend: 0,
       check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 1, messages: [user("Fixture summary: one look.")] }] : undefined),
     };
     const { runner, scripted, clock } = await rigAgent(lead, fiveCalls(), { instructions: OPENING, tools: [look], context: BLOCKS, point });
@@ -173,7 +171,6 @@ describe("the run's point before each request", () => {
     const saver = await rigAgent({ id: "saver", definition: "lead" }, [{ pieces: [{ text: "Fixture: noted what matters." }] }], { clock, recorder, trace, turn });
     const point: RequestPoint = {
       reserve: 0,
-      resend: 0,
       check: async (request) => {
         if (request.call !== 2) return undefined;
         await saver.runner.start({ messages: [user("Fixture rule: save what matters before the summary.")] }).done;
@@ -198,7 +195,6 @@ describe("the run's point before each request", () => {
     let saving: Promise<AgentOutcome> | undefined;
     const point: RequestPoint = {
       reserve: 0,
-      resend: 0,
       check: async (request) => {
         if (request.call !== 2) return undefined;
         const work = saver.runner.start({ messages: [user("Fixture rule: save what matters before the summary.")] });
@@ -222,7 +218,7 @@ describe("the run's point before each request", () => {
 
   test("with none, or one that puts nothing in place, each request goes out as set the moment the one before it is answered: the rig's clock shows no wait", async () => {
     const sent: unknown[] = [];
-    for (const point of [undefined, { reserve: 0, resend: 0, check: () => undefined }]) {
+    for (const point of [undefined, { reserve: 0, check: () => undefined }]) {
       const { runner, scripted, clock } = await rigAgent(lead, [{ pieces: [{ wait: 30 }, { call: "look", id: "c1" }] }, { pieces: [{ wait: 20 }, { text: "Fixture: the quay is quiet." }] }], {
         instructions: OPENING,
         tools: [look],
@@ -243,7 +239,6 @@ describe("the run's point before each request", () => {
     const point: RequestPoint = {
       window: 64_000,
       reserve: 4_000,
-      resend: 2,
       check: (request) => {
         if (request.refused === undefined) return undefined;
         refused.push(request.refused);
@@ -257,6 +252,7 @@ describe("the run's point before each request", () => {
       tools: [look],
       context: BLOCKS,
       point,
+      overflowTries: 2,
     });
 
     const outcome = await clock.settle(runner.start({ messages: [] }).done);

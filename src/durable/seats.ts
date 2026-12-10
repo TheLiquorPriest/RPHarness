@@ -39,7 +39,7 @@ import type { DataMisfit } from "../loop/check";
 import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { type DeadRun, type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
-import type { LoopClock, SpentAside } from "../loop/types";
+import type { CompactionTerms, LoopClock, SpentAside } from "../loop/types";
 import type { RetryTerms } from "../model/failure";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openSeatDatabase, SeatHeld } from "./sqlite";
@@ -217,6 +217,10 @@ export class Seats {
   retryOf: ((user: string) => Promise<RetryTerms>) | undefined;
   /** Each user's terms as `retryOf` last read them. */
   readonly #retries = new Map<string, RetryTerms>();
+  /** Reads a user's own compaction settings (`compaction.*`), each time a seat of his opens (`4.86`). */
+  compactionOf: ((user: string) => Promise<CompactionTerms>) | undefined;
+  /** Each user's compaction terms as `compactionOf` last read them. */
+  readonly #compactions = new Map<string, CompactionTerms>();
 
   /**
    * The chat's earlier root sessions, as the host's store names them: what each open of a chat's
@@ -251,6 +255,17 @@ export class Seats {
         () => undefined,
       );
     return () => this.#retries.get(user);
+  }
+
+  /** The user's compaction terms as a seat of his reads them (`SeatOptions.compaction`): read again as it opens, and as they were last read meanwhile. */
+  #compactionFor(user: string): () => CompactionTerms | undefined {
+    const read = this.compactionOf;
+    if (read !== undefined)
+      void read(user).then(
+        (terms) => this.#compactions.set(user, terms),
+        () => undefined,
+      );
+    return () => this.#compactions.get(user);
   }
 
   /** The host's clock, which every seat opens Pi with (`SeatOptions.clock`): what Pi's waits and wakes run on. None: Pi's own. */
@@ -838,6 +853,7 @@ export class Seats {
         persistWithinMs: settings.persistWithinMs,
         ...(this.clock !== undefined ? { clock: this.clock } : {}),
         retry: this.#retryFor(owner.user),
+        compaction: this.#compactionFor(owner.user),
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
@@ -934,6 +950,7 @@ export class Seats {
         ...(tokens !== undefined ? { tokens } : {}),
         ...(this.dead !== undefined ? { dead: this.dead } : {}),
         retry: this.#retryFor(owner.user),
+        compaction: this.#compactionFor(owner.user),
         synchronous: settings.synchronous,
         ...(pageBytes !== undefined ? { pageBytes } : {}),
         ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}),

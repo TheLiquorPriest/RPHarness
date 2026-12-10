@@ -31,11 +31,12 @@
 // request) and a judge's answer and the reply's hooks before release (the end of a round or an
 // answer) are 4.89's; the run's point, which may make room in the request hook and after a request
 // refused as too long, is 4.86's.
-import type { AgentEvent, AgentToolResult, AgentTurnDecision, LoopOpening, OpeningSection } from "../loop/types";
+import type { AgentEvent, AgentToolResult, AgentTurnDecision, BeforeCompactDecision, BeforeCompactInput, LoopOpening, OpeningSection } from "../loop/types";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type DeferredFetchOptions, type DeferredHandle, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
-import type { ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import type { CompactionSettings, ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import { keepRecentFor } from "../sessions/compact";
 import { CUT_RESULTS, resultOf } from "./view";
 import type { JsonValue, ToolContent } from "../contract";
 import type { PromptPart } from "../files/api";
@@ -83,6 +84,8 @@ export class SeatWork implements AgentWork {
   readonly #given: Given[] = [];
   /** The write the gate submitted last, which Pi places as the gate next lets the request go (`gate`). */
   #synced = false;
+  /** The last Pi `CompactionEntry` head ID already adopted into the runner, so each compaction is adopted once. */
+  #adoptedHead: number | undefined;
   /** How many requests this loop has laid so far, so `opening.current` runs on Call 2+ (or Call 1 when `checkFirst` is set). */
   #requests = 0;
   /** The opening's configuration, desired sections, section keys' meanings and notices part for Pi's `SystemEntry` sections. */
@@ -253,6 +256,57 @@ export class SeatWork implements AgentWork {
   /** The count its agent's requests are made at, as its runner has it now: what the seat gives Pi Durable with the model its conversation is configured to. None where its runner gave none. */
   estimate(): EstimateOptions | undefined {
     return this.#o.estimate?.();
+  }
+
+  /** Whether this agent's conversation compacts on Pi Durable (`4.86`). False on uncompacted runs (`Q9`). */
+  get hasCompaction(): boolean {
+    return this.#o.compaction !== undefined;
+  }
+
+  /** The last Pi `CompactionEntry` head ID adopted into this loop. */
+  get adoptedHead(): number | undefined {
+    return this.#adoptedHead;
+  }
+
+  set adoptedHead(id: number | undefined) {
+    this.#adoptedHead = id;
+  }
+
+  /** Pi Durable `CompactionSettings` for this conversation on `model`, applying `keepRecentShare` via `modelOverrides` (`Q6`, `Q9`). */
+  compactionPolicy(model: Model<Api> = this.configuredModel): CompactionSettings {
+    const compaction = this.#o.compaction;
+    if (compaction === undefined) return { enabled: false };
+    const { terms } = compaction;
+    const reserveTokens = Math.max(0, Math.floor(terms.reserveTokens));
+    const keepRecentTokens = Math.max(0, Math.floor(terms.keepRecentTokens));
+    const backgroundTokens = Math.max(0, Math.floor(terms.backgroundTokens));
+    const window = model.contextWindow > 0 ? model.contextWindow : undefined;
+    const modelKey = `${model.provider}/${model.id}`;
+    return {
+      enabled: true,
+      reserveTokens,
+      keepRecentTokens,
+      backgroundTokens,
+      ...(window !== undefined ? { modelOverrides: { [modelKey]: { keepRecentTokens: keepRecentFor(window, terms) } } } : {}),
+    };
+  }
+
+  /** Handles Pi Durable's `CompactionTask.beforeCompact`: always returns a decision (`decline` or `summary`), never `undefined`. */
+  async beforeCompact(input: BeforeCompactInput): Promise<BeforeCompactDecision> {
+    const compaction = this.#o.compaction;
+    if (compaction === undefined) return { kind: "decline" };
+    return await compaction.beforeCompact(input);
+  }
+
+  /** Adopts a newly placed `CompactionEntry` into the runner and its window (`Q3`, `Q11`). */
+  adoptCompaction(info: { headId: number; fixed: Message[]; work: Message[]; data: JsonObject }): void {
+    this.#adoptedHead = info.headId;
+    this.#o.compaction?.adopted(info);
+  }
+
+  /** Reports a background compaction dropped stale without being placed (`Q5`). */
+  compactionUnplaced(info: { reason: "background"; of: "turns" | "run"; before: number }): void {
+    this.#o.compaction?.unplaced(info);
   }
 
   /** Run, scope, agent, operation, connection and opening size carried by this work's runner, where given. */
@@ -548,10 +602,10 @@ export class SeatWork implements AgentWork {
    * of the try and the tries before it in this row, as Pi's record of the run keeps them (`earlier`,
    * oldest first). A request whose hook failed (`fail`), or a run stopped, is made no more.
    */
-  async failed(earlier: readonly AssistantMessage[]): Promise<RetryDecision> {
+  async failed(earlier: readonly AssistantMessage[], compactable: boolean): Promise<RetryDecision> {
     if (this.#failed !== undefined || this.#aborted) return { retry: false };
     try {
-      return (await this.#o.failedAttempt?.(earlier)) ?? { retry: false };
+      return (await this.#o.failedAttempt?.(earlier, compactable)) ?? { retry: false };
     } catch (error) {
       this.#failed = { error };
       return { retry: false };
@@ -653,6 +707,7 @@ export class SeatWork implements AgentWork {
     if (this.#failed !== undefined || this.#aborted) return false;
     try {
       await this.#placeGiven();
+      await this.#seat.adoptCompaction(this);
       await this.#o.gate?.();
       this.#synced = await this.#seat.sync(this);
       return this.#synced;
@@ -702,7 +757,7 @@ export class SeatWork implements AgentWork {
 
   configure(model: Model<Api>, thinkingLevel: ModelThinkingLevel | null): Promise<void> {
     this.configuredModel = model;
-    const change = { model: { provider: model.provider, modelId: model.id }, thinkingLevel };
+    const change = { model: { provider: model.provider, modelId: model.id }, thinkingLevel, compaction: this.compactionPolicy(model) };
     this.configured = this.configured.catch(() => undefined).then(() => this.#seat.configure(this, change));
     return this.configured;
   }

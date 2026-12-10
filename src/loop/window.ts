@@ -716,10 +716,97 @@ export class Window {
     return promptTokens(messages as Message[], ratio, this.#d.pictureTokens());
   }
 
-  /** The run's point before each request: the window's changes first, then the run's own point (`inner`, compaction) on the request as they leave it; and what the window kept since it was last taken. */
-  point(inner?: RequestPoint): RequestPoint {
-    this.#inner = inner;
-    return { ...(inner?.window !== undefined ? { window: inner.window } : {}), reserve: inner?.reserve ?? 0, resend: inner?.resend ?? 0, check: (request) => this.check(request), kept: () => this.#taken() };
+  /** The run's point before each request: the window's changes and rescue, with optional inner point (tests) or model room `{ window, reserve }`, plus hooks for Pi compaction adoption and fixed-context replacement. */
+  point(inner?: RequestPoint | { window?: number; reserve: number }): RequestPoint {
+    const checkable = inner !== undefined && "check" in inner ? inner : undefined;
+    this.#inner = checkable;
+    return {
+      ...(inner?.window !== undefined ? { window: inner.window } : {}),
+      reserve: inner?.reserve ?? 0,
+      check: (request) => this.check(request),
+      rescue: (request) => this.rescue(request),
+      adopted: (fixed, work) => this.adopted(fixed, work),
+      replaceFixed: (replaces, message) => this.replaceFixed(replaces, message),
+      kept: () => this.#taken(),
+    };
+  }
+
+  /** Rescue alone (for provider overflow or pre-compaction check): turns large answers into their door lines and reports whether the request now fits its room. */
+  async rescue(request: PendingRequest): Promise<{ spans: readonly RequestSpan[]; fits: boolean } | undefined> {
+    this.#seen(request);
+    const { from, to } = request.context;
+    const scene: Scene = { fixed: request.messages.slice(from, to), work: request.messages.slice(to) };
+    const rescued = await this.#rescue(request, scene);
+    if (rescued === undefined) return undefined;
+    const after = [...request.messages.slice(0, from), ...scene.fixed, ...scene.work];
+    const spans = [differ(request.messages.slice(from, to), scene.fixed, from, false), differ(request.messages.slice(to), scene.work, to, true)].filter((span): span is RequestSpan => span !== undefined);
+    if (spans.length === 0) return undefined;
+    const first = Math.min(...spans.map((span) => span.from));
+    const cost = this.#tokens(after.slice(first));
+    if (!rescued.done.quiet) {
+      this.#d.trace.event(this.#d.agent, request.parent, { kind: "window", action: rescued.done.action, items: rescued.done.items, sparedTokens: rescued.done.spared, costTokens: cost } satisfies TraceEvent);
+    }
+    this.#last = { ...request, messages: after, context: { from, to: from + scene.fixed.length }, tokens: rescued.tokens };
+    this.#keep(this.kept());
+    this.#seenMoved = false;
+    this.#sized = false;
+    this.#unkept = false;
+    return { spans, fits: rescued.fits };
+  }
+
+  /** Updates window state after Pi Durable's `CompactionEntry` replaced older work with a summary: marks summarized things `gone` (`left: "summary"`). */
+  adopted(fixed: readonly Message[], work: readonly Message[]): void {
+    const keptFixed = new Set(fixed);
+    const keptWork = new Set(work);
+    const keptCalls = new Set<string>();
+    for (const message of work) if (message.role === "toolResult") keptCalls.add(message.toolCallId);
+    const within = this.#within();
+    const lost = new Set<Thing>();
+    for (const thing of this.#things.values()) {
+      if (thing.state === "gone") continue;
+      if (thing.places !== undefined) {
+        if (thing.places.some((place) => !keptFixed.has(place.home.current) && !keptWork.has(place.home.current))) lost.add(thing);
+      } else if (thing.call !== undefined) {
+        if (!keptCalls.has(thing.call.id)) lost.add(thing);
+      } else if (thing.work?.line !== undefined) {
+        if (!keptWork.has(thing.work.line)) lost.add(thing);
+      }
+    }
+    for (let more = true; more; ) {
+      more = false;
+      for (const [thing, outer] of within) {
+        const around = this.#things.get(outer);
+        if (around === undefined || !lost.has(around) || lost.has(thing)) continue;
+        lost.add(thing);
+        more = true;
+      }
+    }
+    for (const thing of lost) {
+      thing.state = "gone";
+      thing.left = "summary";
+      delete thing.note;
+      delete thing.places;
+      delete thing.outer;
+      delete thing.work;
+      if (thing.call !== undefined) delete thing.call.line;
+    }
+    for (const home of this.#homes) if (!keptFixed.has(home.current) && !keptWork.has(home.current)) home.things.length = 0;
+    if (lost.size > 0) this.#keep(this.kept());
+  }
+
+  /** Updates the window's home when a fixed-context message (e.g. `session:carry`) is replaced by earlier-turns compaction. */
+  replaceFixed(replaces: Message, message: Message): void {
+    const home = this.#homes.find((candidate) => candidate.current === replaces);
+    if (home === undefined || home.things.length !== 1 || home.things[0]?.state !== "carried") return;
+    const thing = home.things[0];
+    const text = textOf(message);
+    home.placed = message;
+    home.current = message;
+    delete home.cuts;
+    thing.places = [{ home, ranges: [[0, text.length]] }];
+    thing.text = text;
+    thing.tokens = tokensOf(text, this.#d.ratio());
+    this.#keep(this.kept());
   }
 
   /** Keeps what the window keeps whole, after each change put in place: by its deps where they keep it themselves, else held for its run's point to take (`RequestPoint.kept`), which its loop keeps in its conversation's record, the newest over what was held (`sizesOnly` where every change held was only of the sizes of answers come in, `KeptWindow.sizes`). */

@@ -346,6 +346,37 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
       expect(play.of("call_failed").map((record) => [record.event.failure, record.event.retried, record.event.tries])).toEqual([["connection", true, 1]]);
     }),
   );
+
+  test("an overflow compacts older work through Pi's CompactionTask with RPH's summary framing and none of Pi's own words", () => {
+    const firstNote = "Kit note one: the harbor bell was checked. ".repeat(20);
+    // Large enough to exceed the shipped `keepRecentTokens` (20,000) so Pi's `selectCut` keeps this round verbatim and compacts the earlier round.
+    const secondNote = "Kit note two: the tide log was inspected. ".repeat(1_600);
+    const summary = "Kit summary: the harbor bell was checked.";
+    let step = 0;
+    const script: Answer = (req) => {
+      if (req.tools.length === 0) return { pieces: [{ text: summary }] };
+      step += 1;
+      if (step === 1) return { pieces: [{ text: firstNote }, { call: "window", args: { list: true }, id: "kit-w-1" }] };
+      if (step === 2) return { pieces: [{ text: secondNote }, { call: "window", args: { list: true }, id: "kit-w-2" }] };
+      if (step === 3) return { pieces: [], end: { error: "prompt is too long: 70000 tokens > 64000 maximum" } };
+      return { pieces: [{ text: "<reply>Compacted and carried on.</reply>" }] };
+    };
+    return played(make, { "kit-chief": Array.from({ length: 6 }, () => script) }, async (play) => {
+      const outcome = await play.turn("kit-play-compact", "kit-chief");
+      expect(outcome.status).toBe("released");
+      expect(play.of("compacted").map((record) => [record.event.of, record.event.reason])).toEqual([["run", "refused"]]);
+      const model = play.models["kit-chief"]!;
+      const last = requestText(model, model.requests.length - 1);
+      expect(last).toContain(summary);
+      expect(last).toContain("# Your earlier work in this run, in short");
+      expect(last).not.toContain("Kit note one: the harbor bell was checked.");
+      for (let i = 0; i < model.requests.length; i += 1) {
+        const text = requestText(model, i);
+        expect(text).not.toContain("You are a context summarization assistant");
+        expect(text).not.toContain("The conversation history before this point was compacted");
+      }
+    });
+  });
 }
 
 /** The text of a tool's answer. */

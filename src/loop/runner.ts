@@ -58,8 +58,17 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
+import { sentOf } from "../durable/edits";
+import type { RunCompactor } from "../sessions/compact";
+
+/** Sentinel error thrown from `#gate` when an asked overflow compaction placed no summary and rescue made no room: ends the stint cleanly as provider-refused (`failure: "model"`). */
+class ProviderRefused extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
 
 /** Normalizes `RunnerOptions.opening` / `instructions` into the `LoopOpening` stored in Pi's `SystemEntry` `sections`. */
 function loopOpeningOf(o: Pick<RunnerOptions, "instructions" | "opening">): LoopOpening {
@@ -204,8 +213,12 @@ export interface RunnerOptions {
   texts: RunnerTexts;
   /** The model, effort, sampling and longest answer of each model call, decided before that request alone. */
   settings?(request: CallRequest): CallSettings | undefined;
-  /** The run's point before each request (§11). None: each request goes out as set, and nothing waits. */
+  /** The run's point before each request (window changes and rescue). None: each request goes out as set, and nothing waits. */
   point?: RequestPoint;
+  /** Pi Durable compaction for this agent's run (`4.86`). Absent on uncompacted runs (`Q9`). */
+  compaction?: RunCompactor;
+  /** Overflow retry limit for unit tests using a custom `point` without `compaction`. */
+  overflowTries?: number;
   /** Its own limits, counted afresh for each stretch of its work (each a `delegate` or an `agent_message` starts); the run's limits (`turn`) count over all of them. */
   limits?: AgentLimits;
   /** The budget it counts against besides its own: its turn's or its job's, with every budget above that one. */
@@ -528,6 +541,12 @@ interface Stint {
   deferredResolved?: { waitedMs: number; billed: boolean };
   /** Set once a timed-out deferred call fell back to an immediate request, for `call_ended.deferred` (`4.111 (c)`). */
   deferredFallback?: { waitedMs: number };
+  /** Set when `#overflow` asked Pi Durable for `compact: true`, cleared at `#gate` once compaction settles. */
+  overflowAsked?: { rescued: boolean; refused: string; failure: CallFailure; stop?: string };
+  /** True when `beforeCompact` placed a summary or made room (rescue / earlier turns) during an asked overflow compaction. */
+  overflowMadeRoom?: boolean;
+  /** Set when `#overflow` deferred Call-1 earlier-turns compaction until `#gate` after Pi's `delayMs` sleep. */
+  overflowEarlier?: { rescued: boolean; refused: string; failure: CallFailure; stop?: string };
   last?: AssistantMessage;
   timer?: unknown;
 }
@@ -555,6 +574,8 @@ export class AgentRunner {
   readonly #claimed = new Set<string>();
   /** Whether the tools its work holds as loaded were found again in this process (`#reload`). */
   #reloaded = false;
+  /** Run-level compaction adopted from Pi Durable, awaiting emission at the first request actually carrying it (`Q11`). */
+  #pendingCompaction: { summary: string; reason: "would-not-fit" | "background" | "refused" | "asked"; before: number } | undefined;
   /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
   #rowRead = false;
   /** Its tools by name, as the model was told them. */
@@ -650,7 +671,17 @@ export class AgentRunner {
       ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
       opening: this.#loopOpening,
       prepareRequest: () => this.#prepare(),
-      failedAttempt: (earlier) => this.#failedAttempt(earlier),
+      failedAttempt: (earlier, compactable) => this.#failedAttempt(earlier, compactable),
+      ...(options.compaction !== undefined
+        ? {
+            compaction: {
+              terms: options.compaction.terms,
+              beforeCompact: (input) => this.#beforeCompact(input),
+              adopted: (info) => this.#adoptCompaction(info),
+              unplaced: (info) => options.compaction!.unplaced(info.of, info.reason, info.before),
+            } satisfies LoopCompaction,
+          }
+        : {}),
       gate: () => this.#gate(),
       laid: () => ({ fixed: this.#context, work: this.#pi.state.messages, after: this.#prefilled(this.#stint, []) }),
       laidOpening: (opening) => {
@@ -962,7 +993,7 @@ export class AgentRunner {
       await this.#follow();
       await first();
     } catch (error) {
-      failure = error instanceof Error ? error.message : String(error);
+      if (!(error instanceof ProviderRefused)) failure = error instanceof Error ? error.message : String(error);
     }
     this.#finish(stint, failure ?? stint.failure);
   }
@@ -977,7 +1008,7 @@ export class AgentRunner {
    * settings say, or carried to the connection for refusals, or ends the work under its kind
    * (`#retry`). Nothing follows a stopped work, or one whose request hook failed.
    */
-  async #failedAttempt(earlier: readonly AssistantMessage[]): Promise<RetryDecision> {
+  async #failedAttempt(earlier: readonly AssistantMessage[], compactable: boolean): Promise<RetryDecision> {
     const stint = this.#stint;
     if (stint === undefined || stint.halt !== undefined || stint.failure !== undefined) return { retry: false };
     try {
@@ -998,8 +1029,8 @@ export class AgentRunner {
       stint.resent = row.resent;
       stint.before = row.before;
       if (row.fellBack) this.#fellBack = true;
-      const resent = broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure, broke.stop) : undefined;
-      return resent ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop));
+      const overflowed = broke.failure.kind === "too-long" ? await this.#overflow(stint, broke.failure, broke.stop, compactable) : undefined;
+      return overflowed ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop));
     } catch (error) {
       stint.failure = error instanceof Error ? error.message : String(error);
       return { retry: false };
@@ -1030,9 +1061,13 @@ export class AgentRunner {
    * (`before`), and whether a refusal carried it to the connection for refusals (`fellBack`). A call
    * a rule cut and one a restart cut (each ended `aborted`) count in none of them.
    */
+  #overflowTries(): number {
+    return this.#o.overflowTries ?? this.#o.compaction?.terms.overflowTries ?? 0;
+  }
+
   #rowOf(earlier: readonly AssistantMessage[]): { retried: number; resent: number; before: number; fellBack: boolean } {
     const terms = this.#o.terms.retry;
-    const point = this.#o.point;
+    const triesLimit = this.#overflowTries();
     let retriedCount = 0;
     let resent = 0;
     let before = 0;
@@ -1040,7 +1075,7 @@ export class AgentRunner {
     for (const answer of earlier) {
       if (answer.stopReason !== "error") continue;
       const failure = this.#failureOf(answer);
-      if (failure.kind === "too-long" && point !== undefined && resent < point.resend) {
+      if (failure.kind === "too-long" && triesLimit > 0 && resent < triesLimit) {
         resent += 1;
         continue;
       }
@@ -1285,6 +1320,41 @@ export class AgentRunner {
         const handed = await again();
         if (handed !== undefined) this.#pi.state.messages = [...this.#pi.state.messages, handed];
       }
+      // Asked overflow compaction that placed no summary and had no rescue room: end cleanly as provider-refused (`Q2`).
+      if (stint !== undefined && stint.overflowAsked !== undefined && stint.halt === undefined) {
+        const asked = stint.overflowAsked;
+        stint.overflowAsked = undefined;
+        const madeRoom = stint.overflowMadeRoom === true;
+        stint.overflowMadeRoom = false;
+        if (!madeRoom && !asked.rescued) {
+          stint.broke = { failure: asked.failure.kind, tries: stint.before + stint.resent };
+          throw new ProviderRefused(asked.refused);
+        }
+      }
+      // Call-1 overflow with earlier turns: deferred here so Pi's `delayMs` sleep finishes before any summary call.
+      if (stint !== undefined && stint.overflowEarlier !== undefined && stint.halt === undefined) {
+        const earlierAsk = stint.overflowEarlier;
+        stint.overflowEarlier = undefined;
+        const tokens = requestTokens(this.#prefilled(stint, this.#request()), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
+        const done = await untilAborted(
+          this.#o.compaction?.compactEarlier({
+            fixed: this.#context,
+            work: this.#pi.state.messages,
+            tokens,
+            ...(this.#o.point?.window !== undefined ? { window: this.#o.point.window } : {}),
+            signal: stint.stopped.signal,
+          }) ?? Promise.resolve(undefined),
+          stint.stopped.signal,
+        );
+        if (stint.halt === undefined) {
+          if (done !== undefined) {
+            this.#replaceFixed(done.replaces, done.message);
+          } else if (!earlierAsk.rescued) {
+            stint.broke = { failure: earlierAsk.failure.kind, tries: stint.before + stint.resent };
+            throw new ProviderRefused(earlierAsk.refused);
+          }
+        }
+      }
       const point = this.#o.point;
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // A start that goes on from earlier work, weighed as its first request is about to go, the point's work done: past its room it is not sent, and the work ends refused with its size.
@@ -1316,7 +1386,7 @@ export class AgentRunner {
         if (added.length > 0 || removed.length > 0) this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: notes, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed.map((name) => ({ name })) } : {}), timestamp: this.#clock.now() }];
       }
     } catch (error) {
-      if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
+      if (!(error instanceof ProviderRefused) && stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
     }
   }
@@ -1335,7 +1405,7 @@ export class AgentRunner {
       this.#settings = settings;
       return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
-      if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
+      if (!(error instanceof ProviderRefused) && stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
     }
   }
@@ -1614,46 +1684,232 @@ export class AgentRunner {
     return piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
   }
 
-  /** Waits `ms` on the host's clock, or until the work stops or reaches a limit: whether it may go on. */
-  async #pause(stint: Stint, ms: number): Promise<boolean> {
-    if (ms > 0 && stint.halt === undefined) {
-      const { promise: waited, resolve } = Promise.withResolvers<void>();
-      const timer = this.#clock.setTimeout(resolve, ms);
-      await Promise.race([waited, stint.halted.promise]);
-      this.#clock.clearTimeout(timer);
+  /** Replaces a fixed-context message (e.g. `session:carry`) in `#context` and notifies the window. */
+  #replaceFixed(replaces: Message, message: Message): void {
+    let at = this.#context.indexOf(replaces);
+    if (at < 0) {
+      const target = sentOf(replaces);
+      at = this.#context.findIndex((candidate) => sentOf(candidate) === target);
     }
-    return stint.halt === undefined;
+    if (at < 0) return;
+    const prev = this.#context[at]!;
+    this.#context[at] = message;
+    this.#fixed += 1;
+    this.#o.point?.replaceFixed?.(prev, message);
+  }
+
+  /**
+   * Pi Durable's `CompactionTask.beforeCompact` handler: rescue-first on blocking threshold (`Q13`),
+   * then fork-based save, earlier turns, and `Summarizer` via `RunCompactor`. Never returns
+   * `undefined`, so Pi's built-in `PI_WORDS` summarizer never runs.
+   */
+  async #beforeCompact(input: BeforeCompactInput): Promise<BeforeCompactDecision> {
+    const compaction = this.#o.compaction;
+    const stint = this.#stint;
+    if (compaction === undefined) return { kind: "decline" };
+    // Rescue first on blocking threshold compaction if rescuable tool results bring the request within room (`Q13`).
+    if (input.blocking && input.piReason === "threshold" && this.#o.point?.rescue !== undefined && stint !== undefined && stint.halt === undefined) {
+      const rescued = await this.#rescuePoint(stint, this.#o.point, undefined, input.before);
+      if (stint.halt !== undefined) return { kind: "decline" };
+      if (rescued?.fits === true) {
+        stint.overflowMadeRoom = true;
+        return { kind: "decline", madeRoom: true };
+      }
+    }
+    // Map `input.start` back to live `#context` references where `sentOf` matches so `session:carry` replacement keeps exact identity.
+    const start = input.start.map((msg, i) => {
+      const live = this.#context[i];
+      return live !== undefined && sentOf(live) === sentOf(msg) ? live : msg;
+    });
+    const decision = await compaction.beforeCompact({ ...input, start });
+    if (decision.earlierUpdated !== undefined) this.#replaceFixed(decision.earlierUpdated.replaces, decision.earlierUpdated.message);
+    if (stint !== undefined && (decision.kind === "summary" || decision.madeRoom === true)) stint.overflowMadeRoom = true;
+    return decision;
+  }
+
+  /**
+   * Adopts Pi Durable's `CompactionEntry` into `#context`, `#pi.state.messages`, and `Window` at
+   * `beforeTurn`, preserving live object identity for fixed context and kept work (`Q3`) and
+   * queueing `compacted` emission for the first request actually carrying it (`Q11`).
+   */
+  #adoptCompaction(info: { headId: number; fixed: Message[]; work: Message[]; data: JsonObject }): void {
+    const oldFixed = this.#context;
+    const fixed = info.fixed.map((msg, i) => {
+      const live = oldFixed[i];
+      if (live !== undefined && sentOf(live) === sentOf(msg)) return live;
+      const bySent = oldFixed.find((candidate) => sentOf(candidate) === sentOf(msg));
+      return bySent ?? msg;
+    });
+    const oldWork = this.#pi.state.messages;
+    const oldBySent = new Map<string, Message[]>();
+    for (const msg of oldWork) {
+      const key = sentOf(msg);
+      const list = oldBySent.get(key) ?? [];
+      list.push(msg);
+      oldBySent.set(key, list);
+    }
+    const rescuedPending = this.#stint?.overflowAsked?.rescued === true;
+    const oldResults = new Map<string, ToolResultMessage>();
+    if (rescuedPending) {
+      for (const msg of oldWork) if (msg.role === "toolResult") oldResults.set(msg.toolCallId, msg);
+    }
+    const work = info.work.map((msg, idx) => {
+      if (idx === 0) return madeAs(msg, "summary");
+      if (rescuedPending && msg.role === "toolResult") {
+        const liveResult = oldResults.get(msg.toolCallId);
+        if (liveResult !== undefined && sentOf(liveResult) !== sentOf(msg)) return liveResult;
+      }
+      const list = oldBySent.get(sentOf(msg));
+      const matched = list?.shift();
+      return matched ?? msg;
+    });
+    // Preserve any un-synced rescue notice appended in memory during `#overflow`.
+    if (rescuedPending) {
+      const lastOld = oldWork.at(-1);
+      if (lastOld !== undefined && made.get(lastOld) === "reminder" && !work.some((m) => sentOf(m) === sentOf(lastOld))) {
+        work.push(lastOld);
+      }
+    }
+    this.#context.splice(0, this.#context.length, ...fixed);
+    this.#fixed += 1;
+    this.#pi.state.messages = work;
+    this.#counted = undefined;
+    if (this.#stint !== undefined && this.#stint.from > work.length) this.#stint.from = work.length;
+    this.#o.point?.adopted?.(fixed, work);
+    const summary = typeof info.data["summary"] === "string" ? info.data["summary"] : undefined;
+    if (summary !== undefined) {
+      const rawReason = info.data["rphReason"] ?? info.data["reason"];
+      const reason: "would-not-fit" | "background" | "refused" | "asked" =
+        rawReason === "background" || rawReason === "refused" || rawReason === "asked" || rawReason === "would-not-fit"
+          ? rawReason
+          : rawReason === "overflow"
+            ? "refused"
+            : rawReason === "manual"
+              ? "asked"
+              : "would-not-fit";
+      const before = typeof info.data["before"] === "number" ? info.data["before"] : 0;
+      this.#pendingCompaction = { summary, reason, before };
+    }
+  }
+
+  /** Runs rescue alone on `point` and applies any rescued spans to `#context` / `#pi.state.messages`. */
+  async #rescuePoint(stint: Stint, point: RequestPoint, refused: string | undefined, overrideTokens?: number): Promise<{ fits: boolean } | undefined> {
+    if (point.rescue === undefined) return undefined;
+    const messages = this.#request();
+    const from = this.#opening !== undefined ? 1 : 0;
+    const to = from + this.#context.length;
+    const estimate = overrideTokens ?? requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted) + (this.#writerOpening !== undefined ? promptTokens([this.#writerOpening], this.#ratio(), this.#o.terms.pictureTokens) : 0);
+    const request: PendingRequest = {
+      agent: this.agent,
+      call: this.#calls + 1,
+      messages,
+      context: { from, to },
+      window: point.window,
+      reserve: point.reserve,
+      tokens: estimate,
+      ...(refused !== undefined ? { refused } : {}),
+      signal: stint.stopped.signal,
+      ...(stint.parent !== undefined ? { parent: stint.parent } : {}),
+    };
+    const rescued = await untilAborted(point.rescue(request), stint.stopped.signal);
+    if (rescued === undefined || rescued.spans.length === 0 || stint.halt !== undefined) return undefined;
+    this.#apply(stint, rescued.spans, messages, from, to);
+    return { fits: rescued.fits };
   }
 
   /**
    * After the provider refused a call as too long (§11, `failureOf`'s `too-long`), or cut its request
-   * to fit and wrote nothing: the answer leaves the transcript, and the run's point is asked about the
-   * request again, with the provider's words (none for a cut). Where it puts something in place, the
-   * call goes out again on it, as many times in a row as the run's setting says; else the work ends
-   * on the provider's answer. The run is told at every resend (`call_failed`, made again). Where the
-   * provider asked for a wait (`CallFailure.asked`), it is told at once, with the wait (`wait`), and
-   * the wait is made as a retry makes it before anything is sent to that provider, a call to make
-   * room included; then room is made. Where none was asked, room is made first and the run is told
-   * once it is. Gives the work that sends it again.
+   * to fit and wrote nothing: past `compaction.overflowTries`, falls through to `#retry`; otherwise
+   * runs rescue first (`Q13`), retrying without `compact: true` if rescue brought the request within
+   * room, or asking Pi Durable for `{ retry: true, compact: true, delayMs }` (letting Pi sleep any
+   * provider-asked wait durably). Call-1 overflows with earlier turns defer earlier-turns compaction
+   * to `#gate` after Pi's `delayMs` sleep.
    */
-  async #resend(stint: Stint, failure: CallFailure, stop: string | undefined): Promise<RetryDecision | undefined> {
-    const point = this.#o.point;
+  async #overflow(stint: Stint, failure: CallFailure, stop: string | undefined, compactable: boolean): Promise<RetryDecision | undefined> {
+    const triesLimit = this.#overflowTries();
     const last = stint.last;
-    if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
-    stint.resent += 1;
+    if (last === undefined || triesLimit <= 0 || stint.resent >= triesLimit) return undefined;
+    const point = this.#o.point;
+    const compaction = this.#o.compaction;
+    if (point === undefined && compaction === undefined) return undefined;
+    const nextTry = stint.resent + 1;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
     const terms = this.#o.terms.retry;
     const wait = terms !== undefined ? askedWaitOf(terms, failure.asked) : undefined;
-    const tell = () => this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, ...(wait !== undefined ? { wait } : {}), ...(failure.asked !== undefined ? { asked: failure.asked } : {}), ...(stop !== undefined ? { stop } : {}) });
-    // A wait asked for is told and made first: nothing goes to the provider inside it. Where room then cannot be made, the work ends as the provider answered, the line said all the same.
-    if (wait !== undefined) {
-      tell();
-      if (!(await this.#pause(stint, wait))) return undefined;
+    const delayMs = wait ?? 0;
+    const tell = (): void =>
+      this.#emit(stint, {
+        kind: "call_failed",
+        call: this.#calls,
+        failure: failure.kind,
+        words: last.errorMessage ?? "",
+        at: this.#brokeAt(stint, last),
+        ...(failure.status !== undefined ? { status: failure.status } : {}),
+        tries: nextTry,
+        retries: triesLimit,
+        retried: true,
+        ...(wait !== undefined ? { wait } : {}),
+        ...(failure.asked !== undefined ? { asked: failure.asked } : {}),
+        ...(stop !== undefined ? { stop } : {}),
+      });
+    // Rescue first (`Q13`): if rescue answers the refusal within room, retry without asking Pi to compact.
+    if (point?.rescue !== undefined) {
+      const rescued = await this.#rescuePoint(stint, point, last.errorMessage ?? "");
+      if (stint.halt !== undefined) return { retry: false };
+      if (rescued?.fits === true) {
+        stint.resent = nextTry;
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+      }
+      if (compactable && compaction !== undefined) {
+        stint.resent = nextTry;
+        stint.overflowAsked = { rescued: rescued !== undefined, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+        stint.overflowMadeRoom = false;
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs, compact: true };
+      }
+      if (compaction?.earlier?.left() === true) {
+        stint.resent = nextTry;
+        stint.overflowEarlier = { rescued: rescued !== undefined, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+      }
+      if (rescued !== undefined) {
+        stint.resent = nextTry;
+        tell();
+        await this.#follow();
+        return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+      }
+      return undefined;
     }
-    if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
-    if (wait === undefined) tell();
-    await this.#follow();
-    return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs: 0 };
+    // Custom `RequestPoint` without `rescue` (unit tests).
+    if (point !== undefined && compaction === undefined) {
+      if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
+      if (stint.halt !== undefined) return { retry: false };
+      stint.resent = nextTry;
+      tell();
+      await this.#follow();
+      return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+    }
+    if (compactable && compaction !== undefined) {
+      stint.resent = nextTry;
+      stint.overflowAsked = { rescued: false, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+      stint.overflowMadeRoom = false;
+      tell();
+      await this.#follow();
+      return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs, compact: true };
+    }
+    if (compaction?.earlier?.left() === true) {
+      stint.resent = nextTry;
+      stint.overflowEarlier = { rescued: false, refused: last.errorMessage ?? "", failure, ...(stop !== undefined ? { stop } : {}) };
+      tell();
+      await this.#follow();
+      return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs };
+    }
+    return undefined;
   }
 
   /**
@@ -1860,6 +2116,14 @@ export class AgentRunner {
     stint.writing.clear();
     stint.sent.clear();
     if (!isFallback) {
+      // Emit run-level compaction trace and session entry at the first request actually carrying Pi's summary entry (`Q11`).
+      const pendingCompaction = this.#pendingCompaction;
+      if (pendingCompaction !== undefined) {
+        this.#pendingCompaction = undefined;
+        const after = requestTokens(context.messages, this.#ratio(), this.#o.terms.pictureTokens);
+        this.#o.compaction?.written(pendingCompaction.summary, { reason: pendingCompaction.reason, before: pendingCompaction.before, after });
+        this.#o.compaction?.report("run", pendingCompaction.reason, pendingCompaction.before, after);
+      }
       this.#o.channel?.begin();
       // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
       try {

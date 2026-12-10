@@ -18,6 +18,10 @@ export const COMPACTION = worded(
     // pi's coding agent compacts and sends a refused call again once, and keeps its newest 20,000 tokens whole (`keepRecentTokens`).
     overflowTries: { key: "compaction.overflowTries", takes: { type: "whole", least: 0 }, default: 1, perConnection: false, at: "compaction.overflowTries" },
     keepRecent: { key: "compaction.keepRecentTokens", takes: { type: "whole", least: 0 }, default: 20_000, perConnection: false, at: "compaction.keepRecentTokens" },
+    // At most this share of the model's room (window less reserve) is kept whole when a run's own older work is summarized, so a small-window model still leaves work to summarize.
+    keepRecentShare: { key: "compaction.keepRecentShare", takes: { type: "number", least: 0, most: 1 }, default: 0.5, perConnection: false, at: "compaction.keepRecentShare" },
+    // Background compaction begins this many tokens below the blocking threshold while the run goes on; 0 switches it off.
+    background: { key: "compaction.backgroundTokens", takes: { type: "whole", least: 0 }, default: 0, perConnection: false, at: "compaction.backgroundTokens" },
   },
   COMPACTION_WORDS,
 );

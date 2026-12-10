@@ -42,7 +42,7 @@ import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
 import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type WorkMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
-import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
+import { type CompactFacts, type CompactionSettingsTerms, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { type GateOwn, leavesOf, ownOf, rescueOf } from "../harness/door";
@@ -177,8 +177,8 @@ export interface TeamDeps {
   draft?(name: string): string | undefined;
   /** What keeps a sub-agent's requests, as the user's setting asks (`trace.requests`); `save`, its save call's at the moment before compaction; none keeps nothing. */
   keep?(agent: AgentRef, kind?: "call" | "save"): KeepRequest | undefined;
-  /** The run's compaction settings (§11): each agent the team makes is compacted at any call that would not fit, as the lead is. None: its requests go out as set. */
-  compaction?(): { reserveTokens: number; overflowTries: number; keepRecentTokens: number; saveCalls: number };
+  /** The run's compaction settings (§11): each agent the team makes is compacted on Pi Durable at any call that would not fit, as the lead is. None: its requests go out as set. */
+  compaction?(): CompactionSettingsTerms;
   /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
   session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void;
   /** The characters to a token a session's start was laid at, as its opening names it (`SessionHeader.laidAt`); `standing` for a standing session's. Undefined where it names none. */
@@ -1288,10 +1288,12 @@ export class Team implements TeamWork {
     const start = inBrief ? [] : [userMessage(joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), d.trace.clock.now())];
     const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, start, per), asLaid, per, loaded);
     if (tooLarge !== undefined) return tooLarge;
-    // What it asks of its window first at the point before each request, then compaction where it asks nothing.
-    const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
-    const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
+    // Window changes and rescue at the point before each request; Pi Durable handles run compaction (`4.86`).
+    const compactor = this.#compactor(ref, model, connection.label, session, options);
+    const modelWindow = model.limits.contextWindow?.tokens;
+    const room = compactor !== undefined ? { ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: compactor.terms.reserveTokens } : undefined;
+    const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(compactor !== undefined ? { compaction: compactor } : {}), loop });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
@@ -1360,13 +1362,13 @@ export class Team implements TeamWork {
     return [...given.missing.map((ref) => words(marksOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
   }
 
-  /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
-  #compactor(ref: AgentRef, model: AgentModel, connection: string, session: string, options: Omit<RunnerOptions, "loop">): Compactor | undefined {
+  /** An agent's compaction on Pi Durable (`4.86`): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
+  #compactor(ref: AgentRef, model: AgentModel, connection: string, session: string, options: Omit<RunnerOptions, "loop">): RunCompactor | undefined {
     const d = this.#d;
     const compaction = d.compaction?.();
     if (compaction === undefined) return undefined;
     const rules = d.rules();
-    return new Compactor({
+    return new RunCompactor({
       agent: ref,
       trace: d.trace,
       model,
@@ -1389,9 +1391,9 @@ export class Team implements TeamWork {
       stopped: () => false,
       written: (summary, facts) => d.compacted?.(ref, summary, facts),
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
-      before: (request) => {
+      before: (ctx) => {
         const saving = d.keep?.(ref, "save");
-        return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), loop: (agent) => d.loops.own(agent), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
+        return saveBeforeCompaction(ctx, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), loop: (agent) => d.loops.own(agent), track: (entry) => d.track(entry), stopped: () => false });
       },
     });
   }
@@ -1460,7 +1462,7 @@ export class Team implements TeamWork {
     const theirs = source.options.describe;
     const describe: DescribeMessage = (message, made) => (message === briefMessage || message === briefLaid || theirs === undefined ? own(message, made) : (theirs(message, made) ?? own(message, made)));
     // Its caller's loop is its caller's conversation, whose run is the call that starts it: a fork on it would wait on that call for good. It gets its own below.
-    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, opening: callerOpening, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, canDefer: _canDefer, agentDeferred: _agentDeferred, deferred: _deferred, pauseClock: _pauseClock, loop: _loop, ...same } = source.options;
+    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, compaction: _compaction, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, opening: callerOpening, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, canDefer: _canDefer, agentDeferred: _agentDeferred, deferred: _deferred, pauseClock: _pauseClock, loop: _loop, ...same } = source.options;
     const defer = d.deferred?.() === true;
     const options: Omit<RunnerOptions, "loop"> = {
       ...same,
@@ -1485,15 +1487,17 @@ export class Team implements TeamWork {
       ...(start.for !== undefined ? { purpose: start.for } : {}),
       describe: agentWindow !== undefined ? windowed(agentWindow, describe) : describe,
     };
-    const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
-    const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
+    const compactor = this.#compactor(ref, model, connection.label, session, options);
+    const modelWindow = model.limits.contextWindow?.tokens;
+    const room = compactor !== undefined ? { ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: compactor.terms.reserveTokens } : undefined;
+    const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
     // Its first request holds everything its caller's did up to the call, its answers to the calls and its brief, which its run's point does not sum up: weighed whole, as every fresh start is, before its conversation is made.
     const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, [...source.work, ...answered, briefLaid], ratio()), attachments, ratio(), loaded);
     if (tooLarge !== undefined) return tooLarge;
     // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
     const forked = await d.loops.fork(ctx.callId);
     const loop = forked ?? (await d.loops.own(ref));
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), loop });
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(compactor !== undefined ? { compaction: compactor } : {}), loop });
     const reports = this.#lost(given, fields, loaded);
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
     const laidText = await this.#laidTexts(attachments, ratio());

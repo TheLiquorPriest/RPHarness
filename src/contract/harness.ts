@@ -87,6 +87,8 @@ export interface JobView {
   plays?: string;
   /** The standing session its agent ran as, where its definition stands (`standing: true`): the job's run is that session's stretch. */
   key?: string;
+  /** True where this job is work owed (`JobsApi.owe`, or begun by `say` with `for: "owed"`), tied to its turn (`scope.turn`). */
+  owed?: true;
   /** The limits of its own its start gave. */
   limits?: JobLimits;
   /** What its agent was not given: the names in `attach` nobody could find (§4.8). */
@@ -184,6 +186,26 @@ export interface JobStart {
    * database is ended, so nothing of it runs. For a host whose own record of the job, or what its
    * tools need of it, does not outlast the process. Kept on the job (`JobView.afterRestart`).
    */
+  afterRestart?: "interrupted";
+}
+
+/** A piece of a standing session's work begun as work owed, tied to a turn (`JobsApi.owe`, 4.45 (c)). */
+export interface OwedStart {
+  /** The standing definition (`standing: true`). */
+  agent: string;
+  /** What is owed: laid before the session as its waking words. */
+  brief: string;
+  /** The purpose for its definition's list (`purposes:`); defaults to `"owed"`. */
+  for?: string;
+  /** Names of that list to leave out. */
+  leave?: string[];
+  /** Attachments handed with the brief. */
+  attach?: string[];
+  /** The character its agent plays, where it plays one. */
+  plays?: string;
+  /** Limits of its own, where any. */
+  limits?: JobLimits;
+  /** What becomes of it if RPH stops while it is under way (`"interrupted"` overrides `durable.resumeJobs`). */
   afterRestart?: "interrupted";
 }
 
@@ -290,6 +312,12 @@ export interface JobsApi {
    * the shipped and global levels and whose session sits at the user's level.
    */
   start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal>;
+  /**
+   * Begins a piece of a standing session's work as work owed, tied to `scope.turn` (4.45 (c)):
+   * listed with the jobs, paused, resumed and stopped as a job is, counted toward `jobs.atOnce`
+   * (one piece per standing session at a time), and gone on with by itself after a restart.
+   */
+  owe(scope: Scope & { turn: string }, start: OwedStart): Promise<JobView | JobRefusal>;
   /** Stops the user's job; undefined when he has none by that id. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   cancel(user: string, id: string): Promise<JobView | undefined>;
   /** Sets either switch, or both, and answers how they stand. A job that waits starts only while neither is on. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
@@ -904,6 +932,29 @@ export interface LiveApi {
    * the session was at work or parked. Owner's presses only.
    */
   stopSession(user: string, chat: string, key: string): Promise<boolean>;
+  /**
+   * Holds every piece of work tagged with `turn` in `chat` (whether or not `Harness.answer` for
+   * `turn` is still open): the turn's run if open, standing session pieces tagged with `turn`, and
+   * work owed tied to `turn` (not non-owed jobs' pieces). False where `turn` was held already.
+   * Settles once the hold is kept past a restart.
+   */
+  pauseTurn(user: string, chat: string, turn: string): Promise<boolean>;
+  /** Lets the hold on every piece tagged with `turn` in `chat` go; false where there was none. Settles once the hold kept past a restart is gone. */
+  letGoTurn(user: string, chat: string, turn: string): Promise<boolean>;
+  /**
+   * Stops every piece of work tagged with `turn` in `chat` (whether or not `Harness.answer` is
+   * still open), reaching each piece's own helpers through Pi Durable and keeping everything
+   * recorded before it stopped. With `only: "owed"`, stops only work owed tied to `turn` (and its
+   * helpers, leaving independent standing sessions its words woke to finish). With `atNextRequest:
+   * true`, lets any call in flight finish and stops each piece and its helpers before their next
+   * request. Also stops parked runs of `turn` on the chat's seat. Answers true where anything was
+   * stopped or told to stop.
+   */
+  stopTurn(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean>;
+  /** Holds a job's run and every piece that job's run caused (whether or not the job's own run is still open). False where it was held already or the user has no such job. Settles once the hold is kept past a restart. */
+  pauseJob(user: string, job: string): Promise<boolean>;
+  /** Lets the hold on a job's run and every piece it caused go; false where there was none. Settles once the hold kept past a restart is gone. */
+  letGoJob(user: string, job: string): Promise<boolean>;
   /** Everything of the user's that waits now, of one chat where `chat` is given: what a host shows as waiting, and reads to learn whether anything of a chat is at work. A read: it changes nothing and takes nothing up. */
   waiting(user: string, chat?: string): Promise<WaitView[]>;
 }
@@ -1490,13 +1541,19 @@ export interface Harness {
   /** What the harness keeps in memory now that can grow with play, each by its name: for a host's page of what its process holds. Counting walks only the harness's own maps. */
   kept(): KeptCount[];
   /**
-   * Answers one turn. The reply goes to `sink` as it is written, ending at release with `finish`;
-   * the lead's run may go on after (§10.9), and a kept sub-agent past it (§13.4). `TurnEvents.ended`
-   * is told once the lead's run is over; resolves once every agent of the turn has ended. Each piece
-   * of a standing session's work its words wake is a run of its own, tagged with the turn
+   * Answers one turn. The reply goes to `sink` as it is written, ending at release with `finish`.
+   * Where the lead's definition stands (`standing: true`), the turn's message wakes a piece of that
+   * standing session on the chat's seat (going on from its own work from turn to turn), and `answer`
+   * resolves at the reply's release while the lead's piece continues to its close and other pieces
+   * tagged with the turn work on; the host is told again (`turn_settled` on the trace and
+   * `TurnEvents.settled`) once every piece tagged with the turn has ended. Where the lead does not
+   * stand, it runs in the turn's own run, resolving once that run and its agents have ended; each
+   * piece of a standing session's work its words wake is a run of its own, tagged with the turn
    * (`StretchBegan.turn`), which may work on after the turn's run has ended and is not waited for.
-   * The signal stops every agent of the turn and, while its run is open, every piece tagged with it
-   * but one a job's words woke.
+   * Anything a piece tagged with the turn writes in the turn's folder after release is kept as
+   * writes before release are. The signal stops the turn's work while `answer` is open; after
+   * `answer` returns, `LiveApi.stopTurn`, `pauseTurn` and `letGoTurn` reach every piece tagged with
+   * the turn.
    */
   answer(req: TurnRequest, sink: ReplySink, signal: AbortSignal): Promise<TurnOutcome>;
   /**

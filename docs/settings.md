@@ -161,7 +161,7 @@ profile in force, field by field (see `profile` and `profiles`).
 
 | Key | Takes | Default | Levels | What it is |
 |---|---|---|---|---|
-| `jobs.atOnce` | whole ≥ 1 | 2 | all | **Jobs at once.** Jobs that run at the same time, across all your chats; a job started past it waits for a place. |
+| `jobs.atOnce` | whole ≥ 1 | 4 | all | **Jobs at once.** Jobs that run at the same time, across all your chats; a job started past it waits for a place. |
 | `jobs.perDay` | whole ≥ 0 | no limit | all | **Jobs in a day.** Jobs that may be started in a day. Below 1: At 0 no job starts. |
 | `jobs.perRun` | whole ≥ 0 | no limit | all | **Jobs one run may start.** Jobs the agents of one run, a turn's or a job's, may start; 0 starts none. |
 | `jobs.tokensPerDay` | whole ≥ 0 | no limit | all | **Job tokens in a day.** Tokens, sent and written, that all your jobs may spend in a day; past it no job starts, and a running job stops at its next call. Below 1: At 0 no job starts. |

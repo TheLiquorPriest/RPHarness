@@ -444,7 +444,7 @@ export async function pinsOf(guidance: Guidance, agent: string, log: Log): Promi
 }
 
 /** The tag names a reply contract's header gives, when it gives both. */
-function tagsOf(header: Readonly<Record<string, unknown>>): ReplyTags | undefined {
+export function tagsOf(header: Readonly<Record<string, unknown>>): ReplyTags | undefined {
   const tags = header["tags"];
   if (typeof tags !== "object" || tags === null || Array.isArray(tags)) return undefined;
   const { reply, intent } = tags as Record<string, unknown>;

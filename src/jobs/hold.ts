@@ -39,6 +39,16 @@ function sessionHold(user: string, chat: string, key: string): string {
   return `session ${JSON.stringify([user, chat, key])}`;
 }
 
+/** What a turn-tag hold is kept by, apart from every run's id (`LiveApi.pauseTurn`). */
+export function turnHold(user: string, chat: string, turn: string): string {
+  return `turn ${JSON.stringify([user, chat, turn])}`;
+}
+
+/** What a job-cause hold is kept by, apart from every run's id (`LiveApi.pauseJob`). */
+export function jobCauseHold(user: string, job: string): string {
+  return `job-cause ${JSON.stringify([user, job])}`;
+}
+
 export class Holds {
   readonly #runs = new Map<string, RunState>();
   /** What loads a user's holds kept past a restart, where something keeps them (the live hub's store); each user's load, once. */
@@ -131,6 +141,42 @@ export class Holds {
   /** Whether the owner holds one standing session now. */
   sessionHeld(user: string, chat: string, key: string): boolean {
     return this.held(sessionHold(user, chat, key));
+  }
+
+  /** Holds every piece tagged with `turn` in `chat` (`LiveApi.pauseTurn`): false where held already. */
+  holdTurn(user: string, chat: string, turn: string): boolean {
+    return this.add(turnHold(user, chat, turn), "paused");
+  }
+
+  /** Lets the hold of `turn` in `chat` go: false where there was none. */
+  letGoTurn(user: string, chat: string, turn: string): boolean {
+    const id = turnHold(user, chat, turn);
+    const dropped = this.drop(id, "paused");
+    if (dropped && !this.held(id)) this.close(id);
+    return dropped;
+  }
+
+  /** Whether `turn` in `chat` is held now. */
+  turnHeld(user: string, chat: string, turn: string): boolean {
+    return this.held(turnHold(user, chat, turn));
+  }
+
+  /** Holds a job's run and every piece it caused (`LiveApi.pauseJob`): false where held already. */
+  holdJobCause(user: string, job: string): boolean {
+    return this.add(jobCauseHold(user, job), "paused");
+  }
+
+  /** Lets the hold of a job's run and every piece it caused go: false where there was none. */
+  letGoJobCause(user: string, job: string): boolean {
+    const id = jobCauseHold(user, job);
+    const dropped = this.drop(id, "paused");
+    if (dropped && !this.held(id)) this.close(id);
+    return dropped;
+  }
+
+  /** Whether a job's run and every piece it caused are held now. */
+  jobCauseHeld(user: string, job: string): boolean {
+    return this.held(jobCauseHold(user, job));
   }
 
   /** Whether the run is held, for any reason. */

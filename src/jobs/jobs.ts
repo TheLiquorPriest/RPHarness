@@ -20,7 +20,8 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
-import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
+import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, OwedStart, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
+import type { SayAnswer, SessionKey } from "../standing/api";
 import { givenFor, loadGuidance, mayStart, permittedNames, purposeFields } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
@@ -138,8 +139,10 @@ export class Jobs implements JobsApi, JobsWork {
   readonly #recovered = new Map<string, Promise<void>>();
   /** The harness's close has begun: nothing a restart cut off is taken up. */
   #closed = false;
-  /** Every job this process made, running or ended: none is one a restart cut off, whatever a search of the store reads of it. */
+  /** Every job this process made before user recovery completed: none is one a restart cut off, whatever a search of the store reads of it. */
   readonly #made = new Set<string>();
+  /** Users whose restart recovery has finished (ended jobs can be forgotten from `#made`). */
+  readonly #recoveredDone = new Set<string>();
   /** The owner's switches over all of each user's jobs, as read from the store at his first call. */
   readonly #switches = new Map<string, JobSwitches>();
   /**
@@ -310,6 +313,55 @@ export class Jobs implements JobsApi, JobsWork {
     return answer(part?.line(ended.state === "cancelled" ? "cancelled" : "cancel_ended", { id, state: ended.state }));
   }
 
+  /** Begins work owed on a standing session for an agent's `say` with `for: "owed"` (`4.45 (c)`). */
+  async oweFor(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }> {
+    const { scope } = ctx;
+    if (scope.chat === undefined) return { error: "Work owed requires a chat." };
+    const sep = call.to.indexOf(":");
+    const definition = sep < 0 ? call.to : call.to.slice(0, sep);
+    const plays = call.plays ?? (sep < 0 ? undefined : call.to.slice(sep + 1));
+    const attach = await Promise.all(call.attach.map((ref) => startedRef(this.#core.env.files, scope, ref)));
+    const begun = await this.#begin({
+      scope: { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
+      startedIn: scope.session,
+      call: {
+        agent: definition,
+        brief: call.text,
+        attach,
+        for: "owed",
+        ...(call.leave !== undefined && call.leave.length > 0 ? { leave: [...call.leave] } : {}),
+        ...(plays !== undefined ? { plays } : {}),
+      },
+      by: ctx.agent,
+      parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
+      owed: true,
+    });
+    if (!("view" in begun)) {
+      if ("blocked" in begun) return { error: begun.blocked.reason };
+      if ("refusal" in begun) return { error: `Work owed could not start (${begun.refusal.refused}).` };
+      if ("hit" in begun) return { error: `Work owed hit limit (${begun.hit.limit}).` };
+      const text = begun.content.find((part) => part.type === "text");
+      return { error: text?.type === "text" ? text.text : "Work owed could not start." };
+    }
+    const { view } = begun;
+    const live = this.#live.get(view.id);
+    const waitDone =
+      call.wait === true
+        ? (live !== undefined ? live.done : Promise.resolve(view)).then((ended): SayAnswer => ({
+            kind: "answered",
+            by: call.to,
+            stretch: ended.id,
+            status: ended.state === "done" ? "done" : ended.state === "failed" ? "failed" : "stopped",
+            words: ended.report ?? "",
+          }))
+        : undefined;
+    return {
+      became: view.state === "running" ? "woken" : "inbox",
+      item: view.id,
+      ...(waitDone !== undefined ? { waitDone } : {}),
+    };
+  }
+
   /** How many jobs are held in memory now: those running or waiting, and those waiting for a place among them. */
   heldNow(): { live: number; queued: number } {
     return { live: this.#live.size, queued: this.#queue.length };
@@ -367,6 +419,78 @@ export class Jobs implements JobsApi, JobsWork {
     };
     const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) });
     return this.#started(begun, start.agent);
+  }
+
+  /** Begins a piece of a standing session as work owed, tied to `scope.turn` (`4.45 (c)`). */
+  async owe(scope: Scope, start: OwedStart): Promise<JobView | JobRefusal> {
+    const bad = badLimit(start.limits);
+    if (bad !== undefined) return bad;
+    const standing = this.#core.standing;
+    if (standing === undefined) return { refused: "agent", agent: start.agent };
+    const resolved = await standing.resolve(scope, start.agent, start.plays);
+    if (resolved === undefined || !("key" in resolved)) return { refused: "agent", agent: start.agent };
+    const call: DelegateCall = {
+      agent: start.agent,
+      brief: start.brief,
+      attach: start.attach ?? [],
+      for: start.for ?? "owed",
+      ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
+      ...(start.plays !== undefined ? { plays: start.plays } : {}),
+    };
+    const begun = await this.#begin({
+      scope: { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
+      startedIn: scope.session,
+      call,
+      owed: true,
+      ...(start.limits !== undefined ? { limits: start.limits } : {}),
+      ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}),
+    });
+    return this.#started(begun, start.agent);
+  }
+
+  /** Re-checks the queue (e.g. after a turn-tag or job-cause hold is released). */
+  poke(): void {
+    this.#next();
+  }
+
+  /** Whether any live or queued job belongs to `(user, chat, turn)`. */
+  hasActiveForTurn(user: string, chat: string, turn: string): boolean {
+    for (const live of this.#live.values()) {
+      if (live.view.scope.user === user && live.view.scope.chat === chat && live.view.scope.turn === turn) return true;
+    }
+    return false;
+  }
+
+  /** Whether `user` owns job `id` (live or stored). */
+  async ownsJob(user: string, id: string): Promise<boolean> {
+    return (await this.get(user, id)) !== undefined;
+  }
+
+  /** Stops jobs tagged with `turn` (all or only owed pieces), immediately or before their next request (`4.45 (d)`). */
+  async stopTurn(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
+    if (!this.#recoveredDone.has(user)) await this.#recovery(user);
+    const targets = [...this.#live.values()].filter(
+      (live) =>
+        live.view.scope.user === user &&
+        live.view.scope.chat === chat &&
+        live.view.scope.turn === turn &&
+        (options?.only !== "owed" || live.view.owed === true),
+    );
+    if (targets.length === 0) return false;
+    if (options?.atNextRequest === true) {
+      await Promise.all(
+        targets.map((live) => {
+          const waiting = this.#queue.indexOf(live);
+          if (waiting >= 0) return this.#stop(live, "cancelled", { by: "user" });
+          if (live.view.stoppedBy === undefined) live.view = { ...live.view, stoppedBy: { by: "user" } };
+          live.prepared.stopAtNextRequest?.();
+          return live.done;
+        }),
+      );
+      return true;
+    }
+    await Promise.all(targets.map((live) => this.#stop(live, "cancelled", { by: "user" })));
+    return true;
   }
 
   /** The job a start made, or why it made none. */
@@ -525,6 +649,7 @@ export class Jobs implements JobsApi, JobsWork {
           ...this.#starterOf(view.startedBy),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
+          ...(view.owed === true ? { owed: true as const } : {}),
           goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(through !== undefined ? { through } : {}), ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
         },
       );
@@ -748,6 +873,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(ask.afterRestart !== undefined ? { afterRestart: ask.afterRestart } : {}),
       ...(prepared.missing.length > 0 ? { missing: prepared.missing } : {}),
       ...(prepared.key !== undefined ? { key: prepared.key } : {}),
+      ...(ask.owed === true ? { owed: true as const } : {}),
     };
     // As it stands once it had its chance at a place: running, or still waiting.
     return { view: this.#enqueue(view, prepared, own).view };
@@ -769,6 +895,9 @@ export class Jobs implements JobsApi, JobsWork {
     };
     this.#made.add(view.id);
     this.#live.set(view.id, live);
+    if (view.scope.chat !== undefined && view.scope.turn !== undefined) {
+      this.#core.onTurnJobStarted?.({ user: view.scope.user, chat: view.scope.chat, session: view.startedIn ?? view.scope.session, turn: view.scope.turn });
+    }
     this.#queue.push(live);
     this.#changed(live);
     this.#next();
@@ -797,14 +926,20 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** Starts the waiting jobs that have a place: within the user's count at once, of every job of theirs, of those on each job's connection and of those whose first agent is of its definition. */
   #next(): void {
+    const holds = this.#core.hub.holds;
     for (const live of [...this.#queue]) {
       const user = live.view.scope.user;
       // Held by the owner, or his jobs switched off or held: it keeps its place and waits.
       const switches = this.#switchesOf(user);
       if (live.view.state === "held" || switches.off || switches.held) continue;
+      // Held by a turn-tag hold (for owed work) or by a job-cause hold: it keeps its place and waits.
+      if (live.view.owed === true && live.view.scope.chat !== undefined && live.view.scope.turn !== undefined && holds.turnHeld(user, live.view.scope.chat, live.view.scope.turn)) continue;
+      if (holds.jobCauseHeld(user, live.view.id)) continue;
       // Those at work: a job taken up again that waits for its place is not yet at work, whatever it was doing when the process stopped.
       const running = [...this.#live.values()].filter((other) => (other.view.state === "running" || other.view.state === "asking") && other.view.scope.user === user && !this.#queue.includes(other));
       if (running.length >= live.prepared.settings.jobs.atOnce) continue;
+      // One piece per standing session at a time (4.45 (c)).
+      if (live.view.key !== undefined && running.some((other) => other.view.scope.chat === live.view.scope.chat && other.view.key === live.view.key)) continue;
       const full = live.connections.some(({ key, atOnce }) => atOnce !== undefined && running.filter((other) => other.connections.some((c) => c.key === key)).length >= atOnce);
       if (full || (live.ofDefinition !== undefined && running.filter((other) => other.view.agent === live.view.agent).length >= live.ofDefinition)) continue;
       this.#queue.splice(this.#queue.indexOf(live), 1);
@@ -897,11 +1032,15 @@ export class Jobs implements JobsApi, JobsWork {
     const { asks: _asked, ...rest } = view;
     live.view = { ...rest, ended: this.#core.env.clock.now() };
     this.#live.delete(view.id);
+    if (this.#recoveredDone.has(view.scope.user)) this.#made.delete(view.id);
     this.#changed(live);
     // What a job that never ran holds is let go (its task in its database, build 2); one that ran let go of it as it ended.
     this.#pend(live.prepared.release(), "A job's database could not let it go.", view.id);
     live.settle({ ...live.view });
     this.#next();
+    if (view.scope.chat !== undefined && view.scope.turn !== undefined) {
+      this.#core.onTurnJobEnded?.({ user: view.scope.user, chat: view.scope.chat, session: view.startedIn ?? view.scope.session, turn: view.scope.turn });
+    }
   }
 
   /** A job's state changed: it is kept, traced in its run, and told to the host. Resolves once it is kept, or once it could not be (logged). */
@@ -998,6 +1137,10 @@ export class Jobs implements JobsApi, JobsWork {
     }
     // Its own writes and words alone: other users' jobs may be running and writing meanwhile.
     await Promise.all(done);
+    this.#recoveredDone.add(user);
+    for (const id of [...this.#made]) {
+      if (!this.#live.has(id)) this.#made.delete(id);
+    }
   }
 
   /**
@@ -1018,6 +1161,46 @@ export class Jobs implements JobsApi, JobsWork {
       const guidance = loadGuidance(env.files, scope);
       const settings = await readSettings(guidance, env, scope);
       if (!settings.durable.resumeJobs) return { going: false };
+      if (view.key !== undefined && scope.chat !== undefined) {
+        const standing = core.standing;
+        const records = standing?.records;
+        if (standing === undefined || records?.standingRestartRun === undefined) return { going: false };
+        const runKey = await records.standingRestartRun(scope.user, scope.chat, view.key);
+        if (runKey === undefined) {
+          const doneStretch = await records.standingJobStretch?.(scope.user, scope.chat, view.key, view.id);
+          if (doneStretch !== undefined && doneStretch.status === "done") {
+            const finished: JobView = { ...view, state: "done", ended: env.clock.now(), ...(doneStretch.words !== undefined && doneStretch.words !== "" ? { report: doneStretch.words } : {}) };
+            await Promise.all([this.#keep(finished), this.#tell(finished)]);
+            return { going: true };
+          }
+          return { going: false };
+        }
+        const spend = await core.usage.spend(scope.user);
+        const prepared = await prepareJob(
+          { ...core, jobs: this },
+          {
+            id: view.id,
+            scope,
+            call: startOf(view),
+            ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
+            ...this.#starterOf(view.startedBy),
+            spend,
+            ...(view.limits !== undefined ? { limits: view.limits } : {}),
+            ...(view.owed === true ? { owed: true as const } : {}),
+            goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(through !== undefined ? { through } : {}), ...(view.more !== undefined ? { more: view.more } : {}) },
+            resumeStanding: { runKey },
+          },
+        );
+        if (!("run" in prepared)) {
+          env.log.warn("A standing job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, agent: view.agent });
+          return { going: false };
+        }
+        const { asks, ended: _ended, stoppedBy: _stopped, unkept: _was, ...rest } = view;
+        const asking = view.state === "asking" && asks !== undefined;
+        if (asking) core.hub.holds.add(view.id, "asking");
+        this.#enqueue({ ...rest, state: asking ? "asking" : "queued", ...(asking ? { asks } : {}) }, prepared, jobCountsFor(prepared.settings, prepared.connection));
+        return { going: true };
+      }
       const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
       const found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id, "work");
       if (found === undefined) return { going: false };
@@ -1062,6 +1245,10 @@ export class Jobs implements JobsApi, JobsWork {
     if (env.durable === undefined) return;
     const { scope } = view;
     try {
+      if (view.key !== undefined && scope.chat !== undefined) {
+        await core.standing?.stop(scope.user, scope.chat, view.key);
+        return;
+      }
       const settings = await readSettings(loadGuidance(env.files, scope), env, scope);
       await endJob(core.seats, env.durable, { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable, view.id, env.log);
     } catch (error) {
@@ -1077,7 +1264,7 @@ export class Jobs implements JobsApi, JobsWork {
       const prepared =
         view.check !== undefined
           ? await prepareTagCheck({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, spend }, view.check.connection)
-          : await prepareJob({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, call: startOf(view), ...(view.startedBy !== "user" ? { by: view.startedBy } : {}), ...this.#starterOf(view.startedBy), spend, ...(view.limits !== undefined ? { limits: view.limits } : {}) });
+          : await prepareJob({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, call: startOf(view), ...(view.startedBy !== "user" ? { by: view.startedBy } : {}), ...this.#starterOf(view.startedBy), spend, ...(view.limits !== undefined ? { limits: view.limits } : {}), ...(view.owed === true ? { owed: true as const } : {}) });
       if (!("run" in prepared)) {
         log.warn("A job that was waiting could not be queued again.", { job: view.id, agent: view.agent });
         return false;

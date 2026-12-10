@@ -4,7 +4,7 @@
 // how many the agents of one run may start; the tokens all of the user's jobs may spend in a day; and
 // what one job's run may spend across its agents (`seconds` its time) and the sub-agents it may start.
 //
-// How many run at once is today's build's own (LumiAH's `jobs.atOnce`, two): it queues work and cuts
+// How many run at once is shipped as four (4.01-means.md §5.5: jobs and work owed share one bound): it queues work and cuts
 // none. No default cuts a job's work short (§2.1 point 4, 17 Nov): the jobs one run may start, the
 // jobs' tokens in a day, and a job's run's calls, tokens and time have none; one he sets is held.
 // The weight of a token read again from a provider's cache is `limits.cachedWeight`, against every limit.
@@ -17,7 +17,7 @@ const NONE_OF_ITS_OWN = "no limit of its own";
 
 export const JOBS = worded(
   {
-    atOnce: { key: "jobs.atOnce", takes: { type: "whole", least: 1 }, default: 2, perConnection: false, at: "jobs.atOnce" },
+    atOnce: { key: "jobs.atOnce", takes: { type: "whole", least: 1 }, default: 4, perConnection: false, at: "jobs.atOnce" },
     perDay: { key: "jobs.perDay", takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, perConnection: false, at: "jobs.perDay" },
     // `perRun: 0` starts no job at all.
     perRun: { key: "jobs.perRun", takes: { type: "whole", least: 0 }, default: null, orNone: true, none: NO_LIMIT, perConnection: false, at: "jobs.perRun" },

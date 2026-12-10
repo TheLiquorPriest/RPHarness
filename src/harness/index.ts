@@ -54,7 +54,7 @@ import { DURABLE } from "./settings/durable";
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
-import { LeftStops, type OpenTurn, Turn, type TurnCore } from "./turn";
+import { keepTurnScratch, LeftStops, type OpenTurn, Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
@@ -356,6 +356,50 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   };
   // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands.
   const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope) });
+  const hostWord = (scope: Scope, events: readonly import("../contract").TraceEvent[]): void => {
+    const port = hub.tee(env.trace, scope);
+    const run = ids();
+    events.forEach((event, at) => port.event({ seq: at + 1, run, scope, at: env.clock.now(), event }));
+  };
+  // Tracks turns that have emitted `turn_settled` (bounded so long chats stay bounded in memory) and serializes settlement checks per turn.
+  const settledTurns = new Set<string>();
+  const settling = new Map<string, Promise<void>>();
+  const markTurnActive = (scope: Scope): void => {
+    if (scope.turn === undefined) return;
+    settledTurns.delete(turnKey(scope));
+  };
+  const checkTurnSettled = (scope: Scope, keepScratch = false): Promise<void> => {
+    if (closing || scope.turn === undefined) return Promise.resolve();
+    const key = turnKey(scope);
+    const prev = settling.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (closing || scope.turn === undefined) return;
+        if (keepScratch) {
+          await keepTurnScratch(env, book, scope).catch((error: unknown) => env.log.warn("Post-release turn scratch could not be kept.", { ...(scope.turn !== undefined ? { turn: scope.turn } : {}), error: error instanceof Error ? error.message : String(error) }));
+        }
+        if (turns.has(key)) return;
+        if (jobs.hasActiveForTurn(scope.user, scope.chat, scope.turn)) return;
+        if (standing.hasActiveForTurn(scope.user, scope.chat, scope.turn)) return;
+        if (records?.hasLiveTurnWork !== undefined && (await records.hasLiveTurnWork(scope.user, scope.chat, scope.turn))) return;
+        if (settledTurns.has(key)) return;
+        settledTurns.add(key);
+        while (settledTurns.size > 128) {
+          const oldest = settledTurns.values().next().value;
+          if (oldest === undefined) break;
+          settledTurns.delete(oldest);
+        }
+        standing.forgetTurn(scope.user, scope.chat, scope.turn);
+        hostWord(scope, [{ kind: "turn_settled", turn: scope.turn }]);
+        await env.events.settled?.(scope);
+      })
+      .finally(() => {
+        if (settling.get(key) === next) settling.delete(key);
+      });
+    settling.set(key, next);
+    return next;
+  };
   // Each stretch of a standing session is a run of its own, stopped when the harness closes.
   const owners = new AbortController();
   const standing: Standing = new Standing({
@@ -373,6 +417,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const { job } = piece;
       const open = (): OpenTurn | undefined => (scope.turn === "" ? undefined : turns.get(turnKey(scope))?.open());
       const at: Scope = scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session };
+      if (at.turn !== undefined) markTurnActive(at);
       return prepareJob(jobCore, {
         id: piece.id,
         scope: at,
@@ -382,20 +427,17 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
           signal: owners.signal,
           cause: piece.cause,
           numbers: core.sessions.of(at).handles,
-          ...(job !== undefined ? { bond: () => job.bond?.() } : { bond: open, turn: open }),
+          ...(job !== undefined ? { bond: () => job.bond?.(), ...(job.ids.job !== undefined ? { job: job.ids.job } : {}) } : { bond: open, turn: open }),
         },
       });
     },
-    hostWord: (scope, events) => {
-      const port = hub.tee(env.trace, scope);
-      const run = ids();
-      events.forEach((event, at) => port.event({ seq: at + 1, run, scope, at: env.clock.now(), event }));
-    },
+    hostWord,
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
+    onStretchEnded: (scope) => checkTurnSettled(scope, true),
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the session files are kept, and none counts after.
   const leftStops = new LeftStops();
   const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops };
@@ -440,7 +482,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // The lists of what waits name the owner's holds as the hub holds them: his pause of a run, or of its session.
   seats.records?.holds(async (user, entry) => {
     await hub.holds.ready(user);
+    if (entry.scope.chat !== undefined && entry.scope.turn !== undefined && hub.holds.turnHeld(user, entry.scope.chat, entry.scope.turn)) return true;
     if (entry.what === "stretch") return entry.scope.chat !== undefined && entry.agent.key !== undefined && hub.holds.sessionHeld(user, entry.scope.chat, entry.agent.key);
+    if (entry.what === "job" && hub.holds.jobCauseHeld(user, entry.run)) return true;
     return hub.holds.reasonOf(entry.run) === "paused";
   });
   hub.connect({
@@ -457,6 +501,21 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const scope = await ownerAt(user, chat, at);
       return scope === undefined ? undefined : (await readWindow(scope, window))?.life;
     },
+    stopTurn: async (user, chat, turn, options) => {
+      let hit = false;
+      if (options?.only !== "owed") {
+        const open = turns.get(turnKey({ user, chat, session: "", turn }));
+        if (open !== undefined && options?.atNextRequest !== true) {
+          open.stop();
+          hit = true;
+        }
+        if (await standing.stopTurn(user, chat, turn, options)) hit = true;
+      }
+      if (await jobs.stopTurn(user, chat, turn, options)) hit = true;
+      return hit;
+    },
+    ownsJob: (user, job) => jobs.ownsJob(user, job),
+    pokeJobs: () => jobs.poke(),
   });
   /** The seat of a session's chat (its root's, of no chat), held for `work` alone, where the host keeps databases; none, and nothing opened, where it keeps none. */
   const onSessionSeat = async <T>(scope: Scope, work: (seat: Seat) => Promise<T>): Promise<T | undefined> => {
@@ -591,6 +650,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const turn = new Turn(core, req, sink);
       heads.set(chatKey(req.scope.user, req.scope.chat), { session: req.scope.session, turn: req.scope.turn });
       const key = turnKey(req.scope);
+      markTurnActive(req.scope);
       turns.set(key, turn);
       // The connections are read again first, so a hand edit made since holds from this turn's first
       // call. What the read has to say goes to the log, never to an agent: the layer writes each line
@@ -608,6 +668,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         answering.delete(answered);
         if (lines.get(line) === ended) lines.delete(line);
         if (turns.get(key) === turn) turns.delete(key);
+        await checkTurnSettled(req.scope, false);
       }
     },
 
@@ -779,7 +840,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     windows: { read: readWindow },
     usage,
     // A job's start, and each press that sets a job to work again, starts none once the close has begun.
-    jobs: shut(jobs, "jobs", ["start", "again", "carryOn", "resume", "answer", "tagCheck"]),
+    jobs: shut(jobs, "jobs", ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck"]),
 
     definitions: {
       // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
@@ -933,6 +994,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // The owner's pauses and lettings go, kept as he pressed them.
       await hub.settled();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
+      await Promise.allSettled([...settling.values()]);
       await listing.settled();
       await env.trace.flush();
       await layer.close();

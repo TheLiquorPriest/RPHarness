@@ -5,6 +5,7 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
@@ -51,6 +52,7 @@ import type { OwnerRun, Standing } from "../standing/standing";
 import type { SharedWindows } from "../windows/api";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
 import { JOB_SEARCHED, jobTools } from "./tools";
+import { jobCauseHold, turnHold } from "./hold";
 import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptSlices, promptTool, type TurnPrompt } from "../prompt";
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
@@ -95,6 +97,10 @@ export interface JobCore {
   sharedWindows?(scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn?: boolean): Promise<SharedWindows>;
   /** The ratio each connection's own reports show, every count of its agents' is made at; none: every count is at `tokens.charsPerToken`. */
   ratios?: Ratios;
+  /** Called when a job tied to a turn begins, so the harness marks that turn active again (`4.45 (b)`). */
+  onTurnJobStarted?(scope: Scope): void;
+  /** Called when a job tied to a turn ends, so the harness can persist post-release scratch and check whether the turn has settled (`4.45 (b)`). */
+  onTurnJobEnded?(scope: Scope): void;
 }
 
 /** A job the owner went on with after it failed, was cancelled or was cut off by a restart (`JobsApi.resume`): what cut it off, and his options. */
@@ -148,12 +154,12 @@ export interface JobAsk {
    */
   /** `untold`: what the open of the chat's database could not carry of its earlier databases, which this run of the talk tells on its trace (`HeldSeat.untold`). */
   talk?: { loop: WorkMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
-  /**
-   * A job a restart cut off, found live in its root session's database (build 2): its agent's work
-   * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
-   * on from `goOn.used`. Where the database cannot be opened again, it goes on as `goOn` says.
-   */
+  /** A job a restart cut off, found live in its root session's database (build 2): its agent's work goes on there as it stood, the call the restart cut off answered as cut off, and its run counts on from `goOn.used`. Where the database cannot be opened again, it goes on as `goOn` says. */
   resume?: FoundJob;
+  /** Work owed (4.45 (c)): a standing session's piece tied to `scope.turn`; stopping it stops its own stretch and helpers, leaving woken standing sessions to finish. */
+  owed?: true;
+  /** A standing job a restart left parked on its session's conversation (`standing:<key>`): take up `runKey` instead of sending the brief again. */
+  resumeStanding?: { runKey: SubmissionId };
   /**
    * A run of its own for a standing session's stretch, whoever woke it (`StandingDeps.ownerRun`),
    * its scope where the words that woke it were said, tagged with their turn, and `call.agent` its
@@ -163,9 +169,10 @@ export interface JobAsk {
    * with, while that run is open), to that run's limits too, and held while that run is. While `turn`
    * answers one, the turn lends it what it gave the pieces it ran as its guests (`OpenTurn`).
    * `cause` is the cause its agents' words carry, the stretch's; `numbers`, the handles its helpers
-   * are numbered by, its session's. `signal` stops it.
+   * are numbered by, its session's. `signal` stops it. `job` names the job whose words caused it, so
+   * holding that job's cause holds this piece even after the job's own run ends.
    */
-  owner?: { signal: AbortSignal; cause?: () => CauseHandle | undefined; bond?: () => PieceBond | undefined; turn?: () => OpenTurn | undefined; numbers?: Map<string, number> };
+  owner?: { signal: AbortSignal; cause?: () => CauseHandle | undefined; bond?: () => PieceBond | undefined; turn?: () => OpenTurn | undefined; numbers?: Map<string, number>; job?: string };
 }
 
 /** How a job's run ended: its agent's outcome, what its own agents spent, what its limits had counted (those, with what the pieces its words woke and the jobs its agents started spent), and a limit of the run's own it reached. */
@@ -229,6 +236,8 @@ export interface PreparedJob {
   resumed: boolean;
   /** The standing session its work is, where its agent's definition stands (`JobView.key`). */
   key?: SessionKey;
+  /** Stops this job's own stretch (and helpers) before its next model request, keeping what it recorded so far (`4.45 (d)`). */
+  stopAtNextRequest?(): void;
 }
 
 /** What a job's run tells its job as it goes, so the job's record is true if the process is cut off: its first agent's latest text, each write, and, as each call counted into its limits ends while it runs (its own agents', a piece's its words woke, a job's its agents started), what its own agents had spent as the last of theirs ended and what its limits have counted. */
@@ -310,18 +319,27 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const texts = runnerTexts(words, template(goOn), template(broke), settings.schemaShown);
   // Each definition's, as it words them, read once a run.
   const textsBy = new Map<string, Promise<RunnerTexts>>();
-  // A stretch's own run is held besides while the run that binds it is.
+  // A stretch's own run is held besides while the run that binds it, its turn tag, or its causing job is held; a job's run is held by its job-cause hold, and an owed job also by its turn tag.
+  const extraHolds = (): readonly string[] => {
+    const out: string[] = [];
+    if (piece !== undefined) {
+      const binds = bond();
+      if (binds !== undefined) out.push(binds.run);
+      const jobId = piece.job ?? (binds !== undefined && binds.run !== turn()?.run ? binds.run : undefined);
+      if (jobId !== undefined) out.push(jobCauseHold(scope.user, jobId));
+      if (piece.job === undefined && scope.chat !== undefined && scope.turn !== undefined) out.push(turnHold(scope.user, scope.chat, scope.turn));
+    } else if (ask.talk === undefined) {
+      out.push(jobCauseHold(scope.user, ask.id));
+      if (ask.owed === true && scope.chat !== undefined && scope.turn !== undefined) out.push(turnHold(scope.user, scope.chat, scope.turn));
+    }
+    return out;
+  };
   const trace = new RunTrace(
     core.hub.tee(env.trace, scope, () => settings.liveBacklog),
     scope,
     ask.id,
     env.clock,
-    piece !== undefined
-      ? core.hub.holds.of(ask.id, () => {
-          const binds = bond();
-          return binds === undefined ? [] : [binds.run];
-        })
-      : core.hub.hold(ask.id),
+    core.hub.holds.of(ask.id, extraHolds),
   );
   /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A stretch's own run has neither. */
   const firstAt: { id?: string; key?: SessionKey } = {};
@@ -399,7 +417,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const stretchLoops = new Map<SessionKey, TeamLoops>();
   /** The loops of its root session's seat, for its runs apart from any call: its own seat's, its thread's for a talk, or, for a stretch's own run, its session's (the first stretch it made). Every agent of it is made once it has one. */
   const loops = (): TeamLoops => {
-    const found = seated?.loops ?? ask.talk?.loops ?? (ask.owner !== undefined ? stretchLoops.values().next().value : undefined);
+    const found = seated?.loops ?? ask.talk?.loops ?? stretchLoops.values().next().value;
     if (found === undefined) throw new Error(`Run ${ask.id} has no seat yet: its agents run only once it has one.`);
     return found;
   };
@@ -700,6 +718,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           away: (agent: AgentRef) => (agent.id === firstAt.id ? firstPlace?.away() : standing.away(scope.user, chat, agent)),
         }
       : {}),
+    ...(core.jobs.oweFor !== undefined ? { oweFor: (call, ctx) => core.jobs.oweFor!(call, ctx) } : {}),
     ...(shared !== undefined ? { sharedWindows: shared } : {}),
   };
   const team = new Team(teamDeps);
@@ -744,6 +763,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           for (const id of handles) stretchRunners.delete(id);
         }
       },
+      stopAtNextRequest: () => {
+        for (const entry of working) entry.work.stopAtNextRequest?.();
+      },
     };
   };
   // A stretch's own run made while the turn it is tagged with is open holds the reply's tools, as the pieces the turn ran as its guests did: the turn's draft is theirs while its run is open, and after, a call of one is answered as one after the reply went out is.
@@ -757,7 +779,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const reply: ReplyWork = {
     write: (call, ctx) => turn()?.reply.write(call, ctx) ?? replyGone(),
     edit: (call, ctx) => turn()?.reply.edit(call, ctx) ?? replyGone(),
-    release: (path, ctx) => turn()?.reply.release(path, ctx) ?? replyGone(),
+    release: (path, ctx) => turn()?.reply.release(path, ctx, trace) ?? replyGone(),
   };
   const runAs = (tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> => {
     for (const { runner } of working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
@@ -867,6 +889,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     trace,
     signal: halt.signal,
     team: stretchTeam,
+    ...(ask.owed === true ? { owed: true as const } : {}),
     ...(standing !== undefined && chat !== undefined ? { places: () => standing.chatPlaces(scope.user, chat, settings.chat.agentsAtOnce) } : {}),
     // A job's run binds the pieces its words wake while it is under way (they are its work), and a stretch of its own session waits in the chat's line with its time held.
     ...(ask.talk === undefined && piece === undefined ? { lined, bond: () => (running ? { run: ask.id, limits: bounds, stopped: () => halt.signal.aborted, timeUp: () => timeUp } : undefined) } : {}),
@@ -976,6 +999,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     release: async () => seated?.end(),
     ...(keepsSpent ? { madeUp } : {}),
     leave: async () => {
+      if (session !== undefined) {
+        if (env.durable === undefined || scope.chat === undefined || standing?.leaveStretch === undefined) return false;
+        left = true;
+        return await standing.leaveStretch(scope.user, scope.chat, session.key);
+      }
       // A run on a seat in memory cannot be left to go on at the next start: nothing of it is kept.
       if (seated === undefined || !seated.kept) return false;
       left = true;
@@ -984,9 +1012,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       for (const entry of working) entry.work.stop();
       return true;
     },
-    resumed: seated?.resumed === true,
+    resumed: seated?.resumed === true || ask.resumeStanding !== undefined,
     bound: () => (running ? bounds : undefined),
     ...(session !== undefined ? { key: session.key } : {}),
+    stopAtNextRequest: () => {
+      if (session !== undefined) cause?.stopAtNextRequest?.();
+      for (const entry of working) entry.work.stopAtNextRequest?.();
+    },
     async run(signal, hearing) {
       const startedAt = env.clock.now();
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
@@ -1057,8 +1089,21 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         heldAt = undefined;
         if (timer === undefined && timeUp === undefined) arm();
       };
-      const unwatch = core.hub.holds.watch(ask.id, (isHeld) => (isHeld ? hold() : letGo()));
-      if (core.hub.holds.held(ask.id)) hold();
+      const isHeldNow = (): boolean => core.hub.holds.held(ask.id) || extraHolds().some((id) => core.hub.holds.held(id));
+      let wasHeld = isHeldNow();
+      const syncHeld = (): void => {
+        const nowHeld = isHeldNow();
+        if (nowHeld === wasHeld) return;
+        wasHeld = nowHeld;
+        if (nowHeld) hold();
+        else letGo();
+      };
+      const watchIds = [ask.id, ...extraHolds()];
+      const unwatchers = watchIds.map((id) => core.hub.holds.watch(id, syncHeld));
+      const unwatch = (): void => {
+        for (const off of unwatchers) off();
+      };
+      if (wasHeld) hold();
       else arm();
       pauseClock = () => {
         hold();
@@ -1079,15 +1124,22 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       let entry: { runner: AgentRunner; work: Work } | undefined;
       let done: Promise<AgentOutcome>;
       if (first === undefined) {
-        // Its agent stands: the brief is said to that session, whose stretch is its work.
+        // Its agent stands: the brief is said to that session, whose stretch is its work (or resumed from its surviving parked generation after a restart).
         const ctx: ToolCtx = { scope, agent: ref, run: ask.id, callId: ask.id, signal: halt.signal, onUpdate: () => undefined };
-        done =
-          session === undefined
-            ? Promise.resolve(sessionOutcome(ref, { kind: "off", why: "no-session" }, budget.used))
-            : team.startSession(session, call, ctx).then(({ answer, reports }) => {
-                unhanded = reports;
-                return sessionOutcome(ref, answer, budget.used);
-              });
+        if (session !== undefined && ask.resumeStanding !== undefined && standing?.resumeJobStretch !== undefined && cause !== undefined && scope.chat !== undefined) {
+          trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
+          done = standing
+            .resumeJobStretch({ scope: { ...scope, chat: scope.chat }, key: session.key, runKey: ask.resumeStanding.runKey, cause, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) })
+            .then((answer) => sessionOutcome(ref, answer, budget.used));
+        } else {
+          done =
+            session === undefined
+              ? Promise.resolve(sessionOutcome(ref, { kind: "off", why: "no-session" }, budget.used))
+              : team.startSession(session, call, ctx).then(({ answer, reports }) => {
+                  unhanded = reports;
+                  return sessionOutcome(ref, answer, budget.used);
+                });
+        }
       } else {
         const { runner, model } = first;
         // Its brief is its runner's fixed context (`Team.first`), which every request carries after its opening block.
@@ -1167,8 +1219,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         outcome = await done;
         // Its first agent's work is over: its place in the chat's line is another's while the job waits on what its words woke, which may need it.
         firstPlace?.end();
-        // What its words woke, through every session those woke, ends before it does.
-        await cause?.settled();
+        // What its words woke, through every session those woke, ends before it does — except an owed
+        // piece that was stopped (4.45 (d)): independent standing sessions its words woke are left to finish.
+        if (!(ask.owed === true && (signal.aborted || outcome.status === "stopped"))) await cause?.settled();
         // What the judging model still has under way is part of the run.
         await judges.settled();
         // His job-end hooks: what they add goes into the job's report. A job left for the next start has not ended.

@@ -215,6 +215,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     job: { kind: "job", job: { id: "kit-job-1", agent: "indexer", brief: "Index the lore.", state: "running", scope: { user: "kit-user", chat: "kit-chat", session: "kit-job-session", turn: "kit-turn-1" }, startedBy: agent, started: 0, usage: NO_USAGE } },
     agent_ended: { kind: "agent_ended", status: "done", usage: NO_USAGE },
     run_ended: { kind: "run_ended", outcome },
+    turn_settled: { kind: "turn_settled", turn: "kit-turn-1" },
   };
 }
 

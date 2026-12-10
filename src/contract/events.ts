@@ -237,8 +237,10 @@ export interface TurnEvents {
   suggestion(scope: Scope, agent: AgentRef, suggestion: Suggestion): Promise<SuggestionFiled>;
   /** The reply was released (§10.7): once per generation. */
   released(scope: Scope, release: Release): Promise<void>;
-  /** The lead's run is over. */
+  /** The lead's run is over (for a standing lead, at the reply's release). */
   ended(scope: Scope, outcome: RunOutcome): Promise<void>;
+  /** Every piece of work tagged with the turn has ended (the lead's close, any woken session pieces, and work owed). */
+  settled?(scope: Scope): Promise<void>;
   /**
    * A job's state changed (§13.5): it waits for a place, it runs, it ended (with its report), or a
    * restart found it interrupted. `scope` is the job's: its chat, its own session, and the turn

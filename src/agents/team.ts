@@ -241,6 +241,8 @@ export interface TeamDeps {
   cause?(): CauseHandle | undefined;
   /** For an agent the team did not start (a job's first agent, a stretch's agent): gives back the place its run holds for it in the chat's line, and gives what takes it again, in line. None, or undefined: it holds none, and waits as it is. */
   away?(agent: AgentRef): (() => Promise<void>) | undefined;
+  /** Begins work owed on a standing session when an agent calls `say` with `for: "owed"` (`4.45 (c)`). */
+  oweFor?(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }>;
 }
 
 interface Member {
@@ -1374,15 +1376,23 @@ export class Team implements TeamWork {
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
+    const fixed = stand?.fixed;
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
-    // A writer's stretch is laid the prompt as sent (`StretchInput.fixed`): its definition's `prompt:*` items are that prompt, and are not handed besides.
-    const fixed = stand?.fixed;
+    // A writer's or standing lead's stretch is laid the prompt (and briefing) as sent (`StretchInput.fixed`): its definition's `prompt:*` (and excluded lead-only refs) are not handed besides.
     const asked = await this.#wanted(definition, call);
+    const excluded = new Set(fixed?.excludeGiven ?? []);
     const promptRefs = fixed === undefined ? [] : asked.named.filter((ref) => ref.startsWith("prompt:*"));
-    const wanted: Handed = fixed === undefined ? asked : { ...asked, list: asked.list.filter((item) => item.from !== "definition" || !item.ref.startsWith("prompt:*")), named: asked.named.filter((ref) => !ref.startsWith("prompt:*")) };
+    const wanted: Handed =
+      fixed === undefined
+        ? asked
+        : {
+            ...asked,
+            list: asked.list.filter((item) => item.from !== "definition" || (!item.ref.startsWith("prompt:*") && !excluded.has(item.ref))),
+            named: asked.named.filter((ref) => !ref.startsWith("prompt:*") && !excluded.has(ref)),
+          };
     const slice = d.slice?.bind(d);
     const slices = d.slices?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
@@ -1448,17 +1458,19 @@ export class Team implements TeamWork {
     const laid = made === undefined || fit === undefined ? made : { ...made, messages: await fit(made.messages, model.model) };
     if (laid !== undefined && laid.pictures.length > 0) d.trace.event(ref, origin.parent, { kind: "prompt_notices", notices: [], pictures: [...laid.pictures] });
     const promptAt = new Map<Message, number>();
+    const frameContext = laid !== undefined && fixed?.frame !== undefined && fixed.frame !== "" ? [placed(systemMessage(fixed.frame, at), "frame")] : [];
     const promptContext = (laid?.messages ?? []).map((message, index) => {
       promptAt.set(message, index);
       return placed(message, "prompt");
     });
+    const briefingContext = fixed?.briefing !== undefined && fixed.briefing !== "" ? [placed(systemMessage(fixed.briefing, at), "briefing")] : [];
     const prefill = laid !== undefined && fixed?.prefill !== undefined && fixed.prefill !== "" ? placed(assistantMessage(fixed.prefill, model.model, at), "prompt") : undefined;
     if (prefill !== undefined) promptAt.set(prefill, laid?.messages.length ?? 0);
-    const openingLaid = laid !== undefined && instructions !== "";
+    const openingLaid = fixed?.openingFirst === true ? false : laid !== undefined && instructions !== "";
     const notices = await d.guidance.as(definition.name).part("notices");
     const replaceBaseline = origin.replaceBaseline?.(block) === true;
     const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
-    const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
+    const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}), ...(fixed?.briefingBlocks !== undefined ? { briefing: fixed.briefingBlocks } : {}) });
     // Each file pinned for it, handed again before its next request where it changed (4.103): read as it was at its start, through its door, laid by its given part after its work so far, in the place of the copy before it in its window.
     const watching = d.watches;
     const where = d.trace.scope;
@@ -1501,11 +1513,11 @@ export class Team implements TeamWork {
         current: this.#kept(async () => {
           const now = loadGuidance(d.env.files, d.trace.scope);
           const [current, forRun, curNotices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
-          const nowBlock = await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
+          const nowBlock = await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
           return { sections: desiredSections(block, nowBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
         }),
       },
-      context: [...promptContext, ...(inBrief ? [briefLaid] : [])],
+      context: [...frameContext, ...promptContext, ...briefingContext, ...(inBrief ? [briefLaid] : [])],
       ...(prefill !== undefined ? { prefill } : {}),
       ...(settings !== undefined ? { settings: () => settings } : {}),
       ...(stand?.channel !== undefined ? { channel: stand.channel } : {}),
@@ -2114,6 +2126,13 @@ export class Team implements TeamWork {
     if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
     if (!(await this.#speaks(speaker, call.to, key, scope, standing))) return refused(call.to);
     const to: Reached = { key, ...(resolved?.plays !== undefined ? { plays: resolved.plays } : {}) };
+    if (call.for === "owed" && call.wake !== false && d.oweFor !== undefined) {
+      d.trace.event(ctx.agent, undefined, { kind: "spoke", to: key, text: call.text, ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}), wait, wake: true, urgent, callId: ctx.callId });
+      const owed = await d.oweFor({ to: key, ...(resolved?.plays !== undefined ? { plays: resolved.plays.name } : {}), text: call.text, attach: call.attach, ...(call.leave !== undefined ? { leave: call.leave } : {}), ...(wait ? { wait: true } : {}) }, ctx);
+      if ("error" in owed) return answer(owed.error, true);
+      if (wait && owed.waitDone !== undefined) return this.#sayAnswer(await owed.waitDone, addressOf(key), [], loaded);
+      return this.#sayAnswer({ kind: "given", item: owed.item, became: owed.became }, addressOf(key), [], loaded);
+    }
     if (wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
       return this.#tellParked(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded, pi, "say");
     }
@@ -3124,6 +3143,7 @@ export class Team implements TeamWork {
           stretchStop.abort();
           work.stop();
         },
+        stopAtNextRequest: () => work.stopAtNextRequest?.(),
       },
     });
     const done = this.#hold(

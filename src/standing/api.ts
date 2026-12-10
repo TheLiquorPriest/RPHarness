@@ -8,8 +8,9 @@
 
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId, EntryId, SubmissionId, SubmissionNotify, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
-import type { PromptPart } from "../files/api";
+import type { AgentRef, ContextBlock, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { PromptPart, TemplatePart } from "../files/api";
+import type { ReplyFormSetting } from "../harness/settings";
 import type { SaidData } from "../durable/said";
 import type { TeamLoops } from "../agents/team";
 import type { PictureFit, RoleMark } from "../harness/prompt";
@@ -237,6 +238,14 @@ export interface SessionRecords {
   isSessionLive?(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Omits any placed `rph.said` entries in `conversation` whose `data.id` is in `itemIds` so `listen`ed words are never laid twice. */
   omitHeardSaid?(user: string, chat: string, conversation: ConversationId, itemIds: readonly string[]): Promise<void>;
+  /** Whether Pi Durable's record on the chat's seat holds any live generation or queued waking words tagged with `turn`. */
+  hasLiveTurnWork?(user: string, chat: string, turn: string): Promise<boolean>;
+  /** Stops every live or parked generation on the chat's seat tagged with `turn` through Pi Durable. */
+  stopTurnParked?(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean }): Promise<boolean>;
+  /** Surviving parked run (`fromRestart`) on `standing:<key>` after a restart, if any. */
+  standingRestartRun?(user: string, chat: string, key: SessionKey): Promise<SubmissionId | undefined>;
+  /** Latest stretch record of `standing:<key>` caused by `jobId`, if any. */
+  standingJobStretch?(user: string, chat: string, key: SessionKey, jobId: string): Promise<StretchRecord | undefined>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -278,7 +287,23 @@ export interface StretchInput {
    * reply's longest answer and the prefilled start, which is laid after the work while the stretch
    * has written nothing yet. The definition's `prompt:*` items are not handed besides.
    */
-  fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; fit?: PictureFit; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
+  fixed?: {
+    messages: readonly PromptMessage[];
+    mark?: RoleMark;
+    fit?: PictureFit;
+    prompt?: TurnPrompt;
+    sampling?: Sampling;
+    maxTokens?: number;
+    prefill?: string;
+    /** For a standing lead: keep the opening block first (ahead of the prompt), with its frame, briefing, reply contract and excluded lead-only given refs. */
+    openingFirst?: true;
+    frame?: string;
+    briefing?: string;
+    briefingBlocks?: readonly ContextBlock[];
+    contract?: { part: TemplatePart; form: ReplyFormSetting };
+    excludeGiven?: readonly string[];
+    letGo?: readonly string[];
+  };
   /** Where its text goes as it streams, where it writes the turn's reply (a writer's stretch). */
   channel?: TextChannel;
   /** Whether a warm read of its agent's request is still made once the stretch has ended (the turn's writer between its `write_reply` calls), asked when the read falls due. Absent: only while the stretch is under way. */
@@ -312,6 +337,8 @@ export interface MadeStretch {
 export interface StretchTeam {
   make(input: StretchInput): Promise<MadeStretch | LoopToolResult>;
   over(): Promise<void>;
+  /** Tells every active helper in this stretch's team to stop before its next request (4.45 (d)). */
+  stopAtNextRequest?(): void;
 }
 
 /**
@@ -335,10 +362,12 @@ export interface CauseRun {
   places?(): PlaceLine;
   /** A stretch it runs must wait in the chat's line: called as the wait begins, and what it gives as the wait ends (a job's time does not run meanwhile). */
   lined?(): () => void;
-  /** What a stretch its words woke is made with besides, and what is told once its agent is made (the turn's writer that stands: the turn's prompt, and where its text goes); undefined: nothing. */
-  lay?(key: SessionKey, input: StretchInput): { input: StretchInput; made?(ref: AgentRef): Promise<void> } | undefined;
+  /** What a stretch its words woke is made with besides, and what is told once its agent is made (the turn's writer that stands, or a standing lead: the turn's prompt, briefing, reply contract and where its text goes); undefined: nothing. */
+  lay?(key: SessionKey, input: StretchInput): { input: StretchInput; made?(ref: AgentRef, trace?: RunTrace, runner?: AgentRunner): Promise<void> } | undefined;
   /** A turn's own run: its stop reaches every stretch tagged with its turn, whoever woke it, but one a job's words woke. */
   tags?: true;
+  /** A work-owed job: its stop reaches its own session's stretch and helpers, and leaves other standing sessions its words woke to finish (`4.45 (d)`). */
+  owed?: true;
   /** While the run is open, what binds a piece its words wake that is its work (a job's): its limits, its run, its stop and its time; none once it has ended, and none for a run whose pieces are bound by the turn they are tagged with. */
   bond?(): PieceBond | undefined;
 }
@@ -365,6 +394,8 @@ export interface CauseHandle {
   stop(): void;
   /** A limit of its run's that is no agent's own (a job's time) ends every stretch of its at work at that limit. */
   limit(hit: LimitHit): void;
+  /** Stops each stretch it caused (or only its own session for work owed) before its next request (`4.45 (d)`). */
+  stopAtNextRequest?(): void;
   /** Its run has ended: the cause keeps only what the words that still carry it need (its ids, scope, signal and `tags`), and nothing of the run. */
   ended(): void;
 }
@@ -511,4 +542,14 @@ export interface StandingApi {
   turnLeft(scope: Scope): Promise<void>;
   /** Re-submits passively (`startsRun: false`) any queued words moved off-line when the turn was left. */
   turnShown?(scope: Scope): Promise<void>;
+  /** Wakes a standing lead's session for a turn's message (`4.45 (a)`): resolves `done` when the stretch that took it ends. */
+  wakeLead?(ask: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }>;
+  /** Takes up a surviving parked standing generation for a resumed job (`4.45 (c)`), resolving when that stretch ends. */
+  resumeJobStretch?(ask: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[] }): Promise<SayAnswer>;
+  /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */
+  leaveStretch?(user: string, chat: string, key: SessionKey): Promise<boolean>;
+  /** Stops every live or parked standing stretch tagged with `turn` (not non-owed jobs' pieces); with `atNextRequest`, lets in-flight calls finish before stopping. */
+  stopTurn?(user: string, chat: string, turn: string, options?: { atNextRequest?: boolean }): Promise<boolean>;
+  /** Evicts per-turn in-memory state for a turn that has settled (`4.45`). */
+  forgetTurn?(user: string, chat: string, turn: string): void;
 }

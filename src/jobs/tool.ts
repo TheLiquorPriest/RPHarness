@@ -8,6 +8,7 @@
 // that run's agents start against the user's `jobs.perRun`. `job_list`, `job_read` and `job_cancel`
 // (`./tools`) are the same family, reached through the search.
 import type { AgentRef, ToolCtx } from "../contract";
+import type { SayAnswer, SessionKey } from "../standing/api";
 import { type DelegateCall, filled, namesOf, type TeamWork, yesNo } from "../agents/tools";
 import type { LoopToolResult } from "../loop/types";
 import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
@@ -42,6 +43,8 @@ export interface JobsWork {
   readFor(ctx: ToolCtx, id: string): Promise<LoopToolResult>;
   /** Stops a job of the caller's chat that an agent started; one the player started is his to stop. */
   cancelFor(ctx: ToolCtx, id: string): Promise<LoopToolResult>;
+  /** Begins work owed on a standing session for an agent's `say` with `for: "owed"` (`4.45 (c)`). */
+  oweFor?(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }>;
 }
 
 /**

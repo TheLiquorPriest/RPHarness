@@ -57,7 +57,7 @@ import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
 import { unkeptOf } from "../durable/unkept";
 import type { Uncarried } from "../durable/carry";
 import type { Joins } from "../loop/types";
-import type { FirstAgent, KeptBatch, TalkOpened, TeamLoops } from "../agents/team";
+import type { FirstAgent, TalkOpened, TeamLoops } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
 const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
@@ -583,7 +583,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The runner of each stretch it caused while it works: the run's time reaches it, and `tool_use` runs as it. */
   const stretchRunners = new Map<string, AgentRunner>();
   // The count of the agents its teams start, the handles the sessions' pieces take in it, and the names its characters are told by: a stretch's own run's are the turn's it is tagged with while that turn's run is open, so the turn's `limits.turn.agents` counts what its pieces start and its lead finds what they took (agents at once stay the run's own).
-  const ownShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
+  const ownShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
   const sharedNow = (): typeof ownShared => turn()?.team ?? ownShared;
   const teamShared = {
     started: {
@@ -601,6 +601,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     get names(): Map<string, string> {
       return sharedNow().names;
     },
+    stretches: ownShared.stretches,
   };
   const teamDeps: TeamDeps = {
     env,
@@ -673,9 +674,21 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     receiptTokens: () => settings.taskReceiptTokens,
     answerReceiptTokens: () => settings.answerReceiptTokens,
     reader: () => settings.reader ?? undefined,
-    // On a seat (build 2): what a call of its agents starts runs on a conversation that call owns, on the seat whose call it is, and each batch of a list is kept as it ends; what it runs apart from a call, on its root session's.
-    loops: { child: () => onCall((one) => one.child()), fork: (callId: string) => onCall((one) => one.fork(callId)), kept: () => onCall(async (one) => one.kept?.()), own: (agent: AgentRef) => loops().own(agent) },
-    batches: { take: (key: string, at: string) => seated?.batches.take(key, at), ended: (key: string, at: string, batch: KeptBatch) => seated?.batches.ended(key, at, batch), settled: (at: string) => seated?.batches.settled(at) },
+    // On a seat (build 2): what a call of its agents starts runs on a conversation that call owns, on the seat whose call it is; what it runs apart from a call, on its root session's.
+    loops: {
+      child: (slot) => onCall((one) => one.child(slot)),
+      fork: (callId, slot) => onCall((one) => one.fork(callId, slot)),
+      kept: () => onCall(async (one) => one.kept?.()),
+      own: (agent) => loops().own(agent),
+      resume: (conversation) => loops().resume!(conversation),
+      parkedTasks: (conversation) => loops().parkedTasks!(conversation),
+      isLive: (conversation) => loops().isLive!(conversation),
+      saveOutcome: (conversation, requestId, outcome) => loops().saveOutcome!(conversation, requestId, outcome),
+      readOutcome: (conversation, requestId, settled) => loops().readOutcome!(conversation, requestId, settled),
+      saveMember: (parentConversation, id, data) => loops().saveMember!(parentConversation, id, data),
+      readMembers: (parentConversation) => loops().readMembers!(parentConversation),
+      abort: (conversation) => loops().abort?.(conversation),
+    },
     ...(standing !== undefined && chat !== undefined
       ? {
           standing,
@@ -692,14 +705,27 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const team = new Team(teamDeps);
   // The team one stretch of a standing session stands in: made with the run's own means, what its agent starts on its session's seat (a helper as a child of the call that starts it, a fork as a fork of its conversation), its window kept in its session's record.
   const stretchTeam = (key: SessionKey): StretchTeam => {
-    const { batches: _batches, ...own } = teamDeps;
     const on = (): TeamLoops => {
       const found = stretchLoops.get(key);
       if (found === undefined) throw new Error(`Standing session ${key} has no stretch in run ${ask.id} yet: its agent is made only with one.`);
       return found;
     };
+    const stretchTeamLoops: TeamLoops = {
+      child: (slot) => on().child(slot),
+      fork: (callId, slot) => on().fork(callId, slot),
+      kept: async () => on().kept?.(),
+      own: (agent) => on().own(agent),
+      resume: (conversation) => on().resume!(conversation),
+      parkedTasks: (conversation) => on().parkedTasks!(conversation),
+      isLive: (conversation) => on().isLive!(conversation),
+      saveOutcome: (conversation, requestId, outcome) => on().saveOutcome!(conversation, requestId, outcome),
+      readOutcome: (conversation, requestId, settled) => on().readOutcome!(conversation, requestId, settled),
+      saveMember: (parentConversation, id, data) => on().saveMember!(parentConversation, id, data),
+      readMembers: (parentConversation) => on().readMembers!(parentConversation),
+      abort: (conversation) => on().abort?.(conversation),
+    };
     // A piece of the job's own session (a job whose agent stands) is the job's first agent: it runs as a piece of its session and as a job's first agent.
-    const made = new Team({ ...own, key, loops: { child: () => on().child(), fork: (callId: string) => on().fork(callId), kept: async () => on().kept?.(), own: (agent: AgentRef) => on().own(agent) }, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
+    const made = new Team({ ...teamDeps, key, loops: stretchTeamLoops, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
     const handles: string[] = [];
     return {
       make: async (input) => {
@@ -1188,7 +1214,7 @@ function sessionOutcome(agent: AgentRef, back: SayAnswer, usage: Usage): AgentOu
   const spent = { ...usage };
   switch (back.kind) {
     case "answered":
-      return { agent, status: back.status === "cut" || back.status === "working" ? "stopped" : back.status, text: back.words, ...(back.status === "failed" ? { error: back.words, failure: "harness" as const } : {}), usage: spent };
+      return { agent, status: back.status === "cut" || back.status === "working" || back.status === "reset" || back.status === "nothing_to_answer" ? "stopped" : back.status, text: back.words, ...(back.status === "failed" ? { error: back.words, failure: "harness" as const } : {}), usage: spent };
     case "asked":
       return { agent, status: "done", text: back.words, usage: spent };
     case "off":

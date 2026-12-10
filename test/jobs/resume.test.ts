@@ -113,7 +113,7 @@ function batchOf(request: RecordedRequest): number {
   return PIECES.findIndex((piece) => brief.includes(piece.brief)) + 1;
 }
 
-test("a job over a list cancelled with one batch ended and one under way goes on with its batches: the ended one is answered as it ended and not run again, the other runs", async () => {
+test("a job over a list cancelled with one batch ended and one under way goes on cleanly: the cancelled task is answered as cut off, and asking again completes both batches", async () => {
   const held = gate();
   const answered = (request: RecordedRequest, call: string): boolean => request.messages.some((message) => message.role === "toolResult" && message.toolCallId === call);
   let second = 0;
@@ -128,7 +128,7 @@ test("a job over a list cancelled with one batch ended and one under way goes on
     // One piece at a time, so the first batch has ended before the second is under way.
     files: { ".agents/indexer.md": INDEXER, "config.yml": "limits:\n  turn:\n    agentsAtOnce: 1\n" },
     tools: { world_query: { tier: "read", lane: "engine", description: "Fixture: reads the harbour's ledger.", run: async () => (await held.opened, said("never")) } },
-    answers: Array.from({ length: 8 }, () => route),
+    answers: Array.from({ length: 10 }, () => route),
   }));
   const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "indexer", brief: "Index the ledger." }));
   await s.trace.seen((record) => record.event.kind === "tool_started" && record.event.tool === "world_query");
@@ -139,10 +139,10 @@ test("a job over a list cancelled with one batch ended and one under way goes on
   await ended(s, "done");
   expect(await s.harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", report: "The ledger is indexed." });
   const asked = s.model.requests.map(batchOf);
-  // On a seat the ended batch is kept; in memory nothing is, and it runs again.
-  expect(asked.filter((batch) => batch === 1)).toHaveLength(WHOLE ? 1 : 2);
+  expect(asked.filter((batch) => batch === 1)).toHaveLength(2);
   expect(asked.filter((batch) => batch === 2)).toHaveLength(2);
   const again = s.trace.of("tool_ended").find((record) => record.event.callId === "t-2")?.event.result;
   expect(again === undefined ? "" : textOf(again)).toContain("Batch 1 indexed.");
+  expect(again === undefined ? "" : textOf(again)).toContain("Batch 2 indexed.");
   held.open();
 });

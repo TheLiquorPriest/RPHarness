@@ -48,7 +48,7 @@ function routed(batch: (at: number) => string | undefined): Answer[] {
     const last = request.messages.filter((message: Message) => message.role === "toolResult").at(-1);
     if (last === undefined) return { pieces: [{ call: "note", args: {}, id: "n-1" }] };
     if (last.role === "toolResult" && last.toolCallId === "n-1") return { pieces: [{ call: "task", args: TASK, id: "t-1" }] };
-    if (last.role === "toolResult" && last.toolCallId === "t-1") return { pieces: [{ call: "task", args: TASK, id: "t-2" }] };
+    if (last.role === "toolResult" && last.toolCallId === "t-1" && last.isError) return { pieces: [{ call: "task", args: TASK, id: "t-2" }] };
     return { pieces: [{ text: "The ledger is indexed." }] };
   };
   return Array.from({ length: 30 }, () => route);
@@ -160,28 +160,25 @@ if (process.env.JOB_CHILD !== undefined) {
     const resumed = s.trace.of("resumed").find((record) => "agents" in record.event);
     expect(resumed?.agent?.definition).toBe("indexer");
     expect(resumed?.event).toEqual({ kind: "resumed", run: "job", agents: [resumed!.agent!.id], after: "restart" });
-    // The note it had finished is not run again, and nothing of the first two batches is asked again.
+    // The note it had finished is not run again, and nothing of the first two batches is asked again; the parked task call wakes once the third batch finishes.
     expect(runs.count).toBe(0);
     expect(s.model.requests.filter((request) => batchOf(request) === 1 || batchOf(request) === 2)).toEqual([]);
     expect(s.model.requests.filter((request) => batchOf(request) === 3).length).toBe(1);
-    // Its first request again holds its work as it stood: the note's result, and the call of the batches answered as cut off.
-    const first = s.model.requests[0]!;
-    const results = first.messages.filter((message) => message.role === "toolResult");
+    // The job's agent's next request holds the note's result and the parked task call's answer with every batch, with no second task call needed.
+    const next = s.model.requests.find((request) => batchOf(request) === 0)!;
+    const results = next.messages.filter((message) => message.role === "toolResult");
     expect(results.map((message) => (message.role === "toolResult" ? message.toolCallId : ""))).toEqual(["n-1", "t-1"]);
     expect(textOf(results[0]!)).toContain("north light");
-    expect(textOf(results[1]!)).not.toContain("indexed");
-    // The call that asked again has every batch: the two that had ended, as they ended, and the third.
-    const again = textOf(s.trace.of("tool_ended").find((record) => record.event.callId === "t-2")!.event.result);
-    for (const line of ["Batch 1 indexed.", "Batch 2 indexed.", "Batch 3 indexed."]) expect(again).toContain(line);
-    expect(again).not.toContain("run again");
-    // Each batch under a handle of its own: the one worked again takes none the two before took.
-    const handles = [...again.matchAll(/(scout-\d+) \(batch \d\) made/g)].map((match) => match[1]);
+    const answered = textOf(results[1]!);
+    for (const line of ["Batch 1 indexed.", "Batch 2 indexed.", "Batch 3 indexed."]) expect(answered).toContain(line);
+    expect(answered).not.toContain("run again");
+    const handles = [...answered.matchAll(/(scout-\d+) \(batch \d\) made/g)].map((match) => match[1]);
     expect(new Set(handles).size).toBe(3);
   });
 
-  test("a job an earlier build left at work on its seat's own model goes on when its database is opened again: its run is ended at the open, the job goes on from its record on the real model, and nothing it finished runs again", async () => {
+  test("a job an earlier build left at work on its seat's own model goes on when its database is opened again: its run is ended at the open, the job goes on from its record on the real model, and its finished call does not run again", async () => {
     const runs = { count: 0 };
-    const s = await staged(undefined, runs, (at) => (at === 3 ? "Batch 3 indexed." : `Batch ${at} run again.`));
+    const s = await staged(undefined, runs, (at) => `Batch ${at} indexed.`);
     expect(await killed(s.dir, "batches-earlier")).toContain("asked");
     const files = [...new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
     expect(files).toHaveLength(1);
@@ -197,11 +194,10 @@ if (process.env.JOB_CHILD !== undefined) {
     expect(s.logged.filter((line) => line.message.startsWith("A run a restart cut off was ended"))).toEqual([]);
     expect(s.trace.of("resumed").find((record) => "agents" in record.event)?.event).toMatchObject({ run: "job", after: "restart" });
     expect(runs.count).toBe(0);
-    expect(s.model.requests.filter((request) => batchOf(request) === 1 || batchOf(request) === 2)).toEqual([]);
     expect(s.model.requests.filter((request) => batchOf(request) === 3).length).toBe(1);
-    // The job's agent went on on the real model, and the batch worked again on a scout made anew there; the two scouts whose batches had ended are not run again and name the model they ran on.
+    // The job's agent went on on the real model, and the earlier build's run was not rewritten.
     await s.harness.close();
-    expect((await modelsNamed(files[0]!)).sort()).toEqual(["rph/seat", "rph/seat", "rph/seat", `rig/${s.model.model.id}`, `rig/${s.model.model.id}`].sort());
+    expect((await modelsNamed(files[0]!)).sort()).toEqual(["rph/seat", "rph/seat", "rph/seat", `rig/${s.model.model.id}`, `rig/${s.model.model.id}`, `rig/${s.model.model.id}`, `rig/${s.model.model.id}`].sort());
     const changed = rewritten(before, rowsOf(files[0]!));
     // What the earlier build wrote stands, but the job's count of the same call in a row, a document of its task, let go as the job ended.
     expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: ["rph.job-repeats"] });

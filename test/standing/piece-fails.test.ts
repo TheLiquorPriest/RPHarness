@@ -150,7 +150,7 @@ test("a piece woken by a say that did not wait fails before its input is laid wh
 });
 
 /** What a waiter is told of a piece whose work failed (`said_ended` in `.prompts/delegation.md`, with `failed` and nothing said). */
-const FAILED = "@keeper ended its stretch of work without an answer: its work failed.";
+const FAILED = "@keeper ended its work on your words without an answer: its work failed.";
 
 test("the lead whose say waited on a piece whose run could not be made is told the line for a piece whose work failed, word for word, and nothing of its cause, which the piece's record keeps", async () => {
   const broken = { on: false };

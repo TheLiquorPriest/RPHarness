@@ -19,6 +19,8 @@ export interface InboxEntry {
   urgent: boolean;
   /** Whether its speaker waits for the answer. */
   waits: boolean;
+  /** Whether this is a late answer to words the recipient waited on earlier. */
+  waitedBefore?: boolean;
   window?: string;
   at: number;
 }
@@ -47,6 +49,7 @@ function fieldsOf(entry: InboxEntry): Field {
     at: new Date(entry.at).toISOString(),
     ...(entry.urgent ? { urgent: true } : {}),
     ...(entry.waits ? { waits: true } : {}),
+    ...(entry.waitedBefore ? { waited_before: true } : {}),
     ...(entry.window !== undefined ? { window: entry.window } : {}),
     attached: entry.attached.map(({ name, text }) => ({ name, text })),
   };

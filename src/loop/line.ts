@@ -32,16 +32,23 @@ export class PlaceLine {
     }
   }
 
+  /** Takes a place synchronously where one is free and nobody is in line before it; undefined otherwise. */
+  tryTake(): (() => void) | undefined {
+    if (this.#free > 0 && this.#line.length === 0) {
+      this.#free -= 1;
+      return this.#freer();
+    }
+    return undefined;
+  }
+
   /**
    * Takes a place, at once where one is free and nobody is in line before it, else in line, after
    * `waits` is told. Gives what frees the place, or undefined where the signal stopped it first.
    */
   async take(signal: AbortSignal | undefined, waits: () => void): Promise<(() => void) | undefined> {
     if (signal?.aborted === true) return undefined;
-    if (this.#free > 0 && this.#line.length === 0) {
-      this.#free -= 1;
-      return this.#freer();
-    }
+    const free = this.tryTake();
+    if (free !== undefined) return free;
     waits();
     const { promise, resolve } = Promise.withResolvers<(() => void) | undefined>();
     const stop = (): void => {

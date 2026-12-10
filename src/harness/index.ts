@@ -653,6 +653,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     async turnShown(scope) {
+      // Re-submit passively any queued `rph.said` words moved off-line when this turn was left.
+      await standing.turnShown?.(scope);
       // The session file marks the attempt shown again; what followed the attempts it replaces follows it (§6.3). A session one of them closed is open again, one the attempt shown closed is closed again, and that is told.
       const turn = scope.turn;
       if (turn === undefined) return;

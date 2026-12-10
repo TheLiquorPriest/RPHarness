@@ -73,7 +73,7 @@ test.failing("a person woken at a table through a window by the GM's piece asks 
   expect(asked.tam.some((r) => all(r).includes(ANSWER))).toBe(false);
 });
 
-test.failing("a person the lead woke directly and waits on asks the lead, and the lead's answer, said to the person's own session, is what ask_author answers (fails today: the asker is told there is no one above it to ask)", async () => {
+test("a person the lead woke directly and waits on asks the lead, and the lead's answer, said to the person's own session, is what ask_author answers", async () => {
   const asked: Record<Whom, RecordedRequest[]> = { chief: [], gm: [], mara: [], tam: [] };
   const s = await stage({
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": PERSON },

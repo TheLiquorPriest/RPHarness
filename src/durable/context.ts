@@ -30,8 +30,10 @@ import { joined } from "../agents/attachments";
 import { changesText } from "../files/stack";
 import type { FileChange, PromptPart } from "../files/api";
 import { type ContextView, type EntryRecord, SystemEntry } from "@earendil-works/pi-durable";
+import { inboxText } from "../standing/inbox";
 import { CARRIED_WORK } from "./carried-work";
-import { type LaidRequest, type Source, sourcesOf } from "./edits";
+import { type LaidRequest, sentOf, type Source, sourcesOf } from "./edits";
+import { inboxEntryOf, SAID, type SaidData, saidDataOf } from "./said";
 import { INPUT } from "./view";
 
 /** What a key of the opening's sections stands for, for the words of its update. */
@@ -182,6 +184,8 @@ export interface LayOptions {
   /** What a key of the opening's sections stands for, for the words of an update. */
   keyOf(key: string): OpeningKey | undefined;
   notices: PromptPart | undefined;
+  /** The `.prompts/inbox.md` part for grouping consecutive `rph.said` entries into one inbox message. */
+  inbox?: PromptPart;
   /** The runner's words for a call with no result, or one Pi Durable ended as cut off. */
   words: NoResultWords;
   /** Told of each result laid in the runner's words for a call stopped before it finished. */
@@ -208,15 +212,46 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
   const at = view.entries.findIndex((entry, idx) => entry.kind === SystemEntry.kind && (head === undefined || entry.id > head) && view.contributions[idx]?.some((message) => message.role === "system") === true);
   const baseline = at < 0 ? undefined : view.contributions[at]?.find((message): message is SystemMessage => message.role === "system");
   const baselineAt = baseline === undefined ? -1 : inOrder.indexOf(baseline);
+  /** Whether `inOrder[i]` is an unedited `rph.said` entry, returning its entry and parsed `SaidData`. */
+  const rawSaidAt = (i: number): { entry: EntryRecord; data: SaidData; message: Message } | undefined => {
+    const src = sources[i];
+    if (src === undefined || !("entry" in src)) return undefined;
+    const entry = entries.get(src.entry);
+    if (entry?.kind !== SAID || entry.model?.length !== 1) return undefined;
+    const msg = inOrder[i]!;
+    if (sentOf(msg) !== sentOf(entry.model[0]!)) return undefined;
+    const data = saidDataOf(entry);
+    return data === undefined ? undefined : { entry, data, message: msg };
+  };
   const messages: Message[] = [];
   const from: Source[] = [];
   let stopped: string | undefined;
   let openingAt = 0;
-  inOrder.forEach((message, i) => {
+  for (let i = 0; i < inOrder.length; i += 1) {
+    const message = inOrder[i]!;
     const source = sources[i];
     if (i === baselineAt) {
       openingAt = messages.length;
-      return;
+      continue;
+    }
+    // Consecutive unedited `rph.said` entries placed at a boundary are grouped into one `.prompts/inbox.md` user message.
+    const firstSaid = rawSaidAt(i);
+    if (firstSaid !== undefined) {
+      const group = [firstSaid];
+      while (i + 1 < inOrder.length && i + 1 !== baselineAt) {
+        const nextSaid = rawSaidAt(i + 1);
+        if (nextSaid === undefined || nextSaid.entry.byTaskId !== firstSaid.entry.byTaskId) break;
+        group.push(nextSaid);
+        i += 1;
+      }
+      const text = inboxText(
+        options.inbox,
+        group.map((g) => inboxEntryOf(g.data)),
+      );
+      if (text === "") continue;
+      messages.push({ role: "user", content: text, timestamp: firstSaid.message.timestamp });
+      from.push(group.length === 1 ? source : { entry: firstSaid.entry.id, message: firstSaid.message, entries: group.map((g) => g.entry.id) });
+      continue;
     }
     if (message.role === "assistant") stopped = message.stopReason;
     let laid: Message | undefined = message;
@@ -232,12 +267,12 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
         laid = worded;
       } else if (codes.length > 0) laid = withoutDiagnostics(message);
     }
-    if (laid === undefined) return;
+    if (laid === undefined) continue;
     // A user message of no content (an empty continuation, a start that gave nothing) says nothing and is never sent.
-    if (laid.role === "user" && (laid.content === "" || (Array.isArray(laid.content) && laid.content.length === 0))) return;
+    if (laid.role === "user" && (laid.content === "" || (Array.isArray(laid.content) && laid.content.length === 0))) continue;
     messages.push(laid);
     from.push(source);
-  });
+  }
   const text = options.opening ?? (baseline !== undefined ? getSystemMessageText(baseline) : "");
   const opening = createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
   if (opening !== undefined) {

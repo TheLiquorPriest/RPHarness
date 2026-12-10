@@ -44,11 +44,13 @@
 // the session (an item given, a stretch begun, taken or ended) is written whole, and none of its
 // callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
 import { existsSync } from "node:fs";
-import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
+import { defineDocFamily, type Conversation, type ConversationId, type EntryId, type EntryRecord, type JsonObject, type SubmissionId, type SubmissionNotify, type TaskId } from "@earendil-works/pi-durable";
 import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
+import type { PromptPart } from "../files/api";
 import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
-import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
+import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
+import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
 import { itemsOf, keptState, type RunAbout, type Seat, textsIn, workItems } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
@@ -169,12 +171,16 @@ export function standingSession(key: SessionKey): string {
   return `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
 }
 
-/** Each process's state of a seat holding standing sessions: its stretches at work here, and its settle at its open. */
+/** Each process's state of a seat holding standing sessions: its stretches at work here, its settle at its open, and its standing conversation keys. */
 interface SeatState {
   live: Set<string>;
   settled?: Promise<void>;
   /** What the open's settle marked `cut`, until a record's `settle` answers it. */
   unanswered: StretchRecord[];
+  /** Standing conversation id -> session key, for waking listeners when a new generation parks at `beforeTurn`. */
+  keys: Map<ConversationId, SessionKey>;
+  /** Whether this `StandingRecords` has attached its `onUnclaimed` listener to this seat. */
+  watched?: WeakSet<StandingRecords>;
 }
 
 const STATES = new WeakMap<Seat, SeatState>();
@@ -182,7 +188,7 @@ const STATES = new WeakMap<Seat, SeatState>();
 function stateOf(seat: Seat): SeatState {
   let state = STATES.get(seat);
   if (state === undefined) {
-    state = { live: new Set(), unanswered: [] };
+    state = { live: new Set(), unanswered: [], keys: new Map() };
     STATES.set(seat, state);
   }
   return state;
@@ -200,6 +206,7 @@ export class StandingRecords implements SessionRecords {
   readonly #settings: () => SeatSettings;
   readonly #log: Log;
   readonly #clock: Clock;
+  readonly #wakeListeners = new Set<(user: string, chat: string, key: SessionKey, runKey: SubmissionId) => void>();
 
   constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.#seats = seats;
@@ -207,6 +214,194 @@ export class StandingRecords implements SessionRecords {
     this.#settings = settings;
     this.#log = log;
     this.#clock = clock;
+  }
+
+  onWake(listener: (user: string, chat: string, key: SessionKey, runKey: SubmissionId) => void): () => void {
+    this.#wakeListeners.add(listener);
+    return () => this.#wakeListeners.delete(listener);
+  }
+
+  /** Attaches the unclaimed-run watcher for `user`/`chat` to `seat` once. */
+  watchSeat(seat: Seat, user: string, chat: string): void {
+    const state = stateOf(seat);
+    state.watched ??= new WeakSet();
+    if (state.watched.has(this)) return;
+    state.watched.add(this);
+    seat.onUnclaimed((conversation, runKey) => {
+      if (this.#wakeListeners.size === 0) return;
+      void (async () => {
+        let key = state.keys.get(conversation);
+        if (key === undefined) {
+          const named = await seat.keyOfConversation(conversation, seat.own);
+          if (named !== undefined && named.startsWith("standing:")) {
+            key = named.slice("standing:".length);
+            state.keys.set(conversation, key);
+          }
+        }
+        if (key === undefined) return;
+        for (const listener of [...this.#wakeListeners]) listener(user, chat, key, runKey);
+      })().catch(() => undefined);
+    });
+  }
+
+  async admitOn(
+    user: string,
+    chat: string,
+    target: ConversationId | string,
+    data: SaidData,
+    options?: { requestId?: string; notify?: SubmissionNotify; passive?: boolean; whenBusy?: "steer" | "followUp" | "reject"; whenIdle?: "reject" },
+  ): Promise<{ id: SubmissionId; status: "queued" | "placed" | "done" | "unanswered" }> {
+    const owner = this.#owner(user, chat, typeof target === "string" ? target : String(target));
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      this.watchSeat(held.seat, user, chat);
+      const conv = typeof target === "string" ? await held.seat.conversation(target, held.seat.own) : target;
+      return await held.seat.admitSaid(conv, data, options);
+    } finally {
+      held.release();
+    }
+  }
+
+  async queuedOn(user: string, chat: string, target: ConversationId | string): Promise<{ submissionId: SubmissionId; data: SaidData }[]> {
+    const owner = this.#owner(user, chat, typeof target === "string" ? target : String(target));
+    if (typeof target === "string" && !(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = typeof target === "string" ? await held.seat.find(target, held.seat.own) : target;
+      if (conv === undefined) return [];
+      return (await held.seat.queuedSaid(conv, held.seat.own)).map(({ submissionId, data }) => ({ submissionId, data }));
+    } finally {
+      held.release();
+    }
+  }
+
+  async withdrawOn(user: string, chat: string, ids: readonly SubmissionId[]): Promise<void> {
+    if (ids.length === 0) return;
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      for (const id of ids) await held.seat.withdraw(id);
+    } finally {
+      held.release();
+    }
+  }
+
+  async leaveTurn(user: string, chat: string, turn: string): Promise<void> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.leaveTurnSaid(turn, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  async showTurn(user: string, chat: string, turn: string): Promise<void> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.showTurnSaid(turn, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  async ensureConversation(user: string, chat: string, key: SessionKey): Promise<ConversationId> {
+    const owner = this.#owner(user, chat, key);
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      this.watchSeat(held.seat, user, chat);
+      const conv = await held.seat.conversation(conversationKey(key), held.seat.own);
+      stateOf(held.seat).keys.set(conv, key);
+      return conv;
+    } finally {
+      held.release();
+    }
+  }
+
+  async interruptParkedSay(user: string, chat: string, match: { target?: SessionKey; window?: string; from: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      return await held.seat.interruptParkedSay(match);
+    } finally {
+      held.release();
+    }
+  }
+
+  async answerDirectParkedSay(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string } | { by: SessionKey; off: "left" | "stopped" }): Promise<void> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.answerDirectParkedSay(answer);
+    } finally {
+      held.release();
+    }
+  }
+
+  async signalRunStatus(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words = "", stretch?: string): Promise<void> {
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv !== undefined) await held.seat.signalRunStatus(conv, status, words, stretch);
+    } finally {
+      held.release();
+    }
+  }
+
+  async waitForReadyReporters(user: string, chat: string, key: SessionKey): Promise<void> {
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv !== undefined) await held.seat.waitForReadyReporters(conv);
+    } finally {
+      held.release();
+    }
+  }
+
+  async notifyHeard(user: string, chat: string): Promise<void> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.notifyHeard();
+    } finally {
+      held.release();
+    }
+  }
+
+  async isSessionLive(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return false;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv === undefined) return false;
+      return (await held.seat.liveGeneration(conv, held.seat.own)) !== undefined;
+    } finally {
+      held.release();
+    }
+  }
+
+  async omitHeardSaid(user: string, chat: string, conversation: ConversationId, itemIds: readonly string[]): Promise<void> {
+    if (itemIds.length === 0) return;
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.omitHeardSaid(conversation, itemIds);
+    } finally {
+      held.release();
+    }
   }
 
   sessionOf(key: SessionKey): string {
@@ -233,7 +428,7 @@ export class StandingRecords implements SessionRecords {
       const pending = await this.#seats.pendingCarry(owner, this.#settings());
       if (pending !== undefined) throw new SeatCarryPending(pending.path!);
     }
-    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log, this.#clock);
+    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log, this.#clock, (seat) => this.watchSeat(seat, scope.user, scope.chat!));
     // Its index made in its chat's database where there is none (the database too), and a stretch an earlier process left at work settled.
     await record.ready(this.#port.readOnly !== true);
     return record;
@@ -245,7 +440,13 @@ export class StandingRecords implements SessionRecords {
     const owner = this.#owner(user, chat, key);
     // A chat with no database has nothing parked: none is made by looking.
     if (!existsSync(await placeOf(this.#port, owner))) return false;
-    const held = await this.#seats.hold(owner, this.#settings());
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
+      throw error;
+    }
     try {
       const conversation = await held.seat.find(conversationKey(key), held.seat.own);
       return conversation !== undefined && (await held.seat.stop(conversation, held.seat.own));
@@ -290,17 +491,19 @@ export class StandingRecords implements SessionRecords {
 class StandingRecord implements SessionRecord {
   readonly key: SessionKey;
   readonly session: string;
+  readonly pi = true as const;
   readonly #owner: SeatOwner;
   readonly #seats: Seats;
   readonly #settings: () => SeatSettings;
   readonly #log: Log;
   readonly #clock: Clock;
+  readonly #watch: (seat: Seat) => void;
   /** The seat each stretch begun here holds until it ends. */
   readonly #held = new Map<string, HeldSeat>();
   /** The conversation each stretch begun here runs on, until it ends: what an owner's stop of one a close left names. */
   readonly #conversations = new Map<string, number>();
 
-  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log, clock: Clock) {
+  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log, clock: Clock, watch: (seat: Seat) => void) {
     this.key = key;
     this.session = owner.session;
     this.#owner = owner;
@@ -308,46 +511,151 @@ class StandingRecord implements SessionRecord {
     this.#settings = settings;
     this.#log = log;
     this.#clock = clock;
+    this.#watch = watch;
   }
 
-  /** Opens the seat (its database made where there is none), settled as its open settles it. */
-  /** Its seat held once, which settles what an earlier process left at work; with `make`, its index made where there is none, so it `exists`. */
+  /** Its seat held once, which settles what an earlier process left at work; with `make`, its index made where there is none, and any pre-patch untaken `rph.inbox` items migrated once idempotently onto `pi.inbox`. */
   async ready(make: boolean): Promise<void> {
     await this.#use(async (seat) => {
-      if (make) await seat.harness.commit(async (tx) => void (await tx.doc(INDEX, this.key, null)), seat.own);
+      if (!make) return;
+      const open = await seat.harness.commit(async (tx) => {
+        const doc = await tx.doc(INDEX, this.key, null);
+        return [...this.#index(doc).open];
+      }, seat.own);
+      if (open.length === 0) return;
+      const conv = await this.#ensureConversation(seat);
+      for (const id of open) {
+        const snap = await seat.harness.snapshot(ITEM, id, seat.own);
+        if (snap === undefined) continue;
+        const item = this.#item(id, snap);
+        if (item.taken !== undefined) continue;
+        const { taken: _taken, ...data } = item;
+        await seat.admitSaid(conv, data, { passive: true, requestId: `migrate:${item.id}`, standalone: true });
+      }
+      await seat.harness.commit(async (tx) => {
+        const doc = await tx.doc(INDEX, this.key, null);
+        doc.open = [];
+      }, seat.own);
     });
   }
 
-  async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
-    const stored: InboxItem = { ...item, id: crypto.randomUUID(), at: this.#clock.now() };
-    await this.#use((seat) =>
-      seat.harness.commit(async (tx) => {
-        await tx.doc(ITEM, stored.id, plain(stored));
-        const index = await tx.doc(INDEX, this.key, null);
-        const read = this.#index(index);
-        index.inbox = [...read.inbox, stored.id];
-        index.open = [...read.open, stored.id];
-      }, seat.own),
-    );
-    return stored;
+  async give(item: Omit<InboxItem, "id" | "at">, options?: GiveOptions): Promise<InboxItem> {
+    return (await this.giveSaid(item, options)).item;
+  }
+
+  async giveSaid(item: Omit<InboxItem, "id" | "at">, options?: GiveOptions): Promise<GivenSaid> {
+    const id = options?.id ?? crypto.randomUUID();
+    const at = this.#clock.now();
+    const data: SaidData = {
+      ...item,
+      id,
+      at,
+      ...(options?.waits ? { waits: true } : {}),
+      ...(options?.waitedBefore ? { waitedBefore: true } : {}),
+      ...(options?.session !== undefined ? { session: options.session } : {}),
+      ...(options?.answer ? { answer: true } : {}),
+    };
+    const admitted = await this.#use(async (seat) => {
+      const conv = await this.#ensureConversation(seat);
+      return await seat.admitSaid(conv, data, {
+        requestId: options?.requestId ?? `said:${id}`,
+        ...(options?.notify !== undefined ? { notify: options.notify } : {}),
+        ...(options?.passive !== undefined ? { passive: options.passive } : {}),
+        ...(options?.whenBusy !== undefined ? { whenBusy: options.whenBusy } : {}),
+      });
+    });
+    return { item: inboxItemOf(data), submissionId: admitted.id, status: admitted.status };
   }
 
   async waiting(line: LineOf): Promise<InboxItem[]> {
-    const items = await this.#use(async (seat) => {
-      const index = this.#index(await seat.harness.snapshot(INDEX, this.key, seat.own));
-      return Promise.all(index.open.map(async (id) => this.#item(id, await seat.harness.snapshot(ITEM, id, seat.own))));
-    });
-    const open = items.filter((item) => item.taken === undefined);
-    if (open.length === 0) return [];
-    const turns = [...new Set(open.map((item) => item.turn))];
+    const queued = await this.queuedSaid();
+    if (queued.length === 0) return [];
+    const turns = [...new Set(queued.map((one) => one.data.turn))];
     const places = await line(turns);
     const on = new Set(turns.filter((_, at) => places[at] !== null && places[at] !== undefined));
-    // Oldest first; those given at the same moment as they were given.
-    return open
-      .filter((item) => on.has(item.turn))
-      .map((item, at) => ({ item, at }))
+    return queued
+      .filter((one) => on.has(one.data.turn))
+      .map((one, at) => ({ item: inboxItemOf(one.data), at }))
       .sort((a, b) => a.item.at - b.item.at || a.at - b.at)
-      .map(({ item: { taken: _taken, ...item } }) => item);
+      .map(({ item }) => item);
+  }
+
+  async queuedSaid(): Promise<{ submissionId: SubmissionId; data: SaidData }[]> {
+    return this.#use(async (seat) => {
+      const conv = await seat.find(this.#conversationKey(), seat.own);
+      if (conv === undefined) return [];
+      return (await seat.queuedSaid(conv, seat.own)).map(({ submissionId, data }) => ({ submissionId, data }));
+    });
+  }
+
+  async withdrawSaid(ids: readonly SubmissionId[]): Promise<void> {
+    if (ids.length === 0) return;
+    await this.#use(async (seat) => {
+      for (const id of ids) await seat.withdraw(id);
+    });
+  }
+
+  async generationSaid(runKey: SubmissionId): Promise<{ submissionId: SubmissionId; entryId: EntryId; data: SaidData }[] | undefined> {
+    return this.#use(async (seat) => {
+      const conv = await seat.find(this.#conversationKey(), seat.own);
+      if (conv === undefined) return undefined;
+      const live = await seat.liveGeneration(conv, seat.own);
+      if (live?.inputs[0] !== runKey) return undefined;
+      return await seat.placedSaidOf(conv, live.inputs, seat.own);
+    });
+  }
+
+  async fromRestart(): Promise<SubmissionId | undefined> {
+    return this.#use(async (seat) => {
+      const conv = await seat.find(this.#conversationKey(), seat.own);
+      if (conv === undefined) return undefined;
+      return await seat.fromRestart(conv, seat.own);
+    });
+  }
+
+  async omitEntries(entryIds: readonly EntryId[]): Promise<void> {
+    if (entryIds.length === 0) return;
+    await this.#use(async (seat) => {
+      const conv = await seat.find(this.#conversationKey(), seat.own);
+      if (conv !== undefined) await seat.omitEntries(conv, entryIds, seat.own);
+    });
+  }
+
+  async giveBackSaid(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string }): Promise<void> {
+    await this.#use(async (seat) => {
+      const conv = await this.#ensureConversation(seat);
+      const live = await seat.liveGeneration(conv, seat.own);
+      // Inspect existing `notify` metadata before aborting so any `SAID_REPORTER` learns about retries (`retry`) or RPH's exact failure/limit status (`status`).
+      const retryNotifies = new Map<string, SubmissionNotify>();
+      if (live?.inputs[0] === runKey) {
+        const placed = await seat.placedSaidOf(conv, live.inputs, seat.own);
+        const byItem = new Map(items.map((one) => [one.data.id, one]));
+        for (const one of placed) {
+          const sub = await seat.submitted(one.submissionId);
+          if (sub?.notify === undefined) continue;
+          const re = byItem.get(one.data.id);
+          if (re?.wake === true) {
+            const nextKey = `${sub.notify.key}:r`;
+            retryNotifies.set(one.data.id, { taskId: sub.notify.taskId, key: nextKey });
+            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
+          } else if (end !== undefined && (end.status === "failed" || end.status === "limit" || end.status === "stopped")) {
+            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "status", status: end.status, words: end.words, stretch: end.stretch }, seat.own);
+          }
+        }
+        await seat.harness.abortTask(live.taskId, seat.own);
+        await seat.harness.waitForTask(live.taskId, seat.own);
+      }
+      const existing = await seat.queuedSaid(conv, seat.own);
+      for (const one of existing) await seat.withdraw(one.submissionId);
+      if (entryIds.length > 0) await seat.omitEntries(conv, entryIds, seat.own);
+      for (const { data, wake } of items) {
+        const notify = retryNotifies.get(data.id);
+        await seat.admitSaid(conv, data, { passive: !wake, requestId: `retry:${crypto.randomUUID()}`, ...(notify !== undefined ? { notify } : {}), standalone: true });
+      }
+      for (const one of existing) {
+        await seat.admitSaid(conv, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
+      }
+    });
   }
 
   async take(ids: readonly string[], stretch: string): Promise<void> {
@@ -355,18 +663,43 @@ class StandingRecord implements SessionRecord {
     await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
-  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined }): Promise<BegunStretch> {
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined; inbox?: PromptPart; resume?: boolean }): Promise<BegunStretch> {
     // Held by the stretch's work until it ends or is left.
     const held = await this.#hold("work");
-    const id = crypto.randomUUID();
     const state = stateOf(held.seat);
-    // Live before it is written, so no settle of this process takes it for one an earlier process left.
-    state.live.add(id);
+    let id: string = crypto.randomUUID();
     let recorded = false;
     try {
       const seat = held.seat;
-      const conversation = await seat.conversation(this.#conversationKey(), seat.own);
+      const conversation = await this.#ensureConversation(seat);
       const all = await this.#stretches(seat);
+      const existingWorking = start.resume === true ? all.findLast((one) => one.status === "working" && !state.live.has(one.id)) : undefined;
+      if (existingWorking !== undefined) {
+        id = existingWorking.id;
+        state.live.add(id);
+        recorded = true;
+        const loop = await seat.loop(conversation, { fresh: false }, seat.own, start.about, start.inbox);
+        this.#held.set(id, held);
+        this.#conversations.set(id, conversation);
+        const byId = new Map(all.map((one) => [one.id, one]));
+        const base = existingWorking.base !== undefined ? byId.get(existingWorking.base) : undefined;
+        const replayed = existingWorking.replayed.flatMap((rid) => {
+          const found = byId.get(rid);
+          return found !== undefined ? [found] : [];
+        });
+        return {
+          record: stretchRecord(existingWorking),
+          loop,
+          loops: seat.teamLoops(this.session),
+          ...(loop.window !== undefined ? { window: loop.window } : {}),
+          ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
+          first: base === undefined && replayed.length === 0,
+          held: heldOf(base, replayed, byId, () => true),
+          ...firedOf(base, replayed, byId),
+        };
+      }
+      // Live before it is written, so no settle of this process takes it for one an earlier process left.
+      state.live.add(id);
       const ended = all.filter((one) => one.status !== "working");
       const turns = [...new Set(ended.map((one) => one.turn))];
       const placed = turns.length > 0 ? await start.line(turns) : [];
@@ -379,11 +712,23 @@ class StandingRecord implements SessionRecord {
       const { base, replayed } = lineRule(ended, places, byId);
       const handle = await this.#conversation(seat, conversation);
       const entries = await entriesOf(handle, seat.own);
-      // The items each stretch on the line took at work, for the words its own work is laid with.
+      // Items stretches took at work: pre-patch `rph.inbox` records where present, else `rph.said` entries in `entries` carry them.
       const takenAtWork = new Map<string, StoredItem>();
       for (const one of ended) {
         if (!places.has(one.turn)) continue;
-        for (const item of one.took.slice(one.opening ?? one.took.length)) takenAtWork.set(item, this.#item(item, await seat.harness.snapshot(ITEM, item, seat.own)));
+        for (const item of one.took.slice(one.opening ?? one.took.length)) {
+          const snap = await seat.harness.snapshot(ITEM, item, seat.own);
+          if (snap !== undefined) takenAtWork.set(item, this.#item(item, snap));
+        }
+      }
+      // Also inspect `rph.said` entries and queued `rph.said` items that were taken directly by `record.take`.
+      for (const entry of entries) {
+        const data = saidDataOf(entry);
+        if (data !== undefined && !takenAtWork.has(data.id)) takenAtWork.set(data.id, inboxItemOf(data));
+      }
+      const queuedNow = await seat.queuedSaid(conversation, seat.own);
+      for (const one of queuedNow) {
+        if (!takenAtWork.has(one.data.id)) takenAtWork.set(one.data.id, inboxItemOf(one.data));
       }
       // The work a stretch on the start's chain held as it stood at its last entry, where Pi's context of it says so: it made a request, before each of which its gate laid the work there. The first such, back from the start, is the last the chain needs.
       const laidAt = new Map<string, Item[]>();
@@ -395,7 +740,7 @@ class StandingRecord implements SessionRecord {
         // One that gave back what it took has no work of its own there: its input was taken out before any request of it went.
         if (at.givenBack === true || !range.some((entry) => entry.kind === "pi.assistant")) continue;
         const end = range.at(-1);
-        if (end !== undefined) laidAt.set(at.id, workItems(await handle.context(seat.own, { at: end.id }), await seat.callsUnderWay(conversation, seat.own)));
+        if (end !== undefined) laidAt.set(at.id, workItems(await handle.context(seat.own, { at: end.id }), await seat.callsUnderWay(conversation, seat.own), start.inbox));
         break;
       }
       const work = new Work(this.session, entries, byId, takenAtWork, laidAt);
@@ -404,6 +749,7 @@ class StandingRecord implements SessionRecord {
       const holding = new Set(items.flatMap((item) => ("e" in item ? [item.e] : [])));
       const view = seat.byReference(entries, items);
       const window = base !== undefined ? await this.#kept(seat, base, entries) : undefined;
+      const liveNow = await seat.liveGeneration(conversation, seat.own);
       const record: StoredStretch = {
         id,
         turn: start.turn,
@@ -413,7 +759,8 @@ class StandingRecord implements SessionRecord {
         took: [],
         status: "working",
         began: this.#clock.now(),
-        from: entries.at(-1)?.id ?? 0,
+        // When Pi already placed this stretch's `rph.said` entries (`liveNow.first`), this stretch's entries begin at `liveNow.first` (so `from` is `liveNow.first - 1`).
+        from: liveNow?.first !== undefined ? (liveNow.first as number) - 1 : (entries.at(-1)?.id ?? 0),
         ...(start.ran !== undefined ? { ran: start.ran } : {}),
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
@@ -428,7 +775,7 @@ class StandingRecord implements SessionRecord {
       }, seat.own);
       record.opening = record.took.length;
       recorded = true;
-      const loop = await seat.loop(conversation, { fresh: true, view }, seat.own, start.about);
+      const loop = await seat.loop(conversation, start.resume === true ? { fresh: false } : { fresh: true, view }, seat.own, start.about, start.inbox);
       this.#held.set(id, held);
       this.#conversations.set(id, conversation);
       return {
@@ -525,10 +872,11 @@ class StandingRecord implements SessionRecord {
     });
   }
 
-  /** The seat held, settled at its open: a stretch an earlier process left `working` is marked `cut` before anything else reads the record. */
+  /** The seat held, settled at its open: a stretch an earlier process left `working` whose generation did not survive is marked `cut` before anything else reads the record. */
   async #hold(holdFor: HoldFor = "step"): Promise<HeldSeat> {
     const held = await this.#seats.hold(this.#owner, this.#settings(), holdFor);
     try {
+      this.#watch(held.seat);
       const state = stateOf(held.seat);
       state.settled ??= this.#settleOn(held.seat).then((settled) => void state.unanswered.push(...settled));
       await state.settled;
@@ -537,6 +885,13 @@ class StandingRecord implements SessionRecord {
       held.release();
       throw error;
     }
+  }
+
+  /** Ensures this session's `standing:<key>` conversation exists on `seat` and caches its key for unclaimed-generation routing. */
+  async #ensureConversation(seat: Seat): Promise<ConversationId> {
+    const conv = await seat.conversation(this.#conversationKey(), seat.own);
+    stateOf(seat).keys.set(conv, this.key);
+    return conv;
   }
 
   async #use<T>(work: (seat: Seat) => Promise<T>): Promise<T> {
@@ -554,15 +909,19 @@ class StandingRecord implements SessionRecord {
     return held !== undefined ? work(held.seat) : this.#use(work);
   }
 
-  /** Marks every stretch left `working` that no stretch of this process works on `cut`, at its conversation's last entry; one whose input was never laid gives back what it took. */
+  /** Marks every stretch left `working` that no stretch of this process works on `cut` when its conversation's generation did not survive `#recover()`; a surviving parked generation stays `working` so it can be taken up whole. */
   async #settleOn(seat: Seat): Promise<StretchRecord[]> {
     const live = stateOf(seat).live;
     const left = (await this.#stretches(seat)).filter((one) => one.status === "working" && !live.has(one.id));
     if (left.length === 0) return [];
+    const conversation = await seat.find(this.#conversationKey(), seat.own);
+    // A surviving generation left parked by a restart or orderly close keeps its stretch `working` so taking it up settles its `SubmissionSettled` waiters cleanly.
+    if (conversation !== undefined && (await seat.liveGeneration(conversation, seat.own)) !== undefined) return [];
     const last = await this.#lastEntry(seat);
     const laid = new Map<string, boolean>();
     for (const one of left) laid.set(one.id, await this.#laid(seat, one.from, last));
     const settled: StretchRecord[] = [];
+    const unlaid: { id: string; from: number }[] = [];
     await seat.harness.commit(async (tx) => {
       for (const one of left) {
         const doc = await tx.doc(STRETCH, one.id, plain(one));
@@ -570,13 +929,31 @@ class StandingRecord implements SessionRecord {
         if (stored.status !== "working") continue;
         doc.status = "cut";
         doc.last = Math.max(last, stored.from);
-        const kept = laid.get(one.id) === true ? stored : await this.#givingBack(tx, one.id, doc, stored);
+        const wasLaid = laid.get(one.id) === true;
+        const kept = wasLaid ? stored : await this.#givingBack(tx, one.id, doc, stored);
+        if (!wasLaid) unlaid.push({ id: one.id, from: stored.from });
         settled.push(stretchRecord({ ...kept, status: "cut" }));
       }
     }, seat.own);
+    // Return `rph.said` entries placed for a stretch that was cut before its first gate/request back to Pi's inbox passively, preserving FIFO order.
+    if (conversation !== undefined && unlaid.length > 0) {
+      const handle = await this.#conversation(seat, conversation);
+      const minFrom = Math.min(...unlaid.map((one) => one.from));
+      const entries = await entriesOf(handle, seat.own, minFrom);
+      const unlaidSaid = entries.flatMap((entry) => {
+        if (entry.id > last || entry.kind !== SAID) return [];
+        const data = saidDataOf(entry);
+        return data !== undefined ? [{ entryId: entry.id, data }] : [];
+      });
+      if (unlaidSaid.length > 0) {
+        const existing = await seat.queuedSaid(conversation, seat.own);
+        for (const one of existing) await seat.withdraw(one.submissionId);
+        await seat.omitEntries(conversation, unlaidSaid.map((one) => one.entryId), seat.own);
+        for (const one of unlaidSaid) await seat.admitSaid(conversation, one.data, { passive: true, requestId: `cut-back:${one.entryId}`, standalone: true });
+        for (const one of existing) await seat.admitSaid(conversation, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
+      }
+    }
     if (settled.length > 0) {
-      const conversation = await seat.find(this.#conversationKey(), seat.own);
-      if (conversation !== undefined) await seat.stop(conversation, seat.own);
       this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work stands, with the words each took once its input was laid, and each whose input was not gave its words back to the inbox.", { session: this.session, stretches: settled.map((one) => one.id) });
     }
     return settled;
@@ -587,7 +964,9 @@ class StandingRecord implements SessionRecord {
     const conversation = await seat.conversation(this.#conversationKey(), seat.own);
     // What was given to it while it worked is stored before its last entry is read.
     await seat.queued(conversation, seat.own);
-    const last = await this.#lastEntry(seat);
+    // If Pi's `concludeAnswer` already started the next generation in the same commit as this stretch's answer, stop before its first entry so the next stretch's `rph.said` inputs are not included in this stretch's `last`.
+    const live = await seat.liveGeneration(conversation, seat.own);
+    const last = live?.first !== undefined ? (live.first as number) - 1 : await this.#lastEntry(seat);
     const laid = await this.#laid(seat, this.#stretch(stretch, await seat.harness.snapshot(STRETCH, stretch, seat.own)).from, last);
     await seat.harness.commit(async (tx) => {
       const existing = await tx.doc(STRETCH, stretch, {});
@@ -603,62 +982,50 @@ class StandingRecord implements SessionRecord {
       }
       if (!laid || end?.givenBack === true) await this.#givingBack(tx, stretch, existing, stored);
     }, seat.own);
+    // When a stretch ended before any input was laid (and the caller did not opt to handle retry itself), abort any unrun live generation and return its placed `rph.said` entries passively to Pi's inbox.
+    if ((!laid || end?.givenBack === true) && end?.keepLive !== true && live !== undefined) {
+      const placed = await seat.placedSaidOf(conversation, live.inputs, seat.own);
+      await seat.harness.abortTask(live.taskId, seat.own);
+      await seat.harness.waitForTask(live.taskId, seat.own);
+      if (placed.length > 0) {
+        const existing = await seat.queuedSaid(conversation, seat.own);
+        for (const one of existing) await seat.withdraw(one.submissionId);
+        await seat.omitEntries(conversation, placed.map((one) => one.entryId), seat.own);
+        for (const one of placed) await seat.admitSaid(conversation, one.data, { passive: true, requestId: `back:${crypto.randomUUID()}`, standalone: true });
+        for (const one of existing) await seat.admitSaid(conversation, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
+      }
+    }
   }
 
-  /** Whether a stretch's input is in its work: the conversation holds an input written after `from`, its start, up to `last`. */
+  /** Whether a stretch's input is in its work: its gate ran (`rph.window`), it wrote a non-`rph.said` input, or its model answered after `from`, up to `last`. */
   async #laid(seat: Seat, from: number, last: number): Promise<boolean> {
     const entries = await entriesOf(await this.#conversation(seat, await seat.conversation(this.#conversationKey(), seat.own)), seat.own, from);
-    return entries.some((entry) => ownInput(entry) && entry.id <= last);
+    return entries.some((entry) => entry.id <= last && (entry.kind === "pi.assistant" || entry.kind === WINDOW_KEPT || (entry.kind !== SAID && ownInput(entry))));
   }
 
-  /**
-   * Gives back, in a commit, every item a stretch whose input was never laid took: each untaken again
-   * and among the items no stretch took, in the order given, so the next stretch takes it; the
-   * stretch's record then lists none of them, nor anything it was handed. Answers the record as it stands after.
-   */
-  async #givingBack(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], stretch: string, doc: JsonObject, stored: StoredStretch): Promise<StoredStretch> {
-    const back = new Set<string>();
-    for (const id of stored.took) {
-      const item = await tx.doc(ITEM, id, {});
-      if (this.#item(id, item).taken?.stretch !== stretch) continue;
-      delete item.taken;
-      back.add(id);
-    }
+  /** Marks a stretch as having given back what it took (no `rph.inbox` writes; Pi's `pi.inbox` holds returned words). */
+  async #givingBack(_tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], _stretch: string, doc: JsonObject, stored: StoredStretch): Promise<StoredStretch> {
     const { handed: _handed, ...rest } = stored;
-    const after: StoredStretch = { ...rest, took: stored.took.filter((id) => !back.has(id)), opening: 0, givenBack: true };
-    doc.took = after.took;
+    const after: StoredStretch = { ...rest, took: [], opening: 0, givenBack: true };
+    doc.took = [];
     doc.opening = 0;
     doc.givenBack = true;
     delete doc.handed;
-    if (back.size > 0) {
-      const index = await tx.doc(INDEX, this.key, null);
-      const read = this.#index(index);
-      const open = new Set([...read.open, ...back]);
-      index.open = read.inbox.filter((id) => open.has(id));
-    }
     return after;
   }
 
-  /** Marks items taken by a stretch, in a commit: each from the items no stretch took, and onto the stretch's record, whose list of what it took it answers. One taken already stays with the stretch that took it. */
+  /** Records taken item ids onto the stretch's record without writing legacy `rph.inbox` documents. */
   async #taking(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], ids: readonly string[], stretch: string): Promise<string[]> {
     const doc = await tx.doc(STRETCH, stretch, {});
     const took = [...this.#stretch(stretch, doc).took];
     if (ids.length === 0) return took;
-    const index = await tx.doc(INDEX, this.key, null);
-    const read = this.#index(index);
-    const taken = new Set<string>();
-    const at = this.#clock.now();
+    let added = false;
     for (const id of ids) {
-      if (!read.inbox.includes(id)) throw new Error(`Standing session ${this.session} was given no item ${id} to take.`);
-      const item = await tx.doc(ITEM, id, {});
-      if (this.#item(id, item).taken !== undefined) continue;
-      item.taken = { stretch, at };
+      if (took.includes(id)) continue;
       took.push(id);
-      taken.add(id);
+      added = true;
     }
-    if (taken.size === 0) return took;
-    index.open = read.open.filter((id) => !taken.has(id));
-    doc.took = took;
+    if (added) doc.took = took;
     return took;
   }
 

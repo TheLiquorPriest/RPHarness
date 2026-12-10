@@ -79,7 +79,7 @@ import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { RunAbout, Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
-import { folderBatches, type ReplyPicture, type TurnBatches, turnBatches, type TurnPictures, turnPictures } from "../durable/turns";
+import { type ReplyPicture, type TurnPictures, turnPictures } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
@@ -345,7 +345,7 @@ export interface OpenTurn {
   /** Settles once a view of it being written at `path` is. */
   written(path: string): Promise<void>;
   /** The agents its runs start (`limits.turn.agents`, counted with its own), the handles the sessions' pieces take in it, and the name each character is told by. */
-  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string> };
+  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string>; stretches: Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }> };
   /** Its reply's tools' work. */
   readonly reply: ReplyWork;
   /** Its own tools' ways: a lore entry read whole kept for the session, the scene's copy of the prompt map, the prompt as it carries it, and how its lead keeps its lore. */
@@ -423,7 +423,7 @@ export class Turn {
   /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
   #shared: SharedWindows | undefined;
   /** The count of the agents the turn's runs start, the handles the sessions' pieces take in it, and the names its characters are told by: its own team's and every team of a piece tagged with it while its run is open. */
-  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
+  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
   /** Its run is open: the pieces tagged with it are given what it lends them (`open`). Shut as what its runs spent is written. */
   #open = true;
   /** What it lends the pieces tagged with it while its run is open, made once. */
@@ -553,8 +553,6 @@ export class Turn {
   #opensAt = 0;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
-  /** The turn's `task` batches on its seat, written as they end. */
-  #batches: TurnBatches | undefined;
   #intentWritten = false;
   /** Each agent's window this turn (series 1.2's plan, its section 7.2): what it holds, and what it let go of, kept whole in the turn's cache. */
   #windows: Windows | undefined;
@@ -650,7 +648,7 @@ export class Turn {
       written: async (path) => {
         await this.#views?.written(path);
       },
-      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names },
+      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names, stretches: this.#teamShared.stretches },
       reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
@@ -724,7 +722,6 @@ export class Turn {
       if (cause === "restart" && this.#left) this.#keptAsLeft = true;
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
     }
-    await this.#batches?.settled();
     await this.#picturesKept?.settled();
     await this.#runs?.close();
     this.#seat?.release();
@@ -1147,9 +1144,6 @@ export class Turn {
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
     // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
     const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
-    // The turn's `task` batches, kept as each ends: in the session's database where its seat keeps it, else (a seat in memory) in the turn's folder; a run that goes on with one that ended unfinished is given those it kept.
-    if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.session, scope.turn, this.#resuming !== undefined, env.log);
-    else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     // The pictures for its reply, kept on its seat alone, given back to a run that goes on with the turn.
     if (this.#seat !== undefined) {
       this.#picturesKept = await turnPictures(this.#seat.seat, scope.session, scope.turn, this.#resuming !== undefined, env.log);
@@ -1207,7 +1201,6 @@ export class Turn {
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
       loops: this.#held().seat.teamLoops(this.scope.session),
-      ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
       standing,
       sharedWindows,
       chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
@@ -1675,15 +1668,26 @@ export class Turn {
       loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
-    const runner = new AgentRunner({ ...leadOptions, point, compaction: compactor, loop });
+    const inboxPart = await guidance.part(INBOX_PART);
+    // Check before `new AgentRunner(...)` resolves `Seat.#made` and unblocks any waking parked `listen` task.
+    const parkedListen = resuming !== undefined && (await seat.hasLiveTool(conversation, "listen", seat.own));
+    const runner = new AgentRunner({
+      ...leadOptions,
+      point,
+      compaction: compactor,
+      loop,
+      resumeParked: () => team.resumeParked(conversation),
+      cancelParked: (callId, tool, taskId, cp) => team.cancelParked(callId, tool, taskId, cp),
+      ...(inboxPart !== undefined ? { inboxPart } : {}),
+    });
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
-    const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);
+    const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause, conversation);
     let outcome: AgentOutcome | undefined;
     try {
       if (!this.#ended()) {
-        const heard = (await asLead?.waiting()) ?? [];
-        const waited = heard.length === 0 ? "" : inboxText(await guidance.part(INBOX_PART), heard.map(heardEntry));
+        const heard = parkedListen ? [] : ((await asLead?.waiting()) ?? []);
+        const waited = heard.length === 0 ? "" : inboxText(inboxPart, heard.map(heardEntry));
         if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
         const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
         const entry = { runner, work };
@@ -2907,6 +2911,8 @@ export class Turn {
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
       loop,
+      resumeParked: () => (loop.conversation !== undefined && this.#team !== undefined ? this.#team.resumeParked(loop.conversation) : Promise.resolve()),
+      cancelParked: (callId, tool, taskId, cp) => this.#team?.cancelParked(callId, tool, taskId, cp) ?? Promise.resolve(),
     });
     const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };

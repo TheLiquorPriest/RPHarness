@@ -11,6 +11,7 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-wor
 import type { Context } from "@earendil-works/chord/context";
 import { type Conversation, type EntryRecord, UserEntry } from "@earendil-works/pi-durable";
 import { isEmptyAnswer, type Joins } from "../loop/types";
+import { SAID } from "./said";
 
 /** What a start or a message of the runner's wrote: the messages, as model context. */
 export const INPUT = "rph.input";
@@ -113,6 +114,7 @@ export function messageOf(entry: EntryRecord, i: number): Message | undefined {
  * (`data.laid`: what the runner added before a request, or laid again from earlier work).
  */
 export function ownInput(entry: EntryRecord): boolean {
+  if (entry.kind === SAID) return true;
   const data = entry.data;
   return entry.kind === INPUT && !(typeof data === "object" && data !== null && !Array.isArray(data) && (data.fixed === true || data.laid === true));
 }
@@ -143,7 +145,7 @@ export function natural(entries: readonly EntryRecord[], continuations = false):
   }
   for (const entry of entries) {
     const model = entry.model ?? [];
-    if (entry.kind === INPUT || (continuations && entry.kind === UserEntry.kind)) {
+    if (entry.kind === INPUT || entry.kind === SAID || (continuations && entry.kind === UserEntry.kind)) {
       if (!ownInput(entry) && entry.kind === INPUT) continue;
       model.forEach((_, i) => {
         const message = messageOf(entry, i);

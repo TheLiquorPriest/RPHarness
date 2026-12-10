@@ -60,7 +60,7 @@ import { schemaVersion } from "./schema";
 import { KEYS, Seat } from "./seat";
 import { copyEarlier, EarlierChanged } from "./sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
-import { PICTURES, TURNS, turnKey } from "./turns";
+import { PICTURES, turnKey } from "./turns";
 import { cutPlaces, INPUT, messageOf, natural, placedOf, QUEUED, VIEW, type Item } from "./view";
 
 /** What the chat's database keeps of each earlier root, by the root: carried, or why not yet. */
@@ -914,10 +914,10 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
       const value = await earlier.harness.snapshot(INDEX, key, from);
       if (value !== undefined && places.has(`standing:${key}`)) index.set(key, value as unknown as JsonObject);
     }
-    for (const [kind, token] of [["rph.turn", TURNS], ["rph.turn-pictures", PICTURES], ["rph.inbox", ITEM], ["rph.stretch-window", WINDOW], ["rph.window-text", TEXT], ["rph.stretch", STRETCH]] as const) {
+    for (const [kind, token] of [["rph.turn-pictures", PICTURES], ["rph.inbox", ITEM], ["rph.stretch-window", WINDOW], ["rph.window-text", TEXT], ["rph.stretch", STRETCH]] as const) {
       for (const key of keys.get(kind) ?? []) {
         // A turn's records are kept by the root session they are for, which the earlier database was.
-        const to = token === TURNS || token === PICTURES ? turnKey(as, key) : key;
+        const to = token === PICTURES ? turnKey(as, key) : key;
         if ((await seat.harness.snapshot(token, to, own)) !== undefined) continue;
         let value = await earlier.harness.snapshot(token, key, from);
         if (value === undefined) continue;
@@ -930,7 +930,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
         }
         const kept = value;
         await commits.add(sizeOf(kept), async (tx, note) => {
-          put((await tx.doc(token as typeof TURNS, to, (token === ITEM || token === STRETCH ? {} : null) as never)) as JsonObject, kept);
+          put((await tx.doc(token as typeof PICTURES, to, (token === ITEM || token === STRETCH ? {} : null) as never)) as JsonObject, kept);
           note.documents.push({ kind, key: to });
         });
       }
@@ -941,18 +941,17 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
         note.documents.push({ kind: INDEX.definition.kind, key });
       });
     }
-    // A job's run the earlier build left live: a new task of the job, holding the batches its task there had kept, and its first agent's work, a piece at a time, in the conversation the task owns. The task waits for the job's runner, which nothing starts before the carry has ended, and a carry a kill cut stops it and takes it out (`cleaned`).
+    // A job's run the earlier build left live: a new task of the job, and its first agent's work, a piece at a time, in the conversation the task owns. The task waits for the job's runner, which nothing starts before the carry has ended, and a carry a kill cut stops it and takes it out (`cleaned`).
     for (const id of keys.get("rph.job") ?? []) {
       const kept = await earlier.harness.snapshot(JOBS, id, from);
       const task = kept !== undefined ? await earlier.harness.getTask(kept.task as TaskId, from) : undefined;
       const state = task?.state;
       if (kept === undefined || state === undefined || state.status === "terminal" || state.status === "completing" || !(await free(`job:${id}`))) continue;
-      const batches = isObject(state.checkpoint) ? state.checkpoint["batches"] : [];
       const definition = jobTask(seat);
       const anchor = new Target(`job:${id}`);
       let owned: ConversationId | undefined;
-      await commits.add(sizeOf(batches), async (tx, note) => {
-        const made = await tx.createTask(definition, { job: id, batches: (Array.isArray(batches) ? batches : []) as never }, { ownership: { kind: "conversation" }, conversationId: await anchor.in(seat, tx, note) });
+      await commits.add(64, async (tx, note) => {
+        const made = await tx.createTask(definition, { job: id }, { ownership: { kind: "conversation" }, conversationId: await anchor.in(seat, tx, note) });
         owned = (await tx.createConversation({ ownership: { kind: "task", taskId: made } })).id;
         const doc = await tx.doc(JOBS, id, { task: made, conversation: owned });
         doc.task = made;

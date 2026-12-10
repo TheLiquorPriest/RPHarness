@@ -401,8 +401,9 @@ What a host gives for them:
   under that name where it was laid, the newest as `given:<name>` and each earlier one as a thing of
   its own, `earlier:<n>:given:<name>`. A block without it is a state: a newer copy takes the place of
   the one before.
-- The `store` port keeps the chat's standing keys and the words said to a turn's lead while no run of
-  it works, under `standing/<chat>/`.
+- The `store` port keeps the chat's standing keys under `standing/<chat>/` (words said to standing
+  sessions and to a turn's lead between runs live as `rph.said` input submissions in the chat's
+  database; any untaken pre-patch lead inbox items under `standing/<chat>/` are read once).
 
 What every host sees, whether or not it gives the ports: every record's agent carries `agentLane`
 and `tier` from its definition, and `key` on a standing session's own agent and on a turn's lead
@@ -467,7 +468,7 @@ too where the case made it; the case fails if any is left, and holds nothing mor
 So a disk, a path or a lock of yours that breaks SQLite where you keep databases is found by the
 kit. A host that gives no `durable` port is not asked for it.
 
-Then it plays the harness over the whole host, in three parts, each case on a host made again over a
+Then it plays the harness over the whole host, in six parts, each case on a host made again over a
 place of its own holding the play seed (`kitPlaySeed()`: the kit's chat, RPH's shipped files as its
 shipped level, the kit's agent definitions at the global level, and `cast`, the characters the chat
 keeps). Lay it as you lay `KIT_SEED`. Where your shipped level has its own copy of a file the seed
@@ -495,6 +496,15 @@ either the name or your id to reach it.
   stretch made, wrote in and spoke into found whole after one; the chat's windows kept in your
   `Places.windows`; a scene's window read as the line stands; the reply as the window `reply` under
   the reply tools; `window:<name>` given to a member and not to another.
+- `approvals`: a call on a lane set to Confirm asks the host once by id, runs on the user's answer
+  and settles; a stop while waiting takes the question down; a job's question outlives a restart.
+- `waits`: a turn's pending approval outlives a restart, asked again by the same id and run once on
+  the owner's yes; a turn cut mid-call stays parked (`resumable` with `parked: true`, shown in
+  `live.waiting`) and is taken up whole on resume; a session's pause is preserved across a restart
+  with no model call until let go; and a lead's `say` with `wait: true` cut mid-wait is answered by
+  the standing session's piece across a restart.
+- `start`: three turns of a lead keep their cached start across calls and turns, with tools in the
+  same order every turn.
 
 Every run of the kit, whole or of one part, also plays a turn whose first model call's stream drops:
 the call is made again inside the same run, as Pi's retries make it, and the turn's reply is

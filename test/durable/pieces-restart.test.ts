@@ -121,7 +121,7 @@ if (process.env.PIECES_CHILD !== undefined) {
     }
   });
 
-  test.failing("a restart with a piece's helper at work: the helper goes on from its own work on its session's seat, and its answer reaches its session (fails today: a piece's helper runs in memory in the piece's own run, and the restart ended it)", async () => {
+  test("a restart with a piece's helper at work: the helper goes on from its own work on its session's seat, and its answer reaches its session", async () => {
     const { s, asked } = await wentOn();
     try {
       expect(asked.scribe.length).toBeGreaterThan(0);

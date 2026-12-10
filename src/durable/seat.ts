@@ -811,8 +811,10 @@ export class Seat {
         continue;
       }
       if (task.record.kind !== "pi.tool") continue;
-      const checkpoint = task.record.state.checkpoint as { phase?: unknown } | undefined;
-      if (checkpoint?.phase === "parked") parkedTools.set(task.record.id, task);
+      const checkpoint = task.record.state.checkpoint as { phase?: unknown; replay?: unknown; checkpoint?: unknown } | undefined;
+      if (checkpoint?.phase === "parked" || (checkpoint?.phase === "execute" && checkpoint.replay === "safe" && checkpoint.checkpoint !== undefined)) {
+        parkedTools.set(task.record.id, task);
+      }
     }
     const awaitedByParked = (conversation: ConversationId): boolean => {
       const owner = owners.get(conversation);
@@ -1722,8 +1724,9 @@ export class Seat {
       if (task.record.kind !== "pi.tool" || task.record.conversationId !== conversation) continue;
       const status = task.record.state.status;
       if (status === "terminal" || status === "completing") continue;
-      const cp = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
-      if (cp?.phase !== "parked" || typeof cp.checkpoint !== "object" || cp.checkpoint === null || Array.isArray(cp.checkpoint)) continue;
+      const cp = task.record.state.checkpoint as { phase?: unknown; replay?: unknown; checkpoint?: unknown } | undefined;
+      const isParked = cp?.phase === "parked" || (cp?.phase === "execute" && cp.replay === "safe");
+      if (!isParked || typeof cp?.checkpoint !== "object" || cp.checkpoint === null || Array.isArray(cp.checkpoint)) continue;
       const input = task.record.input as { kind?: unknown; callId?: unknown; call?: { id?: unknown } };
       const callId = input.kind === "nested" ? (typeof input.call?.id === "string" ? input.call.id : "") : typeof input.callId === "string" ? input.callId : "";
       out.push({ taskId: task.record.id, callId, checkpoint: cp.checkpoint as JsonObject });

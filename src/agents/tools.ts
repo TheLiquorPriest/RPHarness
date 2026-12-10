@@ -161,6 +161,7 @@ export function delegate(work: TeamWork, own: ToolText | undefined): OwnTool {
     name: "delegate",
     family: "agents",
     tier: "read",
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf(
       {
@@ -238,6 +239,7 @@ export function task(work: TeamWork, own: ToolText | undefined): OwnTool {
     name: "task",
     family: "agents",
     tier: "read",
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ shared: { type: "string" }, together: { type: "boolean" }, agent: { type: "string" }, pieces: { type: "array", items: piece } }, ["pieces"], own),
     run: (args, ctx) => {
@@ -281,6 +283,7 @@ export function agentMessage(work: TeamWork, own: ToolText | undefined): OwnTool
     touches: (args, agent, callId) => work.named("agent", text(fieldsOf(args), "agent") ?? "", agent, callId),
     family: "agents",
     tier: "read",
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

@@ -48,6 +48,11 @@ fork_other: {{agent}} was not started: a fork is of your own definition, {{defin
 fork_none: {{agent}} was not started as a fork: there is no work of yours for it to start from.
 fork_plays: {{agent}} was not started as a fork: a fork is you at work on a piece, and you play nobody, so it cannot play {{asked}}. Leave fork out to start an agent that plays {{asked}}.
 plays_held: {{agent}} was not started: you play {{plays}}, so what you start plays {{plays}} too, not {{asked}}.
+started_as_own: You play {{plays}}, so {{agent}} was started as an instance of your own definition, playing {{plays}}, and not as {{asked}}.
+started: {{#one}}{{names}} has started{{/one}}{{^one}}{{count}} have started: {{names}}{{/one}}. You go on meanwhile: each answer comes back as words said to you, and listen with until waits for those you name.
+started_not: {{#name}}{{name}}: {{/name}}{{agent}} could not start: {{why}} The others started.
+helper_answer: {{agent}}{{#name}} ({{name}}){{/name}}, which you started, has ended, and answers:
+helper_failed: {{agent}}{{#name}} ({{name}}){{/name}}, which you started, did not finish: {{#stopped}}it was stopped{{/stopped}}{{#limit}}it reached one of its limits{{/limit}}{{#failed}}its work failed{{#why}}: {{why}}{{/why}}{{/failed}}{{#cut}}a restart cut it off{{/cut}}.{{#wrote}} What it last wrote: {{wrote}}{{/wrote}}
 fork_here: This is the call that started you, a fork of the agent that made it. What follows is your own task.
 fork_elsewhere: This call's answer went to the agent that made it, not to you.
 read: {{agent}} read what you asked about and answers:

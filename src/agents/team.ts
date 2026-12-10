@@ -199,6 +199,10 @@ export interface TeamDeps {
   hooks?: Hooks;
   /** Each agent's window this run (series 1.2's plan, its section 7.2): every agent the team makes has one, over its brief; and a start may hand over a thing of its caller's by its name there. None: no agent has one. */
   windows?: Windows;
+  /** Whether agents started in this run are eligible for deferred provider execution (detached background jobs and work owed with no open turn). Never set for foreground turns or talks. */
+  deferred?(): boolean;
+  /** Pauses the run's clock while an agent waits for a deferred provider answer. */
+  pauseClock?(): () => void;
   /** The runner of an agent of the run the team did not make (the lead, a job's first agent), which a fork of it starts from; none: such an agent has no fork. */
   runnerOf?(agent: AgentRef): AgentRunner | undefined;
   /**
@@ -1223,6 +1227,10 @@ export class Team implements TeamWork {
       model: model.model,
       streamFn: model.streamFn,
       ...(model.next !== undefined ? { next: model.next } : {}),
+      ...(model.canDefer === true ? { canDefer: true } : {}),
+      ...(connection.choice.deferred !== undefined ? { agentDeferred: connection.choice.deferred } : {}),
+      ...(d.deferred?.() === true ? { deferred: true } : {}),
+      ...(d.deferred?.() === true && d.pauseClock !== undefined ? { pauseClock: d.pauseClock } : {}),
       connection: connection.label,
       session,
       thinkingLevel: model.thinkingLevel,
@@ -1442,9 +1450,14 @@ export class Team implements TeamWork {
     const theirs = source.options.describe;
     const describe: DescribeMessage = (message, made) => (message === briefMessage || message === briefLaid || theirs === undefined ? own(message, made) : (theirs(message, made) ?? own(message, made)));
     // Its caller's loop is its caller's conversation, whose run is the call that starts it: a fork on it would wait on that call for good. It gets its own below.
-    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, loop: _loop, ...same } = source.options;
+    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, canDefer: _canDefer, agentDeferred: _agentDeferred, deferred: _deferred, pauseClock: _pauseClock, loop: _loop, ...same } = source.options;
+    const defer = d.deferred?.() === true;
     const options: Omit<RunnerOptions, "loop"> = {
       ...same,
+      ...(model.canDefer === true ? { canDefer: true } : {}),
+      ...(connection.choice.deferred !== undefined ? { agentDeferred: connection.choice.deferred } : {}),
+      ...(defer ? { deferred: true } : {}),
+      ...(defer && d.pauseClock !== undefined ? { pauseClock: d.pauseClock } : {}),
       agent: ref,
       session,
       cacheSession: cacheSession ?? source.options.session,

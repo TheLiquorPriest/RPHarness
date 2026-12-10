@@ -513,6 +513,80 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
+  /** Whether Pi Durable's record on the chat's seat holds any live generation or queued waking words tagged with `turn`. */
+  async hasLiveTurnWork(user: string, chat: string, turn: string): Promise<boolean> {
+    if (this.#seats.ended) return false;
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return false;
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
+      throw error;
+    }
+    try {
+      return await held.seat.hasLiveTurnWork(turn, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Stops every live or parked generation on the chat's seat tagged with `turn` through Pi Durable. */
+  async stopTurnParked(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean }): Promise<boolean> {
+    if (this.#seats.ended) return false;
+    const owner = this.#owner(user, chat, "_");
+    if (!existsSync(await placeOf(this.#port, owner))) return false;
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
+      throw error;
+    }
+    try {
+      return await held.seat.stopTurnGenerations(turn, held.seat.own, options);
+    } finally {
+      await held.letGo();
+    }
+  }
+
+  /** Surviving parked run (`fromRestart`) on `standing:<key>` after a restart, if any. */
+  async standingRestartRun(user: string, chat: string, key: SessionKey): Promise<SubmissionId | undefined> {
+    if (this.#seats.ended) return undefined;
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return undefined;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv === undefined) return undefined;
+      return await held.seat.fromRestart(conv, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  /** Latest stretch record of `standing:<key>` caused by `jobId`, if any (used after restart to detect already-finished standing jobs). */
+  async standingJobStretch(user: string, chat: string, key: SessionKey, jobId: string): Promise<StretchRecord | undefined> {
+    if (this.#seats.ended) return undefined;
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return undefined;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const index = await held.seat.harness.snapshot(INDEX, key, held.seat.own);
+      const ids = Array.isArray(index?.["stretches"]) ? (index["stretches"] as string[]) : [];
+      for (let i = ids.length - 1; i >= 0; i -= 1) {
+        const snap = await held.seat.harness.snapshot(STRETCH, ids[i]!, held.seat.own);
+        if (snap === undefined) continue;
+        const cause = snap["cause"] as Record<string, unknown> | undefined;
+        if (cause !== undefined && cause["job"] === jobId) return stretchRecord(snap as unknown as StoredStretch);
+      }
+      return undefined;
+    } finally {
+      held.release();
+    }
+  }
+
   /**
    * Each stretch of the standing sessions `keys` with where its agent ran and as whom, as its record
    * says (`StretchRecord.ran`; none on a stretch an earlier build recorded): read alone, settling

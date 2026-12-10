@@ -640,6 +640,8 @@ export type TraceEvent =
    * window keeps the part's newest text.
    */
   | { kind: "window_changed"; window: string; life: "turn" | "scene" | "chat"; op: "made" | "opened" | "closed" | "wrote" | "edited" | "locked" | "amended" | "said" | "members"; part?: string; version?: number; reason?: string; length?: number; file?: string; members?: { added?: { who: string; as: "owner" | "writer" | "reader" }[]; removed?: string[] }; by?: "owner"; callId?: string }
+  /** Every piece of work tagged with `turn` (the lead's close, woken standing sessions, and work owed) has ended. */
+  | { kind: "turn_settled"; turn: string }
   /** The run ended. */
   | { kind: "run_ended"; outcome: RunOutcome };
 

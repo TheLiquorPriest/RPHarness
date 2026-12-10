@@ -212,12 +212,15 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
   const at = view.entries.findIndex((entry, idx) => entry.kind === SystemEntry.kind && (head === undefined || entry.id > head) && view.contributions[idx]?.some((message) => message.role === "system") === true);
   const baseline = at < 0 ? undefined : view.contributions[at]?.find((message): message is SystemMessage => message.role === "system");
   const baselineAt = baseline === undefined ? -1 : inOrder.indexOf(baseline);
+  const entryIndex = new Map(view.entries.map((entry, idx) => [entry.id, idx]));
   /** Whether `inOrder[i]` is an unedited `rph.said` entry, returning its entry and parsed `SaidData`. */
   const rawSaidAt = (i: number): { entry: EntryRecord; data: SaidData; message: Message } | undefined => {
     const src = sources[i];
     if (src === undefined || !("entry" in src)) return undefined;
     const entry = entries.get(src.entry);
     if (entry?.kind !== SAID || entry.model?.length !== 1) return undefined;
+    const idx = entryIndex.get(entry.id);
+    if (idx === undefined || view.contributions[idx]?.length !== 1) return undefined;
     const msg = inOrder[i]!;
     if (sentOf(msg) !== sentOf(entry.model[0]!)) return undefined;
     const data = saidDataOf(entry);

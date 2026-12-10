@@ -381,6 +381,8 @@ export interface Work {
   done: Promise<AgentOutcome>;
   /** Stops the work where it stands. Nothing further is emitted but the agent's end. */
   stop(): void;
+  /** Lets any in-flight call and its tool writes finish, then stops before the next model request (4.45 (d)). */
+  stopAtNextRequest?(): void;
 }
 
 type Halt = { status: "stopped" } | { status: "limit"; hit: LimitHit };
@@ -563,6 +565,10 @@ interface Stint {
   overflowEarlier?: { rescued: boolean; refused: string; failure: CallFailure; stop?: string };
   last?: AssistantMessage;
   timer?: unknown;
+  /** Stop at the next request (`Work.stopAtNextRequest`): let any in-flight call finish, then halt at `#gate`. */
+  stopNext?: boolean;
+  /** True while parked in `#held` before a request, so `stopAtNextRequest` halts immediately without stalling. */
+  waitingAtGate?: boolean;
 }
 
 export class AgentRunner {
@@ -757,7 +763,7 @@ export class AgentRunner {
   #heldAt(): GateHold | undefined {
     const stint = this.#stint;
     const run = this.#o.trace.hold;
-    if (stint === undefined || run === undefined || stint.halt !== undefined) return undefined;
+    if (stint === undefined || run === undefined || stint.halt !== undefined || stint.stopNext === true) return undefined;
     const hold = run.held ? run : run.agent?.(this.agent, this.#o.trace.scope);
     if (hold === undefined || !hold.held) return undefined;
     const call = this.#calls + 1;
@@ -965,7 +971,14 @@ export class AgentRunner {
     });
     if (stint.timeBudget !== undefined) this.#resumeRunTimer(stint);
     void this.#drive(stint, first);
-    return { done: promise, stop: () => this.#halt(stint, { status: "stopped" }) };
+    return {
+      done: promise,
+      stop: () => this.#halt(stint, { status: "stopped" }),
+      stopAtNextRequest: () => {
+        stint.stopNext = true;
+        if (stint.waitingAtGate === true) this.#halt(stint, { status: "stopped" });
+      },
+    };
   }
 
   /**
@@ -1324,6 +1337,10 @@ export class AgentRunner {
   async #gate(): Promise<void> {
     const stint = this.#stint;
     try {
+      if (stint !== undefined && stint.stopNext === true && stint.halt === undefined) {
+        this.#halt(stint, { status: "stopped" });
+        return;
+      }
       // The tools its requests declare are its loop's, as its engine resolves them; they never change over its life.
       if (!this.#declared && this.#pi.declared !== undefined) {
         if (this.#loopOpening.first) {
@@ -1444,7 +1461,12 @@ export class AgentRunner {
     if (hold.held) {
       const since = this.#clock.now();
       this.#emit(stint, { kind: "paused", call });
-      await hold.until(stint.stopped.signal);
+      stint.waitingAtGate = true;
+      try {
+        await hold.until(stint.stopped.signal);
+      } finally {
+        stint.waitingAtGate = false;
+      }
       if (stint.halt !== undefined) return;
       this.#emit(stint, { kind: "resumed", call, ms: this.#clock.now() - since });
     }
@@ -3051,6 +3073,11 @@ export class AgentRunner {
     // call of it is answered and no run ends on it. `#drive` goes on from before it.
     if (stint.cut !== undefined) return { action: "end" };
     if (message.stopReason === "error" || message.stopReason === "aborted") return undefined;
+    if (stint.stopNext === true && stint.halt === undefined) {
+      stint.halt = { status: "stopped" };
+      stint.halted.resolve();
+      return { action: "end" };
+    }
     if (stint.halt !== undefined || stint.asked !== undefined) return { action: "end" };
     // The answers the agent waits for (`interrupt: always`) come in before its next call; a stop does not wait on them.
     const waited = [...stint.judging].filter((judgment) => judgment.wait);

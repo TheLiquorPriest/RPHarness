@@ -32,7 +32,7 @@
 // writes after the close.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, EntryId, SubmissionId, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
+import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent, Usage } from "../contract";
 import { heardOfSaid, inboxItemOf, type SaidData } from "../durable/said";
 import type { HelperReporterInput } from "../durable/helpers";
 import { outsideCall } from "../durable/seat";
@@ -108,6 +108,8 @@ export interface StandingDeps {
   holds: Holds;
   /** The model layer told a stretch's session ended, as a sub-agent's is, so no warm read runs between its stretches; one its maker keeps warm after it (`MadeStretch.warmAfter`) is that maker's to end. */
   ended?(user: string, session: string): void;
+  /** Called once a stretch tagged with a turn ends (after its own run ends), so the harness can persist post-release scratch and check whether the turn has settled (`4.45 (b)`). */
+  onStretchEnded?(scope: Scope): Promise<void>;
 }
 
 /** The turn of words said before the chat played any: on every line, before every turn. */
@@ -128,6 +130,11 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Whether an inbox item carries direct owner words (`LiveApi.tell`), as opposed to a turn's standing-lead wake (which carries the turn's cause). */
+function isOwnerWords(item: { from: Speaker; cause?: unknown }): boolean {
+  return "owner" in item.from && item.cause === undefined;
+}
+
 /** A cause as this process keeps it: its run (once the run has ended, only what the words that still carry it need), what of it waits and what of it works. */
 interface CauseState {
   run: CauseRun;
@@ -139,6 +146,7 @@ interface CauseState {
   /** How many stretches of each session it began: a handle names one stretch. */
   readonly nth: Map<SessionKey, number>;
   stopped: boolean;
+  ended?: boolean;
 }
 
 /** A stretch at work. */
@@ -148,12 +156,16 @@ interface Stretch {
   /** The turn it is tagged with: the turn its waking words were said under. */
   readonly turn: string;
   readonly began: number;
-  /** The cause that began it, whose words woke it; the words it says carry it. */
+  /** The cause that began it, whose words woke it; the words it says carry it unless owner words overrode its onward cause. */
   readonly cause: CauseState;
+  /** Owner-originated onward cause when this stretch took owner words beside a turn's words (4.45 (d)): onward words carry this so woken sessions do not stall on a turn that ended at a limit. */
+  onwardCause?: CauseState;
   /** Every cause it counts to: the one that began it, and those of the words it took. */
   readonly causes: Set<CauseState>;
   /** The run it is run by, once it is made: its own, or the job's whose agent's session it is. */
   run?: CauseRun;
+  /** The stretch's team, once made: reached by `stopAtNextRequest`. */
+  team?: StretchTeam;
   readonly session: string;
   ref?: AgentRef;
   runner?: AgentRunner;
@@ -320,6 +332,8 @@ interface Words {
   answer?: boolean;
   /** Deterministic requestId for idempotent Pi submission admission. */
   requestId?: string;
+  /** Pre-allocated item id (used by `wakeLead` so its waiter is registered before admission). */
+  id?: string;
 }
 
 /** Words kept for a lead between its runs (legacy pre-patch store format, read once for migration). */
@@ -339,11 +353,18 @@ export class Standing implements StandingApi {
   #closed = false;
   /** What was begun here that no caller waits for, until it ends: `close` waits for each. */
   readonly #going = new Set<Promise<unknown>>();
+  /** Waiters for standing-lead stretches (`wakeLead`), keyed by the waking item id. */
+  readonly #leadWaiters = new Map<string, (end: { status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }) => void>();
 
   constructor(deps: StandingDeps) {
     this.#d = deps;
     this.#d.records?.onWake?.((user, chat, key, taskId) => this.#onGeneration(user, chat, key, taskId));
     this.#d.records?.onSurvivingHelper?.((user, chat, helper) => this.#onSurvivingHelper(user, chat, helper));
+  }
+
+  /** The session records port, for job restart recovery of standing sessions. */
+  get records(): SessionRecords | undefined {
+    return this.#d.records;
   }
 
   // ---------------------------------------------------------------- routing
@@ -1241,7 +1262,7 @@ export class Standing implements StandingApi {
         this.#pulse();
         return { id: item.id, became: "inbox" };
       }
-      const preId = this.#d.ids();
+      const preId = words.id ?? this.#d.ids();
       words.waiter?.items.add(preId);
       if (words.wake) {
         if (untold !== undefined) chat.untold.set(preId, untold);
@@ -1331,10 +1352,13 @@ export class Standing implements StandingApi {
     return false;
   }
 
-  /** The cause words are said under: the one the call names, else the speaker's stretch's or lead's. */
+  /** The cause words are said under: the one the call names, else the speaker's stretch's (its owner-originated onward cause if it took owner words) or lead's. */
   #causeOf(chat: ChatState, say: Say): CauseState | undefined {
     if (say.cause !== undefined) return this.#causes.get(say.cause.ids.run);
-    if ("key" in say.from) return chat.sessions.get(say.from.key)?.stretch?.cause ?? chat.leads.get(say.from.key)?.cause;
+    if ("key" in say.from) {
+      const stretch = chat.sessions.get(say.from.key)?.stretch;
+      return (stretch?.onwardCause ?? stretch?.cause) ?? chat.leads.get(say.from.key)?.cause;
+    }
     return undefined;
   }
 
@@ -1431,16 +1455,17 @@ export class Standing implements StandingApi {
       let hasStoppedCauseOnly = true;
       for (const one of dataList) {
         if (!one.wake) continue;
-        if ("owner" in one.from) {
+        if (isOwnerWords(one)) {
           hasOwnerWake = true;
           hasStoppedCauseOnly = false;
           continue;
         }
         const local = session.waking.get(one.id)?.cause ?? (one.cause !== undefined ? this.#causes.get(one.cause.run) : undefined);
-        if (local !== undefined && !local.stopped && !local.run.signal.aborted) {
+        const turnStopped = one.cause !== undefined && one.cause.job === undefined && chat.over.get(one.turn)?.stopped === true;
+        if (local !== undefined && !local.stopped && !local.run.signal.aborted && !turnStopped) {
           wakerCause ??= local;
           hasStoppedCauseOnly = false;
-        } else if (local === undefined) {
+        } else if (local === undefined && !turnStopped) {
           hasStoppedCauseOnly = false;
         }
       }
@@ -1516,6 +1541,7 @@ export class Standing implements StandingApi {
     if (cause === undefined) return;
     cause.pending.delete(item);
     this.#itemCause.delete(item);
+    this.#pruneCause(cause);
   }
 
   /** One stretch, from its start on its line to its end and its answers, in a run of its own, or in the job's run where the job is its session's work. */
@@ -1524,7 +1550,7 @@ export class Standing implements StandingApi {
     session: Session,
     pick: { turn: string; session: string; cause?: CauseState },
     piRun?: { runKey: SubmissionId; items: InboxItem[]; entryIds: EntryId[]; data: SaidData[]; resume: boolean },
-  ): Promise<void> {
+  ): Promise<SayAnswer> {
     const record = await session.record;
     // Tagged with the turn its waking words were said under, whoever woke it and whenever it begins.
     const { turn } = pick;
@@ -1533,7 +1559,7 @@ export class Standing implements StandingApi {
     if (piRun === undefined) {
       const onLine = new Set(items.map((item) => item.id));
       for (const id of [...session.waking.keys()]) if (!onLine.has(id)) this.#unwake(session, id);
-      if (!items.some((item) => item.wake)) return;
+      if (!items.some((item) => item.wake)) return { kind: "answered", by: session.key, stretch: "", status: "nothing_to_answer", words: "" };
     }
     // The host is asked with no turn where the stretch's is before any turn: the chat has played none.
     const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : { user: chat.user, chat: chat.chat, session: record.session, turn };
@@ -1571,7 +1597,23 @@ export class Standing implements StandingApi {
         begun.record.id,
       );
     }
-    const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, halt: new AbortController(), took: [], waitedItems: new Set((piRun?.data ?? []).filter((one) => one.waits === true).map((one) => one.id)), callers: new Map(), wokenBy: new Set(), cold: false };
+    const stretch: Stretch = {
+      id: begun.record.id,
+      key: session.key,
+      turn,
+      began: begun.record.began,
+      cause,
+      ...(job === undefined && wakerCause !== undefined && items.some(isOwnerWords) ? { onwardCause: this.#ownCause(this.#d.ids(), where) } : {}),
+      causes: new Set([cause]),
+      session: record.session,
+      stopped: false,
+      halt: new AbortController(),
+      took: [],
+      waitedItems: new Set((piRun?.data ?? []).filter((one) => one.waits === true).map((one) => one.id)),
+      callers: new Map(),
+      wokenBy: new Set(),
+      cold: false,
+    };
     cause.stretches.add(stretch);
     session.stretch = stretch;
     // Begun as the harness closed: it ends stopped before its agent works.
@@ -1598,11 +1640,12 @@ export class Standing implements StandingApi {
         team = job(session.key);
       } else {
         // A run that cannot be made fails the stretch as a failure before its input does: recorded failed with its cause, its words given back to its inbox and woken again once.
-        own = await this.#d.ownerRun(where, session.key, definition, { id: ownId(), cause: () => cause.handle, ...(wakerCause?.run.ids.job !== undefined ? { job: wakerCause.run } : {}) });
+        own = await this.#d.ownerRun(where, session.key, definition, { id: ownId(), cause: () => (stretch.onwardCause ?? cause).handle, ...(wakerCause?.run.ids.job !== undefined ? { job: wakerCause.run } : {}) });
         run = own;
         team = own.team(session.key);
       }
       stretch.run = run;
+      stretch.team = team;
       // Its place in the chat's line, in line where none is free: a stop takes it out of the line. A stretch of a job's own session waits there with the job's time held.
       const places = run.places?.();
       if (places !== undefined) {
@@ -1644,7 +1687,7 @@ export class Standing implements StandingApi {
         ...(inboxPart !== undefined ? { inboxPart } : {}),
         onExternalSaid,
       };
-      const made = await this.#make(team, wakerCause, session.key, start);
+      const made = await this.#make(team, wakerCause, run, session.key, start);
       if (!("runner" in made)) {
         // Its agent could not be made: why is its failure's cause, on its record and in its run's outcome; it said nothing, and whoever waits on it is told it failed.
         const why = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -1652,7 +1695,7 @@ export class Standing implements StandingApi {
         await record.end(stretch.id, "failed", { usage: emptyUsage(), words, ...(failure !== undefined ? { error: failure } : {}), ...(piRun !== undefined ? { keepLive: true as const } : {}) });
         ended = "failed";
         if (own !== undefined) outcome = { status: "failed", released: false, error: { code: "failed", ...(failure !== undefined ? { detail: failure } : {}) }, usage: emptyUsage() };
-        return;
+        return { kind: "answered", by: session.key, stretch: stretch.id, status: "failed", words };
       }
       stretch.ref = made.ref;
       if (own !== undefined) about = () => ({ run: ownId(), what: "stretch", scope: where, agent: made.ref });
@@ -1667,7 +1710,7 @@ export class Standing implements StandingApi {
         chat.untold.delete(item.id);
       }
       // It does not work where the run that binds it was stopped before its agent's first request: the job whose words woke it, or its turn, while that run is open; once its turn's run has ended, where that run ended on a stop and every word that woke it is a turn's own work. Those carry the turn's run's cause: its agents', and those of every piece its words woke, whose own words carry it on. The owner's words, and all they go on to wake, carry causes of their own: where they woke it, it works, whatever else it takes and however any turn ended; so does one a job's words woke.
-      const ofTurn = wakerCause?.run.tags === true && [...wakings.values()].every((waking) => waking.cause?.run.tags === true);
+      const ofTurn = wakerCause?.run.tags === true && !items.some(isOwnerWords) && [...wakings.values()].every((waking) => waking.cause?.run.tags === true);
       if (own !== undefined && this.#binding(chat, own, turn, ofTurn)?.stopped === true) this.#stopStretch(stretch);
       // The owner's pause of the session that a restart came after is in before its agent's first request.
       await this.#d.holds.ready(chat.user);
@@ -1677,7 +1720,7 @@ export class Standing implements StandingApi {
         else {
           stretch.work = made.runner.start({ resume: true }, { given: made.given, sent: made.sent, resumed: true, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
           const done = await stretch.work.done;
-          if (stretch.left === true) return;
+          if (stretch.left === true) return { kind: "off", why: "stopped" };
           status = done.status;
           words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
           Object.assign(usage, done.usage);
@@ -1709,7 +1752,7 @@ export class Standing implements StandingApi {
           if (hit !== undefined) made.runner.limit(hit);
           const done = await stretch.work.done;
           // Left by RPH's orderly stop: its run stays parked in its session's database, its record at work, as a restart leaves it; nothing of its end is written or told here.
-          if (stretch.left === true) return;
+          if (stretch.left === true) return { kind: "off", why: "stopped" };
           // Refused for its size as its first request was about to go: its input was taken out of its work, and what it took goes back to the inbox for its next piece.
           if (done.tooLarge !== undefined) givenBack = true;
           // As its work ended: a stop that reached it once its agent's work had ended whole stopped nothing of it.
@@ -1744,7 +1787,18 @@ export class Standing implements StandingApi {
       // Its stop's signal ends any wait for a place it was in line for again.
       stretch.halt.abort();
       session.stretch = undefined;
-      for (const one of stretch.causes) one.stretches.delete(stretch);
+      for (const one of stretch.causes) {
+        one.stretches.delete(stretch);
+        this.#pruneCause(one);
+      }
+      if (wakerCause === undefined) {
+        cause.ended = true;
+        this.#pruneCause(cause);
+      }
+      if (stretch.onwardCause !== undefined) {
+        stretch.onwardCause.ended = true;
+        this.#pruneCause(stretch.onwardCause);
+      }
       // Its maker let go of the session it kept warm while it worked: with it over, the model layer is told the session ended.
       if (stretch.cold && !endedWithIt) this.#d.ended?.(chat.user, record.session);
       const finalStatus = ended ?? status;
@@ -1780,12 +1834,24 @@ export class Standing implements StandingApi {
         // Non-Pi fallback retry for `FakeRecord` unit tests.
         this.#again(session, stretch, wakings);
       }
+      for (const item of stretch.took) {
+        const waiter = this.#leadWaiters.get(item.id);
+        if (waiter !== undefined) {
+          this.#leadWaiters.delete(item.id);
+          waiter({ status: stretch.left === true ? "stopped" : finalStatus, words, ...(failure !== undefined ? { error: failure } : {}), ...(outcome?.limit !== undefined ? { limit: outcome.limit } : {}), usage: outcome?.usage ?? emptyUsage() });
+        }
+      }
       if (stretch.left !== true) {
         this.#answer(chat, session, stretch, finalStatus, words);
         this.#pulse();
-        if (own !== undefined) this.#hold(this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
+        const endedRun = own !== undefined ? this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }) : Promise.resolve();
+        if (own !== undefined) this.#hold(endedRun);
+        if (turn !== BEFORE_ANY && this.#d.onStretchEnded !== undefined) {
+          this.#hold(endedRun.then(() => this.#d.onStretchEnded?.(where)));
+        }
       }
     }
+    return { kind: "answered", by: session.key, stretch: stretch.id, status: ended ?? status, words };
   }
 
   /** The definition a session runs as: a session kept under a definition's old name keeps its key and its record; its agent is of the definition's new name. */
@@ -1821,10 +1887,10 @@ export class Standing implements StandingApi {
    * is laid the turn's prompt, and where its text goes), and that run told once it is made. What was
    * laid is let go here: the stretch's own frame holds nothing of the run that laid it.
    */
-  async #make(team: StretchTeam, cause: CauseState | undefined, key: SessionKey, start: StretchInput): Promise<MadeStretch | LoopToolResult> {
+  async #make(team: StretchTeam, cause: CauseState | undefined, run: CauseRun, key: SessionKey, start: StretchInput): Promise<MadeStretch | LoopToolResult> {
     const laid = cause?.run.lay?.(key, start);
     const made = await team.make(laid?.input ?? start);
-    if ("runner" in made) await laid?.made?.(made.ref);
+    if ("runner" in made) await laid?.made?.(made.ref, run.trace, made.runner);
     return made;
   }
 
@@ -1873,6 +1939,11 @@ export class Standing implements StandingApi {
     if (of !== undefined) {
       stretch.causes.add(of);
       of.stretches.add(stretch);
+    }
+    // Owner words taken beside a turn's words switch onward words to an owner-originated cause so sessions woken onward do not stall on a turn that ended at a limit (4.45 (d)).
+    if (isOwnerWords(item) && stretch.onwardCause === undefined && stretch.cause.run.ids.job === undefined) {
+      const where: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: stretch.session, turn: stretch.turn };
+      stretch.onwardCause = this.#ownCause(this.#d.ids(), where);
     }
   }
 
@@ -1936,8 +2007,178 @@ export class Standing implements StandingApi {
   turnEnded(scope: Scope, end: TurnEnd): void {
     if (scope.turn === undefined) return;
     const chat = this.#chat(scope.user, scope.chat);
-    if (end.stopped || end.timeUp !== undefined) chat.over.set(scope.turn, end);
-    else chat.over.delete(scope.turn);
+    if (end.stopped || end.timeUp !== undefined) {
+      chat.over.set(scope.turn, end);
+      while (chat.over.size > 64) {
+        const oldest = chat.over.keys().next().value;
+        if (oldest === undefined) break;
+        chat.over.delete(oldest);
+      }
+    } else chat.over.delete(scope.turn);
+  }
+
+  /** Wakes a standing lead session for a turn (`4.45 (a)`): delivers the turn's message under the turn's cause and resolves when the stretch ends. */
+  async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
+    const chat = this.#chat(wake.scope.user, wake.scope.chat);
+    const cause = this.#causes.get(wake.cause.ids.run);
+    const itemId = this.#d.ids();
+    const { promise, resolve } = Promise.withResolvers<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }>();
+    this.#leadWaiters.set(itemId, resolve);
+    try {
+      const given = await this.#toSession(
+        chat,
+        wake.key,
+        {
+          id: itemId,
+          scope: wake.scope,
+          from: { owner: true },
+          text: wake.text,
+          attached: [],
+          wake: true,
+          urgent: false,
+          turn: wake.scope.turn,
+          ...(cause !== undefined ? { cause } : {}),
+        },
+        false,
+        undefined,
+      );
+      if (given.id !== itemId) {
+        this.#leadWaiters.delete(itemId);
+        this.#leadWaiters.set(given.id, resolve);
+      }
+      return { item: given.id, done: promise };
+    } catch (error) {
+      this.#leadWaiters.delete(itemId);
+      throw error;
+    }
+  }
+
+  /** Takes up a surviving parked Pi generation of a standing job after a restart (`4.45 (c)`). */
+  async resumeJobStretch(resume: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[] }): Promise<SayAnswer> {
+    if (this.#closed) return { kind: "off", why: "stopped" };
+    const chat = this.#chat(resume.scope.user, resume.scope.chat);
+    const session = this.#session(chat, resume.key);
+    const cause = this.#causes.get(resume.cause.ids.run);
+    const id = String(resume.runKey);
+    if (session.claimed.has(id)) return { kind: "off", why: "stopped" };
+    session.claimed.add(id);
+    session.activeGenerations += 1;
+    const { promise, resolve } = Promise.withResolvers<SayAnswer>();
+    const prev = session.tail;
+    const next = outsideCall(() =>
+      prev
+        .catch(() => undefined)
+        .then(async () => {
+          if (this.#closed) {
+            resolve({ kind: "off", why: "stopped" });
+            return;
+          }
+          const record = await session.record;
+          const placed = await record.generationSaid?.(resume.runKey);
+          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
+          const items = dataList.map(inboxItemOf);
+          const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
+          const waker = dataList.find((one) => one.wake) ?? dataList[0];
+          const turn = resume.scope.turn ?? waker?.turn ?? BEFORE_ANY;
+          const pickSession = resume.scope.session || waker?.session || record.session;
+          const done = await this.#stretch(chat, session, { turn, session: pickSession, ...(cause !== undefined ? { cause } : {}) }, { runKey: resume.runKey, items, entryIds, data: dataList, resume: true });
+          resolve(done);
+        })
+        .catch((error: unknown) => {
+          this.#d.log.error("A standing job's resumed piece could not be taken up.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+          resolve({ kind: "answered", by: session.key, stretch: "", status: "failed", words: errorText(error) });
+        })
+        .finally(() => {
+          session.activeGenerations -= 1;
+          this.#rest(chat, session);
+          this.#pulse();
+          this.#notifyHeard(chat);
+        }),
+    );
+    session.tail = next;
+    NO_RUN(() => this.#hold(next));
+    return promise;
+  }
+
+  /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */
+  async leaveStretch(user: string, chatId: string, key: SessionKey): Promise<boolean> {
+    const chat = this.#chats.get(chatKey(user, chatId));
+    const session = chat?.sessions.get(key);
+    const stretch = session?.stretch;
+    if (session === undefined || stretch === undefined || stretch.work === undefined || stretch.stopped) return false;
+    if (stretch.left === true) return true;
+    stretch.left = true;
+    const record = await session.record;
+    await record.leave(stretch.id);
+    return true;
+  }
+
+  /** Stops every live or parked piece tagged with `turn` (not jobs'), immediately or before its next request (`4.45 (d)`). */
+  async stopTurn(user: string, chatId: string, turn: string, options?: { atNextRequest?: boolean }): Promise<boolean> {
+    const atNext = options?.atNextRequest === true;
+    let hit = false;
+    for (const stretch of this.#tagged({ user, chat: chatId, turn })) {
+      hit = true;
+      this.#stopStretch(stretch, atNext);
+    }
+    const chat = this.#chats.get(chatKey(user, chatId));
+    if (chat !== undefined && !atNext) {
+      for (const helper of chat.asyncHelpers) {
+        if (helper.turn !== turn) continue;
+        hit = true;
+        helper.stop();
+      }
+      for (const session of [...chat.sessions.values()]) {
+        for (const [id, waking] of [...session.waking]) {
+          if (waking.turn !== turn || waking.cause?.run.ids.job !== undefined) continue;
+          hit = true;
+          this.#unwake(session, id);
+        }
+        this.#rest(chat, session);
+      }
+    }
+    if (!atNext && this.#d.records?.abortTurnHelpers !== undefined) {
+      await this.#d.records.abortTurnHelpers(user, chatId, turn);
+    }
+    if (!atNext && this.#d.records?.stopTurnParked !== undefined) {
+      if (await this.#d.records.stopTurnParked(user, chatId, turn, { excludeJobs: true })) hit = true;
+    }
+    if (hit) this.#pulse();
+    return hit;
+  }
+
+  /** Whether any in-memory stretch, async helper, or waking item in `chatId` is still active for `turn`. */
+  hasActiveForTurn(user: string, chatId: string, turn: string): boolean {
+    const chat = this.#chats.get(chatKey(user, chatId));
+    if (chat === undefined) return false;
+    for (const helper of chat.asyncHelpers) if (helper.turn === turn) return true;
+    for (const session of chat.sessions.values()) {
+      if (session.stretch?.turn === turn) return true;
+      for (const waking of session.waking.values()) if (waking.turn === turn) return true;
+    }
+    return false;
+  }
+
+  /** Releases per-turn in-memory structures once a turn has completely settled (`4.45 (d)`). */
+  forgetTurn(user: string, chatId: string, turn: string): void {
+    const chat = this.#chats.get(chatKey(user, chatId));
+    if (chat === undefined) return;
+    chat.over.delete(turn);
+    for (const [win, lines] of [...chat.windows]) {
+      const kept = lines.filter((line) => line.turn !== turn);
+      if (kept.length === 0) chat.windows.delete(win);
+      else if (kept.length !== lines.length) chat.windows.set(win, kept);
+    }
+    while (chat.over.size > 64) {
+      const oldest = chat.over.keys().next().value;
+      if (oldest === undefined) break;
+      chat.over.delete(oldest);
+    }
+    while (chat.helperConversations.size > 128) {
+      const oldest = chat.helperConversations.keys().next().value;
+      if (oldest === undefined) break;
+      chat.helperConversations.delete(oldest);
+    }
   }
 
   cold(user: string, chat: string, key: SessionKey): boolean {
@@ -1967,6 +2208,7 @@ export class Standing implements StandingApi {
       ids: run.ids,
       settled: () => this.#settled(state),
       stop: () => this.#stopCause(state),
+      stopAtNextRequest: () => this.#stopCause(state, { atNextRequest: true }),
       limit: (hit) => this.#limitCause(state, hit),
       ended: () => this.#thin(state),
     };
@@ -1988,10 +2230,18 @@ export class Standing implements StandingApi {
     for (const stretch of state.stretches) if (stretch.cause === state) stretch.runner?.limit(hit);
   }
 
-  /** Its run has ended: the cause keeps its ids, its scope, its signal and whether it tags, for the words that still carry it, and nothing else of the run. */
+  /** Its run has ended: the cause keeps its ids, its scope, its signal and whether it tags, for the words that still carry it, and nothing else of the run; once no stretch or waking item holds it, it is evicted. */
   #thin(state: CauseState): void {
-    const { ids, scope, signal, tags } = state.run;
-    state.run = { ids, scope, signal, ...(tags === true ? { tags } : {}) };
+    const { ids, scope, signal, tags, owed, own } = state.run;
+    state.run = { ids, scope, signal, ...(tags === true ? { tags } : {}), ...(owed === true ? { owed } : {}), ...(own !== undefined ? { own } : {}) };
+    state.ended = true;
+    this.#pruneCause(state);
+  }
+
+  #pruneCause(state: CauseState): void {
+    if (state.ended === true && state.stretches.size === 0 && state.pending.size === 0) {
+      this.#causes.delete(state.run.ids.run);
+    }
   }
 
   async #settled(state: CauseState): Promise<void> {
@@ -2002,33 +2252,49 @@ export class Standing implements StandingApi {
     }
   }
 
-  #stopCause(state: CauseState): void {
-    state.stopped = true;
-    for (const stretch of state.stretches) if (stretch.cause === state) this.#stopStretch(stretch);
+  #stopCause(state: CauseState, options?: { atNextRequest?: boolean }): void {
+    const atNext = options?.atNextRequest === true;
+    if (!atNext) state.stopped = true;
+    const ownOnly = state.run.owed === true ? state.run.own : undefined;
+    for (const stretch of state.stretches) {
+      if (stretch.cause !== state) continue;
+      if (ownOnly !== undefined && stretch.key !== ownOnly) continue;
+      this.#stopStretch(stretch, atNext);
+    }
     // A turn's stop reaches every stretch tagged with its turn, whoever woke it.
     const { scope } = state.run;
-    if (state.run.tags === true && scope.chat !== undefined) {
+    if (!atNext && state.run.tags === true && scope.chat !== undefined) {
       const turn = state.run.ids.turn;
-      for (const stretch of this.#tagged({ user: scope.user, chat: scope.chat, ...(turn !== undefined ? { turn } : {}) })) this.#stopStretch(stretch);
+      for (const stretch of this.#tagged({ user: scope.user, chat: scope.chat, ...(turn !== undefined ? { turn } : {}) })) {
+        this.#stopStretch(stretch);
+      }
       if (turn !== undefined) {
         const chat = this.#chats.get(chatKey(scope.user, scope.chat));
         for (const helper of chat?.asyncHelpers ?? []) if (helper.turn === turn) helper.stop();
         if (this.#d.records?.abortTurnHelpers !== undefined) this.#hold(this.#d.records.abortTurnHelpers(scope.user, scope.chat, turn).catch(() => undefined));
       }
     }
-    for (const item of [...state.pending]) {
-      for (const chat of this.#chats.values()) {
-        for (const session of [...chat.sessions.values()]) {
-          if (!session.waking.has(item)) continue;
-          this.#unwake(session, item);
-          this.#rest(chat, session);
+    if (ownOnly === undefined && !atNext) {
+      for (const item of [...state.pending]) {
+        for (const chat of this.#chats.values()) {
+          for (const session of [...chat.sessions.values()]) {
+            if (!session.waking.has(item)) continue;
+            this.#unwake(session, item);
+            this.#rest(chat, session);
+          }
         }
       }
     }
+    this.#pruneCause(state);
     this.#pulse();
   }
 
-  #stopStretch(stretch: Stretch): void {
+  #stopStretch(stretch: Stretch, atNextRequest = false): void {
+    if (atNextRequest && stretch.work !== undefined) {
+      stretch.work.stopAtNextRequest?.();
+      stretch.team?.stopAtNextRequest?.();
+      return;
+    }
     stretch.stopped = true;
     stretch.halt.abort();
     stretch.work?.stop();

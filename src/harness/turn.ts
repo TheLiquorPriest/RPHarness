@@ -22,7 +22,7 @@ import type { Api, AssistantMessage, Model, ThinkingContent, Message } from "@ea
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
-import type { CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -51,7 +51,7 @@ import { codemodeAllowed } from "../tools/codemode";
 import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { desiredSections, DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingChangedShare, openingOf, openingSectionsOf, ownFolderOf, pinsOf, shouldRemakeOpening } from "./opening";
+import { desiredSections, DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingChangedShare, openingOf, openingSectionsOf, ownFolderOf, pinsOf, shouldRemakeOpening, tagsOf } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
@@ -69,7 +69,9 @@ import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, fitPrompt, type PictureFits, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
-import { callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
+import { callTerms, DEFAULT_SETTINGS, formFor, interruptFor, readSettings, type ReplyFormSetting, type Settings } from "./settings";
+import { turnHold } from "../jobs/hold";
+import type { ReplyTags } from "../reply/tags";
 import { deadRunSummary, flushTurnDead, type UsageBook } from "./usage";
 import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
@@ -252,7 +254,45 @@ function changesText(layout: TemplatePart | undefined, changed: readonly { part:
   return layout === undefined || edits.length === 0 ? "" : layout.render({ brief: "", changed: true, edits }).text.trim();
 }
 
-/** What every turn of a harness shares. */
+/** The lead that stands (4.45 (a)): the standing session of the turn's lead definition, laid with the turn's prompt, briefing, reply form and channel. */
+interface StandingLead {
+  key: SessionKey;
+  definition: AgentDefinition;
+  channel: SwitchedReply;
+  laid: boolean;
+  form?: ReplyFormSetting;
+  stream?: boolean;
+  tags?: ReplyTags;
+  intentFile?: string;
+  contractPart?: TemplatePart;
+  frameText?: string;
+  briefingText?: string;
+  due?: readonly { firing: Omit<RuleFiring, "action" | "agent" | "dropped" | "then">; carried?: boolean }[];
+  promptNotices?: readonly import("../contract").PromptNotice[];
+  ref?: AgentRef;
+  runner?: AgentRunner;
+  trace?: RunTrace;
+}
+
+/**
+ * Persists carried scratch files from the turn's folder into the scene session's cache (`4.45 (b)`):
+ * called both when `Turn.answer` finishes and after any piece tagged with the turn ends, so writes
+ * made after the reply's release are kept just as writes before release are. Idempotent (`keepCached`).
+ */
+export async function keepTurnScratch(env: Environment, book: SessionBook, scope: Scope): Promise<void> {
+  if (scope.turn === undefined || scope.session === "") return;
+  const guidance = loadGuidance(env.files, scope);
+  const [settings, places] = await Promise.all([readSettings(guidance, env, scope), env.files.places(scope)]);
+  if (places.turn === undefined || settings.sessions.carried.length === 0) return;
+  const d: CacheDeps = { files: env.files, scope: { user: scope.user, chat: scope.chat, session: scope.session }, places, log: env.log };
+  await book.with(scope, async (file) => {
+    for (const path of settings.sessions.carried) {
+      const read = await d.files.read(scope, `${places.turn}${path}`);
+      if (read.status === "read") await keepCached(file, d, scope.turn!, path, read.text);
+    }
+    await file.settled();
+  });
+}
 /**
  * The owner's stops of the turns a close left (`Turn.stop` while the close goes on), which the close
  * waits for: one may stop its run in its database while the databases are still open (`seats`), and
@@ -291,8 +331,8 @@ export interface TurnCore {
   sessions: Sessions;
   /** Each session's file (§11), which the turn's own entries are written to. */
   book: SessionBook;
-  /** The harness's jobs, which `job_start` starts (§13.5). */
-  jobs: JobsWork;
+  /** The harness's jobs, which `job_start` and `say` with `for: "owed"` start (§13.5, 4.45 (c)). */
+  jobs: JobsWork & { oweFor?: TeamDeps["oweFor"] };
   /** His own tools and rule commands (C3). */
   external: External;
   /** The keepers of the values parts were rendered with (C17): each run's guidance is given one, and the harness waits for their writes as it closes. */
@@ -347,7 +387,7 @@ export interface OpenTurn {
   /** The agents its runs start (`limits.turn.agents`, counted with its own), the handles the sessions' pieces take in it, and the name each character is told by. */
   readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string>; stretches: Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }> };
   /** Its reply's tools' work. */
-  readonly reply: ReplyWork;
+  readonly reply: Omit<ReplyWork, "release"> & { release(path: string | undefined, ctx: ToolCtx, trace?: RunTrace): Promise<LoopToolResult> };
   /** Its own tools' ways: a lore entry read whole kept for the session, the scene's copy of the prompt map, the prompt as it carries it, and how its lead keeps its lore. */
   keepLore(ctx: ToolCtx, entry: LoreEntry): void;
   readonly sceneMap: SceneMap;
@@ -504,6 +544,10 @@ export class Turn {
   #writer: TurnWriter | undefined;
   /** The writer that stands, once a `write_reply` of this turn found it: every call of the turn is words said to it. */
   #standingWriter: StandingWriter | undefined;
+  /** The lead that stands (`standing: true`, 4.45 (a)), once resolved: its piece runs on its own standing session conversation, and `answer()` resolves at the reply's release. */
+  #standingLead: StandingLead | undefined;
+  /** Resolves the moment the reply is released (`Turn.#release`), so a standing lead's `answer()` returns immediately while its close continues (`4.45 (b)`). */
+  readonly #releasedSignal = Promise.withResolvers<void>();
   /** A `write_reply` of this turn named a part: from then on a message to the writer writes no part but the one its own question left owed. */
   #parted = false;
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
@@ -594,7 +638,7 @@ export class Turn {
     // Each run of the turn (its first, a continue, a "Settle now") has an id of its own, so its records are told apart by this id; the turn stays in their scope.
     this.run = core.ids();
     this.scope = req.scope;
-    this.#trace = new RunTrace(core.hub.tee(core.env.trace, req.scope, () => this.#settings.liveBacklog), req.scope, this.run, core.env.clock, core.hub.hold(this.run));
+    this.#trace = new RunTrace(core.hub.tee(core.env.trace, req.scope, () => this.#settings.liveBacklog), req.scope, this.run, core.env.clock, core.hub.holds.of(this.run, () => (req.scope.chat !== undefined ? [turnHold(req.scope.user, req.scope.chat, req.scope.turn)] : [])));
     this.#trace.watch((record) => this.#watch(record));
     this.#trace.watchThinking((agent, call, thinking) => this.#thinking?.piece(agent, call, thinking));
     // The lead is spoken to by its definition's name (`@<definition>`): its session's key while its run works.
@@ -679,7 +723,7 @@ export class Turn {
       const cut = this.#stopped && this.#halt.signal.aborted && ((error instanceof Error && error.name === "AbortError") || this.#left);
       if (!cut && !this.#left) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
-      this.#begin();
+      if (this.#standingLead === undefined) this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
       const unopened = !cut && failedOpen(error) !== undefined;
       if (unopened) this.#tellUnkept(unkeptOf(error));
@@ -739,7 +783,7 @@ export class Turn {
     }
     // Its reply, released, stands in the chat: a run whose session's lines are still not written ends failed after it, as a run that broke after its reply does.
     outcome = this.#unkept(outcome);
-    this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
+    if (this.#standingLead === undefined) this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     this.#unwatch();
@@ -1031,9 +1075,16 @@ export class Turn {
       if (ownDead.length > 0) this.#earlier = { usage: { ...this.#budget.used }, ms: (this.#earlier?.ms ?? 0) + addedMs, ...(runs.length > 0 ? { runs } : {}) };
       await flushTurnDead(this.#c.book, this.#seat.seat, this.#seat.seat.takeTurnDead());
     }
+    // A lead whose definition stands (`standing: true`) runs as a piece of its own standing session (`4.45 (a)`), not in a turn's own run (`run: "turn"`).
+    const leadStanding = refusal === undefined && definition?.standing === true && req.resume === undefined ? await this.#c.standing.resolve(scope, definition.name, undefined) : undefined;
+    const standingLeadKey = leadStanding !== undefined && "key" in leadStanding ? leadStanding.key : undefined;
+    if (standingLeadKey !== undefined && definition !== undefined) {
+      this.#standingLead = { key: standingLeadKey, definition, channel: new SwitchedReply(new SilentReply()), laid: false };
+      this.#c.hub.ended(this.run);
+    }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
     const going = this.#resuming;
-    this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
+    if (this.#standingLead === undefined) this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
     // A file that could not be read is told, not hidden (§17.2): the trace and the live view have it, and the briefing says so; the turn goes on from what was read.
     if (file.unreadable !== undefined) {
       this.#unreadable = file.unreadable;
@@ -1206,6 +1257,7 @@ export class Turn {
       chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
       shared,
       cause: () => this.#cause,
+      ...(this.#c.jobs.oweFor !== undefined ? { oweFor: (call, ctx) => this.#c.jobs.oweFor!(call, ctx) } : {}),
     };
     const team = new Team(teamDeps);
     this.#team = team;
@@ -1219,8 +1271,8 @@ export class Turn {
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
 
-    // The lead runs in the general run: on its own connection, model and effort, held to its own limits, with its own sampling.
-    const leadMeans = await this.#means(guidance, definition.name);
+    // The lead runs in the general run, or its standing session's run where it stands: on its own connection, model and effort, held to its own limits, with its own sampling.
+    const leadMeans = await this.#means(guidance, definition.name, this.#standingLead !== undefined ? { session: this.#standingLead.key, ways: ["session"] } : {});
     const { connection } = leadMeans;
     const judges = new Judges({
       env,
@@ -1243,6 +1295,9 @@ export class Turn {
       signal: () => this.#halt.signal,
     });
     this.#judges = judges;
+    if (this.#standingLead !== undefined) {
+      return this.#playStandingLead(this.#standingLead, guidance, definition, contract, frame, briefing, places, leadMeans, file, scope);
+    }
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
     // Where a file or tool declaration it was made from changed since, weigh the changed share against `sessions.openingChangedShare`: past it (or at 0), remake the opening afresh and emit `guidance_changed`; otherwise keep the cached opening K and let Pi's prompt sections lay per-part updates after the briefing.
@@ -1707,6 +1762,112 @@ export class Turn {
   }
 
   /**
+   * Runs a turn whose lead definition stands (`standing: true`, 4.45 (a)): wakes a piece of the lead's
+   * standing session on the chat's seat, laid with the turn's prompt, briefing, reply form and channel,
+   * and returns as soon as the reply is released (`4.45 (b)`), while the piece runs on to its close.
+   */
+  async #playStandingLead(
+    lead: StandingLead,
+    guidance: Guidance,
+    definition: AgentDefinition,
+    contract: PromptPart | undefined,
+    frame: PromptPart | undefined,
+    briefing: PromptPart | undefined,
+    places: Places,
+    leadMeans: RunMeans,
+    file: SessionFile,
+    scope: Scope & { turn: string },
+  ): Promise<RunOutcome> {
+    const { env } = this.#c;
+    const req = this.#req;
+    const contractPart = template(contract);
+    const { form, stream } = formFor(this.#settings, leadMeans.connection);
+    const tags = contractPart === undefined ? undefined : tagsOf(contractPart.header);
+    if (form === "tags" && tags === undefined) return this.#outcome({ status: "failed", error: { code: "no-tags", agent: req.lead } });
+    const intentFile = contractPart === undefined ? undefined : typeof contractPart.header["intent_file"] === "string" && contractPart.header["intent_file"] !== "" ? contractPart.header["intent_file"] : undefined;
+    lead.form = form;
+    lead.stream = stream;
+    if (tags !== undefined) lead.tags = tags;
+    if (intentFile !== undefined) lead.intentFile = intentFile;
+    if (contractPart !== undefined) lead.contractPart = contractPart;
+    lead.frameText = joined([template(frame)?.render().text ?? ""]);
+    this.#opensAt = ratioOn(callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), leadMeans.connection.label);
+
+    const rules = this.#rulesRun();
+    const hooks = this.#hooks!;
+    const due = await rules.turnStart(this.#lead);
+    lead.due = due;
+    const started = await hooks.run("turn-start", { scope: scopeJson(scope), turn: { kind: req.kind, lead: req.lead }, agent: agentJson(this.#lead) }, { agent: this.#lead });
+    if (started.blocked !== undefined) return this.#outcome({ status: "failed", error: { code: "hook", hook: started.blocked.hook, detail: started.blocked.reason } });
+    this.#hooked = joined(started.added);
+
+    if (req.prompt.length > 0) {
+      const parentChat = req.parent === undefined || req.parent === null ? undefined : file.log.turn(req.parent)?.played?.chat;
+      const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, ...(parentChat !== undefined && parentChat !== scope.chat ? { parentChat } : {}), by: this.#lead, sceneMap: this.#sceneMap() });
+      this.#prompt = prompt;
+      this.#notices = located.notices.length;
+      const front = frontTexts(prompt, located.front);
+      const own = req.prefill !== undefined && req.prompt.at(-1)?.role === "assistant" ? prompt.texts.slice(0, -1) : prompt.texts;
+      this.#front = front.length > 0 ? front : frontTexts(prompt, { length: own.reduce((chars, text) => chars + text.length, 0) });
+      if (located.notices.length > 0) lead.promptNotices = located.notices;
+      if (places.turn !== undefined) {
+        const views = promptViews(prompt, guidance, this.#lead, req.leftOut ?? []);
+        this.#viewTexts = views;
+        this.#views = writeViews(env.files, scope, places.turn, views, env.log);
+        this.#tell(this.#views.done);
+      }
+      const activated = prompt.facts.activated;
+      if (activated.length > 0) {
+        const read = await env.lore.read(scope, activated.map((entry) => entry.id), this.#lead).catch(() => []);
+        this.#keepActivated(read);
+        for (const entry of read) this.#loreRead.set(entry.id, entry.text);
+      }
+    }
+
+    if (definition.given.includes("briefing")) {
+      const opening: Opening = {
+        text: "",
+        sections: [],
+        snapshot: { agent: definition.name, parts: [] },
+        tools: [...definition.tools],
+        given: [...definition.given],
+        outOfReach: [...definition.outOfReach],
+        ...(definition.toolStates !== undefined ? { states: definition.toolStates } : {}),
+        declared: {},
+        form,
+        stream,
+        ...(tags !== undefined ? { tags } : {}),
+        ...(intentFile !== undefined ? { intentFile } : {}),
+      };
+      const text = await this.#briefing(guidance, definition, contractPart, template(briefing), opening, due.map((fired) => fired.text), places);
+      if (text !== undefined) {
+        lead.briefingText = joined([text]);
+        if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages([placed(systemMessage(lead.briefingText, env.clock.now()), "briefing")]));
+      }
+    }
+
+    if (this.#ended()) return this.#timeUp !== undefined ? this.#outcome({ status: "limit", limit: this.#timeUp }) : this.#outcome({ status: "stopped" });
+    const wakeLead = this.#c.standing.wakeLead;
+    if (wakeLead === undefined || this.#cause === undefined) return this.#outcome({ status: "failed", error: { code: "failed", detail: "Standing lead cannot wake without standing sessions." } });
+    const lastUser = req.prompt.findLast((message) => message.role === "user");
+    const lastAny = req.prompt.at(-1);
+    const turnText = (lastUser !== undefined ? promptText(lastUser) : lastAny !== undefined ? promptText(lastAny) : req.asked?.join("\n") ?? "").trim() || req.kind;
+    const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause });
+    const winner = await Promise.race([
+      this.#releasedSignal.promise.then(() => ({ kind: "released" as const })),
+      woke.done.then((end) => ({ kind: "ended" as const, end })),
+    ]);
+    await this.#judges?.settled();
+    await keepMemory(this.#c.sessions.of(scope), env, scope, rules.memory(), new Set(pathTurns(file.log, file.log.tip(scope.turn) ?? null).map((turn) => turn.entry.turn)));
+    if (winner.kind === "released" || this.#desk.released) return this.#outcome({ status: "released" });
+    const { end } = winner;
+    if (end.status === "limit") return this.#outcome({ status: "limit", ...(end.limit !== undefined ? { limit: end.limit } : {}) });
+    if (end.status === "stopped") return this.#outcome({ status: "stopped" });
+    if (end.status === "failed") return this.#outcome({ status: "failed", error: { code: "failed", ...(end.error !== undefined && end.error !== "" ? { detail: end.error } : {}) } });
+    return this.#outcome({ status: "no-reply" });
+  }
+
+  /**
    * The briefing (§10.2 block 4), laid out by its template, or undefined when it holds nothing. Its
    * parts of the instruction stack are those of the block made now from the files as they stand; an
    * opening made afresh at this run's start because a file it was made from changed is told as
@@ -2141,12 +2302,87 @@ export class Turn {
     return Promise.resolve({ content: [], error: true });
   }
 
-  /** What the turn lays in a stretch its words woke (`CauseRun.lay`): the writer that stands, while a `write_reply` waits on it, is laid the turn's prompt and streams where the call says. */
-  #lay(key: SessionKey, input: StretchInput): { input: StretchInput; made(ref: AgentRef): Promise<void> } | undefined {
+  /** What the turn lays in a stretch its words woke (`CauseRun.lay`): the lead that stands on its first piece of the turn, or the writer that stands while a `write_reply` waits on it. */
+  #lay(key: SessionKey, input: StretchInput): { input: StretchInput; made(ref: AgentRef, trace?: RunTrace, runner?: AgentRunner): Promise<void> } | undefined {
+    const lead = this.#standingLead;
+    if (lead !== undefined && lead.key === key && !lead.laid) return this.#layStandingLead(lead, input);
     const writer = this.#standingWriter;
     const writing = writer?.key === key ? writer.writing : undefined;
     if (writer === undefined || writing === undefined) return undefined;
     return { input: { ...input, ...this.#writerLaid(writer, input, writing) }, made: (ref) => this.#writerMade(writer, writing, ref) };
+  }
+
+  /** What a standing lead's stretch is made with (`4.45 (a)`): the turn's prompt, framing, briefing, reply contract, letGo, and reply channel. */
+  #layStandingLead(lead: StandingLead, input: StretchInput): { input: StretchInput; made(ref: AgentRef, trace?: RunTrace, runner?: AgentRunner): Promise<void> } {
+    lead.laid = true;
+    const req = this.#req;
+    const givesPrompt = lead.definition.given.some((item) => item.startsWith("prompt:*"));
+    const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
+    const last = req.prompt.at(-1);
+    const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
+    const fixed: NonNullable<StretchInput["fixed"]> = {
+      messages,
+      openingFirst: true,
+      ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}),
+      fit: (laid, model) => this.#fitPictures(laid, model),
+      ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}),
+      ...(this.#settings.leadSampling === "preset" && req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}),
+      ...(prefill !== undefined ? { prefill } : {}),
+      ...(lead.frameText !== undefined && lead.frameText !== "" ? { frame: lead.frameText } : {}),
+      ...(lead.briefingText !== undefined ? { briefing: lead.briefingText, briefingBlocks: req.briefing } : {}),
+      ...(lead.contractPart !== undefined && lead.form !== undefined ? { contract: { part: lead.contractPart, form: lead.form } } : {}),
+      excludeGiven: ["briefing", "session:carry"],
+      ...(req.letGo !== undefined && req.letGo.length > 0 ? { letGo: req.letGo } : {}),
+    };
+    this.#lentChannels.add(lead.channel);
+    return {
+      input: { ...input, fixed, channel: lead.channel },
+      made: async (ref, trace, runner) => {
+        lead.ref = ref;
+        if (trace !== undefined) lead.trace = trace;
+        if (runner !== undefined) lead.runner = runner;
+        const useTrace = trace ?? this.#trace;
+        for (const fired of lead.due ?? []) {
+          if (fired.carried !== true) useTrace.event(ref, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: ref, action: "briefing" } });
+        }
+        if (lead.promptNotices !== undefined && lead.promptNotices.length > 0) {
+          useTrace.event(ref, undefined, { kind: "prompt_notices", notices: [...lead.promptNotices] });
+        }
+        const streamRules = this.#rulesRun().stream(ref);
+        const holdBack = heldSentences(streamRules, this.#settings.heldSentences);
+        const second = this.#words("second_reply");
+        const tagged = lead.form === "tags" && lead.tags !== undefined;
+        const check = await this.#releaseCheck(ref, tagged ? "tags" : "message");
+        if (!this.#lentChannels.has(lead.channel)) return;
+        const made: TextChannel =
+          tagged && lead.tags !== undefined
+            ? new TagReply({
+                tags: lead.tags,
+                sink: this.#keep?.sink ?? this.#sink,
+                heldSentences: holdBack,
+                tailSentences: this.#settings.tailSentences,
+                claim: () => this.#desk.claim("tags"),
+                ...(second !== undefined ? { second } : {}),
+                onBegin: () => this.#say("writing"),
+                onIntentBegan: () => useTrace.event(ref, undefined, { kind: "intent_began" }),
+                onIntent: (text) => this.#intent(text, ref, useTrace),
+                onReleased: (text) => this.#release(text, "tags", ref, undefined, undefined, useTrace),
+                ...(check !== undefined ? { beforeRelease: check } : {}),
+              })
+            : new MessageReply({
+                sink: this.#keep?.sink ?? this.#sink,
+                stream: lead.stream ?? false,
+                heldSentences: holdBack,
+                tailSentences: this.#settings.tailSentences,
+                claim: () => this.#desk.claim("message"),
+                onBegin: () => this.#say("writing"),
+                onReleased: (text) => this.#release(text, "message", ref, undefined, undefined, useTrace),
+                ...(check !== undefined ? { beforeRelease: check } : {}),
+              });
+        lead.channel.to = made;
+        this.#channels.push(made);
+      },
+    };
   }
 
   /** How an item named `window:<name>` or `window:<name>/<part>` is found for the lead and the writer: as the agent given it may read that shared window. */
@@ -2426,11 +2662,11 @@ export class Turn {
   }
 
   /** The lead's intent record, the moment its tag closed (§10.3): to the host, to the trace, and into the turn's folder. Never read, and nothing waits for it. */
-  #intent(text: string): void {
+  #intent(text: string, by: AgentRef = this.#lead, trace: RunTrace = this.#trace): void {
     const { env } = this.#c;
-    this.#trace.event(this.#lead, undefined, { kind: "intent", text });
+    trace.event(by, undefined, { kind: "intent", text });
     this.#tell(env.events.intent(this.scope, text));
-    const file = this.#opening?.intentFile;
+    const file = this.#opening?.intentFile ?? this.#standingLead?.intentFile;
     const turn = this.#places?.turn;
     if (file === undefined || turn === undefined) return;
     const op = this.#intentWritten ? { op: "append" as const, text: `\n\n${text}` } : { op: "write" as const, text };
@@ -2477,14 +2713,14 @@ export class Turn {
    * The reply went out: the sink is finished, the host and the trace are told at once, the reply is
    * kept in the turn's folder, and each question rule on the reply is put now, in every form (§5.4).
    */
-  #release(text: string, form: ReleaseForm, by: AgentRef, path?: string, parts?: string[]): void {
+  #release(text: string, form: ReleaseForm, by: AgentRef, path?: string, parts?: string[], trace: RunTrace = this.#trace): void {
     const { env } = this.#c;
     this.#desk.out();
     this.#draft?.out();
     this.#released = { text, form, ...(parts !== undefined ? { parts } : {}) };
-    this.#keep?.sink.finish({ ...this.#budget.used });
+    this.#keep?.sink.finish(this.#standingLead !== undefined ? { ...this.#limits.used } : { ...this.#budget.used });
     const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length, ...(this.#pictures.length > 0 ? { pictures: this.#pictures.map((picture) => picture.path) } : {}) };
-    this.#trace.event(by, this.#parents.get(by.id), { kind: "released", release });
+    trace.event(by, this.#parents.get(by.id), { kind: "released", release });
     this.#tell(env.events.released(this.scope, release));
     const turn = this.#places?.turn;
     if (turn !== undefined) this.#tell(env.files.write(this.scope, `${turn}${RELEASED_FILE}`, { op: "write", text }, "harness"));
@@ -2505,10 +2741,11 @@ export class Turn {
     if (hooks !== undefined) {
       this.#tell(
         hooks.run("after-release", { scope: scopeJson(this.scope), release: { form, text, by: agentJson(by) } }, { agent: by }).then((hooked) => {
-          if (hooked.added.length > 0) this.#leadRunner?.tell(joined(hooked.added));
+          if (hooked.added.length > 0) (this.#standingLead?.runner ?? this.#leadRunner)?.tell(joined(hooked.added));
         }),
       );
     }
+    this.#releasedSignal.resolve();
   }
 
   /**
@@ -3034,7 +3271,7 @@ export class Turn {
   }
 
   /** `reply_release`: the draft's parts in their order as one reply, or a file's text, sent whole (§10.7). */
-  async #releaseReply(path: string | undefined, ctx: ToolCtx): Promise<LoopToolResult> {
+  async #releaseReply(path: string | undefined, ctx: ToolCtx, trace: RunTrace = this.#trace): Promise<LoopToolResult> {
     const words = this.#words;
     if (this.#desk.taken) return answer(words("second_reply"), true);
     if (path !== undefined) {
@@ -3048,7 +3285,7 @@ export class Turn {
       if (kept !== undefined) return answer(kept, true);
       if (!this.#desk.claim("file")) return answer(words("second_reply"), true);
       this.#keep?.sink.content(read.text);
-      this.#release(read.text, "file", ctx.agent, read.path);
+      this.#release(read.text, "file", ctx.agent, read.path, undefined, trace);
       return answer(words("released"));
     }
     const parts = this.#draft?.parts() ?? [];
@@ -3061,7 +3298,7 @@ export class Turn {
     if (kept !== undefined) return answer(kept, true);
     if (!this.#desk.claim("narrator")) return answer(words("second_reply"), true);
     this.#keep?.sink.content(text);
-    this.#release(text, "narrator", by, undefined, parts.map((part) => part.name));
+    this.#release(text, "narrator", by, undefined, parts.map((part) => part.name), trace);
     return answer(words("released"));
   }
 
@@ -3300,7 +3537,7 @@ export class Turn {
 
   /** What this run spent: the turn's counts less what its earlier runs had spent (N-22). */
   #usage(): Usage {
-    const used = this.#budget.used;
+    const used = this.#standingLead !== undefined ? this.#limits.used : this.#budget.used;
     const before = this.#earlier?.usage;
     return before === undefined ? { ...used } : usageSince(used, before);
   }

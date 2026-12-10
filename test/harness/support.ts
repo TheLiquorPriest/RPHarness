@@ -201,6 +201,8 @@ export interface Stage {
   trace: WatchedTrace;
   /** What the host was told, in order. */
   told: { kind: keyof TurnEvents; scope: RunScope; payload: unknown }[];
+  /** Turns whose tagged work has completely settled (`TurnEvents.settled`, 4.45 (b)). */
+  settled: RunScope[];
   /** The log's lines. */
   logged: { level: string; message: string; fields?: Record<string, JsonValue> }[];
   /** A shared record of what happened, in order: what the host was told and which tools ran. */
@@ -309,6 +311,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const host = await createFolderHost({ dir, user: USER, clock, log: recordingLog(logged), tools: handlers, durable });
   hosted(host);
   const told: Stage["told"] = [];
+  const settled: Stage["settled"] = [];
   const recorded = (inner: TurnEvents): TurnEvents => {
     const tell = <K extends keyof TurnEvents>(kind: K, scope: RunScope, payload: unknown, then: () => ReturnType<NonNullable<TurnEvents[K]>>): ReturnType<NonNullable<TurnEvents[K]>> => {
       told.push({ kind, scope, payload });
@@ -325,6 +328,10 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       suggestion: (scope, agent, suggestion) => tell("suggestion", scope, suggestion, () => inner.suggestion(scope, agent, suggestion)),
       released: (scope, release) => tell("released", scope, release, () => inner.released(scope, release)),
       ended: (scope, outcome) => tell("ended", scope, outcome, () => inner.ended(scope, outcome)),
+      settled: (scope) => {
+        settled.push(scope);
+        return inner.settled?.(scope) ?? Promise.resolve();
+      },
       // The folder host keeps no jobs of its own: the stage records what it is told of them.
       job: (scope, job) => tell("job", scope, job, () => inner.job?.(scope, job) ?? Promise.resolve()),
       picture: (scope, picture) => tell("picture", scope, picture, () => inner.picture?.(scope, picture) ?? Promise.resolve()),
@@ -399,6 +406,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     harness,
     trace,
     told,
+    settled,
     logged,
     order,
     async turn(req, sink = new WatchedSink(clock), signal = new AbortController().signal) {

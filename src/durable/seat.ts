@@ -1284,6 +1284,70 @@ export class Seat {
     return undefined;
   }
 
+  /**
+   * Whether Pi Durable's record on this seat currently holds any live generation, async `rph.helper`,
+   * or queued waking `rph.said` submission tagged with `turn` (standing lead, woken session pieces,
+   * async helpers, or work owed).
+   */
+  async hasLiveTurnWork(turn: string, context: Context): Promise<boolean> {
+    await this.#recovered;
+    const inspected = await this.harness.inspect(context);
+    for (const task of inspected.tasks) {
+      if (task.record.kind === HELPER && task.record.state.status !== "terminal" && task.record.state.status !== "completing") {
+        const input = task.record.input as Partial<HelperReporterInput> | undefined;
+        if (input?.turn === turn) return true;
+        continue;
+      }
+      if (task.record.kind !== "pi.generation" || task.record.conversationId === undefined) continue;
+      const conv = task.record.conversationId;
+      const about = await this.about(conv, context);
+      if (about?.scope.turn === turn && about.what !== "turn") return true;
+      const live = await this.liveGeneration(conv, context);
+      if (live !== undefined) {
+        const placed = await this.placedSaidOf(conv, live.inputs, context);
+        if (placed.some((one) => one.data.turn === turn)) return true;
+      }
+    }
+    for (const key of await this.keysOf(KEYS.definition.kind)) {
+      if (!key.startsWith("standing:")) continue;
+      const conv = await this.find(key, context);
+      if (conv === undefined) continue;
+      const queued = await this.queuedSaid(conv, context);
+      if (queued.some((one) => one.data.wake && one.data.turn === turn)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Stops every live or parked generation on this seat tagged with `turn` through Pi Durable
+   * (reaching all child helper tasks each generation owns). Returns true where any was stopped.
+   */
+  async stopTurnGenerations(turn: string, context: Context, options?: { excludeJobs?: boolean }): Promise<boolean> {
+    await this.#recovered;
+    const inspected = await this.harness.inspect(context);
+    const targets = new Set<ConversationId>();
+    for (const task of inspected.tasks) {
+      if (task.record.kind !== "pi.generation" || task.record.conversationId === undefined) continue;
+      const conv = task.record.conversationId;
+      const about = await this.about(conv, context);
+      if (options?.excludeJobs === true && about?.what === "job") continue;
+      if (about?.scope.turn === turn) {
+        targets.add(conv);
+        continue;
+      }
+      const live = await this.liveGeneration(conv, context);
+      if (live !== undefined) {
+        const placed = await this.placedSaidOf(conv, live.inputs, context);
+        if (placed.some((one) => one.data.turn === turn && (options?.excludeJobs !== true || one.data.cause?.job === undefined))) targets.add(conv);
+      }
+    }
+    let stopped = false;
+    for (const conv of targets) {
+      if (await this.stop(conv, context)) stopped = true;
+    }
+    return stopped;
+  }
+
   /** Signals any live sleeping parked `say`/`ask_author` tool task on this seat interrupted early (`asked`) by `match`; returns interrupted caller keys. */
   async interruptParkedSay(match: { target?: SessionKey; window?: string; from: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
     const inspection = await this.harness.inspect(this.own);

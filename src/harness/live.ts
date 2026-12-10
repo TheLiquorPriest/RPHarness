@@ -32,6 +32,12 @@ export interface LiveDeps {
   windows(user: string, chat: string, at?: Pick<OwnerWords, "session" | "turn">): Promise<SharedWindows | undefined>;
   /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known where `at` names, else at the chat's head (the window of a turn at work). */
   life(user: string, chat: string, window: string, at?: Pick<OwnerWords, "session" | "turn">): Promise<WindowLife | undefined>;
+  /** Stops pieces tagged with `turn` (all or only work owed), immediately or before their next request (`4.45 (d)`). */
+  stopTurn?(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean>;
+  /** Whether `user` owns job `job` (live or stored), for job-cause pause authorization. */
+  ownsJob?(user: string, job: string): Promise<boolean>;
+  /** Wakes the jobs queue after a turn-tag or job-cause hold is released. */
+  pokeJobs?(): void;
 }
 
 export interface LiveHubOptions {
@@ -50,6 +56,14 @@ function sessionHoldKey(chat: string, key: string): string {
 
 function runHoldKey(run: string): string {
   return `${HOLDS}/run/${keySegment(run)}`;
+}
+
+function turnHoldKey(chat: string, turn: string): string {
+  return `${HOLDS}/turn/${chatSegment(chat)}/${keySegment(turn)}`;
+}
+
+function jobCauseHoldKey(job: string): string {
+  return `${HOLDS}/job-cause/${keySegment(job)}`;
 }
 
 /** An item a listener has yet to take, and the run it is of. */
@@ -99,6 +113,8 @@ export class LiveHub implements LiveApi {
       const parts = key.slice(`${HOLDS}/`.length).split("/");
       if (parts[0] === "session" && parts[1] !== undefined && parts[2] !== undefined) this.holds.holdSession(user, idOfSegment(parts[1]), idOfSegment(parts[2]));
       else if (parts[0] === "run" && parts[1] !== undefined) this.holds.add(idOfSegment(parts[1]), "paused");
+      else if (parts[0] === "turn" && parts[1] !== undefined && parts[2] !== undefined) this.holds.holdTurn(user, idOfSegment(parts[1]), idOfSegment(parts[2]));
+      else if (parts[0] === "job-cause" && parts[1] !== undefined) this.holds.holdJobCause(user, idOfSegment(parts[1]));
     }
   }
 
@@ -173,7 +189,11 @@ export class LiveHub implements LiveApi {
   running(user: string): RunView[] {
     return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => {
       const waiting = this.#waiting.get(view.run);
-      return { ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: this.#live?.standing.atWork(view.run) ?? [], ...(waiting !== undefined ? { waiting: { ...waiting } } : {}) };
+      const held =
+        this.holds.held(view.run) ||
+        (view.scope.chat !== undefined && view.scope.turn !== undefined && this.holds.turnHeld(user, view.scope.chat, view.scope.turn)) ||
+        (view.what === "job" && this.holds.jobCauseHeld(user, view.run));
+      return { ...view, agents: [...view.agents], held, sessions: this.#live?.standing.atWork(view.run) ?? [], ...(waiting !== undefined ? { waiting: { ...waiting } } : {}) };
     });
   }
 
@@ -245,6 +265,40 @@ export class LiveHub implements LiveApi {
 
   async stopSession(user: string, chat: string, key: string): Promise<boolean> {
     return (await this.#live?.standing.stop(user, chat, key)) ?? false;
+  }
+
+  async pauseTurn(user: string, chat: string, turn: string): Promise<boolean> {
+    const paused = this.holds.holdTurn(user, chat, turn);
+    if (paused) await this.#keep(user, turnHoldKey(chat, turn), true);
+    return paused;
+  }
+
+  async letGoTurn(user: string, chat: string, turn: string): Promise<boolean> {
+    const freed = this.holds.letGoTurn(user, chat, turn);
+    if (freed) await this.#keep(user, turnHoldKey(chat, turn), false);
+    if (freed) this.#live?.pokeJobs?.();
+    return freed;
+  }
+
+  async stopTurn(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
+    return (await this.#live?.stopTurn?.(user, chat, turn, options)) ?? false;
+  }
+
+  async pauseJob(user: string, job: string): Promise<boolean> {
+    const owns = this.#owns(user, job) || ((await this.#live?.ownsJob?.(user, job)) === true);
+    if (!owns) return false;
+    const paused = this.holds.holdJobCause(user, job);
+    if (paused) await this.#keep(user, jobCauseHoldKey(job), true);
+    if (paused) await this.#heldOn(user, job);
+    return paused;
+  }
+
+  async letGoJob(user: string, job: string): Promise<boolean> {
+    const freed = this.holds.letGoJobCause(user, job);
+    if (freed) await this.#keep(user, jobCauseHoldKey(job), false);
+    if (freed) await this.#heldOn(user, job);
+    if (freed) this.#live?.pokeJobs?.();
+    return freed;
   }
 
   async waiting(user: string, chat?: string): Promise<WaitView[]> {

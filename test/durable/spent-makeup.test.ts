@@ -12,8 +12,7 @@ import { readJobSpent } from "../../src/jobs/run";
 import { FakeClock, gate } from "../../src/testing/rig";
 import { CHAT, type RecordedRequest, request, stageAt, USER, WatchedSink } from "../harness/support";
 import { createFolderHost } from "../../src/hosts/folder";
-import { SessionBook } from "../../src/sessions/book";
-import { sessionDatabase } from "../../src/durable/sessions";
+import { PiSessionStore } from "../../src/durable/session-record";
 import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 
@@ -305,9 +304,9 @@ if (process.env.MAKEUP_CHILD !== undefined) {
       const host = await createFolderHost({ dir, user: USER, clock: new FakeClock(), durable: true });
       const silent = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
       const seats = new Seats(host.durable, silent, DEFAULT_SETTINGS.durable);
-      const book = new SessionBook({ files: host.files, log: silent, ids: () => "id", now: () => 0, database: sessionDatabase(seats, host.durable!, host.store, () => seats.latest) });
+      const store = new PiSessionStore({ seats, port: host.durable!, files: host.files, store: host.store, log: silent, ids: () => "id", now: () => 0, settings: () => seats.latest });
       try {
-        const spent = await book.with(request("t1").scope, (file) => file.log.spent("t1"));
+        const spent = (await store.read(request("t1").scope)).log.spent("t1");
         expect(spent).toBeDefined();
         expect(spent!.runs).toContain(deadRun);
         expect(spent!.usage.calls).toBe(3);
@@ -358,9 +357,9 @@ if (process.env.MAKEUP_CHILD !== undefined) {
       const host = await createFolderHost({ dir, user: USER, clock: new FakeClock(), durable: true });
       const silent = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
       const seats = new Seats(host.durable, silent, DEFAULT_SETTINGS.durable);
-      const book = new SessionBook({ files: host.files, log: silent, ids: () => "id", now: () => 0, database: sessionDatabase(seats, host.durable!, host.store, () => seats.latest) });
+      const store = new PiSessionStore({ seats, port: host.durable!, files: host.files, store: host.store, log: silent, ids: () => "id", now: () => 0, settings: () => seats.latest });
       try {
-        const spentT1 = await book.with(request("t1").scope, (file) => file.log.spent("t1"));
+        const spentT1 = (await store.read(request("t1").scope)).log.spent("t1");
         expect(spentT1).toBeDefined();
         expect(spentT1!.runs).toEqual([deadRun]);
         expect(spentT1!.usage.calls).toBe(2);

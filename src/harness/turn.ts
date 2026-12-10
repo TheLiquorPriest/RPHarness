@@ -2583,8 +2583,9 @@ export class Turn {
     this.#tell(env.events.released(this.scope, release));
     const turn = this.#places?.turn;
     if (turn !== undefined) this.#tell(env.files.write(this.scope, `${turn}${RELEASED_FILE}`, { op: "write", text }, "harness"));
-    // Capture the turn's release mark (window watermarks + lead/standing entry cursors + queued `rph.said` IDs) for `WindowsApi.carry` and sub-turn `SessionsApi.beginAt` (RPE 4.75).
-    this.#tell(this.#recordRelease());
+    // Capture the turn's release mark synchronously for turn windows (before any post-reply tool calls in the same message can run) plus lead/standing entry cursors & queued `rph.said` IDs (RPE 4.75).
+    const syncWindows = this.#shared?.turnWatermarks();
+    this.#tell(this.#recordRelease(syncWindows));
     for (const answer of this.#judges?.released(by, text) ?? []) {
       void answer.then(
         (judged) => {
@@ -2631,13 +2632,13 @@ export class Turn {
   }
 
   /** Records the turn's release mark (window watermarks + lead/standing entry cursors + queued `rph.said` IDs) on Pi's `rph.session` document (RPE 4.75). */
-  async #recordRelease(): Promise<void> {
+  async #recordRelease(syncWindows?: Record<string, number>): Promise<void> {
     const seat = this.#seat?.seat;
     const conv = this.#conversation;
     if (seat === undefined || this.#left) return;
     const at = this.#c.env.clock.now();
     const turnFolder = this.#places?.turn;
-    const windows = turnFolder !== undefined ? await snapshotTurnWindows(this.#c.env.files, this.scope, turnFolder) : {};
+    const windows = syncWindows !== undefined ? syncWindows : turnFolder !== undefined ? await snapshotTurnWindows(this.#c.env.files, this.scope, turnFolder) : {};
     let lead: { conversation: number; entry: number } | undefined;
     const queuedSaid: Record<string, string[]> = {};
     if (conv !== undefined) {

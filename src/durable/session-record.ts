@@ -124,6 +124,8 @@ export interface StoredTurnRecord {
   lead: string;
   /** Parent turn id (`null` for root / `parent: null`). */
   parentTurn: string | null;
+  /** Optional Pi `EntryId` inside `parentTurn` where this turn forked (`beginAt`, RPE 4.75). */
+  parentAtEntryId?: number;
   follows?: string;
   /** Legacy `.jsonl` parent entry id when parented to an earlier build's turn. */
   legacyParent?: string | null;
@@ -338,12 +340,12 @@ export function projectTurnEntries(
   convEntries: readonly EntryRecord[],
   effectiveEndId: number,
   knownCompactions: Set<string>,
-): { entries: SessionEntry[]; lastWorkId: string } {
+): { entries: SessionEntry[]; lastWorkId: string; tipAt: (piEntryId: number) => string } {
   if (turn.copiedEntries !== undefined && turn.copiedEntries.length > 0) {
     const first = turn.copiedEntries[0]!;
     const rebased = turn.copiedEntries.map((entry, idx) => (idx === 0 && entry.type === "turn" ? { ...entry, parent: parentEntryId } : entry));
     const lastWork = rebased.findLast((e) => e.type !== "spent" && e.type !== "halted" && e.type !== "opening" && e.type !== "applied" && e.type !== "left" && e.type !== "shown") ?? first;
-    return { entries: rebased, lastWorkId: lastWork.id };
+    return { entries: rebased, lastWorkId: lastWork.id, tipAt: () => lastWork.id };
   }
   const out: SessionEntry[] = [];
   const turnEntry: TurnEntry = {
@@ -359,6 +361,7 @@ export function projectTurnEntries(
   };
   out.push(turnEntry);
   let tip = turnEntry.id;
+  const tipByPiEntry: { piId: number; id: string }[] = [{ piId: turn.firstEntryId, id: tip }];
 
   const slice = convEntries.filter((entry) => (entry.id as number) > turn.firstEntryId && (entry.id as number) <= effectiveEndId);
   // Pre-scan tool results so `tool_use` carrier calls can be projected with their real tool name/args.
@@ -400,8 +403,12 @@ export function projectTurnEntries(
   };
 
   for (const entry of slice) {
+    const recordTip = (): void => {
+      tipByPiEntry.push({ piId: entry.id as number, id: tip });
+    };
     if (entry.kind === ENTRY_INTENT) {
       if (!placedIntentIds.has(entry.id as number)) pushIntent(entry);
+      recordTip();
       continue;
     }
     if (entry.kind === "pi.assistant") {
@@ -446,6 +453,7 @@ export function projectTurnEntries(
         out.push(callEntry);
         tip = callEntry.id;
       }
+      recordTip();
       continue;
     }
     if (entry.kind === "pi.tool-result") {
@@ -469,6 +477,7 @@ export function projectTurnEntries(
       };
       out.push(resultEntry);
       tip = resultEntry.id;
+      recordTip();
       continue;
     }
     if (entry.kind === ENTRY_COMPACTED && isMapping(entry.data) && typeof entry.data["summary"] === "string") {
@@ -590,7 +599,14 @@ export function projectTurnEntries(
     });
   }
 
-  return { entries: out, lastWorkId: tip };
+  const tipAt = (piEntryId: number): string => {
+    let found = turnEntry.id;
+    for (const point of tipByPiEntry) {
+      if (point.piId <= piEntryId) found = point.id;
+    }
+    return found;
+  };
+  return { entries: out, lastWorkId: tip, tipAt };
 }
 
 /**
@@ -629,6 +645,7 @@ export async function buildSessionLog(
   type Sequenced = { seq: number; kind: string; run: () => void };
   const events: Sequenced[] = [];
   const emittedCompactions = new Set<string>();
+  const turnTipAt = new Map<string, (piEntryId: number) => string>();
 
   if (doc.opened !== undefined && log.opened === undefined) {
     const opened = doc.opened;
@@ -690,12 +707,15 @@ export async function buildSessionLog(
             ? turn.legacyParent
             : turn.parentTurn === null
               ? (log.opened?.id ?? null)
-              : (log.tip(turn.parentTurn) ?? log.opened?.id ?? null);
+              : turn.parentAtEntryId !== undefined
+                ? (turnTipAt.get(turn.parentTurn)?.(turn.parentAtEntryId) ?? log.tip(turn.parentTurn) ?? log.opened?.id ?? null)
+                : (log.tip(turn.parentTurn) ?? log.opened?.id ?? null);
         const convEntries = entriesByConv.get(turn.conversationId) ?? [];
         const isLastOnConv = latestTurnOnConv.get(turn.conversationId) === turn.turn;
         const maxConvEntry = convEntries.at(-1)?.id as number | undefined;
         const effectiveEnd = isLastOnConv && maxConvEntry !== undefined && maxConvEntry > turn.lastEntryId ? maxConvEntry : turn.lastEntryId;
         const projected = projectTurnEntries(turn, parentEntryId, convEntries, effectiveEnd, emittedCompactions);
+        turnTipAt.set(turn.turn, projected.tipAt);
         for (const entry of projected.entries) log.add(entry);
       },
     });
@@ -1000,10 +1020,25 @@ export class PiSessionStore {
         }
         legacyText = [...legacyPieces.map((p) => p.lines), tail].join("");
       } else if (doc?.legacy !== undefined) {
-        // Build 4 `.jsonl` file continued on Pi: verify against stored snapshot; take in appended whole lines, or log drift.
+        // Build 4 `.jsonl` file continued on Pi: verify against stored snapshot; take in appended whole lines once, or log drift.
         const checked = await this.#checkLegacyFile(scope, doc.legacy);
         drift = checked.drift;
-        legacyText = doc.legacy.text + (checked.tail ?? "");
+        if (checked.tail !== undefined && checked.tail !== "" && seat !== undefined) {
+          const nextText = doc.legacy.text + checked.tail;
+          const nextBytes = Buffer.byteLength(nextText, "utf8");
+          const nextHash = createHash("sha256").update(nextText, "utf8").digest("hex");
+          const nextLegacy = { path: doc.legacy.path, bytes: nextBytes, hash: nextHash, text: nextText };
+          doc.legacy = nextLegacy;
+          await seat.harness.commit(async (tx) => {
+            const draft = await tx.doc(SESSION_DOC, scope.session, null);
+            if (isStoredSessionDoc(draft) && draft.legacy?.bytes === checked.carriedBytes) {
+              draft.legacy = plain(nextLegacy) as unknown as StoredSessionDoc["legacy"];
+            }
+          }, seat.own);
+          legacyText = nextText;
+        } else {
+          legacyText = doc.legacy.text + (checked.tail ?? "");
+        }
       } else {
         // Check if a Build 4 `.jsonl` file exists on disk (read-only, never modified).
         const read = await this.#readLegacyFileSafe(scope, path);
@@ -1099,8 +1134,21 @@ export class PiSessionStore {
           }
         }
       } else if (existingSnap.legacy !== undefined) {
-        const parsed = parseSession(existingSnap.legacy.text);
-        legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
+        const checked = await this.#checkLegacyFile(scope, existingSnap.legacy);
+        if (checked.tail !== undefined && checked.tail !== "") {
+          const nextText = existingSnap.legacy.text + checked.tail;
+          legacyInit = {
+            path: existingSnap.legacy.path,
+            bytes: Buffer.byteLength(nextText, "utf8"),
+            hash: createHash("sha256").update(nextText, "utf8").digest("hex"),
+            text: nextText,
+          };
+          const parsed = parseSession(nextText);
+          legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
+        } else {
+          const parsed = parseSession(existingSnap.legacy.text);
+          legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
+        }
       }
 
       let afterDoc: StoredSessionDoc | undefined;
@@ -1109,6 +1157,9 @@ export class PiSessionStore {
         let doc: StoredSessionDoc;
         if (isStoredSessionDoc(draft)) {
           doc = cloneDoc(draft);
+          if (legacyInit !== undefined && doc.legacy !== undefined && legacyInit.bytes > doc.legacy.bytes) {
+            doc.legacy = legacyInit;
+          }
         } else {
           doc = emptySessionDoc(scope, legacyParsed.header?.at ?? this.#d.now(), {
             ...(legacyParsed.header ?? {}),
@@ -1305,6 +1356,7 @@ export class PiSessionStore {
           kind: input.kind,
           lead: input.lead,
           parentTurn,
+          ...(pending !== undefined ? { parentAtEntryId: pending.entryId } : {}),
           ...(typeof input.parent === "string" ? { follows: input.parent } : {}),
           ...(legacyParent !== undefined ? { legacyParent } : {}),
           conversationId: conversationId as number,
@@ -2143,20 +2195,20 @@ export class PiSessionStore {
   }
 
   /** Compares a carried Build 4 `.jsonl` file against its recorded `(bytes, hash)`, returning whole lines added since or `drift`. */
-  async #checkLegacyFile(scope: RunScope, carried: CarriedFile): Promise<{ tail?: string; drift?: CarriedDrift }> {
+  async #checkLegacyFile(scope: RunScope, carried: CarriedFile): Promise<{ tail?: string; carriedBytes: number; drift?: CarriedDrift }> {
     let read: FileRead;
     try {
       read = await this.#d.files.read(scope, carried.path);
     } catch {
-      return {};
+      return { carriedBytes: carried.bytes };
     }
-    if (read.status !== "read") return {};
+    if (read.status !== "read") return { carriedBytes: carried.bytes };
     const bytes = Buffer.from(read.text, "utf8");
     const hashOf = (upTo: number): string => createHash("sha256").update(bytes.subarray(0, upTo)).digest("hex");
     if (bytes.length >= carried.bytes && hashOf(carried.bytes) === carried.hash) {
       const end = bytes.lastIndexOf(0x0a);
-      if (end + 1 <= carried.bytes) return {};
-      return { tail: bytes.subarray(carried.bytes, end + 1).toString("utf8") };
+      if (end + 1 <= carried.bytes) return { carriedBytes: carried.bytes };
+      return { tail: bytes.subarray(carried.bytes, end + 1).toString("utf8"), carriedBytes: carried.bytes };
     }
     const drift: CarriedDrift = { path: carried.path, carried, bytes: bytes.length, hash: hashOf(bytes.length) };
     this.#d.log.warn("A session file of an earlier build changed after it was carried into its database; the database's lines stand and its change is not taken in.", {
@@ -2165,7 +2217,7 @@ export class PiSessionStore {
       carriedBytes: carried.bytes,
       bytes: drift.bytes,
     });
-    return { drift };
+    return { carriedBytes: carried.bytes, drift };
   }
 }
 

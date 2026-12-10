@@ -3,8 +3,14 @@
 // the session file, so what the turn already did stays carried, by the continue and by every turn
 // after it, and a closing the turn made still holds.
 import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Scope, TurnRequest } from "../../src/contract";
-import { CHAT, PROMPT, type RecordedRequest, request, type Stage, stage, textOf, USER } from "../harness/support";
+import { Seat } from "../../src/durable/seat";
+import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
+import { entriesOf } from "../../src/durable/view";
+import { CHARACTER, CHAT, PROMPT, type RecordedRequest, request, type Stage, stage, textOf, USER } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -36,9 +42,7 @@ function turn(id: string, extra: Partial<TurnRequest> = {}): TurnRequest {
 }
 
 test("a continue goes on from the turn it continues: that turn's work stays carried by the continue and by the turn after it, and the closing it made still holds", async () => {
-  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
-    durable: false,
     answers: [
       said("<intent>Intent one.</intent><reply>Reply one.</reply>"),
       said("<intent>Intent two.</intent><reply>Reply two.</reply>"),
@@ -62,17 +66,24 @@ test("a continue goes on from the turn it continues: that turn's work stays carr
   // The turn after it carries the continued turn whole: what it did first, then what the continue added.
   expect(inOrder(carried(fourth!), ["Intent one.", "Intent two.", "Intent three.", "Intent three, continued."])).toBe(true);
 
-  // One turn entry for the continued turn: its work and the continue's hang in one line of entries.
-  const read = await s.env.files.read(S1, "sessions/s1/s1.jsonl");
-  if (read.status !== "read") throw new Error(`The session file is not there: ${read.status}`);
-  const entries = read.text
-    .split("\n")
-    .filter((line) => line !== "")
-    .slice(1)
-    .map((line) => JSON.parse(line) as { type: string; id: string; parent: string | null; turn?: string });
-  expect(entries.filter((entry) => entry.type === "turn" && entry.turn === "t3")).toHaveLength(1);
-  const third = entries.filter((entry) => entry.turn === "t3" && entry.type !== "spent");
-  for (const [i, entry] of third.entries()) if (i > 0) expect(entry.parent).toBe(third[i - 1]!.id);
+  // No `.jsonl` file is written; one turn record for `t3` spans both its initial work and the continue on the same Pi conversation.
+  expect((await s.env.files.read(S1, "sessions/s1/s1.jsonl")).status).toBe("missing");
+  await s.harness.close();
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+    expect(isStoredSessionDoc(snap)).toBe(true);
+    if (!isStoredSessionDoc(snap)) throw new Error("Missing session doc");
+    expect(snap.turnOrder).toEqual(["t1", "t2", "t3", "t4"]);
+    const t3 = snap.turns["t3"]!;
+    const handle = (await seat.harness.conversation(t3.conversationId as ConversationId, BACKGROUND_CONTEXT))!;
+    const all = await entriesOf(handle, BACKGROUND_CONTEXT);
+    const t3Turns = all.filter((e) => e.kind === "rph.turn" && typeof e.data === "object" && e.data !== null && (e.data as { turn?: string }).turn === "t3");
+    expect(t3Turns).toHaveLength(1);
+    expect(t3.lastEntryId).toBeGreaterThan(t3.firstEntryId);
+  } finally {
+    await seat.close();
+  }
 });
 
 test("a continue that compacts carries the summary, the turns kept, and what its turn did already; the turn after it carries the summary and the continued turn whole", async () => {

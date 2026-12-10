@@ -279,7 +279,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
   });
   // Make up dead runs from crashed processes into RunUsage, the user's day book, the host trace, and jobs/spent/<job>.
-  // (Turn SpentEntry marks are recorded in Turn.run / endParkedTurn outside Seat.open() so SessionBook never re-enters Seat.open().)
+  // (Turn SpentEntry marks are recorded in Turn.run / endParkedTurn outside Seat.open() so PiSessionStore never re-enters Seat.open().)
   seats.dead = async (dead) => {
     const { scope } = dead;
     const jobId = dead.agent.job ?? ("job" in scope && typeof scope.job === "string" ? scope.job : undefined);

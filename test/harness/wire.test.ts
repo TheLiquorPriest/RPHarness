@@ -66,6 +66,12 @@
 // Bedrock's record writes the server's address as `<server>` and the SDK's id of each call as
 // `<invocation-id>`, checked to be one.
 //
+// Two records (`anthropic-prefill` and `deepseek-prefill`) shifted one counter digit when the session
+// record moved onto Pi entries (4.90): Pi's `pi.assistant` entries use Pi's own entry ids instead of
+// taking two ids from the test's `ids()` counter before `write_reply` names its narrator, so the
+// tool result's narrator handle reads `id-6` where it read `id-8`, and no other byte of any request
+// across all sixty-two cases moved.
+//
 // What a request carries of the machine it runs on (its platform, its architecture, the runtime's
 // version, the system's release, which some clients put in their headers) is written in the record as
 // a name in angle brackets, and the test checks it is the machine's own: the record holds across

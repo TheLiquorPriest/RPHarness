@@ -625,7 +625,7 @@ export class Seats {
     if (port === undefined) return this.#memory.has(seatKey(owner));
     if (isFile(await placeOf(port, owner))) return true;
     if (owner.chat === undefined || port.readOnly === true) return false;
-    const roots = new Set([owner.session, ...((await this.roots?.(owner.user, owner.chat)) ?? [])]);
+    const roots = new Set([...(owner.session !== "" ? [owner.session] : []), ...((await this.roots?.(owner.user, owner.chat)) ?? [])]);
     for (const root of roots) if (isFile(await port.earlier({ user: owner.user, chat: owner.chat, session: root }))) return true;
     return false;
   }

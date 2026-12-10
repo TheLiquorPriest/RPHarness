@@ -67,6 +67,8 @@ export interface SharedWindows {
   reply(): ReplyWindow;
   /** Settles once every change of the turn's reply draft under way, and of its window's record, has, whichever run made it. */
   settled(): Promise<void>;
+  /** Synchronous snapshot of highest change number (`n`) per carryable turn-owned window (`outline`, `play/*`, `sandbox`, `told`; never `reply`) as of right now (RPE 4.75 release mark). */
+  turnWatermarks(): Record<string, number>;
 }
 
 /** The reply draft's public members (`ReplyDraft`), unchanged, so the reply tools, `readDraft` and the desk read it as they read the draft. */

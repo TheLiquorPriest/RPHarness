@@ -134,6 +134,8 @@ class WindowsState {
   readonly where = new Map<string, Where>();
   /** Each window's members as last read, for `role`. */
   readonly members = new Map<string, SharedWindowView["members"]>();
+  /** Highest change counter `n` per carryable turn-owned window (`outline`, `play/*`, `sandbox`, `told`; never `reply`) for synchronous release-mark capture (RPE 4.75). */
+  readonly turnN = new Map<string, number>();
   readonly files: FilesPort;
   readonly scope: Scope;
   readonly turn: string | undefined;
@@ -177,6 +179,10 @@ class WindowsState {
     return this.#bases;
   }
 
+  noteTurnN(name: string, life: WindowLife, n: number): void {
+    if (life === "turn" && isCarryableTurnWindow(name)) this.turnN.set(name, n);
+  }
+
   /**
    * Every window the turn, the scene and the chat keep that is not known yet, read as the line
    * stands: where each is, and its members. One kept under a name it bore before is the window of the
@@ -203,6 +209,7 @@ class WindowsState {
         else {
           this.where.set(name, { life: view.life, folder });
           this.members.set(name, view.members);
+          this.noteTurnN(name, view.life, newest(raw));
         }
       }
     }
@@ -413,6 +420,7 @@ class Opened implements SharedWindows {
       const where: Where = { life: made.life, folder };
       for (const [at, part] of (made.parts ?? []).entries()) await this.#partFile(where, part.name, at + 1, part.text);
       this.#s.where.set(name, where);
+      this.#s.noteTurnN(name, made.life, n);
       this.#tell(by, { window: name, life: made.life, op: "made", members: { added: [{ who: owner, as: "owner" }, ...writers.map((who) => ({ who, as: "writer" as const })), ...readers.map((who) => ({ who, as: "reader" as const }))] } });
       return this.#answer(name);
     });
@@ -468,6 +476,7 @@ class Opened implements SharedWindows {
       const version = (had?.versions.length ?? 0) + 1;
       if (had === undefined) await this.#append(where.folder, RECORD, [{ n: ++n, ...stamp, op: "part", part, order } satisfies RecordLine]);
       await this.#append(where.folder, VERSIONS, [{ n: ++n, ...stamp, by: whoOf(by), part, version, ...editOf(change), ...(may.amends ? { reason: reason ?? "" } : {}) } satisfies VersionLine]);
+      this.#s.noteTurnN(name, where.life, n);
       const file = await this.#partFile(where, part, order, mended.text);
       this.#tell(by, { window: name, life: where.life, op: may.amends ? "amended" : "text" in change ? "wrote" : "edited", part, version, ...(may.amends ? { reason: reason ?? "" } : {}), length: mended.text.length, ...(file !== undefined ? { file } : {}) });
       return this.#answer(name);
@@ -512,7 +521,9 @@ class Opened implements SharedWindows {
       if (fresh === undefined) return { refused: "no_window", window: name };
       if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner: fresh.view.members.owner };
       if (part !== undefined && !fresh.view.parts.some((one) => one.name === part)) return { refused: "no_part", window: name, part };
-      await this.#append(where.folder, RECORD, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), op: "locked", by: whoOf(by), ...(part !== undefined ? { part } : {}) } satisfies RecordLine]);
+      const nextN = newest(fresh.raw) + 1;
+      await this.#append(where.folder, RECORD, [{ n: nextN, ...this.#stamp(), op: "locked", by: whoOf(by), ...(part !== undefined ? { part } : {}) } satisfies RecordLine]);
+      this.#s.noteTurnN(name, where.life, nextN);
       this.#tell(by, { window: name, life: where.life, op: "locked", ...(part !== undefined ? { part } : {}) });
       return this.#answer(name);
     });
@@ -531,7 +542,9 @@ class Opened implements SharedWindows {
       const add = change.add ?? [];
       const remove = change.remove ?? [];
       if (add.length === 0 && remove.length === 0) return { ok: fresh.view };
-      await this.#append(where.folder, RECORD, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), op: "members", by: whoOf(by), ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) } satisfies RecordLine]);
+      const nextN = newest(fresh.raw) + 1;
+      await this.#append(where.folder, RECORD, [{ n: nextN, ...this.#stamp(), op: "members", by: whoOf(by), ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) } satisfies RecordLine]);
+      this.#s.noteTurnN(name, where.life, nextN);
       this.#tell(by, { window: name, life: where.life, op: "members", members: { ...(add.length > 0 ? { added: add.map((member) => ({ who: member.who, as: member.as })) } : {}), ...(remove.length > 0 ? { removed: remove } : {}) } });
       return this.#answer(name);
     });
@@ -545,7 +558,9 @@ class Opened implements SharedWindows {
       if (fresh === undefined) return { refused: "no_window", window: name };
       const owner = "owner" in by;
       if (!owner && roleIn(fresh.view.members, by, this.#now) === undefined) return { refused: "not_member", window: name };
-      await this.#append(where.folder, SAID, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
+      const nextN = newest(fresh.raw) + 1;
+      await this.#append(where.folder, SAID, [{ n: nextN, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
+      this.#s.noteTurnN(name, where.life, nextN);
       // The user's words are told by `LiveApi.tell`, on a record of the host's word.
       if (!owner) this.#tell(by, { window: name, life: where.life, op: "said", length: text.length });
       return { hear: hearers(fresh.view.members, owner ? undefined : by.key, this.#now) };
@@ -602,6 +617,10 @@ class Opened implements SharedWindows {
 
   settled(): Promise<void> {
     return this.#s.settled();
+  }
+
+  turnWatermarks(): Record<string, number> {
+    return Object.fromEntries(this.#s.turnN);
   }
 }
 
@@ -666,6 +685,10 @@ class Moving implements SharedWindows {
 
   settled(): Promise<void> {
     return this.#inner.settled();
+  }
+
+  turnWatermarks(): Record<string, number> {
+    return this.#inner.turnWatermarks();
   }
 }
 

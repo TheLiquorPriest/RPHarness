@@ -68,7 +68,7 @@ test("Apply now while the lead's run is going: that run's next request still car
   const read = { pieces: [{ call: "file_read", args: { path: "persistent-workspace/tide.md" } }] };
   // What the session file keeps is read off its `.jsonl`: the session in memory and its file, as before build 2.
   s = open = await stage({
-    durable: false,
+    durable: true,
     config: "sessions:\n  openingChangedShare: 0\n",
     files: { ".agents/lead.md": lead("the old words.") },
     answers: [
@@ -95,16 +95,11 @@ test("Apply now while the lead's run is going: that run's next request still car
   expect(textOf(next!.messages[0]!)).toContain("the new words.");
   expect(names(next!)).toContain("file_find");
 
-  // The press and the block made afresh are kept in the session file, in that order.
-  const kept = await s.env.files.read(S1, "sessions/s1/s1.jsonl");
-  if (kept.status !== "read") throw new Error(`The session file is not there: ${kept.status}`);
-  const entries = kept.text
-    .split("\n")
-    .filter((line) => line !== "")
-    .map((line) => JSON.parse(line) as { type: string });
-  expect(entries.map((entry) => entry.type).filter((type) => type === "opening" || type === "applied")).toEqual(["opening", "applied", "opening"]);
+  // Zero `.jsonl` session file is written; the press and new opening live in Pi's `rph.session` document and survive restart.
+  expect((await s.env.files.read(S1, "sessions/s1/s1.jsonl")).status).toBe("missing");
 
   // A restart goes on with the block made afresh while its files stand as they were.
+  await s.harness.close();
   const restart = async (at: string): Promise<string> => {
     const model = scriptedModel([REPLY], { clock: s.clock });
     let id = 0;

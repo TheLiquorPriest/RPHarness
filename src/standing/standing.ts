@@ -766,6 +766,7 @@ export class Standing implements StandingApi {
     }
     if (waiter !== undefined && !waiter.done && waiter.members.size > 0 && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
     this.#pulse();
+    this.#notifyHeard(chat);
     return { id: line.id, became, reached: line.delivered.size, nobody };
   }
 
@@ -822,6 +823,43 @@ export class Standing implements StandingApi {
       }
       this.#pulse();
     }
+  }
+
+  /** Signals sleeping parked `listen` tool tasks on `chat`'s seat whenever new words arrive or a session finishes work. */
+  #notifyHeard(chat: ChatState): void {
+    if (this.#closed || this.#d.records?.notifyHeard === undefined) return;
+    this.#hold(this.#d.records.notifyHeard(chat.user, chat.chat).catch(() => undefined));
+  }
+
+  /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
+  async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[] } | { ready: false }> {
+    const chat = this.#chat(listen.scope.user, listen.scope.chat);
+    const whoId = speakerId(listen.who);
+    if ("helper" in listen.who) {
+      if (!chat.helperConversations.has(whoId) || listen.conversation !== undefined) chat.helperConversations.set(whoId, listen.conversation);
+    }
+    const session = "key" in listen.who ? chat.sessions.get(listen.who.key) : undefined;
+    const working = session?.stretch;
+    const cause = listen.cause !== undefined ? this.#causes.get(listen.cause.ids.run) : (working?.cause ?? chat.leads.get(whoId)?.cause);
+    const found = await this.#unheard(chat, listen.who, whoId, listen.from, listen.windows ?? [], listen.conversation);
+    if (listen.until !== undefined && listen.until.length > 0) {
+      let allIdle = true;
+      for (const key of listen.until) {
+        if (!this.#idle(chat, key)) {
+          allIdle = false;
+          break;
+        }
+        if (this.#d.records?.isSessionLive !== undefined && (await this.#d.records.isSessionLive(chat.user, chat.chat, key))) {
+          allIdle = false;
+          break;
+        }
+      }
+      if (allIdle) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation) };
+      return { ready: false };
+    }
+    if (found.length > 0) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation) };
+    if (!this.#busyFor(chat, whoId, cause)) return { ready: true, heard: [] };
+    return { ready: false };
   }
 
   async listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]> {
@@ -895,11 +933,18 @@ export class Standing implements StandingApi {
     }
     const lead = chat.leads.get(whoId);
     const piConv = lead?.conversation ?? conversation ?? chat.helperConversations.get(whoId);
-    if (session === undefined && piConv !== undefined && this.#d.records?.queuedOn !== undefined) {
-      const queued = await this.#d.records.queuedOn(chat.user, chat.chat, piConv);
-      for (const one of queued) {
-        if (!named(one.data.from)) continue;
-        out.push({ heard: heardOfSaid(one.data), item: inboxItemOf(one.data), submissionId: one.submissionId, target: "chat" });
+    if (session === undefined && this.#d.records?.queuedOn !== undefined) {
+      const seenSubs = new Set<SubmissionId>();
+      const sources: (ConversationId | string)[] = [];
+      if (piConv !== undefined) sources.push(piConv);
+      sources.push(`lead:${whoId}`);
+      for (const src of sources) {
+        const queued = await this.#d.records.queuedOn(chat.user, chat.chat, src);
+        for (const one of queued) {
+          if (seenSubs.has(one.submissionId) || !named(one.data.from)) continue;
+          seenSubs.add(one.submissionId);
+          out.push({ heard: heardOfSaid(one.data), item: inboxItemOf(one.data), submissionId: one.submissionId, target: "chat" });
+        }
       }
     } else if (session === undefined) {
       const mail = this.#fakeMail.get(mailKey(chat, whoId));
@@ -921,6 +966,7 @@ export class Standing implements StandingApi {
     whoId: string,
     found: readonly { heard: Heard; item?: InboxItem; submissionId?: SubmissionId; target?: "session" | "chat"; mail?: Mail; line?: WindowLine }[],
     cause: CauseState | undefined,
+    conversation?: ConversationId,
   ): Promise<Heard[]> {
     const session = "key" in who ? chat.sessions.get(who.key) : undefined;
     const working = session?.stretch;
@@ -937,6 +983,10 @@ export class Standing implements StandingApi {
     }
     const chatSubs = found.flatMap((one) => (one.submissionId !== undefined && one.target === "chat" ? [one.submissionId] : []));
     if (chatSubs.length > 0) await this.#d.records?.withdrawOn?.(chat.user, chat.chat, chatSubs);
+    // Omit any placed `rph.said` entries in `conversation` already consumed by `listen` so the request hook never lays them twice.
+    if (conversation !== undefined && found.length > 0 && this.#d.records?.omitHeardSaid !== undefined) {
+      await this.#d.records.omitHeardSaid(chat.user, chat.chat, conversation, found.map((one) => one.heard.item));
+    }
     const mail = this.#fakeMail.get(mailKey(chat, whoId));
     for (const one of found) {
       if (one.mail !== undefined && mail !== undefined) {
@@ -1059,6 +1109,7 @@ export class Standing implements StandingApi {
         await this.#d.store.update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), { ...one.heard, wake: one.wake }] as unknown as JsonValue);
       }
       this.#told(chat, words.scope, untold);
+      this.#notifyHeard(chat);
       return { id, became: "inbox" };
     }
     const lead = kind === "lead" ? chat.leads.get(key) : undefined;
@@ -1090,6 +1141,7 @@ export class Standing implements StandingApi {
     }
     this.#told(chat, words.scope, untold);
     this.#pulse();
+    this.#notifyHeard(chat);
     return { id, became: "at-work" };
   }
 
@@ -1215,6 +1267,7 @@ export class Standing implements StandingApi {
       }
       this.#told(chat, words.scope, untold);
       this.#pulse();
+      this.#notifyHeard(chat);
       return { id: item.id, became };
     }
     // Non-Pi fallback for unit-test fake records (`FakeRecord`).
@@ -1287,6 +1340,7 @@ export class Standing implements StandingApi {
         session.activeGenerations -= 1;
         this.#rest(chat, session);
         this.#pulse();
+        this.#notifyHeard(chat);
       });
     session.tail = next;
     NO_RUN(() => this.#hold(next));
@@ -1323,6 +1377,7 @@ export class Standing implements StandingApi {
           session.activeGenerations -= 1;
           this.#rest(chat, session);
           this.#pulse();
+          this.#notifyHeard(chat);
         }),
     );
     session.tail = next;
@@ -1846,6 +1901,7 @@ export class Standing implements StandingApi {
             session.answering -= 1;
             this.#rest(chat, session);
             this.#pulse();
+            this.#notifyHeard(chat);
           }),
       );
     }

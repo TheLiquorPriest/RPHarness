@@ -250,6 +250,31 @@ export function isParkedSayCheckpoint(value: unknown): value is ParkedSayCheckpo
   return isObject(value) && value["rphSay"] === 1 && typeof value["callerKey"] === "string" && typeof value["to"] === "string" && Array.isArray(value["waitingOn"]);
 }
 
+/** Signal raised on parked `listen` tool tasks (`rph.heard`) whenever new words arrive, a window line lands, or a session finishes a stretch. */
+export const HEARD_SIGNAL = defineSignal({
+  name: "rph.heard",
+  version: 1,
+  schema: obj({}),
+});
+
+/** Durable checkpoint held on a parked `listen` `pi.tool` task while sleeping on `HEARD_SIGNAL`. */
+export interface ParkedListenCheckpoint {
+  rphListen: 1;
+  callId: string;
+  caller: AgentRef;
+  callerKey: SessionKey;
+  from: SessionKey[];
+  until: SessionKey[];
+  windows: string[];
+  unfound: string[];
+  /** Monotonic sleep sequence so each re-park uses a fresh `rph.heard` signal key (`heard:<seq>`). */
+  seq: number;
+}
+
+export function isParkedListenCheckpoint(value: unknown): value is ParkedListenCheckpoint {
+  return isObject(value) && value["rphListen"] === 1 && typeof value["callerKey"] === "string" && typeof value["seq"] === "number" && Array.isArray(value["from"]) && Array.isArray(value["until"]);
+}
+
 /** Extracts plain assistant text from a `pi.assistant` entry's model message. */
 export function assistantTextOf(entry: EntryRecord | undefined): string {
   const message = entry?.model?.[0];

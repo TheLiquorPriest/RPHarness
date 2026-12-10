@@ -1656,6 +1656,8 @@ export class Turn {
     }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
     const inboxPart = await guidance.part(INBOX_PART);
+    // Check before `new AgentRunner(...)` resolves `Seat.#made` and unblocks any waking parked `listen` task.
+    const parkedListen = resuming !== undefined && (await seat.hasLiveTool(conversation, "listen", seat.own));
     const runner = new AgentRunner({
       ...leadOptions,
       point,
@@ -1670,7 +1672,7 @@ export class Turn {
     let outcome: AgentOutcome | undefined;
     try {
       if (!this.#ended()) {
-        const heard = (await asLead?.waiting()) ?? [];
+        const heard = parkedListen ? [] : ((await asLead?.waiting()) ?? []);
         const waited = heard.length === 0 ? "" : inboxText(inboxPart, heard.map(heardEntry));
         if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
         const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });

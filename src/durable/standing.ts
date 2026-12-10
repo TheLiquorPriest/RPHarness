@@ -368,6 +368,42 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
+  async notifyHeard(user: string, chat: string): Promise<void> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.notifyHeard();
+    } finally {
+      held.release();
+    }
+  }
+
+  async isSessionLive(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    const owner = this.#owner(user, chat, key);
+    if (!(await this.#seats.stored(owner))) return false;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conv = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conv === undefined) return false;
+      return (await held.seat.liveGeneration(conv, held.seat.own)) !== undefined;
+    } finally {
+      held.release();
+    }
+  }
+
+  async omitHeardSaid(user: string, chat: string, conversation: ConversationId, itemIds: readonly string[]): Promise<void> {
+    if (itemIds.length === 0) return;
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      await held.seat.omitHeardSaid(conversation, itemIds);
+    } finally {
+      held.release();
+    }
+  }
+
   sessionOf(key: SessionKey): string {
     return standingSession(key);
   }

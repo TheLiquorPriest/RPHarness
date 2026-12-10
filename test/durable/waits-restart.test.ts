@@ -305,7 +305,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a lead's listen until the watch rests, cut by a restart while the watch's piece works, is answered with the watch's answer once the watch is told the turn goes on and the turn is gone on with (fails today: the listen's call is not kept across the restart; the lead's run is taken up, and its listen answered as cut off)", async () => {
+  test("a lead's listen until the watch rests, cut by a restart while the watch's piece works, is answered with the watch's answer once the watch is told the turn goes on and the turn is gone on with", async () => {
     const { s, asked } = await after("listen", (whom) => ({ pieces: [{ text: whom === "watch" ? WATCH_DONE : REPLY }] }));
     try {
       await told(s, "watch");

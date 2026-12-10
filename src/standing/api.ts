@@ -229,6 +229,12 @@ export interface SessionRecords {
   signalRunStatus?(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words?: string, stretch?: string): Promise<void>;
   /** Waits for any running `rph.said` reporter tasks on `key`'s conversation to finish delivering late answers before opening a new stretch. */
   waitForReadyReporters?(user: string, chat: string, key: SessionKey): Promise<void>;
+  /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on the chat's seat. */
+  notifyHeard?(user: string, chat: string): Promise<void>;
+  /** Whether `standing:<key>` currently has a live Pi generation on the chat's seat (including one surviving a restart). */
+  isSessionLive?(user: string, chat: string, key: SessionKey): Promise<boolean>;
+  /** Omits any placed `rph.said` entries in `conversation` whose `data.id` is in `itemIds` so `listen`ed words are never laid twice. */
+  omitHeardSaid?(user: string, chat: string, conversation: ConversationId, itemIds: readonly string[]): Promise<void>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -475,6 +481,8 @@ export interface StandingApi {
   prepareParkedSay?(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan>;
   /** Words said to `who`, or into the windows given it is the owner or a writer of, not yet heard. */
   listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]>;
+  /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
+  pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[] } | { ready: false }>;
   cause(run: CauseRun): CauseHandle;
   /** A turn's lead as session `<its definition>` while its run works: `waiting()`, the words said to it between its runs, laid out in its next run's first request. */
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle, conversation?: ConversationId): { waiting(): Promise<Heard[]>; end(): void };

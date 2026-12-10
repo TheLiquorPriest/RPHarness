@@ -33,7 +33,7 @@
 import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
-import { isParkedSayCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
+import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, type ParkedListenCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
@@ -2129,7 +2129,87 @@ export class Team implements TeamWork {
     const scope = this.#chat();
     const standing = d.standing;
     if (scope === undefined || standing === undefined) return answer(words("listen_none"));
-    // Each name of a session is resolved as `say`'s is; one the host finds nobody for is answered with a line of its own, and listened for by none.
+    const pi = (ctx as LoopToolCtx).pi;
+    const first = !this.#members.has(ctx.agent.id) && !this.#stretches.has(ctx.agent.id);
+    const cause = first ? d.cause?.() : undefined;
+
+    if (pi !== undefined && standing.pollListen !== undefined) {
+      let from: SessionKey[];
+      let until: SessionKey[];
+      let windows: string[];
+      let unfound: string[];
+      let seq: number;
+      if (isParkedListenCheckpoint(pi.api.checkpoint)) {
+        const cp = pi.api.checkpoint;
+        from = cp.from;
+        until = cp.until;
+        windows = cp.windows;
+        unfound = cp.unfound;
+        seq = cp.seq + 1;
+      } else {
+        const nobody: { who: string; near?: string[] }[] = [];
+        const sessions = async (names: readonly string[]): Promise<SessionKey[]> =>
+          (
+            await Promise.all(
+              names.map(async (name) => {
+                const target = targetOf(name);
+                if (!("session" in target)) return [];
+                const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
+                if (resolved !== undefined && "nobody" in resolved) {
+                  nobody.push({ who: name, ...(resolved.near !== undefined ? { near: resolved.near } : {}) });
+                  return [];
+                }
+                return [resolved?.key ?? target.session.written];
+              }),
+            )
+          ).flat();
+        [from, until] = await Promise.all([sessions(call.from), sessions(call.until)]);
+        unfound = nobody.map((one) => words("listen_nobody", { who: one.who, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "").filter((line) => line !== "");
+        const named = call.from.filter((name) => !name.startsWith("@"));
+        if (call.from.length > 0 && from.length === 0 && named.length === 0) return answer(joined(unfound), true);
+        const shared = d.sharedWindows;
+        windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : named.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
+        seq = 0;
+      }
+      const polled = await standing.pollListen({
+        scope,
+        who: this.#speaker(ctx.agent),
+        ...(cause !== undefined ? { cause } : {}),
+        ...(from.length > 0 ? { from } : {}),
+        ...(until.length > 0 ? { until } : {}),
+        ...(windows.length > 0 ? { windows } : {}),
+        conversation: pi.api.conversationId,
+      });
+      if (!polled.ready) {
+        this.#parkAway(pi.api.taskId, ctx, "listen");
+        const checkpoint: ParkedListenCheckpoint = {
+          rphListen: 1,
+          callId: ctx.callId,
+          caller: ctx.agent,
+          callerKey: ctx.agent.key ?? ctx.agent.id,
+          from,
+          until,
+          windows,
+          unfound,
+          seq,
+        };
+        return {
+          content: [],
+          park: {
+            kind: "sleep",
+            signals: [HEARD_SIGNAL.key(`heard:${seq}`)],
+            checkpoint: checkpoint as unknown as JsonObject,
+          },
+        };
+      }
+      await this.#unparkAway(pi.api.taskId);
+      const heard = polled.heard;
+      if (heard.length === 0) return answer(joined([...unfound, words("listen_none") ?? ""].filter((line) => line !== "")));
+      const text = joined([...unfound, ...heard.map((one) => words("heard", { ...speakerFields(one.from), text: one.text, ...(one.window !== undefined ? { window: one.window } : {}), ...(one.urgent ? { urgent: true } : {}) }) ?? one.text)]);
+      return said(text, { details: { heard: heard.map((one) => one.item) } });
+    }
+
+    // Non-Pi fallback (`FakeRecord` / unseated runs).
     const nobody: { who: string; near?: string[] }[] = [];
     const sessions = async (names: readonly string[]): Promise<SessionKey[]> =>
       (
@@ -2149,15 +2229,10 @@ export class Team implements TeamWork {
     const [from, until] = await Promise.all([sessions(call.from), sessions(call.until)]);
     const unfound = nobody.map((one) => words("listen_nobody", { who: one.who, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "").filter((line) => line !== "");
     const named = call.from.filter((name) => !name.startsWith("@"));
-    // Every name `from` gave found nobody: there is nobody to listen for, and listening would take words from anyone.
     if (call.from.length > 0 && from.length === 0 && named.length === 0) return answer(joined(unfound), true);
-    // Words said into a window reach its owner and its writers alone: a reader is delivered nothing.
     const shared = d.sharedWindows;
     const windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : named.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
-    const first = !this.#members.has(ctx.agent.id) && !this.#stretches.has(ctx.agent.id);
-    const cause = first ? d.cause?.() : undefined;
-    const pi = (ctx as LoopToolCtx).pi;
-    const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), ...(pi !== undefined ? { conversation: pi.api.conversationId } : {}), signal: ctx.signal }));
+    const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), signal: ctx.signal }));
     if (heard.length === 0) return answer(joined([...unfound, words("listen_none") ?? ""].filter((line) => line !== "")));
     const text = joined([...unfound, ...heard.map((one) => words("heard", { ...speakerFields(one.from), text: one.text, ...(one.window !== undefined ? { window: one.window } : {}), ...(one.urgent ? { urgent: true } : {}) }) ?? one.text)]);
     return said(text, { details: { heard: heard.map((one) => one.item) } });
@@ -3155,6 +3230,11 @@ export class Team implements TeamWork {
       if (isParkedSayCheckpoint(task.checkpoint)) {
         const cp = task.checkpoint;
         this.#parkAway(task.taskId, { agent: cp.caller, callId: cp.callId, signal: new AbortController().signal }, cp.tool);
+        continue;
+      }
+      if (isParkedListenCheckpoint(task.checkpoint)) {
+        const cp = task.checkpoint;
+        this.#parkAway(task.taskId, { agent: cp.caller, callId: cp.callId, signal: new AbortController().signal }, "listen");
         continue;
       }
       if (!isParkedCheckpoint(task.checkpoint)) continue;

@@ -99,7 +99,7 @@ import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, u
 import { type OpeningKey, requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
-import { isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
+import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
 import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
@@ -1337,6 +1337,32 @@ export class Seat {
     }
   }
 
+  /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on this seat. */
+  async notifyHeard(): Promise<void> {
+    const inspection = await this.harness.inspect(this.own);
+    for (const task of inspection.tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
+      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+      if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
+      await this.harness.signal(task.record.id, HEARD_SIGNAL, `heard:${toolState.checkpoint.seq}`, {}, this.own);
+    }
+  }
+
+  /** Omits any placed `rph.said` entries in `conversation`'s active context whose `data.id` is in `itemIds`. */
+  async omitHeardSaid(conversation: ConversationId, itemIds: readonly string[]): Promise<void> {
+    if (itemIds.length === 0) return;
+    const wanted = new Set(itemIds);
+    const handle = await this.#conversation(conversation, this.own);
+    const view = await handle.context(this.own);
+    const toOmit: EntryId[] = [];
+    view.entries.forEach((entry, idx) => {
+      if (entry.kind !== SAID || (view.contributions[idx]?.length ?? 0) === 0) return;
+      const data = saidDataOf(entry);
+      if (data !== undefined && wanted.has(data.id)) toOmit.push(entry.id);
+    });
+    if (toOmit.length > 0) await this.omitEntries(conversation, toOmit, this.own);
+  }
+
   /**
    * Gives a message to a loop's agent while it works, as Pi's input placed as an entry of its own
    * (`rph.input`, `as`), stored at once and after any given before it, so that a crash before a
@@ -1703,6 +1729,31 @@ export class Seat {
       out.push({ taskId: task.record.id, callId, checkpoint: cp.checkpoint as JsonObject });
     }
     return out;
+  }
+
+  /** Whether `conversation` has a live (non-terminal) `pi.tool` task executing `name`, whether parked, waking, or running. */
+  async hasLiveTool(conversation: ConversationId, name: string, context: Context): Promise<boolean> {
+    const inspection = await this.harness.inspect(context);
+    for (const task of inspection.tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.conversationId !== conversation) continue;
+      const status = task.record.state.status;
+      if (status === "terminal" || status === "completing") continue;
+      const input = task.record.input as { kind?: unknown; assistant?: unknown; callId?: unknown; call?: { name?: unknown } };
+      if (input.kind === "nested") {
+        if (input.call?.name === name) return true;
+        continue;
+      }
+      if (input.kind === "model" && typeof input.assistant === "number" && typeof input.callId === "string") {
+        const entry = await this.harness.commit((tx) => tx.entry(input.assistant as EntryId), context);
+        const msg = entry?.model?.[0];
+        if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+          for (const part of msg.content) {
+            if (part.type === "toolCall" && part.id === input.callId && part.name === name) return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   /** Stores a helper stretch's final outcome on its conversation so a parked caller waking after a restart reads it without re-running the helper. */

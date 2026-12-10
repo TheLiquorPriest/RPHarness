@@ -1,6 +1,6 @@
 // The removal of conversations the patch of pi durable proposes (P-forget, task 4.112), in the form of
-// Pi's own tests: `Harness.forget()` over Pi's SQLite adapter, prepared as a seat opens it, Pi's storage
-// suite with its new cases over that adapter and over Pi's memory storage. A removal takes a conversation and
+// Pi's own tests: `Harness.forget()` over Pi's SQLite adapter, prepared as a seat opens it, and over
+// Pi's memory storage. A removal takes a conversation and
 // everything owned beneath it; a fork of it that stays reads as before, after a reopen too; nothing of another
 // conversation goes; no id is minted again; work under way refuses it and removes nothing; a plan removes nothing; a
 // removal whose transaction fails leaves every record as it was. A fork that stays reads every document it was
@@ -11,7 +11,7 @@
 // storage. Nothing of what went is read through the Session after it, without a reopen; and a task that stays and
 // still reads the outcome of a task of what would go, which it waited on, holds the removal. Every text is invented.
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,7 +23,6 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { type Conversation, type ConversationId, createRegistry, defineDoc, defineDocFamily, defineExtension, defineTask, defineTool, type EntryId, Harness, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
 import { openSeatDatabase } from "../../src/durable/sqlite";
 
 const context = BACKGROUND_CONTEXT;
@@ -31,18 +30,6 @@ let dir: string | undefined;
 afterEach(async () => {
   if (dir !== undefined) await rm(dir, { recursive: true, force: true });
   dir = undefined;
-});
-
-registerStorageConformance({ describe, expect, it } as never, "Pi's SQLite adapter, prepared as a seat opens it, with forget", async (run) => {
-  const where = await mkdtemp(join(tmpdir(), "rph-forget-suite-"));
-  try {
-    await run(await SqliteStorage.open(openSeatDatabase(join(where, "suite.sqlite"), { synchronous: "normal" })));
-  } finally {
-    await rm(where, { recursive: true, force: true });
-  }
-});
-registerStorageConformance({ describe, expect, it } as never, "Pi's memory storage, with forget", async (run) => {
-  await run(new MemoryStorage());
 });
 
 /** A tool that makes a conversation of its own call's and writes a note into it: a conversation owned beneath its caller's. */

@@ -38,6 +38,7 @@
 //   part on chat completions, never a picture), before the assistant's prefilled start where the
 //   request ends on one. Where the four the API takes are spent, the tools' mark goes, as
 //   the layer lets it go: the opening's block, or the system's, stands for it.
+import { expect } from "bun:test";
 import type { JsonValue, TraceRecord } from "../../src/contract";
 import { type Api, apiOf } from "./wire-answers";
 import type { Wired } from "./wire-record";
@@ -254,6 +255,54 @@ function holding(parts: readonly Part[], text: string): number {
   return parts.findIndex((part) => part.text.includes(written));
 }
 
+/** The text carried by a single system part (Gemini's `system:{"text":...}`, Responses' `instructions:"..."`, or a message `{role, content}`). */
+function systemTextOf(part: Part): string | undefined {
+  const raw = part.text.startsWith("system:") ? part.text.slice("system:".length) : part.text.startsWith("instructions:") ? part.text.slice("instructions:".length) : part.text;
+  const parsed = JSON.parse(raw) as Json;
+  if (typeof parsed === "string") return parsed;
+  if (isObject(parsed)) {
+    if (typeof parsed["text"] === "string") return parsed["text"];
+    if (typeof parsed["content"] === "string") return parsed["content"];
+  }
+  return undefined;
+}
+
+/** Where a `let-go` or `bring-back` item stands in `before.parts`, as the count of parts before it that stay shared; -1 when not found. */
+function upToWindowItem(before: Read, r: Read, kind: "let-go" | "bring-back", item: string): number {
+  if (kind === "bring-back") {
+    if (before.parts.some((part) => part.text.includes(`At hand: ${item}`))) return before.parts.length;
+    const held = holding(before.parts, item);
+    if (held >= 0) return held;
+  }
+  if (item.startsWith("call:")) {
+    const id = item.slice("call:".length);
+    const key = id.split("|")[0]!;
+    const call = before.parts.findIndex((part) => part.text.includes(JSON.stringify(id)) || part.text.includes(JSON.stringify(key)));
+    if (call >= 0) return call + 1;
+    // Gemini omits tool call ids on the wire: locate the replaced `functionResponse` whose `functionCall` precedes it.
+    if (before.api === "gemini") {
+      return before.parts.findIndex((part, index) => index > 0 && part.text.startsWith('user:{"functionResponse":') && before.parts[index - 1]!.text.startsWith('model:{"functionCall":') && r.parts[index] !== undefined && (r.parts[index]!.text.includes(`[Let go: ${item}`) || (r.parts[index]!.text !== part.text && holding(r.parts, item) >= 0)));
+    }
+    return -1;
+  }
+  if (item.startsWith("work:")) {
+    const first = item.slice("work:".length).split("..")[0]!;
+    const key = first.split("|")[0]!;
+    const at = before.parts.findIndex((part) => part.text.includes(JSON.stringify(first)) || part.text.includes(JSON.stringify(key)));
+    if (at >= 0) return at;
+    if (before.api === "gemini") {
+      const letGoAt = holding(r.parts, `[Let go: ${item}`);
+      if (letGoAt >= 0 && before.parts[letGoAt]?.text.startsWith('model:{"functionCall":')) return letGoAt;
+    }
+    return -1;
+  }
+  if (item.startsWith("given:")) return holding(before.parts, givenName(item));
+  if (item.startsWith("briefing:")) return holding(before.parts, `## ${item.slice("briefing:".length)}`);
+  if (item === "carry") return holding(before.parts, "# Carried from earlier in this scene");
+  if (item.startsWith("prompt:")) return holding(before.parts, item.slice("prompt:".length));
+  return -1;
+}
+
 /** A moment meant to change the start, as the trace names it before a call. */
 export type Moment =
   /** Things of the agent's window let go, or brought back: `items` are their ids (`call:<id>` for a call's result). */
@@ -284,6 +333,16 @@ export interface Played {
   reads?: readonly (string | undefined)[];
 }
 
+/** What a play sent and what its stage says each request was. */
+export interface Play extends Played {
+  requests: readonly Wired[];
+}
+
+/** Holds a play's requests to their cached-start invariants. */
+export function expectCachedStart(play: Play): void {
+  expect(cachedStart(play.requests, play)).toEqual([]);
+}
+
 /** An agent as a request names it: its session, and its key where it has one (a lead's, a standing session's), else its id. */
 function agentOf(record: TraceRecord): string {
   return `${record.scope.session ?? ""}|${record.agent?.key ?? record.agent?.id ?? ""}`;
@@ -302,19 +361,28 @@ export function callsOf(records: readonly TraceRecord[], turns: readonly string[
   const pending = new Map<string, Moment>();
   /** The tool calls that asked for a fork, by id, and the agent that made them. */
   const forks = new Map<string, string>();
+  const fallbacks = new Map<string, number>();
   const seen = new Set<string>();
+  const scopedAgent = (base: string): string => {
+    const count = fallbacks.get(base) ?? 0;
+    return count === 0 ? base : `${base}#${count}`;
+  };
   for (const record of records) {
     const event = record.event;
-    const agent = agentOf(record);
+    const baseAgent = agentOf(record);
+    const agent = scopedAgent(baseAgent);
     if (event.kind === "window" && event.action === "replaced") {
       const was = pending.get(agent);
       pending.set(agent, was?.kind === "replaced" ? { kind: "replaced", items: [...was.items, ...event.items.map((item) => item.id)] } : was ?? { kind: "replaced", items: event.items.map((item) => item.id) });
-    } else if (event.kind === "window" && (event.action === "let_go" || event.action === "restore" || event.action === "handoff")) {
+    } else if (event.kind === "window" && (event.action === "let_go" || event.action === "note" || event.action === "restore" || event.action === "handoff" || event.action === "rescued")) {
       const was = pending.get(agent);
       if (event.action === "handoff" || was?.kind === "handoff") pending.set(agent, { kind: "handoff" });
-      else pending.set(agent, { kind: event.action === "let_go" ? "let-go" : "bring-back", items: [...(was !== undefined && "items" in was ? was.items : []), ...event.items.map((item) => item.id)] });
+      else pending.set(agent, { kind: event.action === "restore" ? "bring-back" : "let-go", items: [...(was !== undefined && "items" in was ? was.items : []), ...event.items.map((item) => item.id)] });
     } else if (event.kind === "compacted") pending.set(agent, { kind: "compaction" });
-    else if (event.kind === "call_started") {
+    else if (event.kind === "call_fallback" && event.to !== undefined) {
+      pending.delete(agent);
+      fallbacks.set(baseAgent, (fallbacks.get(baseAgent) ?? 0) + 1);
+    } else if (event.kind === "call_started") {
       const moment = pending.get(agent) ?? (!seen.has(agent) && record.parent !== undefined && forks.has(record.parent.call) ? { kind: "fork" as const, of: forks.get(record.parent.call)! } : undefined);
       pending.delete(agent);
       seen.add(agent);
@@ -381,8 +449,20 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
     if (base === undefined) continue;
     const before = read[base]!;
     const shared = sharedParts(before.parts, r.parts);
-    if (sharedParts(before.parts.slice(0, before.opening), r.parts.slice(0, r.opening)) !== Math.max(before.opening, r.opening)) found("opening", `its opening differs from request ${base}'s from its part ${sharedParts(before.parts, r.parts)}`);
     if (before.fields !== r.fields) found("fields", `its fields differ from request ${base}'s: ${before.fields} then ${r.fields}`);
+    if (moment?.kind === "handoff" && !r.marks && call.opening !== undefined) {
+      // On shapes without separate system blocks, the opening and the prompt's own system text share one system part, so dropping the prompt leaves only the opening's prefix.
+      const beforeTools = r.api === "gemini" ? before.parts.slice(before.opening - before.tools, before.opening) : before.parts.slice(0, before.tools);
+      const rTools = r.api === "gemini" ? r.parts.slice(r.opening - r.tools, r.opening) : r.parts.slice(0, r.tools);
+      const toolsOk = beforeTools.length === rTools.length && beforeTools.every((part, i) => part.text === rTools[i]!.text);
+      const beforeSys = r.api === "gemini" ? before.parts.slice(0, before.opening - before.tools) : before.parts.slice(before.tools, before.opening);
+      const rSys = r.api === "gemini" ? r.parts.slice(0, r.opening - r.tools) : r.parts.slice(r.tools, r.opening);
+      const beforeText = beforeSys.length === 1 ? systemTextOf(beforeSys[0]!) : undefined;
+      const rText = rSys.length === 1 ? systemTextOf(rSys[0]!) : undefined;
+      if (!toolsOk || beforeText === undefined || rText === undefined || rText.length !== call.opening || !beforeText.startsWith(rText)) found("opening", `its opening differs from request ${base}'s across handoff`);
+      continue;
+    }
+    if (sharedParts(before.parts.slice(0, before.opening), r.parts.slice(0, r.opening)) !== Math.max(before.opening, r.opening)) found("opening", `its opening differs from request ${base}'s from its part ${sharedParts(before.parts, r.parts)}`);
     if (moment?.kind === "fork") {
       if (shared !== before.parts.length) found("extends", `as a fork, it is not request ${base}, the call that asked for it, whole: they part at its part ${shared}`);
       continue;
@@ -405,17 +485,7 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
         moment === undefined ? before.parts.length
         : moment.kind === "handoff" ? before.opening
         : moment.kind === "compaction" ? (frontText === undefined ? before.opening : holding(before.parts, frontText) + 1)
-        : Math.min(
-            ...moment.items.map((item) => {
-              if (item.startsWith("call:")) {
-                const call = before.parts.findIndex((part) => part.text.includes(JSON.stringify(item.slice("call:".length))));
-                return call < 0 ? -1 : call + 1;
-              }
-              // An `at-hand:` item brought back leaves its line untouched and lands after the work, so every part of `before` must stay shared.
-              if (moment.kind === "bring-back" && before.parts.some((part) => part.text.includes(`At hand: ${item}`))) return before.parts.length;
-              return -1;
-            }),
-          );
+        : Math.min(...moment.items.map((item) => upToWindowItem(before, r, moment.kind, item)));
       if (upTo < 0) found("extends", `request ${base} holds none of the things the moment before it names`);
       else if (shared < upTo) found("extends", `it shares ${shared} parts with request ${base}, its agent's call before it, where it must share ${upTo}${moment !== undefined ? ` (a ${moment.kind} came between)` : ""}`);
       continue;

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { ConnectionInput } from "../../src/contract";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { request, type Stage, stage, USER } from "./support";
+import { callsOf, expectCachedStart } from "./cached-start";
 import { apiOf, type Step, streamed } from "./wire-answers";
 import { type Wired, wired as kept } from "./wire-record";
 
@@ -85,6 +86,7 @@ for (const fallback of FALLBACKS) {
     expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
 
     expect(wired).toHaveLength(5);
+    expectCachedStart({ requests: wired, calls: callsOf(s.trace.records, ["t1"]) });
     // Loaded in place on the first model: the search's answer, then the tool's own block.
     expect(wired[1]?.body).toContain('"tool_addition"');
     const carried = wired.slice(3);

@@ -15,7 +15,8 @@ import { join } from "node:path";
 import type { ConnectionInput, ContextBlock, JsonObject } from "../../src/contract";
 import { type Api, apiOf, idOf, type Step, streamed } from "./wire-answers";
 import { heldToRecord, onRecord, type Wired, wired as kept } from "./wire-record";
-import { request, type Stage, stage, USER } from "./support";
+import { request, type Stage, stage, USER, PROMPT } from "./support";
+import { callsOf, expectCachedStart } from "./cached-start";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire-context");
 
@@ -226,14 +227,19 @@ async function played(c: Case, kind: (typeof KINDS)[number]): Promise<Wired[]> {
   const saved = await s.harness.models.save(USER, kind.connection, kind.key);
   await s.harness.models.setDefault(USER, saved.id);
   let parent: string | undefined;
+  const ids: string[] = [];
   for (const [at] of turns.entries()) {
     if (at > 0) await c.between?.(s);
     const id = `t${at + 1}`;
+    ids.push(id);
     const outcome = (await s.turn(request(id, { lead: "keeper", carry: "continuing", ...(c.briefing !== undefined ? { briefing: [...c.briefing] } : {}), ...(parent !== undefined ? { parent } : {}) }))).outcome;
     expect(outcome.status).toBe("released");
     parent = id;
   }
   expect(wired.length).toBe(turns.flat().length);
+  const fronts = turns.map((_, at) => (at === 0 ? undefined : String(PROMPT.at(-1)!.content)));
+  const reads = turns.map((_, at) => (at === 0 ? undefined : String(PROMPT.at(-2)!.content)));
+  expectCachedStart({ requests: wired, calls: callsOf(s.trace.records, ids), fronts, reads });
   return wired.map(onRecord);
 }
 

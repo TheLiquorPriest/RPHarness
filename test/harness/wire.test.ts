@@ -84,6 +84,7 @@ import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/supp
 import { LEAD_FILE } from "../lead-file";
 import { CHAT, type HostToolFixture, png, PROMPT, request, type Stage, stage, USER } from "./support";
 import { bedrockRefusal, bedrockRefused, bedrockStreamed, type Step as Answer } from "./wire-answers";
+import { callsOf, expectCachedStart } from "./cached-start";
 import { holdsNoPiWords } from "./wire-record";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire");
@@ -535,8 +536,10 @@ async function played(c: Case): Promise<Wired[]> {
   const saved = await s.harness.models.save(USER, c.window !== undefined ? { ...c.connection, limits: { [c.connection.model ?? ""]: { contextWindow: c.window } } } : c.connection, c.key);
   await s.harness.models.setDefault(USER, saved.id);
   let parent: string | undefined;
+  const ids: string[] = [];
   for (const [at] of turns.entries()) {
     const id = `t${at + 1}`;
+    ids.push(id);
     const asked = c.prefill !== undefined ? request(id, { prefill: c.prefill, prompt: [...PROMPT, { role: "assistant", content: c.prefill }] }) : request(id, { lead: c.lead ?? "lead", carry: "continuing", ...(parent !== undefined ? { parent } : {}) });
     const outcome = (await s.turn(asked)).outcome;
     expect(outcome.status).toBe("released");
@@ -544,6 +547,12 @@ async function played(c: Case): Promise<Wired[]> {
   }
   await c.after?.(s, saved.id);
   expect(sent.length).toBe(c.requests ?? turns.flat().length);
+  for (const record of s.trace.records) {
+    if (record.event.kind === "run_started" && record.event.run === "turn" && record.scope.turn !== undefined && !ids.includes(record.scope.turn)) ids.push(record.scope.turn);
+  }
+  const fronts = ids.map((_, at) => (at === 0 ? undefined : String(PROMPT.at(-1)!.content)));
+  const reads = ids.map((_, at) => (at === 0 ? undefined : String(PROMPT.at(-2)!.content)));
+  expectCachedStart({ requests: sent, calls: callsOf(s.trace.records, ids), fronts, reads });
   return sent.map(onRecord);
 }
 

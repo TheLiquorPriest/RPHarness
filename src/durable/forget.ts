@@ -54,6 +54,7 @@ import { LEFT_SAID } from "./said";
 import { KEYS, type Seat, TOOLS } from "./seat";
 import { isStoredSessionDoc, SESSION_DOC } from "./session-record";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
+import { TRACE_RUN, TRACE_TURN } from "./trace";
 import { PICTURES } from "./turns";
 import { entriesOf } from "./view";
 
@@ -297,6 +298,25 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
   for (const one of await seat.keysOf(CARRYING.definition.kind, true)) if (taken.has(one)) out.push({ kind: CARRYING.definition.kind, key: one });
   // Pi session records (`rph.session` session documents) for every forgotten session.
   for (const one of await seat.keysOf(SESSION_DOC.definition.kind, true)) if (ours(one)) out.push({ kind: SESSION_DOC.definition.kind, key: one });
+  // Durable trace records (`rph.trace-run`, `rph.trace-turn`) belonging to forgotten sessions.
+  const forgottenRuns = new Set<string>();
+  for (const run of await seat.keysOf(TRACE_RUN.definition.kind, true)) {
+    const doc = await seat.harness.snapshot(TRACE_RUN, run, seat.own);
+    const scope = doc?.["scope"] as { session?: unknown } | undefined;
+    if (typeof scope?.session === "string" && ours(scope.session)) {
+      forgottenRuns.add(run);
+      out.push({ kind: TRACE_RUN.definition.kind, key: run });
+    }
+  }
+  if (forgottenRuns.size > 0) {
+    for (const turn of await seat.keysOf(TRACE_TURN.definition.kind, true)) {
+      const doc = await seat.harness.snapshot(TRACE_TURN, turn, seat.own);
+      const runs = Array.isArray(doc?.["runs"]) ? doc["runs"].filter((r): r is string => typeof r === "string") : [];
+      if (runs.length > 0 && runs.every((r) => forgottenRuns.has(r))) {
+        out.push({ kind: TRACE_TURN.definition.kind, key: turn });
+      }
+    }
+  }
   // A standing session's records: its index, and what it names.
   const standing = keys.filter((key) => key.startsWith("standing:")).map((key) => key.slice("standing:".length));
   if (standing.length > 0) {

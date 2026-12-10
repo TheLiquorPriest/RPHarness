@@ -362,6 +362,73 @@ that time takes the file as it was.
     close comes is waited for up to `durable.closeStepSeconds`; past that the database is closed
     under it, and the log says so.
 
+## Watches, transcripts, task graph, and finished run records (`harness.watches`)
+
+A host reads and follows Pi Durable's conversation views, live state, paginated fork-aware
+transcripts, task graph, and RPH's durable run trace records through `harness.watches` without
+importing `@earendil-works/pi-durable` or touching `transcripts/<definition>-<handle>.jsonl` by
+filename. Every watch returns a `WatchSubscription` (`stop()` / `close()`) that detaches the
+observer and releases the seat hold, and `harness.close()` stops all open watches before closing
+seats.
+
+- **`watchConversation(target, listener, options?)`**: attaches to Pi Durable's structural view
+  (`ConversationViewSnapshot`: `conversation`, `entries`, `before`, `docs`), delivering the initial
+  snapshot and every subsequent revision in order. Targets `{ user, chat?, session?, conversation }`
+  or `{ user, chat?, session?, run, agent? }`, and accepts `window: { from?, min?, max? }`.
+  Re-opening with `window: { from: lastEntryId + 1 }` resumes from SQLite without missing entries.
+- **`watchLive(target, listener)`**: watches `docs["pi.live"]` (`ConversationLiveState`: `run`
+  `inputs`/`turns`/`yield`/`afterRun`, `generation` `attempt`/`model`/`message` partial
+  text/thinking/toolCalls/`retry`/`deferred`/`gate`, `tools` & `nestedTools` output/details,
+  `compactions`/`compactionFailure`, `runFailure`). Emits immediately upon attach (including
+  parked/recovering runs after a restart) and on every memory adoption, including deferred progress
+  commits.
+- **`transcript(target, query?)`**: reads fork-aware `Conversation.entries()` pages (`limit`,
+  `cursor`, `order`: `"descending"` default or `"ascending"`, `minEntryId`, `maxEntryId`, `kinds`),
+  addressed by `conversation` ID or `(run, agent?)`.
+- **`watchTaskGraph(target, listener)`**: wraps Pi Durable's `observeTaskGraph` over `{ user, chat }`
+  or `{ user, session }` (`TaskGraphSnapshot`: live `tasks` keyed by ID with `kind`,
+  `conversationId`, `owner`, `background`, `abortRequested`, `state` including `waiting`/`sleeping`
+  `until` & `signals`, `blocked`, and owned `conversations`). On `readOnly: true` when no database
+  exists yet, emits `{ tasks: {} }`.
+- **`runRecords(user, target, options?)`** and **`turnRecords(scope, options?)`**: read complete
+  ordered `TraceRecord[]` (`at`, then `seq`) from the seat's Pi Durable record (`rph.trace-run`,
+  `rph.trace-turn`) in any process, including `durable.readOnly: true` after the writer closes.
+  `turnRecords` returns every run belonging to or tagged with `scope.turn`. `traffic: true` (default)
+  returns full `call_ended` text/thinking/`toolCalls.args`, `tool_started.args`, and
+  `tool_ended.result`; `traffic: false` returns lightweight records with empty traffic fields
+  matching `TurnTrace.kept`.
+- **`watchTrace(filter, listener)`**: replays committed `TraceRecord`s matching `{ user, chat?,
+  session?, turn?, run?, after? }` with `seq > (after?.[run] ?? 0)` in order, deduplicates cleanly
+  against live `LiveHub` arrivals at the subscribe seam with zero drops or duplicates, and continues
+  streaming live `event` and `delta` items under `LiveHub` backlog protection (`cut`).
+
+### What `LiveApi` and `TraceRecord` carry beyond raw Pi `ConversationView` and `TaskGraph`
+
+Pi's `ConversationView` + `TaskGraph` carry conversation entries, `pi.live` partial/tool/retry/gate
+state, and live task nodes, so a host does not need a second feed for transcript rows or task waits.
+`LiveApi` and `TraceRecord` (`watchTrace`) still exist and are kept intact only where the product
+needs state that raw Pi views do not represent:
+
+- **Pre-seat and cross-database visibility**: `carry` progress events emitted while migrating
+  earlier-build SQLite databases before a seat conversation exists; `LiveApi.waiting(user, chat?)`
+  reading `durable/runs` across closed databases without opening SQLite; and `LiveApi.running(user)`
+  aggregating in-process runs with owner `held` state, standing `sessions`, and `CarryWait`/`HeldWait`.
+- **Owner controls**: `pause`, `letGo`, `say`, `tell`, `pauseSession`, `letGoSession`,
+  `stopSession`, `pauseTurn`, `letGoTurn`, `stopTurn`, `pauseJob`, and `letGoJob` (Pi watches are
+  read-only observers).
+- **Per-token streaming deltas**: `TraceDelta` events emitted as model tokens arrive, ahead of Pi's
+  throttled `progressIntervalMs` deferred commits to `pi.live`.
+- **Harness-level events (`TraceEvent`)**: `run_started`, `resumed`, `run_ended`, `agent_started`,
+  `agent_ended`, `turn_settled`; rule evaluations (`rule_fired`, `rule_failed`, `rule_classified`,
+  `rule_unclassified`, `rule_waiting`); window ledger accounting (`window` `sparedTokens`/`costTokens`);
+  request part & cache diagnostics (`call_started.parts`, `call_ended.parts`/`cache`/`answerCost`,
+  `call_fallback`, `connection_wait`, `connection_stand_in`, `effort_lowered`, `warm_judged`,
+  `warm_unmade`, `warm_unjudged`); `picture_drawn`/`picture_kept`/`picture_failed`; `approval_*`,
+  `hook`, `prompt_notices`, `workflow`, `limit`, `paused`/`resumed`/`said`, `released`, `reply_part`,
+  `stretch_began`, `spoke`, `heard`, `window_changed`, and `job` lifecycle transitions.
+- **Slow-reader protection**: `LiveHub` per-run `live.backlog` bounding and `{ type: "cut", behind }`
+  notices, paired with `watchTrace({ after })` so dropped clients resume without stalling agent runs.
+
 ## Standing sessions and shared windows
 
 A definition whose header says `standing: true` is a session of the chat that lives across turns, and

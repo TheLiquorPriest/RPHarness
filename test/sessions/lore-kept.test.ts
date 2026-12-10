@@ -14,7 +14,7 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { keptLoreFile } from "../../src/helpers";
 import { tokensOf } from "../../src/tools/pull";
 import { PROMPT, request, type Stage, stage, textOf, WatchedSink } from "../harness/support";
-import { entries, played as answered, S1, turn } from "./support";
+import { played as answered, FILE, S1, turn } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -54,9 +54,7 @@ function answerTo(request: { messages: readonly Message[] }, id: string): string
 
 test("two turns of one session with the same two entries: the first keeps each in the session's cache, the second writes nothing new; a changed text writes one file; the briefing lists what the cache keeps that the turn's prompt does not hold, with its size", async () => {
   const writes: string[] = [];
-  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
-    durable: false,
     answers: [answered(1), answered(2), answered(3), answered(4)],
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
@@ -70,8 +68,11 @@ test("two turns of one session with the same two entries: the first keeps each i
       },
     }),
   }));
-  // The files the session file's entries of the cache name for lore, in the order kept.
-  const lore = async () => (await entries(s)).flatMap((line) => (line.type === "cached" && "key" in line && "file" in line && typeof line.key === "string" && typeof line.file === "string" && line.key.startsWith("lore/") ? [line.file] : []));
+  // The cached lore files present in `sessions/s1/cache/`, without writing any `.jsonl` session file.
+  const lore = async () => {
+    const found = await s.env.files.find(S1, { by: "glob", pattern: "lore-*", path: CACHE });
+    return found.status === "found" ? found.hits.map((hit) => hit.path.slice(CACHE.length)) : [];
+  };
   const bell = keptLoreFile("bell", BELL);
   const gull = keptLoreFile("gull", GULL);
 
@@ -95,7 +96,8 @@ test("two turns of one session with the same two entries: the first keeps each i
   // The changed text is one file more; the bell's stands.
   const moved = keptLoreFile("gull", GULL_MOVED);
   expect(writes.slice(2)).toEqual([`${CACHE}${moved}`]);
-  expect((await lore()).slice(2)).toEqual([moved]);
+  expect((await lore()).sort()).toEqual([bell, gull, moved].sort());
+  expect((await s.env.files.read(S1, FILE)).status).toBe("missing");
 
   // A turn whose prompt holds the bell alone: the briefing lists the gulls' entry as the session keeps it now, with its size and where it is, and not the bell's.
   expect((await played(s, turn("t4", { parent: "t3" }), null)).status).toBe("released");

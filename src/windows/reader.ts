@@ -10,7 +10,7 @@ import type { Scope, SharedWindowView } from "../contract/index";
 import { readMoves } from "../files/moved";
 import { readDraft } from "../reply/draft";
 import type { WindowReaderDeps } from "./api";
-import { AS_WRITTEN, insideOf, isWindowName, load, REPLY, standing, viewOf } from "./kept";
+import { AS_WRITTEN, insideOf, isCarryableTurnWindow, isWindowName, load, REPLY, standing, viewOf } from "./kept";
 
 export function windowReader(deps: WindowReaderDeps): (scope: Scope, name: string) => Promise<SharedWindowView | undefined> {
   return async (scope, asked) => {
@@ -29,6 +29,17 @@ export function windowReader(deps: WindowReaderDeps): (scope: Scope, name: strin
         if (raw.records.length === 0 && raw.versions.length === 0 && (reply === undefined || reply.parts.length === 0)) continue;
         const view = viewOf(name, await standing(raw, line), await insideOf(deps.files, scope, folder, under, line), reply, now);
         if (view !== undefined) return view;
+      }
+    }
+    if (isCarryableTurnWindow(name) && deps.earlierTurns !== undefined) {
+      for (const prev of await deps.earlierTurns(scope)) {
+        for (const under of [name, ...moves.windowFormerly(name)]) {
+          const folder = `${prev.folder}windows/${under}/`;
+          const raw = await load(deps.files, prev.scope, folder);
+          if (raw.records.length === 0 && raw.versions.length === 0) continue;
+          const view = viewOf(name, await standing(raw, line), await insideOf(deps.files, prev.scope, folder, under, line), undefined, now);
+          if (view !== undefined) return view;
+        }
       }
     }
     return undefined;

@@ -4,7 +4,10 @@
 // its request files and transcripts as a turn's does. Every agent of a run made here writes its
 // transcript (`transcripts.ts`), and each sub-agent and job's agent its own session's file
 // (`sessions/runs.ts`), closed at the run's end (`close`).
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { AgentRef, Environment, Places, RunScope } from "../contract";
+import type { PiSessionStore } from "../durable/session-record";
+import type { Seat } from "../durable/seat";
 import type { Guidance, RuleRun } from "../files/api";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { GateCall, KeepRequest, LoopToolResult, ToolGate } from "../loop/types";
@@ -18,7 +21,6 @@ import { type PointedFile, pointerForm, refusedForm, refusedPath, requestPath, s
 import type { Settings } from "./settings";
 import { Transcripts } from "./transcripts";
 import { RunSessions } from "../sessions/runs";
-import type { SessionBook } from "../sessions/book";
 import type { CompactFacts } from "../sessions/compact";
 import type { RecordedAnswer } from "../sessions/file";
 import type { Hooks } from "../external/hooks";
@@ -42,8 +44,11 @@ export interface AgentRunDeps {
   sources?(): Promise<readonly PointedFile[]>;
   /** Told of each call that ran, as its gate takes it after the tool: a job's record of its writes. */
   ran?(call: GateCall, result: LoopToolResult, tool: HeldTool | undefined): void;
-  /** The session files, where each sub-agent's and job's agent's run is kept as a session of its own (§13.4); none keeps none. */
-  book?: SessionBook;
+  /** The Pi session store, where each sub-agent's and job's agent's run is kept as a session of its own (§13.4); none keeps none. */
+  sessions?: PiSessionStore;
+  /** Current seat and conversation lookup for recording entries on agent conversations. */
+  seat?(): Seat | undefined;
+  conversationOf?(agentId: string): ConversationId | undefined;
   /** His hooks, which run before and after each tool of the run's agents; none runs none. */
   hooks?: Hooks;
   /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
@@ -67,15 +72,29 @@ export class AgentRuns {
     this.#failing = new FailingWrites(deps.env.log);
     const { env, scope, places } = deps;
     new Transcripts({ files: env.files, scope, folder: places.turn ?? places.session, log: env.log, tell: (written) => deps.tell(written) }).follow(deps.trace);
-    if (deps.book !== undefined) {
-      this.#sessions = new RunSessions({ book: deps.book, scope, run: deps.trace.run, log: env.log, tell: (written) => deps.tell(written) });
+    if (deps.sessions !== undefined) {
+      this.#sessions = new RunSessions({
+        store: deps.sessions,
+        scope,
+        run: deps.trace.run,
+        log: env.log,
+        tell: (written) => deps.tell(written),
+        ...(deps.seat !== undefined ? { seat: deps.seat } : {}),
+        ...(deps.conversationOf !== undefined ? { conversationOf: deps.conversationOf } : {}),
+      });
       this.#sessions.follow(deps.trace);
     }
   }
 
-  /** An agent's run is a session of its own: a sub-agent's (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`, whose lines go to its own root's file); `by` the call that started it, none for a job the owner started or a talk. */
-  session(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void {
+  /** An agent's run is a session of its own: a sub-agent's (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`, whose record lives on its own root); `by` the call that started it, none for a job the owner started or a talk. */
+  session(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number, conversation?: ConversationId): void {
+    if (conversation !== undefined) this.#sessions?.attach(agent.id, conversation);
     this.#sessions?.open(agent, kind, by, laidAt);
+  }
+
+  /** Associates a Pi conversation id with an agent handle once its loop is created. */
+  attach(agentId: string, conversationId: ConversationId): void {
+    this.#sessions?.attach(agentId, conversationId);
   }
 
   /** The characters to a token a session's start was laid at, as its opening names it (`RunSessions.laidAt`). */

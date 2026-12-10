@@ -8,7 +8,7 @@
 
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId, EntryId, SubmissionId, SubmissionNotify, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, ContextBlock, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { AgentRef, BeginAtResult, ContextBlock, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, TurnReleasePoint, Usage } from "../contract/index";
 import type { PromptPart, TemplatePart } from "../files/api";
 import type { ReplyFormSetting } from "../harness/settings";
 import type { SaidData } from "../durable/said";
@@ -255,6 +255,10 @@ export interface SessionRecords {
   standingRestartRun?(user: string, chat: string, key: SessionKey): Promise<SubmissionId | undefined>;
   /** Latest stretch record of `standing:<key>` caused by `jobId`, if any. */
   standingJobStretch?(user: string, chat: string, key: SessionKey, jobId: string): Promise<StretchRecord | undefined>;
+  /** Sets a sub-turn begin/fork point for one standing session (`SessionsApi.beginAt`, RPE 4.75), forking at that entry and cutting untaken post-cutoff `rph.said` words. */
+  beginStandingAt?(scope: Scope & { turn: string }, key: SessionKey, point: { turn: string; at: "release" | number }, release?: TurnReleasePoint): Promise<BeginAtResult>;
+  /** Snapshots latest entry cursors and queued `rph.said` IDs for all standing sessions of a chat on the already-held seat (called at reply release). */
+  snapshotCursors?(user: string, chat: string, seat: import("../durable/seat").Seat): Promise<{ standing: NonNullable<TurnReleasePoint["standing"]>; queuedSaid: Record<string, string[]> }>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */

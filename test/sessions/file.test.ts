@@ -1,12 +1,18 @@
-// The session file (§11), as a host finds it in the session's folder after turns played through the
-// harness: one line per entry, a tree by parent, the lead's intent records, messages, calls and
-// results in the order they happened, a swipe as a branch from the entry before the turn, a turn
-// that left the path marked and kept, and never a word of thinking. A harness started again finds
-// the session in it as it stood.
+// The session record (§11 & 4.90): turns live on Pi conversations and the `rph.session` document
+// in the chat's SQLite database with zero `.jsonl` file written. Each turn's entries follow one
+// another in order, a swipe forks via Pi's `forkConversation` at the parent turn's last entry, a
+// turn that left is marked in the turns index and kept, and never a word of thinking is persisted.
+// A harness started again finds the session in its chat database as it stood.
 import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
+import { Seat } from "../../src/durable/seat";
+import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
+import { entriesOf } from "../../src/durable/view";
 import { createHarness } from "../../src/index";
 import { scriptedModel } from "../../src/testing/rig";
-import { CHAT, PROMPT, request, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
+import { CHARACTER, CHAT, PROMPT, request, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -16,21 +22,8 @@ afterEach(async () => {
 
 const TIDE = "chats/wren-hale/lighthouse/persistent-workspace/tide.md";
 
-type Line = Record<string, unknown> & { type: string; id: string; parent: string | null; turn?: string };
-
-async function sessionLines(s: Stage): Promise<Line[]> {
-  const read = await s.env.files.read({ user: USER, chat: CHAT, session: "s1" }, "sessions/s1/s1.jsonl");
-  if (read.status !== "read") throw new Error(`The session file is not there: ${read.status}`);
-  return read.text
-    .split("\n")
-    .filter((line) => line !== "")
-    .map((line) => JSON.parse(line) as Line);
-}
-
-test("each turn's entries hang from the one before; a swipe branches from the entry before the turn it replaces; a turn that left is marked and kept; no thinking is written", async () => {
-  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
+test("each turn's entries follow in order on Pi; a swipe forks at the parent turn's last entry; a turn that left is marked and kept; no thinking or `.jsonl` file is written", async () => {
   const s = (open = await stage({
-    durable: false,
     files: { [TIDE]: "High water at nine.\n" },
     answers: [
       { pieces: [{ thinking: "FIXTURE-THINKING-ONE" }, { text: "<intent>Check the tide.</intent>" }, { call: "file_read", args: { path: "persistent-workspace/tide.md" } }] },
@@ -43,43 +36,51 @@ test("each turn's entries hang from the one before; a swipe branches from the en
   for (const req of [request("t1", { lead: "lead" }), request("t2", { lead: "lead", parent: "t1" }), request("t3", { lead: "lead", parent: "t2" }), request("t3b", { lead: "lead", kind: "swipe", parent: "t2" })]) {
     expect((await s.turn(req)).outcome.status).toBe("released");
   }
+  // Zero `.jsonl` session file written.
+  expect((await s.env.files.read({ user: USER, chat: CHAT, session: "s1" }, "sessions/s1/s1.jsonl")).status).toBe("missing");
 
-  const [header, ...entries] = await sessionLines(s);
-  expect(header).toMatchObject({ type: "session", version: 1, id: "s1", user: USER, chat: CHAT });
-  // A tree: every entry follows nothing or an entry written before it.
-  const seen = new Set<string>();
-  for (const entry of entries) {
-    if (entry.parent !== null) expect(seen.has(entry.parent)).toBe(true);
-    seen.add(entry.id);
-  }
-  // The first turn, in the order it happened, each entry following the one before; what its run spent is a mark hung from its turn entry.
-  const first = entries.filter((entry) => entry.turn === "t1" && entry.type !== "spent");
-  expect(first.map((entry) => entry.type)).toEqual(["turn", "intent", "message", "call", "result", "message"]);
-  for (const [i, entry] of first.entries()) if (i > 0) expect(entry.parent).toBe(first[i - 1]!.id);
-  expect(first[1]).toMatchObject({ text: "Check the tide." });
-  expect(first[3]).toMatchObject({ tool: "file_read", args: { path: "persistent-workspace/tide.md" } });
-  expect(first[4]).toMatchObject({ tool: "file_read", callId: first[3]!["callId"] });
-  expect(String(first[4]!["text"])).toContain("High water at nine.");
-  expect(String(first[5]!["text"])).toContain("The tide is high.");
-
-  // The second turn follows the first one's last entry; both tries at the third hang from the second's last.
-  const turnEntry = (turn: string) => entries.find((entry) => entry.type === "turn" && entry.turn === turn)!;
-  const last = (turn: string) => entries.filter((entry) => entry.turn === turn && entry.type !== "spent").at(-1)!;
-  expect(entries.find((entry) => entry.type === "spent" && entry.turn === "t1")).toMatchObject({ parent: turnEntry("t1").id });
-  expect(turnEntry("t1").parent).toBeNull();
-  expect(turnEntry("t2").parent).toBe(last("t1").id);
-  expect(turnEntry("t3").parent).toBe(last("t2").id);
-  expect(turnEntry("t3b")).toMatchObject({ parent: last("t2").id, kind: "swipe", follows: "t2" });
-  expect(entries.filter((entry) => entry.turn === "t3" && entry.type !== "spent").map((entry) => entry.type)).toEqual(["turn", "intent", "message"]);
-
-  const text = JSON.stringify(entries);
-  expect(text).not.toContain("FIXTURE-THINKING");
-
-  // The host takes the swipe off the path: one line more, marking it; nothing before it changed.
+  // The host takes the swipe off the path: marked in `SESSION_DOC.left`, kept in the turns index.
   await s.harness.turnLeft({ user: USER, chat: CHAT, session: "s1", turn: "t3b" });
-  const [, ...after] = await sessionLines(s);
-  expect(after.slice(0, entries.length)).toEqual(entries);
-  expect(after.slice(entries.length)).toEqual([expect.objectContaining({ type: "left", turn: "t3b", parent: last("t3b").id })]);
+  const carried = await s.harness.sessions!.carried({ user: USER, chat: CHAT, session: "s1" }, "continuing");
+  expect(carried).toContain("Check the tide.");
+  expect(carried).toContain("Answer the keeper.");
+  expect(carried).not.toContain("FIXTURE-THINKING");
+  await s.harness.close();
+
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+    expect(isStoredSessionDoc(snap)).toBe(true);
+    if (!isStoredSessionDoc(snap)) throw new Error("Missing session doc");
+    expect(snap.header).toMatchObject({ type: "session", version: 1, id: "s1", user: USER, chat: CHAT });
+    expect(snap.turnOrder).toEqual(["t1", "t2", "t3", "t3b"]);
+
+    const t1 = snap.turns["t1"]!;
+    const t2 = snap.turns["t2"]!;
+    const t3 = snap.turns["t3"]!;
+    const t3b = snap.turns["t3b"]!;
+    // t1 -> t2 -> t3 continue on the same Pi conversation; swipe t3b forks at t2's last entry!
+    expect(t2.conversationId).toBe(t1.conversationId);
+    expect(t3.conversationId).toBe(t2.conversationId);
+    expect(t3b.conversationId).not.toBe(t2.conversationId);
+    expect(t3b).toMatchObject({ kind: "swipe", parentTurn: "t2" });
+
+    const forkedRec = await seat.harness.commit((tx) => tx.conversation(t3b.conversationId as ConversationId), BACKGROUND_CONTEXT);
+    expect(forkedRec?.parent).toEqual({ conversationId: t2.conversationId as ConversationId, at: t2.lastEntryId as EntryId });
+
+    // Inspect t1's record entries in order on its conversation: turn -> intent -> assistant (call) -> tool-result -> assistant (reply) -> spent.
+    const mainHandle = (await seat.harness.conversation(t1.conversationId as ConversationId, BACKGROUND_CONTEXT))!;
+    const mainEntries = await entriesOf(mainHandle, BACKGROUND_CONTEXT);
+    const recordKinds = new Set(["rph.turn", "rph.intent", "pi.assistant", "pi.tool-result", "rph.spent"]);
+    const t1Entries = mainEntries.filter((e) => (e.id as number) >= t1.firstEntryId && (e.id as number) <= t1.lastEntryId && recordKinds.has(e.kind));
+    expect(t1Entries.map((e) => e.kind)).toEqual(["rph.turn", "rph.intent", "pi.assistant", "pi.tool-result", "pi.assistant", "rph.spent"]);
+    expect(t1Entries[1]!.data).toMatchObject({ text: "Check the tide." });
+    expect(JSON.stringify(t1Entries[3]!.model)).toContain("High water at nine.");
+    expect(JSON.stringify(t1Entries[4]!.model)).toContain("The tide is high.");
+    expect(snap.left["t3b"]).toBeDefined();
+  } finally {
+    await seat.close();
+  }
 });
 
 test("a harness started again reads the session file, and its next turn carries what the earlier harness's turns did", async () => {

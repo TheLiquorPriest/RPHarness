@@ -49,6 +49,18 @@ export interface SinceItem {
   range?: HistoryRange;
 }
 
+/**
+ * A sub-turn begin point finer than a whole turn (`SessionsApi.beginAt`, `TurnRequest.beginAt`,
+ * task 4.90 / RPE 4.75 `play_carry`): names an earlier turn and either `"release"` (the entry
+ * cursor recorded when that turn's reply went out) or an explicit Pi conversation entry id.
+ */
+export interface SessionBeginPoint {
+  /** The earlier turn whose record holds the point (e.g. a swiped attempt). */
+  turn: string;
+  /** `"release"` (as the session stood when `turn`'s reply went out) or an explicit entry id cursor. */
+  at: "release" | number;
+}
+
 /** One request to answer. */
 export interface TurnRequest {
   /** Where the turn is played; `turn` is the turn being answered, made by the host before it asks (§10.1 step 4). */
@@ -112,6 +124,12 @@ export interface TurnRequest {
    * `kind` is the kind it was asked as. The fixed context is this request's, as the host sends it now.
    */
   resume?: ResumeOptions;
+  /**
+   * Optional sub-turn begin point for the lead on this attempt (4.90 / RPE 4.75 `play_carry`):
+   * forks the lead's conversation at the exact entry cursor recorded at `beginAt` (cutting post-reply
+   * work and untaken `rph.said` inbox words queued after that point).
+   */
+  beginAt?: SessionBeginPoint;
 }
 
 /** Why a turn's run ended without finishing its work: a failure after its tries, a stop, one of the turn's limits, a restart that cut it off. */

@@ -1,16 +1,18 @@
-// The session's cache (§11, §5's `sessions/<session-id>/cache/`, R-111): what stays valid across a
-// scene's turns, kept at hand so it is not rebuilt or read again each turn. RPH keeps the scratch
-// files a session carries (`sessions.carried`: the scene sheet), the lore entries that activated for
-// a turn's prompt and those an agent read in full (series 1.2's plan, its section 6.2), and the
-// scene's prompt map; the host keeps its own files beside them (RPE: each on-stage character's base
-// view, the map's drawn layer, the scene's activated lore). Agents read the folder and write nothing
-// there (§5.1). Each version RPH keeps is a file of its own, named by what it is and its text's hash,
-// written once, and an entry of the session file names it as the work of the turn that kept it: the
-// newest of each on a path is what stands there, so a swipe or a delete finds the cache as it stood
-// at that turn's start. A branch copies the folder as it stood, the host's files with RPH's.
+// The session's cache (§11, §5's `sessions/<session-id>/cache/`, R-111, task 4.90): what stays
+// valid across a scene's turns, kept at hand so it is not rebuilt or read again each turn. RPH
+// keeps the scratch files a session carries (`sessions.carried`: the scene sheet), the lore entries
+// that activated for a turn's prompt and those an agent read in full (series 1.2's plan, its
+// section 6.2), and the scene's prompt map; the host keeps its own files beside them (RPE: each
+// on-stage character's base view, the map's drawn layer, the scene's activated lore). Agents read
+// the folder and write nothing there (§5.1). Each version RPH keeps is a file of its own, named by
+// what it is and its text's hash, written once, and the conversation's line-scoped Pi document
+// `rph.cache` (`fork: "asOf"`) names it as the work of the turn that kept it: so a swipe, a
+// regenerate, or a branch inherits the cache as it stood at the fork entry with no tree walk.
 import { createHash } from "node:crypto";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { FilesPort, JsonObject, Log, Places, Scope } from "../contract";
-import type { SessionFile } from "./book";
+import { readConversationCache, writeConversationCache } from "../durable/session-record";
+import type { Seat } from "../durable/seat";
 import type { CachedEntry, SessionLog } from "./file";
 
 /** The cache's folder in a session's (§5). */
@@ -27,7 +29,7 @@ export const PROMPT_MAP_KEY = "prompt-map";
 /** The key the families whose guide a tool search gave the session's lead are kept under, as a JSON list. */
 export const GUIDES_KEY = "guides-given";
 
-/** What stands in the cache on the path that ends at `to`: the newest entry of each key, a turn off the path's left out. */
+/** Legacy reader: what stood in the cache on a `.jsonl` `SessionLog` path ending at `to` (used to seed `rph.cache` when continuing a Build 4 `.jsonl` session). */
 export function standing(log: SessionLog, to: string | null): Map<string, CachedEntry> {
   const out = new Map<string, CachedEntry>();
   for (const entry of log.path(to)) if (entry.type === "cached" && !log.left(entry.turn)) out.set(entry.key, entry);
@@ -50,35 +52,54 @@ export interface CacheDeps {
   log: Log;
 }
 
+/** Pi conversation cache target for `keepCached`: the turn's conversation, seat, owned filenames set, id/clock generators. */
+export interface PiCacheTarget {
+  seat: Seat;
+  conversationId: ConversationId;
+  session: string;
+  ownedFiles: Set<string>;
+  ids(): string;
+  now(): number;
+}
+
 /**
  * The name of the file in a session's cache folder that keeps a lore entry's text, `text` as an
- * agent that plays no character reads it (`LorePort.read`): what RPH keeps of an entry that
- * activated, or that such an agent read in full. A host that names the file of an entry (RPE's list
- * of the scene's activated lore) names it by this.
+ * agent that plays no character reads it (`LorePort.read`).
  */
 export function keptLoreFile(id: string, text: string): string {
   return nameOf(loreKey(id), text);
 }
 
 /**
- * Keeps `text` under `key` as the work of `turn`, unless the same text and `meta` stand there
- * already: its file in the cache folder, written as the writer "harness" unless an entry of the
- * session named that file before (the same text, kept on another path or before a change), and the
- * entry that names it. The entry that stands for the key, as it now does.
+ * Keeps `text` under `key` as the work of `turn` in `rph.cache` (`CACHE_DOC`, `fork: "asOf"`),
+ * unless the same text and `meta` stand there already: writes its file to `cache/` unless already
+ * written before, and records the entry in `rph.cache`.
  */
-export async function keepCached(file: SessionFile, d: CacheDeps, turn: string, key: string, text: string, meta?: JsonObject): Promise<CachedEntry | undefined> {
+export async function keepCached(target: PiCacheTarget, d: CacheDeps, turn: string, key: string, text: string, meta?: JsonObject): Promise<CachedEntry | undefined> {
   const name = nameOf(key, text);
-  const now = standing(file.log, file.log.tip(turn) ?? file.log.leaf).get(key);
+  const standingMap = await readConversationCache(target.seat, target.conversationId);
+  const now = standingMap.get(key);
   if (now?.file === name && JSON.stringify(now.meta ?? {}) === JSON.stringify(meta ?? {})) return now;
-  // A file of this text is in the folder already where an entry named it: only the entry is added.
-  if (!file.log.entries.some((entry) => entry.type === "cached" && entry.key === key && entry.file === name)) {
+  if (!target.ownedFiles.has(name)) {
     const written = await d.files.write(d.scope, `${d.places.session}${CACHE}${name}`, { op: "write", text }, "harness");
     if (written.status !== "written") {
       d.log.warn("What the session's cache keeps could not be written; the scene goes on without it.", { session: d.scope.session, key, status: written.status });
       return undefined;
     }
+    target.ownedFiles.add(name);
   }
-  return file.add({ type: "cached", parent: file.log.tip(turn) ?? file.log.leaf, turn, key, file: name, ...(meta !== undefined ? { meta } : {}) });
+  const entry: CachedEntry = {
+    type: "cached",
+    id: target.ids(),
+    parent: null,
+    at: target.now(),
+    turn,
+    key,
+    file: name,
+    ...(meta !== undefined ? { meta } : {}),
+  };
+  await writeConversationCache(target.seat, target.conversationId, target.session, entry);
+  return entry;
 }
 
 /** The text a cache entry names, as its file holds it; undefined where it cannot be read. */
@@ -97,10 +118,12 @@ export async function cacheFiles(d: CacheDeps): Promise<Map<string, number | und
 }
 
 /** Every file of the cache folder (`cacheFiles`) that RPH did not keep: the host's own, by its path. */
-export function hostCached(files: ReadonlyMap<string, unknown>, d: Pick<CacheDeps, "places">, log: SessionLog): string[] {
+export function hostCached(files: ReadonlyMap<string, unknown>, d: Pick<CacheDeps, "places">, ownedFiles: ReadonlySet<string>): string[] {
   const folder = `${d.places.session}${CACHE}`;
-  const own = new Set(log.entries.flatMap((entry) => (entry.type === "cached" ? [`${folder}${entry.file}`] : [])));
-  return [...files.keys()].filter((path) => !own.has(path));
+  return [...files.keys()].filter((path) => {
+    if (!path.startsWith(folder)) return true;
+    return !ownedFiles.has(path.slice(folder.length));
+  });
 }
 
 /** Copies a session's cache folder into a branch's, the host's files with RPH's, each as it stands (§10.10). */

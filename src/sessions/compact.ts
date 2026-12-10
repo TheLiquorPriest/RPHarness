@@ -29,6 +29,8 @@ export type CompactReason = Extract<TraceEvent, { kind: "compacted" }>["reason"]
 
 /** What a compaction's entry keeps beside its summary, for the Sessions page: why, and the request's size as counted before and after. */
 export interface CompactFacts {
+  id?: string;
+  entryId?: number;
   reason: CompactReason;
   before: number;
   after: number;
@@ -378,7 +380,7 @@ export class RunCompactor {
     this.#d.trace.event(this.#d.agent, undefined, { kind: "compacted", session: this.#d.session, reason, of, before, after, ...(keptTurns !== undefined ? { keptTurns } : {}) });
   }
 
-  /** Records a run compaction in the legacy `.jsonl` session file (retired in Commit 8 after `4.90`). */
+  /** Records a run compaction's facts onto Pi's session record (`4.86` Commit 8 / `4.90`). */
   written(summary: string, facts: CompactFacts): void {
     this.#d.written?.(summary, facts);
   }
@@ -517,17 +519,21 @@ export class RunCompactor {
     }
 
     const text = parts.carried?.render({ run: true, summary }).text.trim() || summary;
-    const carried: Message = { role: "user", content: text, timestamp: d.trace.clock.now() };
+    const now = d.trace.clock.now();
+    const carried: Message = { role: "user", content: text, timestamp: now };
+    const id = d.ids();
     return {
       kind: "summary",
       summary,
       model: [...start, carried],
       data: {
+        id,
         of: "run",
         summary,
         startCount: start.length,
         before: size,
         rphReason: input.reason,
+        at: now,
       },
       before: size,
       reason: input.reason,

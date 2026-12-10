@@ -34,7 +34,7 @@ import type { DeadRun } from "../durable/seat";
 import type { ReadCall } from "../durable/spent";
 import { addUsage, costless, emptyUsage, usageSince } from "../loop/budget";
 import type { Seat } from "../durable/seat";
-import type { SessionFile } from "../sessions/book";
+import type { PiSessionStore } from "../durable/session-record";
 import { callKeyText, type CallsThrough, type RunCall } from "../loop/types";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
@@ -705,8 +705,8 @@ export function deadRunSummary(dead: DeadRun): { usage: Usage; rounds: number; m
   return { usage, rounds, ms: dead.ms ?? 0 };
 }
 
-/** Records finished dead runs' spend into their turns' `SpentEntry` marks (outside `Seat.open()`). */
-export async function flushTurnDead(book: { with<T>(scope: RunScope, work: (file: SessionFile) => T | Promise<T>): Promise<T> }, seat: Pick<Seat, "hasParkedRun">, deads: readonly DeadRun[]): Promise<void> {
+/** Records finished dead runs' spend into their turns' `rph.spent` marks (outside `Seat.open()`). */
+export async function flushTurnDead(store: PiSessionStore, seat: Seat, deads: readonly DeadRun[]): Promise<void> {
   if (deads.length === 0) return;
   const byTurn = new Map<string, DeadRun[]>();
   for (const dead of deads) {
@@ -719,40 +719,30 @@ export async function flushTurnDead(book: { with<T>(scope: RunScope, work: (file
   for (const list of byTurn.values()) {
     const first = list[0]!;
     const turnId = ("turn" in first.scope ? first.scope.turn : undefined) as string;
-    await book.with(first.scope, (file) => {
-      const begun = file.log.turn(turnId);
-      if (begun === undefined) return;
-      const earlier = file.log.spent(turnId);
-      const runs = [...(earlier?.runs ?? [])];
-      const nextUsage: Usage = { ...(earlier?.usage ?? emptyUsage()) };
-      const nextLimits: Usage = costless(earlier?.limits?.usage ?? earlier?.usage ?? emptyUsage());
-      let rounds = earlier?.rounds ?? 0;
-      let limitsRounds = earlier?.limits?.rounds ?? earlier?.rounds ?? 0;
-      let ms = earlier?.ms ?? 0;
-      let changed = false;
-      for (const dead of list) {
-        if (runs.includes(dead.run)) continue;
-        const summary = deadRunSummary(dead);
-        addUsage(nextUsage, summary.usage);
-        addUsage(nextLimits, costless(summary.usage));
-        rounds += summary.rounds;
-        limitsRounds += summary.rounds;
-        ms += summary.ms;
-        if (!seat.hasParkedRun(dead.run)) runs.push(dead.run);
-        changed = true;
-      }
-      if (!changed) return;
-      file.add({
-        type: "spent",
-        parent: begun.id,
-        turn: begun.turn,
-        usage: nextUsage,
-        rounds,
-        limits: { usage: nextLimits, rounds: limitsRounds },
-        ...(runs.length > 0 ? { runs } : {}),
-        ms,
-      });
-    });
+    const loaded = await store.read(first.scope, { seat });
+    const begun = loaded.log.turn(turnId);
+    if (begun === undefined) continue;
+    const earlier = loaded.log.spent(turnId);
+    const runs = [...(earlier?.runs ?? [])];
+    const nextUsage: Usage = { ...(earlier?.usage ?? emptyUsage()) };
+    const nextLimits: Usage = costless(earlier?.limits?.usage ?? earlier?.usage ?? emptyUsage());
+    let rounds = earlier?.rounds ?? 0;
+    let limitsRounds = earlier?.limits?.rounds ?? earlier?.rounds ?? 0;
+    let ms = earlier?.ms ?? 0;
+    let changed = false;
+    for (const dead of list) {
+      if (runs.includes(dead.run)) continue;
+      const summary = deadRunSummary(dead);
+      addUsage(nextUsage, summary.usage);
+      addUsage(nextLimits, costless(summary.usage));
+      rounds += summary.rounds;
+      limitsRounds += summary.rounds;
+      ms += summary.ms;
+      if (!seat.hasParkedRun(dead.run)) runs.push(dead.run);
+      changed = true;
+    }
+    if (!changed) continue;
+    await store.recordDeadSpent(first.scope, turnId, { usage: nextUsage, rounds, limits: { usage: nextLimits, rounds: limitsRounds }, runs, ms }, seat);
   }
 }
 

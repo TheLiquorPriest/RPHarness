@@ -5,13 +5,13 @@
 // again finds it there. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createHarness } from "../../src/harness";
 import { Seat } from "../../src/durable/seat";
-import { SESSION_LINES } from "../../src/durable/sessions";
-import { entriesOf } from "../../src/durable/view";
+import { SESSION_DOC } from "../../src/durable/session-record";
+import { lineOf } from "../../src/sessions/file";
 import { CHARACTER, CHAT, request, type Stage, stage, USER } from "../harness/support";
 
 let open: Stage | undefined;
@@ -22,42 +22,42 @@ afterEach(async () => {
 
 test("an earlier build's open session plays its next turns on the seat, its file byte for byte as it was, carried into the database once", async () => {
   const s = (open = await stage({
-    durable: false,
-    answers: [{ pieces: [{ text: "<reply>The tide is out.</reply>" }] }, { pieces: [{ text: "<reply>The causeway is dry.</reply>" }] }, { pieces: [{ text: "<reply>She crosses to the island.</reply>" }] }],
+    durable: true,
+    answers: [{ pieces: [{ text: "<reply>The causeway is dry.</reply>" }] }, { pieces: [{ text: "<reply>She crosses to the island.</reply>" }] }],
   }));
   const scope = request("t1").scope;
   const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "s1.jsonl");
-
-  // An earlier build plays the session's first turn and keeps it in its file.
-  expect((await s.turn(request("t1", { lead: "lead" }))).sink.text).toBe("The tide is out.");
-  await s.harness.close();
+  // Seed a Build 4 `.jsonl` session file on disk with turn 1.
+  const legacy = [
+    lineOf({ type: "session", version: 1, id: "s1", user: USER, chat: CHAT, at: 1000 }),
+    lineOf({ type: "turn", id: "b4-t1", parent: null, turn: "t1", kind: "new", lead: "lead", at: 1001 }),
+    lineOf({ type: "message", id: "b4-m1", parent: "b4-t1", turn: "t1", call: 1, text: "<reply>The tide is out.</reply>", stop: "stop", at: 1002 }),
+    lineOf({ type: "spent", id: "b4-s1", parent: "b4-t1", turn: "t1", usage: { calls: 1, input: 10, output: 5, cacheRead: 0, cacheWrite: 0 }, ms: 10, at: 1003 }),
+  ].join("");
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, legacy, "utf8");
   const before = await readFile(file);
 
-  // This build, with a database for the session, plays the next turn.
-  await s.restart(true);
+  // This build reads the Build 4 `.jsonl` session and plays turn 2 in Pi's record without touching the `.jsonl` file.
   expect((await s.turn(request("t2", { lead: "lead", carry: "continuing" }))).sink.text).toBe("The causeway is dry.");
   expect((await s.harness.sessions.get(scope))?.turns).toBe(2);
   expect((await s.harness.sessions.list(USER, CHAT)).sessions.map((one) => [one.id, one.turns])).toEqual([["s1", 2]]);
   await s.harness.close();
   expect(Buffer.compare(await readFile(file), before)).toBe(0);
 
-  // Started again, the harness finds the session in the database, and the file is still as it was.
+  // Started again, the harness finds the session in Pi's record, and the `.jsonl` file is still byte-for-byte untouched.
   await s.restart(true);
   expect((await s.turn(request("t3", { lead: "lead", carry: "continuing" }))).sink.text).toBe("She crosses to the island.");
   expect((await s.harness.sessions.get(scope))?.turns).toBe(3);
   await s.harness.close();
   expect(Buffer.compare(await readFile(file), before)).toBe(0);
 
-  // The database holds the file whole as the session's first piece, named with its path, size and hash, and the later lines after it.
+  // Pi's `rph.session` document snapshots the legacy file's path, size, and hash, and keeps turns 2 and 3 in Pi's turns index.
   const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
   try {
-    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
-    const pieces = (await entriesOf(conversation, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === SESSION_LINES).map((entry) => entry.data as { lines: string; carried?: { path: string; bytes: number; hash: string } });
-    expect(pieces[0]!.lines).toBe(before.toString("utf8"));
-    expect(pieces[0]!.carried).toEqual({ path: "sessions/s1/s1.jsonl", bytes: before.length, hash: createHash("sha256").update(before).digest("hex") });
-    expect(pieces.filter((piece) => piece.carried !== undefined).length).toBe(1);
-    expect(pieces.slice(1).map((piece) => piece.lines).join("")).toContain("The causeway is dry.");
-    expect(pieces.slice(1).map((piece) => piece.lines).join("")).toContain("She crosses to the island.");
+    const doc = (await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT)) as { legacy?: { path: string; bytes: number; hash: string; text: string }; turnOrder?: string[] } | undefined;
+    expect(doc?.legacy).toEqual({ path: "sessions/s1/s1.jsonl", bytes: before.length, hash: createHash("sha256").update(before).digest("hex"), text: before.toString("utf8") });
+    expect(doc?.turnOrder).toEqual(["t2", "t3"]);
   } finally {
     await seat.close();
   }

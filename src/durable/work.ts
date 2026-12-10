@@ -34,7 +34,7 @@
 import type { AgentEvent, AgentToolResult, AgentTurnDecision, BeforeCompactDecision, BeforeCompactInput, LoopOpening, OpeningSection } from "../loop/types";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type DeferredFetchOptions, type DeferredHandle, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type HelperSubmit, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
+import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, type CallRecorded, CUT_OFF, type GateHold, type HelperSubmit, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { CompactionSettings, ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import { keepRecentFor } from "../sessions/compact";
 import { CUT_RESULTS, resultOf } from "./view";
@@ -471,11 +471,12 @@ export class SeatWork implements AgentWork {
     };
     this.#round.set(callId, { message, terminate: answer.terminate });
     const control = result.control !== undefined || answer.terminate ? { ...result.control, ...(answer.terminate ? { terminate: true as const } : {}) } : undefined;
+    const storedDetails = withRecorded(answer.details, answer.recorded);
     return {
       output: message.content,
       isError: answer.isError,
       ...dataOf(result, answer.isError),
-      ...(answer.details !== undefined ? { details: answer.details } : {}),
+      ...(storedDetails !== undefined ? { details: storedDetails } : {}),
       ...(result.usage !== undefined ? { usage: result.usage } : {}),
       ...(control !== undefined ? { control } : {}),
     };
@@ -1194,6 +1195,22 @@ export const CUT = "rph.ruleCut";
 /** Whether an answer is one a rule's cut ended (`CUT`). */
 export function wasCut(answer: { diagnostics?: readonly { type: string }[] }): boolean {
   return answer.diagnostics?.some((diagnostic) => diagnostic.type === CUT) === true;
+}
+
+/** Key inside a `pi.tool-result` entry's `details` carrying RPH session metadata (`file`, `notKept`, `reports`, `text`, `tool`, `args`, `via`). */
+export const RECORDED_DETAILS = "rph.recorded";
+
+function withRecorded(details: JsonValue | undefined, recorded: CallRecorded | undefined): JsonValue | undefined {
+  if (recorded === undefined) return details;
+  if (typeof details === "object" && details !== null && !Array.isArray(details)) return { ...details, [RECORDED_DETAILS]: recorded as unknown as JsonValue };
+  return { ...(details !== undefined ? { value: details } : {}), [RECORDED_DETAILS]: recorded as unknown as JsonValue };
+}
+
+/** Extracts `CallRecorded` from a `pi.tool-result` message's `details`, if present. */
+export function recordedFromDetails(details: unknown): CallRecorded | undefined {
+  if (typeof details !== "object" || details === null || Array.isArray(details) || !(RECORDED_DETAILS in details)) return undefined;
+  const raw = (details as Record<string, unknown>)[RECORDED_DETAILS];
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as CallRecorded) : undefined;
 }
 
 /** The mark a call the runner's steps before it blocked is blocked with: the harness's own, never read by a model (its words are given after it). */

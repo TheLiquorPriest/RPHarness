@@ -52,6 +52,7 @@ import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
 import { JOBS } from "./jobs";
 import { LEFT_SAID } from "./said";
 import { KEYS, type Seat, TOOLS } from "./seat";
+import { isStoredSessionDoc, SESSION_DOC } from "./session-record";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES } from "./turns";
 import { entriesOf } from "./view";
@@ -294,6 +295,8 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
   for (const one of carried) out.push({ kind: CARRIED.definition.kind, key: one });
   // The notes of their earlier databases' carries, retired once each was whole.
   for (const one of await seat.keysOf(CARRYING.definition.kind, true)) if (taken.has(one)) out.push({ kind: CARRYING.definition.kind, key: one });
+  // Pi session records (`rph.session` session documents) for every forgotten session.
+  for (const one of await seat.keysOf(SESSION_DOC.definition.kind, true)) if (ours(one)) out.push({ kind: SESSION_DOC.definition.kind, key: one });
   // A standing session's records: its index, and what it names.
   const standing = keys.filter((key) => key.startsWith("standing:")).map((key) => key.slice("standing:".length));
   if (standing.length > 0) {
@@ -440,10 +443,22 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   if (!options.plan) await finishForgets(seat, options);
   const all = await keyed(seat, options.owners);
   const mine = all.filter((one) => one.session !== undefined && taken.has(one.session));
+  const mineIds = new Set<ConversationId>(mine.map((one) => one.id));
+  // Include all forked conversations tracked by `rph.session` and `rph.standing` documents for forgotten sessions.
+  for (const one of taken) {
+    const snap = await seat.harness.snapshot(SESSION_DOC, one, seat.own);
+    if (isStoredSessionDoc(snap)) for (const id of snap.conversations) mineIds.add(id as ConversationId);
+  }
   const keys = (await seat.keysOf(KEYS.definition.kind, true)).filter((key) => {
     const root = rootOfKey(key, options.owners);
     return root !== undefined && taken.has(root);
   });
+  for (const key of keys) {
+    if (!key.startsWith("standing:")) continue;
+    const index = await seat.harness.snapshot(INDEX, key.slice("standing:".length), seat.own);
+    const convs = (index as { conversations?: unknown } | undefined)?.conversations;
+    if (Array.isArray(convs)) for (const id of convs) if (typeof id === "number") mineIds.add(id as ConversationId);
+  }
   // Their earlier databases, carried or not: the record that each was forgotten takes the place of the carry's record, so that none is carried again.
   const earlier: NonNullable<Note["earlier"]> = [];
   const recorded: string[] = [];
@@ -458,12 +473,12 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
       if (path !== undefined && stat !== undefined) earlier.push({ session: one, path, bytes: stat.size, mtime: stat.mtimeMs });
     }
   }
-  const documents = await recordsOf(seat, taken, keys, mine.map((one) => one.id), options.owners, recorded.filter((one) => earlier.some((record) => record.session === one)));
-  if (mine.length === 0 && documents.length === 0 && earlier.length === 0 && !options.outsideHolds) return { session, refused: "none", earlier: paths, ...extra };
+  const documents = await recordsOf(seat, taken, keys, [...mineIds], options.owners, recorded.filter((one) => earlier.some((record) => record.session === one)));
+  if (mineIds.size === 0 && documents.length === 0 && earlier.length === 0 && !options.outsideHolds) return { session, refused: "none", earlier: paths, ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return working(session, [...options.working, ...work.sessions], options.owners);
   // And every conversation they own, however deep, keyed or not: a helper's, a helper's helper, a fork's, a kept agent's.
-  const ids = await ownedBeneath(seat, mine.map((one) => one.id));
+  const ids = await ownedBeneath(seat, [...mineIds]);
   let footprint = { conversations: 0, entries: 0, bytes: 0 };
   if (ids.length > 0 || documents.length > 0) {
     const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);

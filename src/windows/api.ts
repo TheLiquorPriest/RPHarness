@@ -67,10 +67,19 @@ export interface SharedWindows {
   reply(): ReplyWindow;
   /** Settles once every change of the turn's reply draft under way, and of its window's record, has, whichever run made it. */
   settled(): Promise<void>;
+  /** Synchronous snapshot of highest change number (`n`) per carryable turn-owned window (`outline`, `play/*`, `sandbox`, `told`; never `reply`) as of right now (RPE 4.75 release mark). */
+  turnWatermarks(): Record<string, number>;
 }
 
 /** The reply draft's public members (`ReplyDraft`), unchanged, so the reply tools, `readDraft` and the desk read it as they read the draft. */
 export type ReplyWindow = { [K in keyof ReplyDraft]: ReplyDraft[K] };
+
+/** An earlier turn on the same line whose carryable turn-owned windows may be read by name (4.51). */
+export interface EarlierTurnFolder {
+  turn: string;
+  folder: string;
+  scope: Scope;
+}
 
 /** What a run's shared windows are opened with (`openWindows`). */
 export interface OpenWindowsDeps {
@@ -87,6 +96,8 @@ export interface OpenWindowsDeps {
   inProcess?: ProcessWindows;
   /** The names that moved, as whoever opens the windows read them (`FilesPort.moved`): a call that names a window by an old name is read as the new. None: no name moved. */
   moves?: Moves;
+  /** Earlier turns on the same line, newest first, for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51). */
+  earlierTurns?: () => Promise<EarlierTurnFolder[]>;
 }
 
 /** What reads a window whole outside any run (`Harness.windows.read`). */
@@ -94,4 +105,6 @@ export interface WindowReaderDeps {
   files: FilesPort;
   places(scope: Scope): Promise<Places>;
   line(scope: Scope): LineOf;
+  /** Earlier turns on `scope`'s line, newest first, for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51). */
+  earlierTurns?: (scope: Scope) => Promise<EarlierTurnFolder[]>;
 }

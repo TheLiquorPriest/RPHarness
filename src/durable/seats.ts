@@ -622,10 +622,10 @@ export class Seats {
    */
   async stored(owner: SeatOwner): Promise<boolean> {
     const port = this.#port;
-    if (port === undefined) return false;
+    if (port === undefined) return this.#memory.has(seatKey(owner));
     if (isFile(await placeOf(port, owner))) return true;
     if (owner.chat === undefined || port.readOnly === true) return false;
-    const roots = new Set([owner.session, ...((await this.roots?.(owner.user, owner.chat)) ?? [])]);
+    const roots = new Set([...(owner.session !== "" ? [owner.session] : []), ...((await this.roots?.(owner.user, owner.chat)) ?? [])]);
     for (const root of roots) if (isFile(await port.earlier({ user: owner.user, chat: owner.chat, session: root }))) return true;
     return false;
   }
@@ -880,6 +880,7 @@ export class Seats {
       throw error;
     }
     let released = false;
+    const persistInMemory = this.#port === undefined;
     const drop = async (): Promise<void> => {
       if (this.#memory.get(key) !== held) return;
       this.#memory.delete(key);
@@ -896,14 +897,24 @@ export class Seats {
         if (released) return;
         released = true;
         held.holds -= 1;
-        // Nothing works on it now, and nothing of it is kept: it is closed.
-        if (held.holds === 0) void drop();
+        if (held.holds > 0) return;
+        // Without a durable port, the harness's in-memory seat holds the chat's Pi record across turns until `Seats.close()`.
+        if (persistInMemory && !this.#closing) {
+          seat.forget();
+          return;
+        }
+        void drop();
       },
       letGo: async () => {
         if (released) return;
         released = true;
         held.holds -= 1;
-        if (held.holds === 0) await drop();
+        if (held.holds > 0) return;
+        if (persistInMemory && !this.#closing) {
+          seat.forget();
+          return;
+        }
+        await drop();
       },
       close: async () => {
         released = true;

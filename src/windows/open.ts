@@ -25,7 +25,7 @@ import type { Moves } from "../files/moved";
 import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft, readReleased } from "../reply/draft";
 import type { LineOf } from "../standing/api";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
-import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
+import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isCarryableTurnWindow, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
 /** Where a window is kept: its life and its folder, ending in "/"; `kept`, the name it bore before where its folder is kept under that one. */
 interface Where {
@@ -114,6 +114,13 @@ export class ProcessWindows {
     this.#gone.register(made, key);
     return made;
   }
+
+  /** Re-indexes any open `WindowsState` for `scope` and `turnFolder` (e.g. after `WindowsApi.carry` copies turn windows mid-turn). */
+  async refresh(scope: Scope, turnFolder?: string): Promise<void> {
+    const key = JSON.stringify([scope.user, scope.chat, scope.session, turnFolder ?? null]);
+    const held = this.#states.get(key)?.deref();
+    if (held !== undefined) await held.index();
+  }
 }
 
 /**
@@ -127,6 +134,8 @@ class WindowsState {
   readonly where = new Map<string, Where>();
   /** Each window's members as last read, for `role`. */
   readonly members = new Map<string, SharedWindowView["members"]>();
+  /** Highest change counter `n` per carryable turn-owned window (`outline`, `play/*`, `sandbox`, `told`; never `reply`) for synchronous release-mark capture (RPE 4.75). */
+  readonly turnN = new Map<string, number>();
   readonly files: FilesPort;
   readonly scope: Scope;
   readonly turn: string | undefined;
@@ -170,6 +179,10 @@ class WindowsState {
     return this.#bases;
   }
 
+  noteTurnN(name: string, life: WindowLife, n: number): void {
+    if (life === "turn" && isCarryableTurnWindow(name)) this.turnN.set(name, n);
+  }
+
   /**
    * Every window the turn, the scene and the chat keep that is not known yet, read as the line
    * stands: where each is, and its members. One kept under a name it bore before is the window of the
@@ -196,6 +209,7 @@ class WindowsState {
         else {
           this.where.set(name, { life: view.life, folder });
           this.members.set(name, view.members);
+          this.noteTurnN(name, view.life, newest(raw));
         }
       }
     }
@@ -307,12 +321,35 @@ class Opened implements SharedWindows {
     return undefined;
   }
 
+  /**
+   * Read-only locator (`read`, `text`, `since`): checks the current turn, scene, and chat first,
+   * and falls back to earlier turns on the same line (newest first) for carryable turn windows
+   * (`outline`, `play`, `play/*`, `sandbox`, `told`; never `reply`, 4.51). Never cached into
+   * `this.#s.where`, so the current turn can still create its own window of the same name.
+   */
+  async #locateForRead(name: string): Promise<{ where: Where; scope: Scope; earlier?: true } | undefined> {
+    const own = await this.#locate(name);
+    if (own !== undefined) return { where: own, scope: this.#d.scope };
+    if (!isCarryableTurnWindow(name) || this.#d.earlierTurns === undefined) return undefined;
+    const earlier = await this.#d.earlierTurns();
+    for (const prev of earlier) {
+      for (const under of [name, ...(this.#moves?.windowFormerly(name) ?? [])]) {
+        const folder = `${prev.folder}windows/${under}/`;
+        const raw = await standing(await load(this.#d.files, prev.scope, folder), this.#d.line);
+        const made = raw.records.find((record) => record.op === "made");
+        if (made?.op === "made") return { where: { life: made.life, folder, ...(under !== name ? { kept: under } : {}) }, scope: prev.scope, earlier: true };
+      }
+    }
+    return undefined;
+  }
+
   /** A window read as it stands now, with the windows inside it where `inside`; none where there is no such window on the line. */
-  async #fresh(name: string, inside = false): Promise<Fresh | undefined> {
+  async #fresh(name: string, inside = false, forRead = false): Promise<Fresh | undefined> {
     if (name !== REPLY && !isWindowName(name)) return undefined;
-    const where = await this.#locate(name);
-    if (where === undefined) return undefined;
-    const { files, scope, line } = this.#d;
+    const found = forRead ? await this.#locateForRead(name) : await this.#locate(name).then((where) => (where === undefined ? undefined : { where, scope: this.#d.scope }));
+    if (found === undefined) return undefined;
+    const { where, scope } = found;
+    const { files, line } = this.#d;
     // The turn's one draft, read back from its folder where no run that shares these windows has it now.
     const draft = name === REPLY ? await this.#draftNow() : undefined;
     const raw = await load(files, scope, where.folder);
@@ -321,8 +358,10 @@ class Opened implements SharedWindows {
     if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0) return undefined;
     const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, where.kept ?? name, line) : [], reply, this.#now);
     if (view === undefined) return undefined;
-    this.#s.where.set(name, where);
-    this.#s.members.set(name, view.members);
+    if (!("earlier" in found && found.earlier === true)) {
+      this.#s.where.set(name, where);
+      this.#s.members.set(name, view.members);
+    }
     return { where, raw, view };
   }
 
@@ -381,6 +420,7 @@ class Opened implements SharedWindows {
       const where: Where = { life: made.life, folder };
       for (const [at, part] of (made.parts ?? []).entries()) await this.#partFile(where, part.name, at + 1, part.text);
       this.#s.where.set(name, where);
+      this.#s.noteTurnN(name, made.life, n);
       this.#tell(by, { window: name, life: made.life, op: "made", members: { added: [{ who: owner, as: "owner" }, ...writers.map((who) => ({ who, as: "writer" as const })), ...readers.map((who) => ({ who, as: "reader" as const }))] } });
       return this.#answer(name);
     });
@@ -393,13 +433,13 @@ class Opened implements SharedWindows {
   }
 
   async read(by: AgentRef, name: string): Promise<WindowAnswer> {
-    const fresh = await this.#fresh(name, true);
+    const fresh = await this.#fresh(name, true, true);
     if (fresh === undefined) return { refused: "no_window", window: name };
     return roleIn(fresh.view.members, by, this.#now) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
   }
 
   async text(reader: AgentRef, name: string, part?: string): Promise<string | undefined> {
-    const fresh = await this.#fresh(name, part === undefined);
+    const fresh = await this.#fresh(name, part === undefined, true);
     const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader, this.#now);
     if (fresh === undefined || role === undefined || (part !== undefined && partText(fresh.view, part) === undefined)) return undefined;
     return laidOut(fresh.view, role, await this.#layout?.(), part).text;
@@ -436,6 +476,7 @@ class Opened implements SharedWindows {
       const version = (had?.versions.length ?? 0) + 1;
       if (had === undefined) await this.#append(where.folder, RECORD, [{ n: ++n, ...stamp, op: "part", part, order } satisfies RecordLine]);
       await this.#append(where.folder, VERSIONS, [{ n: ++n, ...stamp, by: whoOf(by), part, version, ...editOf(change), ...(may.amends ? { reason: reason ?? "" } : {}) } satisfies VersionLine]);
+      this.#s.noteTurnN(name, where.life, n);
       const file = await this.#partFile(where, part, order, mended.text);
       this.#tell(by, { window: name, life: where.life, op: may.amends ? "amended" : "text" in change ? "wrote" : "edited", part, version, ...(may.amends ? { reason: reason ?? "" } : {}), length: mended.text.length, ...(file !== undefined ? { file } : {}) });
       return this.#answer(name);
@@ -480,7 +521,9 @@ class Opened implements SharedWindows {
       if (fresh === undefined) return { refused: "no_window", window: name };
       if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner: fresh.view.members.owner };
       if (part !== undefined && !fresh.view.parts.some((one) => one.name === part)) return { refused: "no_part", window: name, part };
-      await this.#append(where.folder, RECORD, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), op: "locked", by: whoOf(by), ...(part !== undefined ? { part } : {}) } satisfies RecordLine]);
+      const nextN = newest(fresh.raw) + 1;
+      await this.#append(where.folder, RECORD, [{ n: nextN, ...this.#stamp(), op: "locked", by: whoOf(by), ...(part !== undefined ? { part } : {}) } satisfies RecordLine]);
+      this.#s.noteTurnN(name, where.life, nextN);
       this.#tell(by, { window: name, life: where.life, op: "locked", ...(part !== undefined ? { part } : {}) });
       return this.#answer(name);
     });
@@ -499,7 +542,9 @@ class Opened implements SharedWindows {
       const add = change.add ?? [];
       const remove = change.remove ?? [];
       if (add.length === 0 && remove.length === 0) return { ok: fresh.view };
-      await this.#append(where.folder, RECORD, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), op: "members", by: whoOf(by), ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) } satisfies RecordLine]);
+      const nextN = newest(fresh.raw) + 1;
+      await this.#append(where.folder, RECORD, [{ n: nextN, ...this.#stamp(), op: "members", by: whoOf(by), ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) } satisfies RecordLine]);
+      this.#s.noteTurnN(name, where.life, nextN);
       this.#tell(by, { window: name, life: where.life, op: "members", members: { ...(add.length > 0 ? { added: add.map((member) => ({ who: member.who, as: member.as })) } : {}), ...(remove.length > 0 ? { removed: remove } : {}) } });
       return this.#answer(name);
     });
@@ -513,7 +558,9 @@ class Opened implements SharedWindows {
       if (fresh === undefined) return { refused: "no_window", window: name };
       const owner = "owner" in by;
       if (!owner && roleIn(fresh.view.members, by, this.#now) === undefined) return { refused: "not_member", window: name };
-      await this.#append(where.folder, SAID, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
+      const nextN = newest(fresh.raw) + 1;
+      await this.#append(where.folder, SAID, [{ n: nextN, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
+      this.#s.noteTurnN(name, where.life, nextN);
       // The user's words are told by `LiveApi.tell`, on a record of the host's word.
       if (!owner) this.#tell(by, { window: name, life: where.life, op: "said", length: text.length });
       return { hear: hearers(fresh.view.members, owner ? undefined : by.key, this.#now) };
@@ -539,10 +586,10 @@ class Opened implements SharedWindows {
   }
 
   async since(name: string, seen: number): Promise<WindowChange[]> {
-    const where = await this.#locate(name);
-    if (where === undefined) return [];
-    await this.#p.settled(this.#d.scope, where.folder);
-    return changesSince(name, await standing(await load(this.#d.files, this.#d.scope, where.folder), this.#d.line), seen);
+    const found = await this.#locateForRead(name);
+    if (found === undefined) return [];
+    await this.#p.settled(found.scope, found.where.folder);
+    return changesSince(name, await standing(await load(this.#d.files, found.scope, found.where.folder), this.#d.line), seen);
   }
 
   reply(): ReplyWindow {
@@ -570,6 +617,10 @@ class Opened implements SharedWindows {
 
   settled(): Promise<void> {
     return this.#s.settled();
+  }
+
+  turnWatermarks(): Record<string, number> {
+    return Object.fromEntries(this.#s.turnN);
   }
 }
 
@@ -634,6 +685,10 @@ class Moving implements SharedWindows {
 
   settled(): Promise<void> {
     return this.#inner.settled();
+  }
+
+  turnWatermarks(): Record<string, number> {
+    return this.#inner.turnWatermarks();
   }
 }
 

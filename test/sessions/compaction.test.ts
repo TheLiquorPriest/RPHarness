@@ -5,8 +5,14 @@
 // The summary is an entry of the session file and the turns it stands for stay there; what is
 // carried is the newest summary on the path and the turns after it.
 import { afterEach, expect, test } from "bun:test";
-import { type Stage, stage, textOf } from "../harness/support";
-import { carried, entries, inOrder, play, played, S1, SAVE, SAVE_RULE, SAVE_TEXT, said, turn } from "./support";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { Seat } from "../../src/durable/seat";
+import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
+import { entriesOf } from "../../src/durable/view";
+import { CHARACTER, CHAT, type Stage, stage, textOf } from "../harness/support";
+import { carried, FILE, inOrder, play, played, S1, SAVE, SAVE_RULE, SAVE_TEXT, said, turn } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -19,9 +25,7 @@ const TIGHT = "compaction:\n  reserveTokens: 63999\n  keepTurns: 2\n";
 const COMPACTION_WORDS = "Write what the lead must still have after the detail is gone";
 
 test("a first call that would not fit: the lead's call under the rule first, then one summary call written from the compaction part; the summary takes the older turns' place, the newest stay as they were, and the file keeps them all", async () => {
-  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
-    durable: false,
     config: TIGHT,
     files: { [SAVE_RULE]: SAVE },
     answers: [played(1), played(2), played(3), said("Saved."), said("Fixture summary one: the tide was checked."), played(4), said("Saved again."), said("Fixture summary two: the keeper was told."), played(5)],
@@ -56,13 +60,25 @@ test("a first call that would not fit: the lead's call under the rule first, the
   expect(inOrder(five, ["Fixture summary two: the keeper was told.", "Intent 3.", "Intent 4."])).toBe(true);
   for (const gone of ["Fixture summary one", "Intent 2."]) expect(five).not.toContain(gone);
 
-  // The file keeps every turn's work, and each summary as the work of the turn that wrote it.
-  const lines = await entries(s);
-  for (const n of [1, 2, 3, 4, 5]) expect(JSON.stringify(lines)).toContain(`Intent ${n}.`);
-  expect(lines.filter((line) => line.type === "compacted").map((line) => [line.turn, line.summary])).toEqual([
+  // No `.jsonl` file is written; Pi's record keeps every turn's work and both compactions.
+  expect((await s.env.files.read(S1, FILE)).status).toBe("missing");
+  expect((await s.harness.sessions!.get(S1))?.turns).toBe(5);
+  expect((await s.harness.sessions!.compactions(S1)).map((c) => [c.turn, c.summary])).toEqual([
     ["t4", "Fixture summary one: the tide was checked."],
     ["t5", "Fixture summary two: the keeper was told."],
   ]);
+  await s.harness.close();
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+    expect(isStoredSessionDoc(snap)).toBe(true);
+    if (!isStoredSessionDoc(snap)) throw new Error("Missing session doc");
+    const conv = (await seat.harness.conversation(snap.activeConversation as ConversationId, BACKGROUND_CONTEXT))!;
+    const raw = JSON.stringify(await entriesOf(conv, BACKGROUND_CONTEXT));
+    for (const n of [1, 2, 3, 4, 5]) expect(raw).toContain(`Intent ${n}.`);
+  } finally {
+    await seat.close();
+  }
   // The host is told through the trace: the rule's call, and each compaction with how many turns it kept.
   expect(s.trace.of("rule_fired").filter((record) => record.event.firing.action === "call")).toHaveLength(2);
   expect(s.trace.of("compacted").map((record) => [record.event.session, record.event.keptTurns])).toEqual([
@@ -81,11 +97,12 @@ test("with no rule at the moment before compaction, the summary call is the firs
 });
 
 test("a session whose first calls fit is never compacted, however many turns it has", async () => {
-  const s = (open = await stage({ durable: false, files: { [SAVE_RULE]: SAVE }, answers: [1, 2, 3, 4, 5, 6].map(played) }));
+  const s = (open = await stage({ files: { [SAVE_RULE]: SAVE }, answers: [1, 2, 3, 4, 5, 6].map(played) }));
   await play(s, ["t1", "t2", "t3", "t4", "t5", "t6"]);
   expect(s.model.requests).toHaveLength(6);
   expect(inOrder(carried(s.model.requests[5]!), ["Intent 1.", "Intent 2.", "Intent 3.", "Intent 4.", "Intent 5."])).toBe(true);
-  expect((await entries(s)).filter((line) => line.type === "compacted")).toEqual([]);
+  expect((await s.env.files.read(S1, FILE)).status).toBe("missing");
+  expect(await s.harness.sessions!.compactions(S1)).toEqual([]);
   expect(s.trace.of("compacted")).toEqual([]);
 });
 

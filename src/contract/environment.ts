@@ -63,8 +63,10 @@ export interface Environment {
   names?: NamesPort;
   /**
    * Where each chat's database is kept, and each root session's of no chat: with it, RPH runs its
-   * agents on pi durable, each run stored as it goes and going on after RPH starts again. Without it,
-   * every agent runs on a seat in memory, and each session is kept in its file alone.
+   * agents on pi durable, each session and run kept once in Pi's entries and documents and going on
+   * after RPH starts again. Without it, every agent and session runs on an in-memory seat for the
+   * life of the harness instance and keeps no session past its close (earlier builds' `.jsonl`
+   * session files are still read without modifying them).
    */
   durable?: DurablePort;
   /**

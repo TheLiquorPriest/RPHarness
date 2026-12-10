@@ -28,7 +28,8 @@ import { joined } from "../agents/attachments";
 import type { CallsThrough, RunCall } from "../loop/types";
 import { addUsage } from "../loop/budget";
 import { keySegment } from "../keys";
-import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/book";
+import { sessionScope } from "../sessions/book";
+import type { PiSessionStore } from "../durable/session-record";
 import { keptWork } from "../sessions/work";
 import { answerUnanswered, cutAt, holdsCutOff, writesIn } from "../harness/resume";
 import { userMessage } from "../harness/prompt";
@@ -79,8 +80,8 @@ export interface JobCore {
   connections: ModelsApi;
   hub: LiveHub;
   usage: UsageBook;
-  /** The harness's session files: each agent of a job is a session of its own (§11), opened as it starts and closed at the job's end. */
-  book: SessionBook;
+  /** The harness's Pi session store: each agent of a job is a session of its own (§11), opened as it starts and closed at the job's end. */
+  sessions: PiSessionStore;
   /** The harness's jobs, for a job's agent that holds `job_start`. */
   jobs: JobsWork;
   /** His own tools and rule commands (C3). */
@@ -552,7 +553,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     env,
     scope,
     trace,
-    book: core.book,
+    sessions: core.sessions,
+    seat: () => seated?.seat,
     hooks,
     ...(shared !== undefined ? { shared: () => shared } : {}),
     places,
@@ -680,8 +682,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           ...(piece.numbers !== undefined ? { numbers: piece.numbers } : {}),
         }
       : {}),
-    // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
-    session: (agent, kind, by, laidAt) => runs.session(agent, kind, by, laidAt),
+    // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's record.
+    session: (agent, kind, by, laidAt, conversation) => runs.session(agent, kind, by, laidAt, conversation),
     laidAt: (session, standing) => runs.laidAt(session, standing),
     compacted: (agent, summary, facts) => runs.compacted(agent, summary, facts),
     atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
@@ -865,7 +867,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       sizes,
       ...(env.web !== undefined ? { web: env.web } : {}),
       // A stretch's own run searches the chat's earlier sessions its databases keep, and keeps each lore entry read whole for the session, as the turn it is tagged with does while its run is open.
-      ...(piece !== undefined ? { keptSessions: (at: Scope) => core.book.seatedSessions(at), keepLore: (ctx: ToolCtx, entry: LoreEntry) => turn()?.keepLore(ctx, entry) } : {}),
+      ...(piece !== undefined ? { keptSessions: (at: Scope) => core.sessions.searchableSessions(at), keepLore: (ctx: ToolCtx, entry: LoreEntry) => turn()?.keepLore(ctx, entry) } : {}),
     }),
     ...searchTools({
       reach: {
@@ -1043,18 +1045,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
       core.usage.begin(ask.id);
       heard = hearing;
-      // The job's own session file, held for the run: its lines are tried once more at the end, and the lines held past `sessions.maxUnwrittenMiB` while it cannot be written stop the run.
-      core.book.heldMost = settings.sessions.unwrittenMost * MIB;
-      const own: HeldFile | undefined = await core.book.hold(sessionScope(scope, scope.session)).catch(() => undefined);
-      /** Why its session file could not be written when the lines held passed the setting and the run was stopped. */
-      let full: string | undefined;
       trace.watch((record) => {
         core.usage.record(record);
-        const failure = own?.file.failure;
-        if (full === undefined && failure !== undefined && core.book.over) {
-          full = failure;
-          for (const entry of working) entry.work.stop();
-        }
         const { event } = record;
         if (event.kind !== "call_ended") return;
         // The call that ended is among those its record of its spend holds, kept once its count is (`keepSpent`).
@@ -1188,7 +1180,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           if (whole && seated?.earlier !== undefined) messages = [...seated.earlier];
           else {
             try {
-              messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, model, unfinished));
+              const loaded = await core.sessions.read(sessionScope(scope, scope.session));
+              messages = keptWork(loaded.log, scope.turn ?? ask.id, model, unfinished);
             } catch (error) {
               env.log.warn("A job's own session could not be read back; it goes on from its brief.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
             }
@@ -1250,19 +1243,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         if (seated !== undefined || session !== undefined) await team.over();
         await runs.close();
         while (pending.size > 0) await Promise.allSettled([...pending]);
-        // Its own session's lines tried once more: a run that could not keep them, or was stopped past the lines held, ends failed and says why; the lines stay held with the file, for a later write to land.
-        await own?.file.flush();
-        if (own !== undefined && (own.file.unwritten || full !== undefined)) {
-          const line = words("session_unwritten", { path: own.file.path, reason: own.file.failure ?? full ?? "", ...(full !== undefined ? { over: true, most: settings.sessions.unwrittenMost } : {}) });
-          outcome = { ...outcome, status: "failed", failure: "harness", error: line ?? "" };
-          if (line !== undefined) ended = [...ended, line];
-        }
         // What was not handed over with the brief said to a session goes after its last words.
         if (unhanded.length > 0) ended = [...unhanded, ...ended];
       } finally {
         // Its task in its database ends with it, before its seat is let go.
         await seated?.end();
-        own?.release();
         if (entry !== undefined) working.delete(entry);
         firstPlace?.end();
         signal.removeEventListener("abort", stop);

@@ -4,13 +4,15 @@
 // a prune forgot and whose folder it removed is not made again by a read or a search; and a session
 // whose root the host's store lost is found in its chat's database. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { readFile, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { appendFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
-import { SESSION_LINES } from "../../src/durable/sessions";
+import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
 import { entriesOf } from "../../src/durable/view";
-import { CHARACTER, CHAT, request, type Stage, stage } from "../harness/support";
+import { lineOf } from "../../src/sessions/file";
+import { CHARACTER, CHAT, request, type Stage, stage, USER } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -25,17 +27,32 @@ function folderOf(s: Stage, session = "s1"): string {
   return join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", session);
 }
 
+/** Seeds a Build 4 `.jsonl` file for `s1` with turn 1 on disk. */
+async function seedBuild4(file: string): Promise<void> {
+  const legacy = [
+    lineOf({ type: "session", version: 1, id: "s1", user: USER, chat: CHAT, at: 1000 }),
+    lineOf({ type: "turn", id: "b4-t1", parent: null, turn: "t1", kind: "new", lead: "lead", at: 1001 }),
+    lineOf({ type: "message", id: "b4-m1", parent: "b4-t1", turn: "t1", call: 1, text: "<reply>The tide is out.</reply>", stop: "stop", at: 1002 }),
+    lineOf({ type: "spent", id: "b4-s1", parent: "b4-t1", turn: "t1", usage: { calls: 1, input: 10, output: 5, cacheRead: 0, cacheWrite: 0 }, ms: 10, at: 1003 }),
+  ].join("");
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, legacy, "utf8");
+}
+
 test("a session file an earlier build added to after it was carried has what it gained taken in, once, and the file stays as that build left it", async () => {
-  const s = (open = await stage({ durable: false, answers: [reply("The tide is out."), reply("The causeway is dry."), reply("A gull calls."), reply("She crosses.")] }));
+  const s = (open = await stage({ durable: true, answers: [reply("The causeway is dry."), reply("She crosses.")] }));
   const scope = request("t1").scope;
   const file = join(folderOf(s), "s1.jsonl");
-  await s.turn(request("t1", { lead: "lead" }));
-  // This build carries the file and plays t2 in the database; the earlier build, again, plays t3 in its file.
-  await s.restart(true);
+  await seedBuild4(file);
+  // This build snapshots the legacy file and plays t2 in Pi's record.
   await s.turn(request("t2", { lead: "lead", carry: "continuing" }));
-  await s.restart(false);
-  await s.turn(request("t3", { lead: "lead", carry: "continuing" }));
   await s.harness.close();
+  // An earlier build appends t3 directly to `s1.jsonl`.
+  const added = [
+    lineOf({ type: "turn", id: "b4-t3", parent: "b4-m1", turn: "t3", kind: "new", lead: "lead", at: 1010 }),
+    lineOf({ type: "message", id: "b4-m3", parent: "b4-t3", turn: "t3", call: 1, text: "<reply>A gull calls.</reply>", stop: "stop", at: 1011 }),
+  ].join("");
+  await appendFile(file, added, "utf8");
   const left = await readFile(file);
 
   await s.restart(true);
@@ -46,19 +63,28 @@ test("a session file an earlier build added to after it was carried has what it 
   await s.restart(true);
   await s.harness.sessions.get(scope);
   await s.harness.close();
-  // In the database: t2 and t4 as this build kept them, and t3, taken in from the file once, however often the session was read since.
-  const kept = (await piecesOf(s)).join("");
-  for (const said of ["The causeway is dry.", "She crosses."]) expect(kept).toContain(said);
-  expect(kept.split("A gull calls.").length - 1).toBe(1);
+  // In the database: Pi entries hold t2 and t4, and `doc.legacy` holds t3 taken in from the file once, however often the session was read since.
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+    expect(isStoredSessionDoc(snap)).toBe(true);
+    if (!isStoredSessionDoc(snap)) throw new Error("Missing session doc");
+    const legacyText = snap.legacy?.text ?? "";
+    expect(legacyText.split("A gull calls.").length - 1).toBe(1);
+    const conv = (await seat.harness.conversation(snap.activeConversation as ConversationId, BACKGROUND_CONTEXT))!;
+    const raw = JSON.stringify(await entriesOf(conv, BACKGROUND_CONTEXT));
+    for (const said of ["The causeway is dry.", "She crosses."]) expect(raw).toContain(said);
+  } finally {
+    await seat.close();
+  }
   expect(s.logged.filter((line) => line.message.includes("changed after it was carried"))).toEqual([]);
 });
 
 test("a session file changed after it was carried in any other way is logged, and the session stands as its database keeps it", async () => {
-  const s = (open = await stage({ durable: false, answers: [reply("The tide is out."), reply("The causeway is dry.")] }));
+  const s = (open = await stage({ durable: true, answers: [reply("The causeway is dry.")] }));
   const scope = request("t1").scope;
   const file = join(folderOf(s), "s1.jsonl");
-  await s.turn(request("t1", { lead: "lead" }));
-  await s.restart(true);
+  await seedBuild4(file);
   await s.turn(request("t2", { lead: "lead", carry: "continuing" }));
   await s.harness.close();
   // Someone writes the file over with something else.
@@ -103,14 +129,3 @@ test("a session whose root the host's store lost is found in its chat's database
   await s.turn(request("t2", { lead: "lead", carry: "continuing" }));
   expect((await s.harness.sessions.get(scope))?.turns).toBe(2);
 });
-
-/** The pieces of the stage's scene session's lines in its database, read once the harness is closed. */
-async function piecesOf(s: Stage): Promise<string[]> {
-  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
-  try {
-    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
-    return (await entriesOf(conversation, BACKGROUND_CONTEXT)).flatMap((entry) => (entry.kind === SESSION_LINES && typeof entry.data === "object" && entry.data !== null && "lines" in entry.data && typeof entry.data.lines === "string" ? [entry.data.lines] : []));
-  } finally {
-    await seat.close();
-  }
-}

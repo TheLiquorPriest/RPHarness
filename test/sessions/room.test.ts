@@ -73,10 +73,10 @@ test("a run's own older calls past the room: summarized from the compaction part
   expect((await s.harness.sessions!.compactions(S1)).map((one) => [one.of, one.summary, one.reason])).toEqual([["run", SUMMARY, "would-not-fit"]]);
 });
 
-test.failing("a run's own older calls past the room, on a seat: Pi's record of the session holds one compaction entry, of the run, with the summary, and nothing of Pi's framing (fails today: Pi's compaction is switched off on the seat and the harness makes room by a point of its own; turned plain by 4.86's commit 7, the switch)", async () => {
+test("a run's own older calls past the room, on a seat: Pi's record of the session holds one compaction entry, of the run, with the summary, and nothing of Pi's framing", async () => {
   const s = await noting(true);
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
-  const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite");
+  const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite");
   await s.harness.close();
   const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
   try {

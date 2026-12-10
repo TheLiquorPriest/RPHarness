@@ -219,7 +219,6 @@ if (process.env.SEAT_CHILD !== undefined) {
       let once = true;
       return {
         reserve: 0,
-        resend: 0,
         check: () => {
           if (!once) return undefined;
           once = false;
@@ -246,9 +245,9 @@ if (process.env.SEAT_CHILD !== undefined) {
     const file = join(dir, "sessions", "s1", "rph.sqlite");
     seat = await open(file);
     // Asked again after the cut, the point never answers: the process stops there, before the request goes again.
-    const holding: RequestPoint = { window: 64_000, reserve: 0, resend: 1, check: (request) => (request.refused === undefined ? undefined : new Promise(() => undefined)) };
+    const holding: RequestPoint = { window: 64_000, reserve: 0, check: (request) => (request.refused === undefined ? undefined : new Promise(() => undefined)) };
     const cut = scriptedModel([{ pieces: [], end: "length", usage: { input: 64_000, output: 0 } }], { contextWindow: 64_000, id: "lead-model" });
-    const first = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) });
+    const first = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, overflowTries: 1, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) });
     void first.runner.start({ messages: [user("Count the crates.")] }).done;
     // The cut is in: its end is traced, and the point is asked again.
     while (!first.recorder.records.some((record) => record.event.kind === "call_ended")) await Bun.sleep(5);
@@ -257,7 +256,7 @@ if (process.env.SEAT_CHILD !== undefined) {
 
     seat = await open(file);
     const again = scriptedModel([{ pieces: [{ text: "Fixture: forty crates." }] }], { contextWindow: 64_000, id: "lead-model" });
-    const going = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, resend: 1, check: () => undefined }, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT) });
+    const going = await rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, check: () => undefined }, overflowTries: 1, loop: await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT) });
     return { outcome: await going.runner.start(input).done, requests: again.requests };
   }
 

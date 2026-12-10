@@ -86,7 +86,6 @@ function compaction(seed: number): RequestPoint {
   const rand = random(seed ^ 0x5bd1e995);
   return {
     reserve: 0,
-    resend: 0,
     check: (request) => {
       if (rand() >= 0.2) return undefined;
       const work = request.messages.slice(request.context.to);

@@ -47,7 +47,6 @@ function keeping(state: KeptWindow): RequestPoint {
   let held: KeptHeld | undefined = { state: state as unknown as JsonObject, sizesOnly: false };
   return {
     reserve: 0,
-    resend: 0,
     check: () => undefined,
     kept: () => {
       const one = held;
@@ -328,7 +327,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     await record.handed(two.record.id, { "file:scene.md": "h-scene" });
     // At its first request the first stretch's work, its input with it, is summarized; its own input stays.
     const summary = user("Fixture summary: the lamp was lit.");
-    const point: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 1 ? [{ from: request.context.to, to: request.messages.length - 1, messages: [summary] }] : undefined) };
+    const point: RequestPoint = { reserve: 0, check: (request) => (request.call === 1 ? [{ from: request.context.to, to: request.messages.length - 1, messages: [summary] }] : undefined) };
     const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: two.loop, point });
     await rig.runner.start({ messages: [user("Trim the wick.")] }).done;
     expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Fixture summary: the lamp was lit.", "user:Trim the wick."]);

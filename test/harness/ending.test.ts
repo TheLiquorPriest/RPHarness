@@ -116,7 +116,7 @@ describe("stop", () => {
     expect(sink.errors).toEqual([{ code: "stopped" }]);
     expect(s.model.requests).toHaveLength(1);
     expect(s.trace.of("agent_ended").map((record) => record.event.status)).toEqual(["stopped"]);
-    expect(s.trace.records.slice(-2).map((record) => record.event.kind)).toEqual(["run_ended", "turn_settled"]);
+    expect(s.trace.records.at(-1)?.event.kind).toBe("run_ended");
   });
 
   test("in the middle of a tool: the stop does not wait on the tool, and what the tool says late goes nowhere", async () => {

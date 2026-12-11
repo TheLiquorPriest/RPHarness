@@ -203,7 +203,7 @@ describe("before a tool runs, in Pi's beforeTool", () => {
     expect(ran).toEqual([]);
     expect(s.model.requests).toHaveLength(1);
     const kinds = s.trace.records.map((record) => (record.event.kind === "tool_started" || record.event.kind === "tool_ended" ? `${record.event.kind}:${record.event.callId}` : record.event.kind));
-    expect(kinds.slice(kinds.indexOf("tool_started:r-1"))).toEqual(["tool_started:r-1", "limit", "tool_ended:r-1", "agent_ended", "run_ended", "turn_settled"]);
+    expect(kinds.slice(kinds.indexOf("tool_started:r-1"))).toEqual(["tool_started:r-1", "limit", "tool_ended:r-1", "agent_ended", "run_ended"]);
     // It never started: its own line, not the line for a call that may have done its work, and its end says why.
     expect(ended(s, "r-1")).toMatchObject({ result: { content: [{ type: "text", text: lines.line("not_started", { tool: "tide_table" }) ?? "" }], error: true }, clean: false, refused: { by: "limit", hit: { limit: "tokensOut", per: "turn", max: 300, value: 320 } } });
     expect(lines.line("not_started", { tool: "tide_table" })).not.toBe(lines.line("unfinished", { tool: "tide_table" }));

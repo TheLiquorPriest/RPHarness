@@ -1534,15 +1534,17 @@ export class Standing implements StandingApi {
     session.claimed.add(id);
     session.activeGenerations += 1;
     const prev = session.tail;
-    const next = prev
-      .catch(() => undefined)
-      .then(() => this.#runGeneration(chat, session, runKey))
-      .finally(() => {
-        session.activeGenerations -= 1;
-        this.#rest(chat, session);
-        this.#pulse();
-        this.#notifyHeard(chat);
-      });
+    const next = outsideCall(() =>
+      prev
+        .catch(() => undefined)
+        .then(() => this.#runGeneration(chat, session, runKey))
+        .finally(() => {
+          session.activeGenerations -= 1;
+          this.#rest(chat, session);
+          this.#pulse();
+          this.#notifyHeard(chat);
+        }),
+    );
     session.tail = next;
     NO_RUN(() => this.#hold(next));
   }

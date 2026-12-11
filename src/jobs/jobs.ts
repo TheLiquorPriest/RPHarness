@@ -38,6 +38,7 @@ import { workPoints } from "../sessions/work";
 import { prepareTagCheck, TAG_CHECK, tagChecks } from "./tagcheck";
 import type { JobCall, JobsWork, RunJobs } from "./tool";
 import { endJob, liveJob } from "../durable/jobs";
+import { outsideCall } from "../durable/seat";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
 
@@ -843,48 +844,50 @@ export class Jobs implements JobsApi, JobsWork {
    * `jobs.keepDays` are removed as a job starts.
    */
   async #begin(ask: BeginAsk): Promise<Begun> {
-    const { scope, call, by, parent } = ask;
-    const core = this.#core;
-    // What a restart cut off of the user's is kept as interrupted first, so no job of this process is taken for one.
-    await this.#recovery(scope.user);
-    // Jobs switched off by the owner: none may start, by an agent or by him.
-    if (this.#switchesOf(scope.user).off) return { refusal: { refused: "off" } };
-    const id = ask.id ?? core.ids();
-    const spend = await core.usage.spend(scope.user);
-    const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by) });
-    if (!("run" in prepared)) return prepared;
-    const own = jobCountsFor(prepared.settings, prepared.connection);
-    const hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own));
-    if (hit !== undefined) {
-      prepared.trace.event(by ?? prepared.agent, parent, { kind: "limit", hit });
-      await prepared.release();
-      return { hit };
-    }
-    await this.#prune(scope.user, prepared.settings);
-    const view: JobView = {
-      id,
-      agent: prepared.agent.definition,
-      brief: call.brief,
-      state: "queued",
-      scope,
-      startedBy: by ?? "user",
-      ...(ask.startedIn !== undefined ? { startedIn: ask.startedIn } : {}),
-      started: core.env.clock.now(),
-      usage: emptyUsage(),
-      // Its start is kept with it: a job that waits can wait again after a restart, and be started again with the same task, for the same purpose, playing the same character.
-      ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}),
-      ...(call.for !== undefined ? { for: call.for } : {}),
-      ...(call.leave !== undefined && call.leave.length > 0 ? { leave: [...call.leave] } : {}),
-      ...(call.plays !== undefined ? { plays: call.plays } : {}),
-      ...(ask.limits !== undefined ? { limits: ask.limits } : {}),
-      ...(ask.repeats !== undefined ? { repeats: ask.repeats } : {}),
-      ...(ask.afterRestart !== undefined ? { afterRestart: ask.afterRestart } : {}),
-      ...(prepared.missing.length > 0 ? { missing: prepared.missing } : {}),
-      ...(prepared.key !== undefined ? { key: prepared.key } : {}),
-      ...(ask.owed === true ? { owed: true as const } : {}),
-    };
-    // As it stands once it had its chance at a place: running, or still waiting.
-    return { view: this.#enqueue(view, prepared, own).view };
+    return outsideCall(async () => {
+      const { scope, call, by, parent } = ask;
+      const core = this.#core;
+      // What a restart cut off of the user's is kept as interrupted first, so no job of this process is taken for one.
+      await this.#recovery(scope.user);
+      // Jobs switched off by the owner: none may start, by an agent or by him.
+      if (this.#switchesOf(scope.user).off) return { refusal: { refused: "off" } };
+      const id = ask.id ?? core.ids();
+      const spend = await core.usage.spend(scope.user);
+      const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by) });
+      if (!("run" in prepared)) return prepared;
+      const own = jobCountsFor(prepared.settings, prepared.connection);
+      const hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own));
+      if (hit !== undefined) {
+        prepared.trace.event(by ?? prepared.agent, parent, { kind: "limit", hit });
+        await prepared.release();
+        return { hit };
+      }
+      await this.#prune(scope.user, prepared.settings);
+      const view: JobView = {
+        id,
+        agent: prepared.agent.definition,
+        brief: call.brief,
+        state: "queued",
+        scope,
+        startedBy: by ?? "user",
+        ...(ask.startedIn !== undefined ? { startedIn: ask.startedIn } : {}),
+        started: core.env.clock.now(),
+        usage: emptyUsage(),
+        // Its start is kept with it: a job that waits can wait again after a restart, and be started again with the same task, for the same purpose, playing the same character.
+        ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}),
+        ...(call.for !== undefined ? { for: call.for } : {}),
+        ...(call.leave !== undefined && call.leave.length > 0 ? { leave: [...call.leave] } : {}),
+        ...(call.plays !== undefined ? { plays: call.plays } : {}),
+        ...(ask.limits !== undefined ? { limits: ask.limits } : {}),
+        ...(ask.repeats !== undefined ? { repeats: ask.repeats } : {}),
+        ...(ask.afterRestart !== undefined ? { afterRestart: ask.afterRestart } : {}),
+        ...(prepared.missing.length > 0 ? { missing: prepared.missing } : {}),
+        ...(prepared.key !== undefined ? { key: prepared.key } : {}),
+        ...(ask.owed === true ? { owed: true as const } : {}),
+      };
+      // As it stands once it had its chance at a place: running, or still waiting.
+      return { view: this.#enqueue(view, prepared, own).view };
+    });
   }
 
   /** Puts a job of this process in the queue for a place, kept, traced and told as queued, and gives the places that are free. */
@@ -936,28 +939,30 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** Starts the waiting jobs that have a place: within the user's count at once, of every job of theirs, of those on each job's connection and of those whose first agent is of its definition. */
   #next(): void {
-    const holds = this.#core.hub.holds;
-    for (const live of [...this.#queue]) {
-      const user = live.view.scope.user;
-      // Held by the owner, or his jobs switched off or held: it keeps its place and waits.
-      const switches = this.#switchesOf(user);
-      if (live.view.state === "held" || switches.off || switches.held) continue;
-      // Held by a turn-tag hold (for owed work) or by a job-cause hold: it keeps its place and waits.
-      if (live.view.owed === true && live.view.scope.chat !== undefined && live.view.scope.turn !== undefined && holds.turnHeld(user, live.view.scope.chat, live.view.scope.turn)) continue;
-      if (holds.jobCauseHeld(user, live.view.id)) continue;
-      // Those at work: a job taken up again that waits for its place is not yet at work, whatever it was doing when the process stopped.
-      const running = [...this.#live.values()].filter((other) => (other.view.state === "running" || other.view.state === "asking") && other.view.scope.user === user && !this.#queue.includes(other));
-      if (running.length >= live.prepared.settings.jobs.atOnce) continue;
-      // One piece per standing session at a time (4.45 (c)).
-      if (live.view.key !== undefined && running.some((other) => other.view.scope.chat === live.view.scope.chat && other.view.key === live.view.key)) continue;
-      const full = live.connections.some(({ key, atOnce }) => atOnce !== undefined && running.filter((other) => other.connections.some((c) => c.key === key)).length >= atOnce);
-      const groupFull =
-        live.purposeBound !== undefined &&
-        running.filter((other) => other.view.scope.chat === live.view.scope.chat && other.purposeBound?.group === live.purposeBound!.group).length >= live.purposeBound.atOnce;
-      if (full || groupFull || (live.ofDefinition !== undefined && running.filter((other) => other.view.agent === live.view.agent).length >= live.ofDefinition)) continue;
-      this.#queue.splice(this.#queue.indexOf(live), 1);
-      this.#run(live);
-    }
+    outsideCall(() => {
+      const holds = this.#core.hub.holds;
+      for (const live of [...this.#queue]) {
+        const user = live.view.scope.user;
+        // Held by the owner, or his jobs switched off or held: it keeps its place and waits.
+        const switches = this.#switchesOf(user);
+        if (live.view.state === "held" || switches.off || switches.held) continue;
+        // Held by a turn-tag hold (for owed work) or by a job-cause hold: it keeps its place and waits.
+        if (live.view.owed === true && live.view.scope.chat !== undefined && live.view.scope.turn !== undefined && holds.turnHeld(user, live.view.scope.chat, live.view.scope.turn)) continue;
+        if (holds.jobCauseHeld(user, live.view.id)) continue;
+        // Those at work: a job taken up again that waits for its place is not yet at work, whatever it was doing when the process stopped.
+        const running = [...this.#live.values()].filter((other) => (other.view.state === "running" || other.view.state === "asking") && other.view.scope.user === user && !this.#queue.includes(other));
+        if (running.length >= live.prepared.settings.jobs.atOnce) continue;
+        // One piece per standing session at a time (4.45 (c)).
+        if (live.view.key !== undefined && running.some((other) => other.view.scope.chat === live.view.scope.chat && other.view.key === live.view.key)) continue;
+        const full = live.connections.some(({ key, atOnce }) => atOnce !== undefined && running.filter((other) => other.connections.some((c) => c.key === key)).length >= atOnce);
+        const groupFull =
+          live.purposeBound !== undefined &&
+          running.filter((other) => other.view.scope.chat === live.view.scope.chat && other.purposeBound?.group === live.purposeBound!.group).length >= live.purposeBound.atOnce;
+        if (full || groupFull || (live.ofDefinition !== undefined && running.filter((other) => other.view.agent === live.view.agent).length >= live.ofDefinition)) continue;
+        this.#queue.splice(this.#queue.indexOf(live), 1);
+        this.#run(live);
+      }
+    });
   }
 
   #run(live: Live): void {

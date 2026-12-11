@@ -487,3 +487,91 @@ test("4.45 (d): a piece taking owner words beside a turn's words sends onward wo
   expect(watchEnd.event.status).toBe("done");
   expect(asked.filter((r) => whose(r).includes("Fixture watch:"))).toHaveLength(1);
 });
+
+test("4.45 (c): a standing lead calling say { for: 'owed', wait: false } succeeds when @keeper is idle and when @keeper is busy without inheriting the caller tool's CALLS context", async () => {
+  const idleGate = gate();
+  const busyGate = gate();
+  const asked: RecordedRequest[] = [];
+  const tools: Record<string, HostToolFixture> = {
+    ping: { tier: "read", description: "Fixture ping.", run: async () => ({ content: [{ type: "text", text: "pong" }] }) },
+  };
+  const s = await stage({
+    durable: true,
+    tools,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "ping" }),
+    },
+    answers: byName(
+      ["author", "keeper"] as const,
+      {
+        author: [
+          call("say", { to: "@keeper", for: "owed", text: "Record the harbour toll.", wait: false }, "say-idle"),
+          reply("Harbour toll ordered."),
+          call("say", { to: "@keeper", for: "owed", text: "Record the night toll.", wait: false }, "say-busy"),
+          reply("Night toll ordered."),
+        ],
+        keeper: [
+          // Piece 1 (from idle @keeper via t1's say { for: "owed", wait: false }): holds behind idleGate, calls ping, then finishes.
+          { pieces: [{ hold: idleGate }, { call: "ping", args: {} as never, id: "kp-1" }] },
+          words("Harbour toll recorded."),
+          // Piece 2 (live.tell making @keeper busy before t2).
+          { pieces: [{ hold: busyGate }, { text: "Harbour watch complete." }] },
+          // Piece 3 (queued onto busy @keeper via t2's say { for: "owed", wait: false }): calls ping, then finishes.
+          call("ping", {}, "kp-2"),
+          words("Night toll recorded."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  // 1. Idle path: standing Author calls say({ to: "@keeper", for: "owed", wait: false }) and releases reply.
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Harbour toll ordered." });
+
+  // Harness.answer resolved at reply release before @keeper's owed piece finished; turn_settled has not fired yet.
+  await calling(s, "keeper", 1);
+  expect(s.trace.of("turn_settled").filter((r) => r.event.turn === "t1")).toHaveLength(0);
+  expect(s.settled.some((scope) => scope.turn === "t1")).toBe(false);
+
+  const jobsT1 = (await s.harness.jobs.list({ user: USER, chat: CHAT })).jobs.filter((j) => j.owed === true && j.scope.turn === "t1");
+  expect(jobsT1).toHaveLength(1);
+  expect(jobsT1[0]!.state).toBe("running");
+
+  // Open idleGate -> @keeper makes tool call + second scripted model call without "Task <N> invocation has ended", then t1 settles.
+  idleGate.open();
+  const doneT1 = await jobOver(s, jobsT1[0]!.id);
+  expect(doneT1).toMatchObject({ state: "done", report: "Harbour toll recorded." });
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t1");
+  await until(s, async () => s.settled.some((scope) => scope.turn === "t1"));
+
+  const keeperReqsAfterT1 = asked.filter((r) => whose(r).includes("Fixture keeper:"));
+  expect(keeperReqsAfterT1).toHaveLength(2);
+  expect(all(keeperReqsAfterT1[0]!)).toContain("Record the harbour toll.");
+  expect(all(keeperReqsAfterT1[1]!)).toContain("pong");
+
+  // 2. Busy path: make @keeper busy first, then standing Author calls say({ to: "@keeper", for: "owed", wait: false }).
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Hold the harbour watch.")).toBe("woken");
+  await calling(s, "keeper", 3);
+
+  const t2 = await s.turn(request("t2", { lead: "author", parent: "t1" }));
+  expect(t2.outcome).toMatchObject({ status: "released", reply: "Night toll ordered." });
+  expect(s.settled.some((scope) => scope.turn === "t2")).toBe(false);
+
+  const jobsT2 = (await s.harness.jobs.list({ user: USER, chat: CHAT })).jobs.filter((j) => j.owed === true && j.scope.turn === "t2");
+  expect(jobsT2).toHaveLength(1);
+
+  // Release @keeper's in-flight stretch -> queued owed piece runs on @keeper's standing conversation and settles t2.
+  busyGate.open();
+  const doneT2 = await jobOver(s, jobsT2[0]!.id);
+  expect(doneT2).toMatchObject({ state: "done", report: "Night toll recorded." });
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t2");
+  await until(s, async () => s.settled.some((scope) => scope.turn === "t2"));
+
+  const keeperReqsAfterT2 = asked.filter((r) => whose(r).includes("Fixture keeper:"));
+  expect(keeperReqsAfterT2).toHaveLength(5);
+  expect(all(keeperReqsAfterT2[3]!)).toContain("Record the night toll.");
+  expect(all(keeperReqsAfterT2[4]!)).toContain("pong");
+  expect(s.trace.of("agent_ended").filter((r) => r.agent?.key === "keeper" && r.event.status === "failed")).toHaveLength(0);
+});

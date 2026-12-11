@@ -461,6 +461,7 @@ interface Call {
   api: ToolExecutionApi;
   loop: SeatWork;
   context: Context;
+  active: boolean;
 }
 
 /**
@@ -2407,10 +2408,10 @@ export class Seat {
     return call === undefined ? undefined : { api: call.api, context: call.context };
   }
 
-  /** The tool call being run where this is asked, where it is this seat's: none outside one, and none inside another seat's. */
+  /** The tool call being run where this is asked, where it is this seat's and still live: none outside one, after it finishes, or inside another seat's. */
   #call(): Call | undefined {
     const call = CALLS.getStore();
-    return call?.seat === this ? call : undefined;
+    return call?.seat === this && call.active && call.context.abortSignal?.aborted !== true ? call : undefined;
   }
 
   /** Lets go of every agent's loop: nothing holds the seat, so no agent's work on it goes on. */
@@ -3231,8 +3232,13 @@ export class Seat {
   }
 
   /** Runs `work` as the tool call `api` is, under `context`, the call's own: what it starts beneath itself is owned by the call. */
-  inCall<T>(api: ToolExecutionApi, loop: SeatWork, context: Context, work: () => Promise<T>): Promise<T> {
-    return CALLS.run({ seat: this, api, loop, context }, work);
+  async inCall<T>(api: ToolExecutionApi, loop: SeatWork, context: Context, work: () => Promise<T>): Promise<T> {
+    const call: Call = { seat: this, api, loop, context, active: true };
+    try {
+      return await CALLS.run(call, work);
+    } finally {
+      call.active = false;
+    }
   }
 
   /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`); `session`, the root session the work is for, which its runs apart from any call are keyed by. */

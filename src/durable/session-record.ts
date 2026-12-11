@@ -82,7 +82,7 @@ export const SESSION_DOC = defineDocFamily<JsonObject, null>({
   scope: "session",
   family: true,
   initial: () => ({}),
-  checkpointWhen: () => true,
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
 });
 
 /** Line-scoped session cache document (`rph.cache`, `scope: "conversation"`, `fork: "asOf"`). */
@@ -869,6 +869,51 @@ export interface SessionStoreDeps {
   changed?: (scope: Scope, view: SessionView, left: string[]) => void;
 }
 
+interface HeldSession {
+  header?: SessionHeader;
+  opened?: StoredSessionDoc["opened"];
+  opensWith?: StoredSessionDoc["opensWith"];
+  openings: StoredSessionDoc["openings"];
+  turns: StoredTurnRecord[];
+  compactions: StoredSessionDoc["compactions"];
+  closings: StoredSessionDoc["closings"];
+  cache: Map<string, CachedEntry>;
+}
+
+const HELD_LOG = "The session file could not be written; its lines are held, and go out with the next write that lands.";
+const LANDED_LOG = "The session file is written again; the lines it held went out late.";
+
+function applyHeldToDoc(doc: StoredSessionDoc, held: HeldSession, nextSeq: () => number, convId: number): void {
+  if (held.opened !== undefined && doc.opened === undefined) {
+    doc.opened = { ...held.opened, seq: nextSeq() };
+  }
+  if (held.opensWith !== undefined) {
+    doc.opensWith = { ...held.opensWith, seq: nextSeq() };
+  }
+  for (const [lead, opening] of Object.entries(held.openings)) {
+    doc.openings[lead] = { ...opening, seq: nextSeq() };
+  }
+  for (const turn of held.turns) {
+    if (doc.turns[turn.turn] !== undefined) continue;
+    doc.turns[turn.turn] = {
+      ...turn,
+      conversationId: convId,
+      firstEntryId: 0,
+      lastEntryId: 0,
+      seq: nextSeq(),
+    };
+    if (!doc.turnOrder.includes(turn.turn)) doc.turnOrder.push(turn.turn);
+    doc.leafTurn = turn.turn;
+    doc.newestRun = turn.turn;
+  }
+  for (const comp of held.compactions) {
+    if (!doc.compactions.some((c) => c.id === comp.id)) doc.compactions.push({ ...comp, seq: nextSeq() });
+  }
+  for (const closing of held.closings) {
+    if (!doc.closings.some((c) => c.id === closing.id)) doc.closings.push({ ...closing, seq: nextSeq() });
+  }
+}
+
 /**
  * Single Pi-backed session store (task 4.90): reads and writes every session in its chat's `Seat`
  * (or root session's `Seat` of no chat; or in-memory `Seat` when `durable` is omitted), never
@@ -879,22 +924,88 @@ export class PiSessionStore {
   readonly #d: SessionStoreDeps;
   readonly #knownRoots = new Set<string>();
   readonly #gone = new Set<string>();
+  /** Session turns played on an in-memory fallback seat while the chat's database could not be opened, held in order until the next write lands. */
+  readonly #held = new Map<string, HeldSession>();
 
   constructor(deps: SessionStoreDeps) {
     this.#d = deps;
   }
 
+  #sessionKey(scope: RunScope): string {
+    return JSON.stringify([scope.user, scope.chat ?? null, scope.session]);
+  }
+
   /** Marks sessions taken by a forget in this process so reads answer nothing immediately. */
   forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
-    for (const session of sessions) this.#gone.add(JSON.stringify([user, chat, session]));
+    for (const session of sessions) {
+      const key = JSON.stringify([user, chat, session]);
+      this.#gone.add(key);
+      this.#held.delete(key);
+    }
   }
 
   gone(scope: RunScope): boolean {
-    return this.#gone.has(JSON.stringify([scope.user, scope.chat ?? null, scope.session]));
+    return this.#gone.has(this.#sessionKey(scope));
   }
 
   #unforget(scope: RunScope): void {
-    if (this.#gone.size > 0) this.#gone.delete(JSON.stringify([scope.user, scope.chat ?? null, scope.session]));
+    if (this.#gone.size > 0) this.#gone.delete(this.#sessionKey(scope));
+  }
+
+  /** Captures turns played on an in-memory fallback seat while the database could not be opened, holding them in order for the next write that lands. */
+  async holdFromMemory(scope: RunScope, memSeat: Seat, unkept: SeatUnkept): Promise<void> {
+    const key = this.#sessionKey(scope);
+    const loaded = await this.read(scope, { seat: memSeat });
+    const memDoc = loaded.doc;
+    if (memDoc === undefined) return;
+    const wasHeld = this.#held.has(key);
+    const held: HeldSession = this.#held.get(key) ?? {
+      ...(loaded.header !== undefined ? { header: loaded.header } : {}),
+      openings: {},
+      turns: [],
+      compactions: [],
+      closings: [],
+      cache: new Map(),
+    };
+    if (memDoc.opened !== undefined && held.opened === undefined) held.opened = { ...memDoc.opened };
+    if (memDoc.opensWith !== undefined) held.opensWith = { ...memDoc.opensWith };
+    for (const [lead, opening] of Object.entries(memDoc.openings)) held.openings[lead] = { ...opening };
+    for (const turnId of memDoc.turnOrder) {
+      const rec = memDoc.turns[turnId];
+      if (rec === undefined || held.turns.some((t) => t.turn === turnId)) continue;
+      const entries = loaded.log.entries.filter(
+        (e) =>
+          e.type !== "opened" &&
+          e.type !== "opensWith" &&
+          e.type !== "opening" &&
+          e.type !== "applied" &&
+          e.type !== "left" &&
+          e.type !== "shown" &&
+          e.type !== "compact" &&
+          e.type !== "uncompacted" &&
+          e.type !== "reopened" &&
+          "turn" in e &&
+          e.turn === turnId,
+      );
+      held.turns.push({
+        ...rec,
+        conversationId: 0,
+        firstEntryId: 0,
+        lastEntryId: 0,
+        ...(entries.length > 0 ? { copiedEntries: entries } : {}),
+      });
+    }
+    for (const comp of memDoc.compactions) {
+      if (!held.compactions.some((c) => c.id === comp.id)) held.compactions.push({ ...comp });
+    }
+    for (const closing of memDoc.closings) {
+      if (!held.closings.some((c) => c.id === closing.id)) held.closings.push({ ...closing });
+    }
+    for (const [k, v] of loaded.cache) held.cache.set(k, v);
+    this.#held.set(key, held);
+    if (!wasHeld) {
+      this.#d.log.warn(HELD_LOG, { session: scope.session, ...(unkept.path !== undefined ? { path: unkept.path } : {}), error: unkept.cause ?? unkept.code });
+    }
   }
 
   #owner(scope: RunScope, root?: string): SeatOwner {
@@ -1067,9 +1178,19 @@ export class PiSessionStore {
         unreadable ??= { lines: parsed.unread };
       }
 
+      const held = this.#held.get(this.#sessionKey(scope));
+      if (held !== undefined) {
+        doc = doc !== undefined ? cloneDoc(doc) : emptySessionDoc(scope, held.header?.at ?? this.#d.now(), held.header);
+        const nextSeq = (): number => {
+          doc!.seq += 1;
+          return doc!.seq;
+        };
+        applyHeldToDoc(doc, held, nextSeq, doc.activeConversation ?? 0);
+      }
+
       const log = await buildSessionLog(seat, doc, parsed.entries);
-      const header = doc?.header ?? parsed.header;
-      const exists = doc !== undefined || parsed.header !== undefined || parsed.entries.length > 0;
+      const header = doc?.header ?? held?.header ?? parsed.header;
+      const exists = doc !== undefined || held !== undefined || parsed.header !== undefined || parsed.entries.length > 0;
 
       // Read standing cache: from Pi's `CACHE_DOC` on the target/active conversation, falling back to legacy `cached` entries.
       const leftSet = new Set(log.leftTurns());
@@ -1118,7 +1239,7 @@ export class PiSessionStore {
    */
   async mutate<T>(
     scope: RunScope,
-    work: (ctx: { seat: Seat; tx: Tx; doc: StoredSessionDoc; nextSeq: () => number; legacy: { header?: SessionHeader; entries: SessionEntry[] } }) => Promise<T> | T,
+    work: (ctx: { seat: Seat; tx: Tx; doc: StoredSessionDoc; nextSeq: () => number; freshId: () => string; legacy: { header?: SessionHeader; entries: SessionEntry[] } }) => Promise<T> | T,
     options?: { seat?: Seat; root?: string; headerExtra?: Partial<SessionHeader>; notify?: boolean },
   ): Promise<T> {
     this.#unforget(scope);
@@ -1127,16 +1248,65 @@ export class PiSessionStore {
     const owner = this.#owner(scope, root);
 
     const runOnSeat = async (seat: Seat): Promise<T> => {
-      // Check if a pre-existing `.jsonl` file needs to be snapshotted as read-only `doc.legacy` before first Pi write.
+      const sessionKey = this.#sessionKey(scope);
+      const pendingHeld = seat.kept ? this.#held.get(sessionKey) : undefined;
+      if (pendingHeld !== undefined) {
+        let flushedHeldConv: ConversationId | undefined;
+        await seat.harness.commit(async (tx) => {
+          const draft = await tx.doc(SESSION_DOC, scope.session, null);
+          const doc = isStoredSessionDoc(draft)
+            ? cloneDoc(draft)
+            : emptySessionDoc(scope, pendingHeld.header?.at ?? this.#d.now(), pendingHeld.header);
+          const nextSeq = (): number => {
+            doc.seq += 1;
+            return doc.seq;
+          };
+          let heldConv = doc.activeConversation as ConversationId | undefined;
+          if (heldConv === undefined) {
+            heldConv = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+            doc.conversations = [heldConv as number];
+            doc.activeConversation = heldConv as number;
+            const keyDoc = await tx.doc(KEYS, scope.session, heldConv as number);
+            keyDoc.id = heldConv as number;
+          }
+          flushedHeldConv = heldConv;
+          applyHeldToDoc(doc, pendingHeld, nextSeq, heldConv as number);
+          Object.assign(draft, plain(doc));
+        }, seat.own);
+        this.#held.delete(sessionKey);
+        if (flushedHeldConv !== undefined && pendingHeld.cache.size > 0) {
+          await seedConversationCache(seat, flushedHeldConv, pendingHeld.cache);
+        }
+        this.#d.log.info(LANDED_LOG, { session: scope.session });
+      }
+
+      // Check if legacy Build 2/3 `session:<id>` pieces or a pre-existing Build 4 `.jsonl` file exist.
       const existingSnap = await seat.harness.snapshot(SESSION_DOC, scope.session, seat.own);
       let legacyInit: StoredSessionDoc["legacy"] | undefined;
       let legacyParsed: { header?: SessionHeader; entries: SessionEntry[] } = { entries: [] };
-      if (!isStoredSessionDoc(existingSnap)) {
+      const existingDoc = isStoredSessionDoc(existingSnap) ? existingSnap : undefined;
+      if (existingDoc?.legacy !== undefined) {
+        const checked = await this.#checkLegacyFile(scope, existingDoc.legacy);
+        if (checked.tail !== undefined && checked.tail !== "") {
+          const nextText = existingDoc.legacy.text + checked.tail;
+          legacyInit = {
+            path: existingDoc.legacy.path,
+            bytes: Buffer.byteLength(nextText, "utf8"),
+            hash: createHash("sha256").update(nextText, "utf8").digest("hex"),
+            text: nextText,
+          };
+          const parsed = parseSession(nextText);
+          legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
+        } else {
+          const parsed = parseSession(existingDoc.legacy.text);
+          legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
+        }
+      } else {
         const legacyPieces = await readLegacySeatPieces(seat, scope.session);
         if (legacyPieces.length > 0) {
           const parsed = parseSession(legacyPieces.map((p) => p.lines).join(""));
           legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
-        } else {
+        } else if (existingDoc === undefined) {
           const places = await this.#d.files.places(scope);
           const path = `${places.session}${scope.session}.jsonl`;
           const read = await this.#readLegacyFileSafe(scope, path);
@@ -1147,22 +1317,6 @@ export class PiSessionStore {
             const parsed = parseSession(read.text);
             legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
           }
-        }
-      } else if (existingSnap.legacy !== undefined) {
-        const checked = await this.#checkLegacyFile(scope, existingSnap.legacy);
-        if (checked.tail !== undefined && checked.tail !== "") {
-          const nextText = existingSnap.legacy.text + checked.tail;
-          legacyInit = {
-            path: existingSnap.legacy.path,
-            bytes: Buffer.byteLength(nextText, "utf8"),
-            hash: createHash("sha256").update(nextText, "utf8").digest("hex"),
-            text: nextText,
-          };
-          const parsed = parseSession(nextText);
-          legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
-        } else {
-          const parsed = parseSession(existingSnap.legacy.text);
-          legacyParsed = { ...(parsed.header !== undefined ? { header: parsed.header } : {}), entries: parsed.entries };
         }
       }
 
@@ -1186,7 +1340,24 @@ export class PiSessionStore {
           doc.seq += 1;
           return doc.seq;
         };
-        const out = await work({ seat, tx, doc, nextSeq, legacy: legacyParsed });
+        const usedIds = new Set<string>(legacyParsed.entries.map((e) => e.id));
+        for (const t of Object.values(doc.turns)) usedIds.add(t.id);
+        if (doc.opened !== undefined) usedIds.add(doc.opened.id);
+        if (doc.opensWith !== undefined) usedIds.add(doc.opensWith.id);
+        for (const o of Object.values(doc.openings)) usedIds.add(o.id);
+        for (const c of doc.compactions) usedIds.add(c.id);
+        for (const c of doc.closings) usedIds.add(c.id);
+        const freshId = (): string => {
+          let id = this.#d.ids();
+          let guard = 0;
+          while (usedIds.has(id) && guard < 10_000) {
+            id = this.#d.ids();
+            guard += 1;
+          }
+          usedIds.add(id);
+          return id;
+        };
+        const out = await work({ seat, tx, doc, nextSeq, freshId, legacy: legacyParsed });
         Object.assign(draft, plain(doc));
         afterDoc = doc;
         return out;
@@ -1286,10 +1457,10 @@ export class PiSessionStore {
     doc: StoredSessionDoc;
   }> {
     let seededLegacyCache = false;
-    const carriedConv = input.continued || input.resuming ? await seat.find(scope.session, seat.own) : undefined;
+    const existingKeyConv = await seat.find(scope.session, seat.own);
     const res = await this.mutate(
       scope,
-      async ({ tx, doc, nextSeq, legacy }) => {
+      async ({ tx, doc, nextSeq, freshId, legacy }) => {
         const legacyLog = input.legacyLog ?? new SessionLog(legacy.entries);
         // Check pending sub-turn `beginAt` fork for this turn (RPE 4.75).
         const pending = doc.pendingBeginAt?.forTurn === scope.turn ? doc.pendingBeginAt : undefined;
@@ -1315,8 +1486,10 @@ export class PiSessionStore {
           }
           doc.activeConversation = targetConv as number;
           doc.newestRun = scope.turn;
-          const keyDoc = await tx.doc(KEYS, scope.session, targetConv as number);
-          keyDoc.id = targetConv as number;
+          if (existingKeyConv !== targetConv) {
+            const keyDoc = await tx.doc(KEYS, scope.session, targetConv as number);
+            keyDoc.id = targetConv as number;
+          }
           return {
             conversationId: targetConv,
             turnId: existing.id,
@@ -1331,9 +1504,9 @@ export class PiSessionStore {
         if (legacyTurn !== undefined) {
           let targetConv: ConversationId;
           let firstEntryId = 0;
-          if (carriedConv !== undefined) {
-            targetConv = carriedConv;
-            const latest = await tx.latestEntryId(carriedConv);
+          if (existingKeyConv !== undefined) {
+            targetConv = existingKeyConv;
+            const latest = await tx.latestEntryId(existingKeyConv);
             firstEntryId = (latest as number | undefined) ?? 0;
           } else {
             const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
@@ -1363,8 +1536,10 @@ export class PiSessionStore {
           doc.newestRun = scope.turn;
           doc.activeConversation = targetConv as number;
           if (!doc.conversations.includes(targetConv as number)) doc.conversations.push(targetConv as number);
-          const keyDoc = await tx.doc(KEYS, scope.session, targetConv as number);
-          keyDoc.id = targetConv as number;
+          if (existingKeyConv !== targetConv) {
+            const keyDoc = await tx.doc(KEYS, scope.session, targetConv as number);
+            keyDoc.id = targetConv as number;
+          }
           seededLegacyCache = true;
           return {
             conversationId: targetConv,
@@ -1377,9 +1552,10 @@ export class PiSessionStore {
         }
 
         // Resolve parent turn for a new / swipe / regenerate / impersonate turn.
+        const legacyLeafTurn = legacyLog.leaf !== null ? ((legacyLog.path(legacyLog.leaf).findLast((e) => e.type === "turn") as TurnEntry | undefined)?.turn ?? null) : null;
         let parentTurn: string | null;
         if (input.parent === undefined) {
-          parentTurn = doc.leafTurn ?? (legacyLog.leaf !== null ? (legacyLog.path(legacyLog.leaf).findLast((e) => e.type === "turn") as TurnEntry | undefined)?.turn ?? null : null);
+          parentTurn = doc.leafTurn ?? legacyLeafTurn;
         } else if (input.parent === null) {
           parentTurn = null;
         } else {
@@ -1411,23 +1587,32 @@ export class PiSessionStore {
           if (latest === undefined || (latest as number) === pt.lastEntryId) {
             // Parent's last entry IS conversation tip: continue directly with zero fork!
             conversationId = ptConv;
-          } else {
+          } else if (pt.lastEntryId > 0) {
             // Swipe / regenerate / branch: native Pi fork at parent's last entry!
             const created = await tx.forkConversation(ptConv, pt.lastEntryId as EntryId, { ownership: { kind: "ownerless" } });
             conversationId = created.id;
             forked = true;
+          } else {
+            // Parent turn came from carried/copied entries (no Pi entries on `ptConv`): start a fresh conversation.
+            const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+            conversationId = created.id;
           }
           parentEntryId = pt.id;
         } else {
           // Parent turn is in legacy Build 4 `.jsonl` / Build 2 `rph.session` prefix.
-          const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-          conversationId = created.id;
+          // When continuing forward from the earlier build's latest turn on an existing Pi conversation (`rph.key[session]`), reuse that conversation so its transcript and usage ledger continue in place.
+          if (existingKeyConv !== undefined && doc.turnOrder.length === 0 && parentTurn === legacyLeafTurn) {
+            conversationId = existingKeyConv;
+          } else {
+            const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+            conversationId = created.id;
+          }
           legacyParent = legacyLog.tip(parentTurn) ?? legacyLog.opened?.id ?? null;
           parentEntryId = legacyParent;
           seededLegacyCache = true;
         }
 
-        const turnEntryId = this.#d.ids();
+        const turnEntryId = freshId();
         const at = this.#d.now();
         const seq = nextSeq();
         const appended = await tx.appendEntry(conversationId, {
@@ -1469,8 +1654,10 @@ export class PiSessionStore {
         doc.newestRun = scope.turn;
         doc.activeConversation = conversationId as number;
         if (!doc.conversations.includes(conversationId as number)) doc.conversations.push(conversationId as number);
-        const keyDoc = await tx.doc(KEYS, scope.session, conversationId as number);
-        keyDoc.id = conversationId as number;
+        if (existingKeyConv !== conversationId) {
+          const keyDoc = await tx.doc(KEYS, scope.session, conversationId as number);
+          keyDoc.id = conversationId as number;
+        }
 
         return {
           conversationId,
@@ -1778,23 +1965,30 @@ export class PiSessionStore {
 
   /** Closes a non-lead agent session at run end (`rph.closed` + `SESSION_DOC.closings`). */
   async closeAgentSession(scope: RunScope, root: string, turn: string, conversationId?: ConversationId, seat?: Seat): Promise<void> {
-    await this.mutate(
-      scope,
-      async ({ tx, doc, nextSeq }) => {
-        if (doc.closings.length > 0) return;
-        const id = this.#d.ids();
-        const at = this.#d.now();
-        const conv = conversationId ?? (doc.activeConversation as ConversationId | undefined);
-        if (conv !== undefined) {
-          const latest = await tx.latestEntryId(conv);
-          const closed = await tx.appendEntry(conv, { kind: ENTRY_CLOSED, data: plain({ id, turn, at }) });
-          const turnRec = doc.turns[turn];
-          if (turnRec !== undefined) turnRec.lastEntryId = Math.max(turnRec.lastEntryId, (latest as number | undefined) ?? 0, closed.id as number);
-        }
-        doc.closings.push({ id, at, seq: nextSeq(), turn });
-      },
-      { ...(seat !== undefined ? { seat } : {}), root },
-    );
+    const isClosed = (s: Seat | undefined): boolean => s?.closing === true || s?.own.abortSignal?.aborted === true;
+    if (isClosed(seat)) return;
+    try {
+      await this.mutate(
+        scope,
+        async ({ tx, doc, nextSeq }) => {
+          if (doc.closings.length > 0) return;
+          const id = this.#d.ids();
+          const at = this.#d.now();
+          const conv = conversationId ?? (doc.activeConversation as ConversationId | undefined);
+          if (conv !== undefined) {
+            const latest = await tx.latestEntryId(conv);
+            const closed = await tx.appendEntry(conv, { kind: ENTRY_CLOSED, data: plain({ id, turn, at }) });
+            const turnRec = doc.turns[turn];
+            if (turnRec !== undefined) turnRec.lastEntryId = Math.max(turnRec.lastEntryId, (latest as number | undefined) ?? 0, closed.id as number);
+          }
+          doc.closings.push({ id, at, seq: nextSeq(), turn });
+        },
+        { ...(seat !== undefined ? { seat } : {}), root },
+      );
+    } catch (error) {
+      if (isClosed(seat)) return;
+      throw error;
+    }
   }
 
   /** Opens a session (`SessionsApi.open`), recording `opened` once. */
@@ -1942,8 +2136,9 @@ export class PiSessionStore {
 
   /**
    * Branches `from` at `from.turn` into a new session `to` (`SessionsApi.fork`):
-   * - Inside one chat DB (or branched chat DB): native Pi `forkConversation` + `rph.session` slice (zero entry copy!).
-   * - Across separate DBs or from a legacy Build 4 `.jsonl` session: copies projected path entries cleanly and seeds `CACHE_DOC`.
+   * Always gives `to` a standalone Pi conversation seeded with `from`'s projected path entries
+   * (never `from`'s thinking) and `CACHE_DOC`, so another session never pins `from`'s Pi
+   * conversation when `from` is forgotten (`kept: []`).
    */
   async forkSession(from: Scope & { turn: string }, to: Scope): Promise<{ view: SessionView; forkedConversation: boolean }> {
     const source = await this.read(from);
@@ -1965,14 +2160,13 @@ export class PiSessionStore {
       }
     }
 
-    const fromTurnRec = source.doc?.turns[from.turn];
-    let forkedConversation = false;
+    const forkedConversation = false;
     let seedCacheEntries: Map<string, CachedEntry> | undefined;
     let toConvForSeed: ConversationId | undefined;
 
     await this.mutate(
       to,
-      async ({ seat, tx, doc, nextSeq }) => {
+      async ({ tx, doc, nextSeq }) => {
         const now = this.#d.now();
         doc.header = {
           type: "session",
@@ -1984,37 +2178,11 @@ export class PiSessionStore {
           from: { chat: from.chat, session: from.session, turn: from.turn },
         };
 
-        // Check whether `fromTurnRec.conversationId` exists in `to`'s seat (same chat DB or branched chat DB).
-        let targetConv: ConversationId;
+        // Never call `tx.forkConversation` across different sessions: a cross-session fork must stand on its own conversation so forgetting `from` deletes `from`'s conversation and thinking whole (`kept: []`).
+        const targetConv = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+        seedCacheEntries = source.cache;
+        toConvForSeed = targetConv;
         const ancestorCutoffs = new Map<number, number>();
-        if (fromTurnRec !== undefined) {
-          const existing = await tx.conversation(fromTurnRec.conversationId as ConversationId);
-          if (existing !== undefined) {
-            // Collect Pi fork ancestry and exact fork-point cutoffs BEFORE any table writes (`tx.conversation` is a table read).
-            let cur: typeof existing | undefined = existing;
-            let cutoff = fromTurnRec.lastEntryId;
-            while (cur !== undefined) {
-              ancestorCutoffs.set(cur.id as number, cutoff);
-              if (cur.parent !== undefined) {
-                cutoff = cur.parent.at as number;
-                cur = await tx.conversation(cur.parent.conversationId);
-              } else {
-                cur = undefined;
-              }
-            }
-            const forked = await tx.forkConversation(fromTurnRec.conversationId as ConversationId, fromTurnRec.lastEntryId as EntryId, { ownership: { kind: "ownerless" } });
-            targetConv = forked.id;
-            forkedConversation = true;
-          } else {
-            targetConv = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
-            seedCacheEntries = source.cache;
-            toConvForSeed = targetConv;
-          }
-        } else {
-          targetConv = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
-          seedCacheEntries = source.cache;
-          toConvForSeed = targetConv;
-        }
 
         doc.conversations = [targetConv as number];
         doc.activeConversation = targetConv as number;
@@ -2136,7 +2304,6 @@ export class PiSessionStore {
           }
           doc.cachedFiles = files;
         }
-        void seat;
       },
     );
 

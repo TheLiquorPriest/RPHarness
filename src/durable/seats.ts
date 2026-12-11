@@ -143,6 +143,8 @@ export interface HeldSeat {
 
 interface Open {
   seat: Promise<Seat>;
+  /** True once `seat` has resolved and is ready to accept background writes without waiting on open/lock/carry. */
+  ready: boolean;
   holds: number;
   /** Of its holds, those of work (`HoldFor` `work`): what the harness's close closes the seat under, once every other hold is let go. */
   work: number;
@@ -277,6 +279,10 @@ export class Seats {
   dead?: ((dead: DeadRun, seat: Seat) => Promise<void> | void) | undefined;
   /** Notified whenever an agent's loop binds to a Pi conversation on any seat (`SeatOptions.onAgentConversation`). */
   onAgentConversation?: ((info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void) | undefined;
+  /** Notified once a writable seat opens so buffered background writers (e.g. `TraceRecorder`) can flush onto it without opening seats on their own. */
+  onSeatOpened?: ((owner: SeatOwner) => void) | undefined;
+  /** Run on a writable seat just before it closes so pending trace records flush onto the open seat without reopening it. */
+  beforeClose?: ((seat: Seat, owner: SeatOwner) => Promise<void>) | undefined;
   /** The earlier databases these seats tried to carry and could not, since the harness started: each is tried again only where its file or its log changed. */
   readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
@@ -499,6 +505,71 @@ export class Seats {
       throw error;
     }
     return this.#counted(owner, held);
+  }
+
+  /**
+   * Holds `owner`'s seat ONLY if a writable seat is already open in this process (never opens or
+   * creates a database, and does not count as active session work in `working()`). Returns
+   * `undefined` if no writable seat is currently open for `owner` (or if an in-flight open fails).
+   */
+  async holdIfOpen(owner: SeatOwner): Promise<HeldSeat | undefined> {
+    if (this.#ended) return undefined;
+    if (this.#port === undefined) {
+      if (!this.#memory.has(seatKey(owner))) return undefined;
+      return this.#inMemory(owner, this.latest);
+    }
+    if (this.#port.readOnly === true) return undefined;
+    const file = this.#files.get(seatKey(owner));
+    if (file === undefined) return undefined;
+    const held = OPEN.get(file);
+    if (held === undefined || !held.writes || !held.ready) return undefined;
+    clearTimeout(held.timer);
+    held.timer = undefined;
+    held.holds += 1;
+    let seat: Seat;
+    try {
+      seat = await held.seat;
+    } catch {
+      held.holds -= 1;
+      return undefined;
+    }
+    if (OPEN.get(file) !== held) {
+      held.holds -= 1;
+      return undefined;
+    }
+    let released = false;
+    const settings = this.latest;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      held.holds -= 1;
+      if (this.#closing) this.#wake();
+      if (held.holds > 0 || OPEN.get(file) !== held) return;
+      if (this.#closing) {
+        this.#drop(file, held);
+        this.#wake();
+        return;
+      }
+      seat.forget();
+      if (settings.idle === undefined) return;
+      held.timer = setTimeout(() => {
+        if (held.holds > 0 || OPEN.get(file) !== held) return;
+        this.#drop(file, held);
+      }, settings.idle);
+      held.timer.unref?.();
+    };
+    return {
+      seat,
+      release,
+      letGo: async () => {
+        release();
+        if (this.#closing) await held.closed.promise;
+      },
+      close: async () => {
+        this.#drop(file, held);
+        await CLOSING.get(file);
+      },
+    };
   }
 
   /**
@@ -851,7 +922,7 @@ export class Seats {
     const key = seatKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: false };
+      const opening: Open = { seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: false };
       opening.seat = this.#open({
         memory: true,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
@@ -876,6 +947,13 @@ export class Seats {
       });
       open = opening;
       this.#memory.set(key, open);
+      void open.seat.then(
+        () => {
+          opening.ready = true;
+          if (this.#port === undefined) this.onSeatOpened?.(owner);
+        },
+        () => undefined,
+      );
       open.seat.catch(() => {
         if (this.#memory.get(key) === opening) this.#memory.delete(key);
       });
@@ -953,7 +1031,7 @@ export class Seats {
     const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
     let open = OPEN.get(file);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
+      const opening: Open = { seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
@@ -1049,6 +1127,13 @@ export class Seats {
       opening.seat = stops.size > 0 ? opened.then(async (seat) => (await this.records?.clearStops(owner), seat)) : opened;
       open = opening;
       OPEN.set(file, open);
+      void open.seat.then(
+        () => {
+          opening.ready = true;
+          if (!readOnly) this.onSeatOpened?.(owner);
+        },
+        () => undefined,
+      );
       open.seat.catch(() => {
         if (OPEN.get(file) === opening) OPEN.delete(file);
       });
@@ -1170,10 +1255,12 @@ export class Seats {
     OPEN.delete(file);
     clearTimeout(open.timer);
     const closed = open.seat
-      // A forget whose fold could not be made is tried again as the database closes.
+      // Flush pending trace records onto the open seat before any forget finish or close (only on idle close, never when closing under parked work).
       .then(async (seat) => {
+        const owner = this.#owners.get(file);
+        if (open.writes && open.holds === 0 && owner !== undefined) await this.beforeClose?.(seat, owner).catch(() => undefined);
         const chat = seat.chat;
-        if (open.writes && chat !== undefined) await finishForgets(seat, this.#hooks(open.user, chat)).catch((error: unknown) => this.#log.warn(FORGET_UNFINISHED, { user: open.user, chat, cause: error instanceof Error ? error.message : String(error) }));
+        if (open.writes && open.holds === 0 && chat !== undefined) await finishForgets(seat, this.#hooks(open.user, chat)).catch((error: unknown) => this.#log.warn(FORGET_UNFINISHED, { user: open.user, chat, cause: error instanceof Error ? error.message : String(error) }));
         await seat.close();
       })
       .catch((error: unknown) => this.#log.error(open.chat ? "A chat's database could not be closed." : "A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))

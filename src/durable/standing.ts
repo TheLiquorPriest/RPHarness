@@ -1425,10 +1425,17 @@ class StandingRecord implements SessionRecord {
       const seat = held.seat;
       const conversation = await this.#ensureConversation(seat);
       const all = await this.#stretches(seat);
-      const existingWorking = start.resume === true ? all.findLast((one) => one.status === "working" && !state.live.has(one.id)) : undefined;
+      const existingWorking = start.resume === true ? all.findLast((one) => (one.status === "working" || one.status === "cut") && !state.live.has(one.id)) : undefined;
       if (existingWorking !== undefined) {
         id = existingWorking.id;
         state.live.add(id);
+        if (existingWorking.status !== "working") {
+          await seat.harness.commit(async (tx) => {
+            const doc = await tx.doc(STRETCH, id, plain(existingWorking));
+            doc.status = "working";
+          }, seat.own);
+          existingWorking.status = "working";
+        }
         recorded = true;
         const workingConv = (existingWorking.conversation ?? conversation) as ConversationId;
         const loop = await seat.loop(workingConv, { fresh: false }, seat.own, start.about, start.inbox);
@@ -1997,17 +2004,18 @@ class StandingRecord implements SessionRecord {
     return held !== undefined ? work(held.seat) : this.#use(work);
   }
 
-  /** Marks every stretch left `working` that no stretch of this process works on `cut` when its conversation's generation did not survive `#recover()`; a surviving parked generation stays `working` so it can be taken up whole. */
+  /** Marks every stretch left `working` that no stretch of this process works on `cut`; when its conversation still holds a surviving parked generation from a restart or orderly close, its placed `rph.said` entries remain untouched so taking it up restores the stretch cleanly. */
   async #settleOn(seat: Seat): Promise<StretchRecord[]> {
     const live = stateOf(seat).live;
     const left = (await this.#stretches(seat)).filter((one) => one.status === "working" && !live.has(one.id));
     if (left.length === 0) return [];
     const conversation = await seat.find(this.#conversationKey(), seat.own);
-    // A surviving generation left parked by a restart or orderly close keeps its stretch `working` so taking it up settles its `SubmissionSettled` waiters cleanly.
-    if (conversation !== undefined && (await seat.liveGeneration(conversation, seat.own)) !== undefined) return [];
+    const hasSurvivingLive = conversation !== undefined && (await seat.liveGeneration(conversation, seat.own)) !== undefined;
     const last = await this.#lastEntry(seat);
     const laid = new Map<string, boolean>();
-    for (const one of left) laid.set(one.id, await this.#laid(seat, one.from, last));
+    if (!hasSurvivingLive) {
+      for (const one of left) laid.set(one.id, await this.#laid(seat, one.from, last));
+    }
     const settled: StretchRecord[] = [];
     const unlaid: { id: string; from: number }[] = [];
     await seat.harness.commit(async (tx) => {
@@ -2017,7 +2025,7 @@ class StandingRecord implements SessionRecord {
         if (stored.status !== "working") continue;
         doc.status = "cut";
         doc.last = Math.max(last, stored.from);
-        const wasLaid = laid.get(one.id) === true;
+        const wasLaid = hasSurvivingLive || laid.get(one.id) === true;
         const kept = wasLaid ? stored : await this.#givingBack(tx, one.id, doc, stored);
         if (!wasLaid) unlaid.push({ id: one.id, from: stored.from });
         settled.push(stretchRecord({ ...kept, status: "cut" }));

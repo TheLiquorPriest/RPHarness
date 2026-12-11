@@ -231,33 +231,69 @@ export class TraceRecorder {
     this.#schedule(queue);
   }
 
-  /** Flushes all pending trace writes for `owner`. */
+  /** Notifies `TraceRecorder` that a writable seat opened so any early buffered items (e.g. `run_started`) flush immediately. */
+  notifySeatOpened(owner: SeatOwner): void {
+    if (this.#seats.readOnly || this.#closed) return;
+    const queue = this.#queues.get(queueKey(owner));
+    if (queue !== undefined && queue.pending.length > 0) this.#schedule(queue);
+  }
+
+  /** Flushes all pending trace writes directly onto an already-open `seat` right before it closes (never opens a database). */
+  async flushOnSeat(seat: Seat, owner: SeatOwner): Promise<void> {
+    if (this.#seats.readOnly) return;
+    const queue = this.#queues.get(queueKey(owner));
+    if (queue === undefined || queue.pending.length === 0) return;
+    const batch = queue.pending.splice(0);
+    await this.#writeBatchOnSeat(seat, queue, batch);
+  }
+
+  /** Purges in-memory run/agent/queue caches for forgotten sessions in `(user, chat)`. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    const forgottenRuns = new Set<string>();
+    for (const [k, owner] of this.#runOwners) {
+      if (owner.user === user && owner.chat === chat && sessions.has(owner.session)) {
+        const [, run] = JSON.parse(k) as [string, string];
+        forgottenRuns.add(run);
+        this.#runOwners.delete(k);
+        this.#runAgents.delete(k);
+      }
+    }
+    const q = this.#queues.get(queueKey({ user, chat, session: "" }));
+    if (q !== undefined && q.pending.length > 0) {
+      q.pending = q.pending.filter((item) => {
+        const scope = item.kind === "record" ? item.record.scope : item.scope;
+        const run = item.kind === "record" ? item.record.run : item.run;
+        return !sessions.has(scope.session) && !forgottenRuns.has(run);
+      });
+    }
+  }
+
+  /** Flushes all pending trace writes for `owner` if its seat is currently open (never opens a closed/unopened database). */
   async flush(owner: SeatOwner): Promise<void> {
     const queue = this.#queues.get(queueKey(owner));
     if (queue === undefined) return;
-    while (queue.pending.length > 0) {
-      const batch = queue.pending.splice(0);
+    const batch = queue.pending.splice(0);
+    if (batch.length > 0) {
       queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
-      await queue.chain;
     }
     await queue.chain;
   }
 
-  /** Flushes all seats' pending trace writes (called before `seats.close()` during harness shutdown). */
+  /** Flushes all currently open seats' pending trace writes (called before `seats.close()` during harness shutdown; never opens a closed database). */
   async settled(): Promise<void> {
     for (const queue of [...this.#queues.values()]) {
-      while (queue.pending.length > 0) {
-        const batch = queue.pending.splice(0);
+      const batch = queue.pending.splice(0);
+      if (batch.length > 0) {
         queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
-        await queue.chain;
       }
       await queue.chain;
     }
   }
 
-  /** Prevents new writes after `seats.close(true)`. */
+  /** Prevents new writes after shutdown and discards any unattached pending buffers. */
   close(): void {
     this.#closed = true;
+    for (const queue of this.#queues.values()) queue.pending.length = 0;
   }
 
   /** Resolves the `SeatOwner` and optional `ConversationId` for `(run, agent?)`. */
@@ -492,6 +528,38 @@ export class TraceRecorder {
 
   async #commitBatch(queue: SeatQueue, batch: PendingItem[]): Promise<void> {
     if (batch.length === 0 || this.#seats.readOnly || this.#seats.ended || this.#closed) return;
+    const held = await this.#seats.holdIfOpen(queue.owner);
+    if (held === undefined) {
+      // No writable seat is currently open for `owner` (e.g. memory-only `tagCheck`, failed open,
+      // or early `run_started` emitted before `seats.hold`). Keep items of runs not yet ended (bounded)
+      // so they commit once the seat opens, and discard runs that already ended unkept.
+      const endedRuns = new Set<string>();
+      for (const item of batch) {
+        if (item.kind === "record" && item.record.event.kind === "run_ended") endedRuns.add(item.record.run);
+      }
+      const kept = batch.filter((item) => {
+        const run = item.kind === "record" ? item.record.run : item.run;
+        return !endedRuns.has(run);
+      });
+      if (kept.length > 0) {
+        queue.pending.unshift(...kept);
+        if (queue.pending.length > 256) queue.pending.splice(0, queue.pending.length - 256);
+      }
+      return;
+    }
+    try {
+      let current: PendingItem[] = [...batch, ...queue.pending.splice(0)];
+      while (current.length > 0) {
+        await this.#writeBatchOnSeat(held.seat, queue, current);
+        current = queue.pending.splice(0);
+      }
+    } finally {
+      held.release();
+    }
+  }
+
+  async #writeBatchOnSeat(seat: Seat, queue: SeatQueue, batch: PendingItem[]): Promise<void> {
+    if (batch.length === 0 || this.#seats.readOnly) return;
     const byRun = new Map<string, { scope: RunScope; records: { record: TraceRecord; order: number }[]; agents: Map<string, number>; aliases: Map<string, number>; lead?: string }>();
     const turns = new Map<string, Set<string>>();
     const noteTurn = (turn: string | undefined, run: string): void => {
@@ -533,41 +601,36 @@ export class TraceRecorder {
       }
     }
     try {
-      const held = await this.#seats.hold(queue.owner, this.#seats.latest, "step");
-      try {
-        await held.seat.harness.commit(async (tx) => {
-          for (const [run, group] of byRun) {
-            const doc = (await tx.doc(TRACE_RUN, run, null)) as unknown as StoredRunTrace;
-            doc.v = 1;
-            doc.run = run;
-            if (doc.scope === undefined) doc.scope = plain(group.scope);
-            if (doc.turn === undefined && group.scope.turn !== undefined) doc.turn = group.scope.turn;
-            if (doc.lead === undefined && group.lead !== undefined) doc.lead = group.lead;
-            if (doc.agents === undefined) doc.agents = {};
-            for (const [agentId, convId] of group.agents) doc.agents[agentId] = convId;
-            if (group.aliases.size > 0) {
-              if (doc.aliases === undefined) doc.aliases = {};
-              for (const [alias, convId] of group.aliases) {
-                if (doc.aliases[alias] === undefined || alias !== "lead") doc.aliases[alias] = convId;
-              }
-            }
-            if (doc.records === undefined) doc.records = [];
-            if (doc.orders === undefined) doc.orders = [];
-            for (const entry of group.records) {
-              doc.records.push(plain(entry.record));
-              doc.orders.push([this.#epoch, entry.order]);
+      await seat.harness.commit(async (tx) => {
+        for (const [run, group] of byRun) {
+          const doc = (await tx.doc(TRACE_RUN, run, null)) as unknown as StoredRunTrace;
+          doc.v = 1;
+          doc.run = run;
+          if (doc.scope === undefined) doc.scope = plain(group.scope);
+          if (doc.turn === undefined && group.scope.turn !== undefined) doc.turn = group.scope.turn;
+          if (doc.lead === undefined && group.lead !== undefined) doc.lead = group.lead;
+          if (doc.agents === undefined) doc.agents = {};
+          for (const [agentId, convId] of group.agents) doc.agents[agentId] = convId;
+          if (group.aliases.size > 0) {
+            if (doc.aliases === undefined) doc.aliases = {};
+            for (const [alias, convId] of group.aliases) {
+              if (doc.aliases[alias] === undefined || alias !== "lead") doc.aliases[alias] = convId;
             }
           }
-          for (const [turn, runs] of turns) {
-            const turnDoc = (await tx.doc(TRACE_TURN, turn, null)) as unknown as StoredTurnTrace;
-            turnDoc.v = 1;
-            if (turnDoc.runs === undefined) turnDoc.runs = [];
-            for (const run of runs) if (!turnDoc.runs.includes(run)) turnDoc.runs.push(run);
+          if (doc.records === undefined) doc.records = [];
+          if (doc.orders === undefined) doc.orders = [];
+          for (const entry of group.records) {
+            doc.records.push(plain(entry.record));
+            doc.orders.push([this.#epoch, entry.order]);
           }
-        }, held.seat.own);
-      } finally {
-        held.release();
-      }
+        }
+        for (const [turn, runs] of turns) {
+          const turnDoc = (await tx.doc(TRACE_TURN, turn, null)) as unknown as StoredTurnTrace;
+          turnDoc.v = 1;
+          if (turnDoc.runs === undefined) turnDoc.runs = [];
+          for (const run of runs) if (!turnDoc.runs.includes(run)) turnDoc.runs.push(run);
+        }
+      }, seat.own);
     } catch (error) {
       if (!queue.warned) {
         queue.warned = true;

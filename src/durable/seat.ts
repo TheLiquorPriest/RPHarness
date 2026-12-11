@@ -68,7 +68,7 @@ import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTel
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, DeferredCancelOptions, DeferredFetchOptions, DeferredHandle, Message, Model, Models, SimpleStreamOptions, SystemMessage, Tool, ToolCall, ToolResultMessage, Usage as PiUsage, UserMessage } from "@earendil-works/pi-ai";
-import { AssistantEntry, CompactionEntry, CompactionTask, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, section, SystemEntry, UsageDoc, UserEntry, type CompactionSettings, type ContextView, type Cursor, type EntryDraft, type HarnessInspection, type SettledSubmissionRecord, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { AssistantEntry, CompactionEntry, CompactionTask, ConversationIdle, InboxDoc, MemoryStorage, recordUsage, ResetEntry, section, SystemEntry, UsageDoc, UserEntry, type CompactionSettings, type ContextView, type Cursor, type EntryDraft, type HarnessInspection, type SessionDocumentAddress, type SettledSubmissionRecord, type Storage, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { contentText, createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
@@ -652,6 +652,7 @@ export class Seat {
   /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
   readonly #turnDead: DeadRun[] = [];
   readonly #storage: Storage;
+  #closing = false;
   #onAgentConversation: SeatRunOptions["onAgentConversation"];
 
   private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
@@ -1217,11 +1218,20 @@ export class Seat {
     return out;
   }
 
-  /** Unedited active `rph.said` entries in `conversation`'s current context whose ids are not in `seen` (and whose item `data.id`s are not in `seenIds`). */
-  async newSaidEntries(conversation: ConversationId, seen: ReadonlySet<number>, seenIds?: ReadonlySet<string>): Promise<{ entryId: EntryId; data: SaidData; timestamp: number }[]> {
+  /** Whether `close()` has begun on this seat. */
+  get closing(): boolean {
+    return this.#closing;
+  }
+
+  /** Unedited active `rph.said` entries in `conversation`'s current context whose ids are not in `seen` (and whose item `data.id`s are not in `seenIds`), plus any immediately preceding consecutive unedited `rph.said` entries with the same `byTaskId` that `requestLaid` coalesces into the same inbox user message. */
+  async newSaidEntries(
+    conversation: ConversationId,
+    seen: ReadonlySet<number>,
+    seenIds?: ReadonlySet<string>,
+  ): Promise<{ fresh: { entryId: EntryId; data: SaidData; timestamp: number }[]; prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] }> {
     const handle = await this.#conversation(conversation, this.own);
     const view = await handle.context(this.own);
-    const out: { entryId: EntryId; data: SaidData; timestamp: number }[] = [];
+    const out: { entryId: EntryId; data: SaidData; timestamp: number; index: number; byTaskId: TaskId | undefined }[] = [];
     view.entries.forEach((entry, index) => {
       if (entry.kind !== SAID || seen.has(entry.id as number)) return;
       const contrib = view.contributions[index];
@@ -1229,9 +1239,26 @@ export class Seat {
       if (sentOf(contrib[0]!) !== sentOf(entry.model[0]!)) return;
       const data = saidDataOf(entry);
       if (data === undefined || seenIds?.has(data.id)) return;
-      out.push({ entryId: entry.id, data, timestamp: contrib[0]!.timestamp });
+      out.push({ entryId: entry.id, data, timestamp: contrib[0]!.timestamp, index, byTaskId: entry.byTaskId });
     });
-    return out;
+    const prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] = [];
+    if (out.length > 0) {
+      const first = out[0]!;
+      for (let j = first.index - 1; j >= 0; j -= 1) {
+        const contrib = view.contributions[j];
+        if (contrib === undefined || contrib.length === 0) continue;
+        const prev = view.entries[j]!;
+        if (prev.kind !== SAID || prev.byTaskId !== first.byTaskId || contrib.length !== 1 || prev.model?.length !== 1) break;
+        if (sentOf(contrib[0]!) !== sentOf(prev.model[0]!)) break;
+        const data = saidDataOf(prev);
+        if (data === undefined) break;
+        prefix.unshift({ entryId: prev.id, data, timestamp: contrib[0]!.timestamp });
+      }
+    }
+    return {
+      fresh: out.map(({ entryId, data, timestamp }) => ({ entryId, data, timestamp })),
+      prefix,
+    };
   }
 
   /** Omits entries from `conversation`'s context via an `rph.window` write. */
@@ -1570,6 +1597,40 @@ export class Seat {
   /** Takes a queued input back from Pi: `aborted` where it was still queued, and so is no longer Pi's to place. */
   async withdraw(id: SubmissionId): Promise<"aborted" | "already_placed" | "settled" | undefined> {
     return (await this.harness.submission(id, this.own))?.abort(this.own);
+  }
+
+  /** Measures storage footprint directly without rejecting on passive queued inbox submissions (for `SessionsApi.forget({ plan: true })`). */
+  async planFootprint(
+    ids: readonly ConversationId[],
+    documents: readonly SessionDocumentAddress[],
+  ): Promise<{ conversations: number; entries: number; bytes: number } | undefined> {
+    if (this.#storage.footprint === undefined) return undefined;
+    const all: { id: ConversationId; owner?: { conversationId: ConversationId }; parent?: { conversationId: ConversationId; at: EntryId } }[] = [];
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await this.harness.commit((tx) => tx.scanConversations({}, 500, cursor), this.own);
+      all.push(...page.items);
+      if (page.next === undefined) break;
+      cursor = page.next;
+    }
+    const going = new Set(ids);
+    for (const record of all) if (record.owner !== undefined && going.has(record.owner.conversationId)) going.add(record.id);
+    const keep = new Map<ConversationId, EntryId>();
+    const need = (id: ConversationId, at: EntryId): void => {
+      const cur = keep.get(id);
+      keep.set(id, cur === undefined || at > cur ? at : cur);
+    };
+    for (const record of all) if (!going.has(record.id) && record.parent !== undefined && going.has(record.parent.conversationId)) need(record.parent.conversationId, record.parent.at);
+    for (const record of [...all].reverse()) {
+      const through = keep.get(record.id);
+      if (through !== undefined && going.has(record.id) && record.parent !== undefined && going.has(record.parent.conversationId)) need(record.parent.conversationId, through < record.parent.at ? through : record.parent.at);
+    }
+    const removals = [...going].map((id) => {
+      const keepThrough = keep.get(id);
+      return keepThrough !== undefined ? { id, keepThrough } : { id };
+    });
+    const fp = await this.#storage.footprint(removals, this.own, documents);
+    return { conversations: fp.conversations, entries: fp.entries, bytes: fp.bytes };
   }
 
   /** Settles once every message given to the conversation's agent so far is stored; `context` bounds the wait. */
@@ -2620,6 +2681,7 @@ export class Seat {
 
   /** Closes it under no caller's context, as pi durable's own application closes its harness: a close is owed whole. Every kept agent's hold still pending ends first, as its turn's end ends it. Its own context is cancelled after. */
   async close(): Promise<void> {
+    this.#closing = true;
     try {
       await endKept(this);
       await this.harness.close(BACKGROUND_CONTEXT);
@@ -2698,6 +2760,18 @@ export class Seat {
         }
         // The run a restart left or a waking `rph.said` started, taken up: what it is given joins its work now, and its gate writes any diff to the record before its next request; it goes on from its gate in this loop, its conversation configured to the model its agent has now.
         await loop.join(written, false);
+        // Catch up any tool results Pi Durable settled between `Seat.loop()` and `Seat.run()` while `this.#loops` was not yet registered (e.g. a non-idempotent tool cut off at open).
+        const lastMsg = loop.state.messages.at(-1);
+        if (lastMsg?.role === "assistant") {
+          const callIds = new Set(lastMsg.content.filter((p): p is ToolCall => p.type === "toolCall").map((p) => p.id));
+          if (callIds.size > 0) {
+            const lateResults = existingView.entries.filter((entry) => {
+              const msg = entry.model?.[0];
+              return entry.kind === "pi.tool-result" && msg?.role === "toolResult" && callIds.has(msg.toolCallId);
+            });
+            if (lateResults.length > 0) await loop.afterTools(lateResults);
+          }
+        }
         for (const message of written) this.#written.add(message);
         await loop.steerQueued();
         // Mark taken only after `markSaidSeen` and `join` so a generation hitting `beforeTurn` cannot run `loop.gate()` before `this.#messages` is initialized.
@@ -2773,8 +2847,8 @@ export class Seat {
         else {
           this.#taken.delete(conversation);
           this.#takenRun.delete(conversation);
-          // Ended, unless a close cut it (the seat's own context cancelled), which leaves it at work for the next open to find.
-          if (this.own.abortSignal?.aborted !== true) this.#ended(conversation);
+          // Ended, unless a close cut it (the seat closing or its own context cancelled), which leaves it at work for the next open to find.
+          if (!this.#closing && this.own.abortSignal?.aborted !== true) this.#ended(conversation);
         }
       }
     }

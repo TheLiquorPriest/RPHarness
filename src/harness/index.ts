@@ -30,7 +30,7 @@ import { Jobs } from "../jobs";
 import { machineEnv } from "../hosts/disk";
 import { Watches } from "./watches";
 import { HostWatches } from "./host-watches";
-import { TraceRecorder } from "../durable/trace";
+import { seatOwnerOf, TraceRecorder } from "../durable/trace";
 import { External } from "../external";
 import { type SessionChange, sessionsApi } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -213,6 +213,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
   });
   traceRecorder = new TraceRecorder({ seats, store: env.store, log: env.log });
+  seats.onSeatOpened = (owner) => traceRecorder.notifySeatOpened(owner);
+  seats.beforeClose = (seat, owner) => traceRecorder.flushOnSeat(seat, owner);
   hub.recordWith((record) => traceRecorder.record(record));
   const hostWatches = new HostWatches({ seats, trace: traceRecorder, hub, log: env.log });
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
@@ -247,6 +249,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       sessionStore.forgotten(user, chat, sessions);
       core.sessions.forgotten(user, chat, sessions);
       standing.forgotten(user, chat, sessions);
+      traceRecorder.forgotten(user, chat, sessions);
     },
   };
   seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs), folders: taken.folders, files: taken.files, helpers: taken.helpers });
@@ -392,12 +395,25 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     const run = ids();
     events.forEach((event, at) => port.event({ seq: at + 1, run, scope, at: env.clock.now(), event }));
   };
-  // Tracks turns that have emitted `turn_settled` (bounded so long chats stay bounded in memory) and serializes settlement checks per turn.
+  // Tracks turns that have emitted `turn_settled` (bounded so long chats stay bounded in memory),
+  // turns that actually had a standing stretch or turn-tagged job, and serializes settlement checks per turn.
   const settledTurns = new Set<string>();
+  const taggedTurns = new Set<string>();
   const settling = new Map<string, Promise<void>>();
   const markTurnActive = (scope: Scope): void => {
     if (scope.turn === undefined) return;
     settledTurns.delete(turnKey(scope));
+  };
+  const markTurnTagged = (scope: Scope): void => {
+    if (scope.turn === undefined) return;
+    const key = turnKey(scope);
+    settledTurns.delete(key);
+    taggedTurns.add(key);
+    while (taggedTurns.size > 128) {
+      const oldest = taggedTurns.values().next().value;
+      if (oldest === undefined) break;
+      taggedTurns.delete(oldest);
+    }
   };
   const checkTurnSettled = (scope: Scope, keepScratch = false): Promise<void> => {
     if (closing || scope.turn === undefined) return Promise.resolve();
@@ -413,8 +429,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         if (turns.has(key)) return;
         if (jobs.hasActiveForTurn(scope.user, scope.chat, scope.turn)) return;
         if (standing.hasActiveForTurn(scope.user, scope.chat, scope.turn)) return;
-        if (records?.hasLiveTurnWork !== undefined && (await records.hasLiveTurnWork(scope.user, scope.chat, scope.turn))) return;
+        if (!keepScratch && !taggedTurns.has(key)) {
+          standing.forgetTurn(scope.user, scope.chat, scope.turn);
+          return;
+        }
+        if (records?.hasLiveTurnWork !== undefined && (await records.hasLiveTurnWork(scope.user, scope.chat, scope.turn).catch(() => false))) return;
         if (settledTurns.has(key)) return;
+        taggedTurns.delete(key);
         settledTurns.add(key);
         while (settledTurns.size > 128) {
           const oldest = settledTurns.values().next().value;
@@ -449,7 +470,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const { job } = piece;
       const open = (): OpenTurn | undefined => (scope.turn === "" ? undefined : turns.get(turnKey(scope))?.open());
       const at: Scope = scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session };
-      if (at.turn !== undefined) markTurnActive(at);
+      if (at.turn !== undefined) markTurnTagged(at);
       return prepareJob(jobCore, {
         id: piece.id,
         scope: at,
@@ -472,8 +493,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
   const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
@@ -705,6 +726,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         if (lines.get(line) === ended) lines.delete(line);
         if (turns.get(key) === turn) turns.delete(key);
         await checkTurnSettled(req.scope, false);
+        await traceRecorder.flush(seatOwnerOf(req.scope));
       }
     },
 
@@ -1038,6 +1060,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       await Promise.allSettled([...settling.values()]);
       await hostWatches.close();
       await traceRecorder.settled();
+      traceRecorder.close();
       // The owner's stops of the turns it left that the store would not keep are made in their databases before those close; one after is kept alone.
       leftStops.seats = false;
       await leftStops.settled();
@@ -1054,7 +1077,6 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // An owner's stop that landed while the close went on is kept before it is done, and a turn it won marked stopped in its session's record; one after it keeps nothing.
       leftStops.open = false;
       await leftStops.settled();
-      traceRecorder.close();
       // And every database a stop or a read opened while the close went on is closed: nothing of the harness holds one once it is done, and none is opened after.
       await seats.close(true);
       await seats.records?.close();

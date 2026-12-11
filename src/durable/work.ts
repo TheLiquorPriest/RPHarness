@@ -763,20 +763,31 @@ export class SeatWork implements AgentWork {
 
   /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`), applying the attachment door where any attachment exceeds `results.doorTokens` (`4.51`). */
   async #adoptExternalSaid(): Promise<void> {
-    const fresh = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid, this.#seenSaidIds);
+    const { fresh, prefix } = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid, this.#seenSaidIds);
     if (fresh.length === 0) return;
     for (const one of fresh) {
       this.#seenSaid.add(one.entryId as number);
       this.#seenSaidIds.add(one.data.id);
     }
-    const entries = fresh.map((one) => inboxEntryOf(one.data));
+    const grouped = [...prefix, ...fresh];
+    const entries = grouped.map((one) => inboxEntryOf(one.data));
     const hasAttached = entries.some((entry) => entry.attached.length > 0);
-    const doored = hasAttached && this.#o.doorSaid !== undefined ? await this.#o.doorSaid(entries, this.inboxPart, fresh[0]!.timestamp) : undefined;
-    if (doored !== undefined) {
-      this.#place([doored]);
-    } else {
-      const text = inboxText(this.inboxPart, entries);
-      if (text !== "") this.#place([{ role: "user", content: text, timestamp: fresh[0]!.timestamp }]);
+    const doored = hasAttached && this.#o.doorSaid !== undefined ? await this.#o.doorSaid(entries, this.inboxPart, grouped[0]!.timestamp) : undefined;
+    const message: Message | undefined =
+      doored !== undefined
+        ? doored
+        : (() => {
+            const text = inboxText(this.inboxPart, entries);
+            return text !== "" ? { role: "user", content: text, timestamp: grouped[0]!.timestamp } : undefined;
+          })();
+    if (message !== undefined) {
+      if (prefix.length > 0 && this.#messages.at(-1)?.role === "user") {
+        // Coalesce into the preceding user message laid from `prefix` so `this.#messages` matches `requestLaid`'s grouped `rph.said` message.
+        this.#messages[this.#messages.length - 1] = message;
+        if (this.#added.length > 0 && this.#added.at(-1)?.role === "user") this.#added[this.#added.length - 1] = message;
+      } else {
+        this.#place([message]);
+      }
     }
     this.onExternalSaid?.(fresh.map((one) => one.data));
   }

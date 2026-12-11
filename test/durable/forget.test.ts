@@ -26,15 +26,16 @@ afterEach(async () => {
   dir = undefined;
 });
 
-/** The chat's database's free pages and keys, read from a copy of it once the harness has closed. */
-async function readBack(s: Stage): Promise<{ free: number; keys: string[] }> {
+/** The chat's database's free pages, keys, and session documents, read from a copy of it once the harness has closed. */
+async function readBack(s: Stage): Promise<{ free: number; keys: string[]; sessions: string[] }> {
   const copy = join(s.dir, "read-copy.sqlite");
   await cp(join(s.dir, CHAT_DATABASE), copy);
   const db = new DatabaseSync(copy);
   try {
     const free = (db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count;
     const keys = (db.prepare("SELECT key_value FROM documents WHERE kind = 'rph.key' AND retired_at IS NULL ORDER BY key_value").all() as { key_value: string }[]).map((row) => row.key_value);
-    return { free, keys };
+    const sessions = (db.prepare("SELECT key_value FROM documents WHERE kind = 'rph.session' AND retired_at IS NULL ORDER BY key_value").all() as { key_value: string }[]).map((row) => row.key_value);
+    return { free, keys, sessions };
   } finally {
     db.close();
     await rm(copy, { force: true });
@@ -60,7 +61,9 @@ test("a plan takes nothing; a forget takes the session's conversations and nothi
   await s.harness.close();
   const back = await readBack(s);
   expect(back.keys.filter((key) => key === "s1" || key.endsWith(":s1"))).toEqual([]);
-  expect(back.keys).toContain("session:s2");
+  expect(back.keys).toContain("s2");
+  expect(back.sessions).not.toContain("s1");
+  expect(back.sessions).toContain("s2");
   expect(back.free).toBe(0);
 });
 

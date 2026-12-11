@@ -46,7 +46,7 @@
 // converts a database made before) holds every agent of the chat while it runs, and is refused while
 // any of them works, as a forget is.
 import { statSync } from "node:fs";
-import { defineDocFamily, type ConversationId, type Cursor, type JsonObject, type SessionDocumentAddress } from "@earendil-works/pi-durable";
+import { defineDocFamily, InboxDoc, type ConversationId, type Cursor, type JsonObject, type SessionDocumentAddress, type SubmissionId } from "@earendil-works/pi-durable";
 import type { CompactView, ForgetView, Log, SeatUnkept } from "../contract";
 import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
 import { JOBS } from "./jobs";
@@ -242,10 +242,34 @@ async function ownedBeneath(seat: Seat, roots: readonly ConversationId[]): Promi
   return [...taken];
 }
 
-/** The chat's sessions at work in its database: those whose conversations, or a conversation owned beneath one, have a task not ended or a submission queued. */
+/** Passive queued `InboxDoc` submission IDs on `conversation` (e.g. `wake: false` standing inbox payloads waiting while idle). */
+async function passiveQueuedIds(seat: Seat, conversation: ConversationId): Promise<Set<SubmissionId>> {
+  const inbox = await seat.harness.snapshot(InboxDoc, conversation, seat.own);
+  const out = new Set<SubmissionId>();
+  for (const item of inbox?.items ?? []) {
+    if (item.mode !== "write" && item.startsRun === false) out.add(item.id);
+  }
+  return out;
+}
+
+/** The chat's sessions at work in its database: those whose conversations, or a conversation owned beneath one, have a task not ended or an active (non-passive) submission queued. */
 async function atWork(seat: Seat, conversations: readonly { id: ConversationId; session: string | undefined }[]): Promise<{ any: boolean; sessions: string[] }> {
   const inspected = await seat.harness.inspect(seat.own);
-  const live = [...inspected.tasks.filter((task) => task.record.state.status !== "terminal").map((task) => task.record.conversationId), ...inspected.submissions.map((submission) => submission.conversationId)];
+  const taskConvs = inspected.tasks.filter((task) => task.record.state.status !== "terminal").map((task) => task.record.conversationId);
+  const passiveCache = new Map<ConversationId, Set<SubmissionId>>();
+  const activeSubConvs: ConversationId[] = [];
+  for (const submission of inspected.submissions) {
+    if (submission.status === "queued") {
+      let passive = passiveCache.get(submission.conversationId);
+      if (passive === undefined) {
+        passive = await passiveQueuedIds(seat, submission.conversationId);
+        passiveCache.set(submission.conversationId, passive);
+      }
+      if (passive.has(submission.id)) continue;
+    }
+    activeSubConvs.push(submission.conversationId);
+  }
+  const live = [...taskConvs, ...activeSubConvs];
   if (live.length === 0) return { any: false, sessions: [] };
   const owner = await ownersOfConversations(seat);
   const sessionOf = new Map(conversations.map((one) => [one.id, one.session]));
@@ -260,6 +284,15 @@ async function atWork(seat: Seat, conversations: readonly { id: ConversationId; 
     if (session !== undefined) sessions.add(session);
   }
   return { any: true, sessions: [...sessions].sort() };
+}
+
+/** Withdraws any passive queued `InboxDoc` submissions on `conversations` so Pi Durable's `forget()` can remove idle standing sessions with unread payloads. */
+async function withdrawPassiveSubmissions(seat: Seat, conversations: readonly ConversationId[]): Promise<void> {
+  for (const id of conversations) {
+    for (const subId of await passiveQueuedIds(seat, id)) {
+      await seat.withdraw(subId);
+    }
+  }
 }
 
 /** The texts a document names by their SHA-256 (a window's things, a stretch's handed items), as the hex it is kept under. */
@@ -299,11 +332,28 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
   // Pi session records (`rph.session` session documents) for every forgotten session.
   for (const one of await seat.keysOf(SESSION_DOC.definition.kind, true)) if (ours(one)) out.push({ kind: SESSION_DOC.definition.kind, key: one });
   // Durable trace records (`rph.trace-run`, `rph.trace-turn`) belonging to forgotten sessions.
+  // Match by attached conversation IDs when present (a standing stretch woken by `s1`'s turn has
+  // `scope.session = "s1"` while its conversations belong to the standing session, and vice versa),
+  // falling back to `scope.session` (or owner `spoke` addressed directly to a forgotten standing key)
+  // for agentless/hostWord runs.
+  const standingKeys = new Set(keys.filter((key) => key.startsWith("standing:")).map((key) => key.slice("standing:".length)));
   const forgottenRuns = new Set<string>();
+  const forgottenConvNums = new Set<number>(conversations.map((id) => id as number));
   for (const run of await seat.keysOf(TRACE_RUN.definition.kind, true)) {
     const doc = await seat.harness.snapshot(TRACE_RUN, run, seat.own);
+    const agents = doc?.["agents"];
+    const convs =
+      typeof agents === "object" && agents !== null && !Array.isArray(agents)
+        ? Object.values(agents).filter((v): v is number => typeof v === "number")
+        : [];
     const scope = doc?.["scope"] as { session?: unknown } | undefined;
-    if (typeof scope?.session === "string" && ours(scope.session)) {
+    const records = Array.isArray(doc?.["records"]) ? (doc["records"] as { event?: { kind?: unknown; from?: unknown; to?: unknown; window?: unknown } }[]) : [];
+    const ownerSpokeToForgotten =
+      standingKeys.size > 0 &&
+      records.length > 0 &&
+      records.every((r) => r.event?.kind === "spoke" && r.event.from === "owner" && r.event.window !== true && typeof r.event.to === "string" && standingKeys.has(r.event.to));
+    const belongs = convs.length > 0 ? convs.every((c) => forgottenConvNums.has(c)) : ownerSpokeToForgotten || (typeof scope?.session === "string" && ours(scope.session));
+    if (belongs) {
       forgottenRuns.add(run);
       out.push({ kind: TRACE_RUN.definition.kind, key: run });
     }
@@ -367,6 +417,7 @@ async function finish(seat: Seat, session: string, note: Note, hooks: ForgetHook
       // Those already gone (a forget a kill cut after its removal) are passed over: pi durable answers an unknown one as none to take.
       const conversations: ConversationId[] = [];
       for (const id of note.conversations) if ((await seat.harness.conversation(id as ConversationId, seat.own)) !== undefined) conversations.push(id as ConversationId);
+      await withdrawPassiveSubmissions(seat, conversations);
       const taken = await seat.harness.forget(conversations, { documents: note.documents }, seat.own);
       if (taken.status !== "forgotten") throw new Error(`pi durable did not take the session's records out: ${taken.status}.`);
       if (taken.kept.length > 0) hooks.log.error(FORGET_KEPT, { session, conversations: taken.kept.length });
@@ -493,18 +544,25 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
       if (path !== undefined && stat !== undefined) earlier.push({ session: one, path, bytes: stat.size, mtime: stat.mtimeMs });
     }
   }
-  const documents = await recordsOf(seat, taken, keys, [...mineIds], options.owners, recorded.filter((one) => earlier.some((record) => record.session === one)));
+  // Every conversation they own, however deep, keyed or not: a helper's, a helper's helper, a fork's, a kept agent's.
+  const ids = await ownedBeneath(seat, [...mineIds]);
+  const documents = await recordsOf(seat, taken, keys, ids, options.owners, recorded.filter((one) => earlier.some((record) => record.session === one)));
   if (mineIds.size === 0 && documents.length === 0 && earlier.length === 0 && !options.outsideHolds) return { session, refused: "none", earlier: paths, ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return working(session, [...options.working, ...work.sessions], options.owners);
-  // And every conversation they own, however deep, keyed or not: a helper's, a helper's helper, a fork's, a kept agent's.
-  const ids = await ownedBeneath(seat, [...mineIds]);
   let footprint = { conversations: 0, entries: 0, bytes: 0 };
   if (ids.length > 0 || documents.length > 0) {
     const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);
     if (planned.status === "unsupported") return { session, refused: "unsupported" };
-    if (planned.status === "busy") return working(session, work.sessions, options.owners);
-    if (planned.status === "forgotten" || planned.status === "planned") footprint = { conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes };
+    if (planned.status === "busy") {
+      // Passive queued inbox payloads (`wake: false`) on idle standing conversations make Pi's `forget(plan)`
+      // report `busy` even though `atWork()` confirmed no active tasks or waking submissions exist.
+      const direct = await seat.planFootprint(ids, documents);
+      if (direct === undefined) return working(session, work.sessions, options.owners);
+      footprint = direct;
+    } else if (planned.status === "forgotten" || planned.status === "planned") {
+      footprint = { conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes };
+    }
   }
   const sessions = [...taken];
   const jobs = [...options.taken.jobs];

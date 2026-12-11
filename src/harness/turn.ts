@@ -76,7 +76,7 @@ import type { ReplyTags } from "../reply/tags";
 import { deadRunSummary, flushTurnDead, type UsageBook } from "./usage";
 import { briefPlaced, doorInboxEntries, type HandedText, leadPlaced, type LoreText, type Placed, windowed, windowOverFacts, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
-import { SeatHeld } from "../durable/sqlite";
+import { SeatBehind, SeatCopyFailed, SeatHeld, SeatMigrationRefused } from "../durable/sqlite";
 import { failedOpen, stoppedBy } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { RunAbout, Seat } from "../durable/seat";
@@ -611,6 +611,8 @@ export class Turn {
   #begun = false;
   /** The run told that its session's database could not be opened for it: once a run. */
   #toldUnkept = false;
+  /** Why a durable host's database could not be opened for this turn, when it fell back to a memory seat. */
+  #unkept: SeatUnkept | undefined;
   /** Where a lead with no seat keeps its thinking (`cache/thinking.jsonl` in the turn's folder); none on a seat, whose conversation keeps it. */
   #thoughts: string | undefined;
   /** The thinking of the lead's message that ended last, until the session file takes the message. */
@@ -804,6 +806,12 @@ export class Turn {
       }
       const seatForFinish = this.#left ? undefined : this.#seat?.seat;
       await this.#c.sessionStore.finishTurn(seatForFinish, this.scope, this.#conversation, spent, halted).catch((error: unknown) => env.log.error("The turn's end could not be kept in its session.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
+    }
+    if (this.#unkept !== undefined && this.#seat !== undefined && !this.#seat.seat.kept) {
+      await this.#c.sessionStore.holdFromMemory(this.scope, this.#seat.seat, this.#unkept);
+      if (outcome.status === "released") {
+        outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: this.#unkept.cause ?? this.#unkept.code } });
+      }
     }
     await this.#picturesKept?.settled();
     await this.#runs?.close();
@@ -1045,11 +1053,12 @@ export class Turn {
     let unkept: SeatUnkept | undefined;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     this.#seat = await seats.hold(owner, settings.durable, "work", this.#halt.signal).finally(() => this.#unwatch()).catch((error: unknown) => {
-      // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words. A stop while it waited ends it stopped.
-      if (error instanceof SeatHeld || (error instanceof Error && error.name === "AbortError")) throw error;
+      // Another process has the session's database open, or the database is below this build's schema and cannot be opened/copied/migrated: the turn is not played beside it, and says so in the refusal's own words. A stop while it waited ends it stopped.
+      if (error instanceof SeatHeld || error instanceof SeatCopyFailed || error instanceof SeatBehind || error instanceof SeatMigrationRefused || (error instanceof Error && error.name === "AbortError")) throw error;
       if (scope.chat !== undefined) env.log.error("The chat's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, chat: scope.chat, error: errorWords(error) });
       else env.log.error("The session's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, error: errorWords(error) });
       unkept = unkeptOf(error);
+      this.#unkept = unkept;
       // Its agents run on a seat in memory, which keeps nothing of their work past the harness's close (`seat.kept`).
       return seats.memory(owner, settings.durable);
     });

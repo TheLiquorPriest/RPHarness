@@ -32,7 +32,7 @@
 // writes after the close.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, EntryId, SubmissionId, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, BeginAtResult, ChatPort, JsonObject, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingHandoffResult, StandingLetGoResult, StandingView, StandingWindowView, StorePort, StretchView, TraceEvent, TurnReleasePoint, Usage } from "../contract";
+import type { AgentRef, BeginAtResult, CallFailureKind, ChatPort, JsonObject, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingHandoffResult, StandingLetGoResult, StandingView, StandingWindowView, StorePort, StretchView, TraceEvent, TurnReleasePoint, Usage } from "../contract";
 import { heardOfSaid, inboxItemOf, type SaidData } from "../durable/said";
 import type { HelperReporterInput } from "../durable/helpers";
 import { outsideCall } from "../durable/seat";
@@ -1368,6 +1368,7 @@ export class Standing implements StandingApi {
       ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
       ...(words.leave !== undefined ? { leave: words.leave } : {}),
       ...(words.cause !== undefined ? { cause: words.cause.run.ids } : {}),
+      ...(words.answer === true ? { answer: true as const } : {}),
     };
     const hearsAtWork = words.waiter !== undefined ? await this.#hearsAtWork(words.scope, key) : false;
     const steered = words.wake && (words.urgent || (words.waiter !== undefined && hearsAtWork));
@@ -1799,6 +1800,7 @@ export class Standing implements StandingApi {
     let status: StretchStatus = "failed";
     let words = "";
     let failure: string | undefined;
+    let failureKind: CallFailureKind | undefined;
     let givenBack = false;
     let ended: StretchRecord["status"] | undefined;
     let outcome: RunOutcome | undefined;
@@ -1914,9 +1916,12 @@ export class Standing implements StandingApi {
           status = done.status;
           words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
           Object.assign(usage, done.usage);
-          if (status === "failed" && done.error !== undefined && done.error !== "") {
-            failure = done.error;
-            this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
+          if (status === "failed") {
+            failureKind = done.broke?.failure;
+            if (done.error !== undefined && done.error !== "") {
+              failure = done.error;
+              this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
+            }
           }
           if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
         }
@@ -1966,9 +1971,12 @@ export class Standing implements StandingApi {
           words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
           Object.assign(usage, done.usage);
           // A stretch that failed keeps its cause whole: on its record, in the outcome of the owner's run that caused it, and in the log; never in its words, which go back to whoever spoke to it.
-          if (status === "failed" && done.error !== undefined && done.error !== "") {
-            failure = done.error;
-            this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
+          if (status === "failed") {
+            failureKind = done.broke?.failure;
+            if (done.error !== undefined && done.error !== "") {
+              failure = done.error;
+              this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
+            }
           }
           if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
         }
@@ -2051,7 +2059,7 @@ export class Standing implements StandingApi {
         }
       }
       if (stretch.left !== true) {
-        this.#answer(chat, session, stretch, finalStatus, words, failure, beforeFirst);
+        this.#answer(chat, session, stretch, finalStatus, words, failure, beforeFirst, failureKind);
         this.#pulse();
         const endedRun = own !== undefined ? this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }) : Promise.resolve();
         if (own !== undefined) this.#hold(endedRun);
@@ -2162,7 +2170,7 @@ export class Standing implements StandingApi {
    * When the piece did not finish (`failed`, `limit`, `stopped`, `cut`), each non-waiting speaker
    * and the turn's lead (where not already notified) are told in one line (`said_failed`).
    */
-  #answer(chat: ChatState, session: Session, stretch: Stretch, status: StretchStatus, words: string, failure?: string, givenBack = false): void {
+  #answer(chat: ChatState, session: Session, stretch: Stretch, status: StretchStatus, words: string, failure?: string, givenBack = false, failureKind?: CallFailureKind): void {
     const answer = {
       by: session.key,
       stretch: stretch.id,
@@ -2222,22 +2230,26 @@ export class Standing implements StandingApi {
     }
     const isFailure = status === "failed" || status === "limit" || status === "stopped" || status === "cut";
     if (isFailure && !this.#closed) {
+      const onlyAnswers = stretch.took.length > 0 && stretch.took.every((item) => item.answer === true);
       const failNotify = new Set<string>();
-      for (const item of stretch.took) {
-        if ("owner" in item.from) continue;
-        const fromId = speakerId(item.from);
-        if (stretch.waitedItems.has(item.id)) {
-          waitedSpeakers.add(fromId);
-          continue;
+      if (!onlyAnswers) {
+        for (const item of stretch.took) {
+          if ("owner" in item.from || item.answer === true) continue;
+          const fromId = speakerId(item.from);
+          if (stretch.waitedItems.has(item.id)) {
+            waitedSpeakers.add(fromId);
+            continue;
+          }
+          if (fromId === session.key || waitedSpeakers.has(fromId) || stretch.answeredMidPiece.has(fromId)) continue;
+          failNotify.add(fromId);
         }
-        if (fromId === session.key || waitedSpeakers.has(fromId) || stretch.answeredMidPiece.has(fromId)) continue;
-        failNotify.add(fromId);
-      }
-      const leadKey = this.turnLead(scope);
-      if (leadKey !== undefined && leadKey !== session.key && !waitedSpeakers.has(leadKey) && !failNotify.has(leadKey) && (status !== "stopped" || !stretch.cause.stopped)) {
-        failNotify.add(leadKey);
+        const leadKey = this.turnLead(scope);
+        if (leadKey !== undefined && leadKey !== session.key && !waitedSpeakers.has(leadKey) && !failNotify.has(leadKey) && (status !== "stopped" || !stretch.cause.stopped)) {
+          failNotify.add(leadKey);
+        }
       }
       if (failNotify.size > 0) {
+        const accountFailure = failureKind === "credit" || failureKind === "key";
         const fromRef: AgentRef = stretch.ref ?? { id: `@${session.key}`, definition: session.definition, key: session.key };
         const deliverScope: Scope = { user: chat.user, chat: chat.chat, session: stretch.session, turn: stretch.turn };
         session.answering += 1;
@@ -2262,7 +2274,7 @@ export class Standing implements StandingApi {
                 from: { key: session.key, agent: fromRef },
                 text: line,
                 attached: [],
-                wake: !isHelper,
+                wake: !isHelper && !accountFailure,
                 urgent: isLeadAtWork,
                 turn: stretch.turn,
                 cause: stretch.cause,

@@ -147,8 +147,8 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       const path = text(given, "path") ?? "";
       const { how, start, end } = pullOf(given);
       const question = questionOf(given);
-      // The whole and the gist are read from the first line; lines are read where the call names any. Asked a question, what is read is the file, or the lines the call names.
-      const ranged = !((question === undefined && (how === "whole" || how === "gist")) || (start === undefined && end === undefined));
+      // The gist is read from the first line; lines are read where the call names any, including with `how: "whole"` or a question.
+      const ranged = !(question === undefined && how === "gist") && (start !== undefined || end !== undefined);
       const from = ranged ? (start ?? 1) : 1;
       const limit = ranged && end !== undefined ? Math.max(0, end - from + 1) : undefined;
       const reach = await reachOf(deps.files, ctx);

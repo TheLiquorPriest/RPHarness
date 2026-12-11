@@ -146,6 +146,7 @@ export function inboxItemOf(data: SaidData): InboxItem {
     ...(data.purpose !== undefined ? { purpose: data.purpose } : {}),
     ...(data.leave !== undefined ? { leave: [...data.leave] } : {}),
     ...(data.cause !== undefined ? { cause: { ...data.cause } } : {}),
+    ...(data.answer === true ? { answer: true as const } : {}),
     at: data.at,
   };
 }

@@ -881,3 +881,127 @@ test("4.47 (h): for purpose on say, 4.43 weighty window wake selects weightyProf
     { agent: "character:kc-1", wakingWindow: undefined },
   ]);
 });
+
+// ---------------------------------------------------------------- 4.08 failure-notice loop & credit/key wake suppression
+
+test("4.08: standing failure-notice chain terminates after one hop without ping-pong when both sessions fail with 500", async () => {
+  const clerkHold = gate();
+  const asked: Partial<Record<"author" | "clerk", RecordedRequest[]>> = {};
+
+  const s = await stage({
+    durable: true,
+    config: "calls:\n  retries: 0\n",
+    files: {
+      ".agents/author.md": standingDef("author", { tools: "say" }),
+      ".agents/clerk.md": standingDef("clerk", { tools: "" }),
+    },
+    answers: byTag(
+      (r) => (whose(r).includes("Fixture clerk:") ? "clerk" : "author"),
+      {
+        author: [
+          call("say", { to: "@clerk", text: "Post the harbor tally.", wait: false }, "s-1"),
+          reply("Harbor tally requested."),
+          // Woken once by clerk's said_failed, then fails with 500 itself: must NOT send said_failed back to clerk.
+          { pieces: [], end: { error: "500: Internal Server Error" } },
+        ],
+        clerk: [
+          { pieces: [{ hold: clerkHold }], end: { error: "500: Internal Server Error" } },
+        ],
+      },
+      asked,
+    ),
+  });
+
+  const { outcome } = await s.turn(request("t1", { lead: "author" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Harbor tally requested." });
+
+  // Wait until author's turn piece has come to rest and clerk is in flight, then let clerk fail.
+  await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "author").length >= 1);
+  await until(s, () => s.trace.of("call_started").filter((r) => r.agent?.key === "clerk").length >= 1);
+  clerkHold.open();
+
+  // Wait for clerk to fail AND author to wake once on clerk's said_failed and fail too.
+  await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "clerk").length >= 1);
+  await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "author").length >= 2);
+  await s.clock.idle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await s.clock.idle();
+
+  // Clerk woke author once with said_failed; author failed and sent zero said_failed notices back to clerk.
+  expect(asked.clerk ?? []).toHaveLength(1);
+  expect(asked.author ?? []).toHaveLength(3);
+  expect(all(asked.author![2]!)).toContain("The work your words to @clerk began did not finish");
+  expect(all(asked.author![2]!)).toContain("500: Internal Server Error");
+
+  const clerkEnds = s.trace.of("agent_ended").filter((r) => r.agent?.key === "clerk");
+  const authorEnds = s.trace.of("agent_ended").filter((r) => r.agent?.key === "author");
+  expect(clerkEnds.map((r) => r.event.status)).toEqual(["failed"]);
+  expect(authorEnds.map((r) => r.event.status)).toEqual(["done", "failed"]);
+});
+
+test("4.08: credit (402) and key (401) failures deliver said_failed passively (wake: false) so resting sessions make zero doomed follow-up calls", async () => {
+  const clerkHold = gate();
+  const keeperHold = gate();
+  const asked: Partial<Record<"author" | "clerk" | "keeper", RecordedRequest[]>> = {};
+
+  const s = await stage({
+    durable: true,
+    config: "calls:\n  retries: 0\n",
+    files: {
+      ".agents/author.md": standingDef("author", { tools: "say" }),
+      ".agents/clerk.md": standingDef("clerk", { tools: "" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "" }),
+    },
+    answers: byTag(
+      (r) => {
+        const sys = whose(r);
+        if (sys.includes("Fixture clerk:")) return "clerk";
+        if (sys.includes("Fixture keeper:")) return "keeper";
+        return "author";
+      },
+      {
+        author: [
+          call("say", { to: "@clerk", text: "Close the ledger.", wait: false }, "s-c"),
+          call("say", { to: "@keeper", text: "Check the lamp.", wait: false }, "s-k"),
+          reply("Both dispatched."),
+          // Next turn sees both passive failure notices durably in its inbox.
+          reply("Next turn saw both failure notices."),
+        ],
+        clerk: [{ pieces: [{ hold: clerkHold }], end: { error: "402: Insufficient Balance" } }],
+        keeper: [{ pieces: [{ hold: keeperHold }], end: { error: "401: Unauthorized" } }],
+      },
+      asked,
+    ),
+  });
+
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Both dispatched." });
+
+  await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "author").length >= 1);
+  await until(s, () => s.trace.of("call_started").filter((r) => r.agent?.key === "clerk").length >= 1);
+  await until(s, () => s.trace.of("call_started").filter((r) => r.agent?.key === "keeper").length >= 1);
+  clerkHold.open();
+  keeperHold.open();
+
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t1");
+  await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "clerk").length >= 1);
+  await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "keeper").length >= 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await s.clock.idle();
+
+  // Resting author was NOT woken by either 402 (credit) or 401 (key) failure notice.
+  expect(asked.clerk ?? []).toHaveLength(1);
+  expect(asked.keeper ?? []).toHaveLength(1);
+  expect(asked.author ?? []).toHaveLength(3);
+
+  // On the next turn, author durably receives both failure notices in its inbox.
+  const t2 = await s.turn(request("t2", { lead: "author", parent: "t1" }));
+  expect(t2.outcome).toMatchObject({ status: "released", reply: "Next turn saw both failure notices." });
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t2");
+
+  expect(asked.author ?? []).toHaveLength(4);
+  expect(all(asked.author![3]!)).toContain("The work your words to @clerk began did not finish");
+  expect(all(asked.author![3]!)).toContain("402: Insufficient Balance");
+  expect(all(asked.author![3]!)).toContain("The work your words to @keeper began did not finish");
+  expect(all(asked.author![3]!)).toContain("401: Unauthorized");
+});

@@ -2,6 +2,17 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.08 (patch of "Michel Delving", alpha), 11 Dec 2026
+
+**Mended**
+
+- Standing-session failure notices no longer trigger ping-pong wake loops when a failure-handling stretch itself fails: terminal answer and failure notices are never answered with further failure notices, stretches woken solely by terminal notices never trigger second-hop failure wakes, and account-wide credit or authentication failures (`402`, `401`, `403`) deliver failure notices passively into the recipient's inbox without waking resting sessions into doomed calls.
+- `file_read` now honors `start` and `end` line ranges when `how: "whole"` is requested, returning the requested line slice unclipped without falling back to reading the entire file from line 1.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.07 (patch of "Michel Delving", alpha), 11 Dec 2026
 
 **Added**

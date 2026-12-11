@@ -67,6 +67,8 @@ export interface InboxItem {
   leave?: string[];
   /** The run whose work said it; absent for the owner's words. */
   cause?: CauseIds;
+  /** Whether these words are a terminal answer or failure notice coming back (`said_failed` or a non-waited stretch's last words). */
+  answer?: true;
   at: number;
 }
 

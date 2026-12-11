@@ -215,4 +215,28 @@ describe("file_read and file_find", () => {
     expect(await b.host.files.write(SCOPE, `${notes}marked.md`, { op: "bytes", data: withBom }, LEAD)).toMatchObject({ status: "written" });
     expect(textOf(await tools().read.run({ path: `${notes}marked.md` }, ctx()))).toBe(body);
   });
+
+  test("how: whole honors start and end line ranges without partTokens clipping or a partial-read note", async () => {
+    const big = Array.from({ length: 200 }, (_, i) => `Fixture ledger line ${i + 1}: the harbor watch logs tide, wind, and lantern oil.`);
+    const fullText = `${big.join("\n")}\n`;
+    expect(await b.host.files.write(SCOPE, `${notes}ledger.md`, { op: "write", text: fullText }, LEAD)).toMatchObject({ status: "written" });
+
+    // A 30-line slice well past line 100 that exceeds SMALL.partTokens (100 tokens = ~320 chars): returned whole, unclipped, with no note.
+    const slice = `${big.slice(100, 130).join("\n")}\n`;
+    expect(slice.length).toBeGreaterThan(SMALL.partTokens * SMALL.charsPerToken);
+    expect(textOf(await tools(SMALL).read.run({ path: `${notes}ledger.md`, start: 101, end: 130, how: "whole" }, ctx()))).toBe(slice);
+
+    // start without end with how: whole reads from start to EOF, unclipped, with no note.
+    const tail = `${big.slice(180).join("\n")}\n`;
+    expect(tail.length).toBeGreaterThan(SMALL.partTokens * SMALL.charsPerToken);
+    expect(textOf(await tools(SMALL).read.run({ path: `${notes}ledger.md`, start: 181, how: "whole" }, ctx()))).toBe(tail);
+
+    // how: whole with no start/end still reads the entire file from line 1.
+    expect(textOf(await tools(SMALL).read.run({ path: `${notes}ledger.md`, how: "whole" }, ctx()))).toBe(fullText);
+
+    // how: gist still reads from line 1 even if start/end are passed; how: part keeps its partial-read note; unset how keeps range behavior.
+    expect(textOf(await tools(SMALL).read.run({ path: `${notes}ledger.md`, start: 101, end: 130, how: "gist" }, ctx()))).toBe(`${big[0]}\n${worded("pull_no_gist", { tool: "file_read", lines: 200, tokens: tokens(fullText.length, SMALL) })}`);
+    expect(textOf(await tools(SMALL).read.run({ path: `${notes}ledger.md`, start: 101, end: 130, how: "part" }, ctx()))).toBe(`${slice}${worded("pull_part", { tool: "file_read", from: 101, to: 130, lines: 200, shown: tokens(slice.length, SMALL), tokens: tokens(fullText.length, SMALL) })}`);
+    expect(textOf(await tools(SMALL).read.run({ path: `${notes}ledger.md`, start: 101, end: 130 }, ctx()))).toBe(slice);
+  });
 });

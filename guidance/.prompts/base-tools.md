@@ -16,13 +16,13 @@ lore_gate: Known only to whoever passes its gate, {{gate}}, which {{#open}}holds
 lore_hit: [{{id}}] {{title}} ({{source}}): {{snippet}}{{#meaning}} (found by meaning){{/meaning}}
 no_entry: There is no lore entry {{id}}.
 lore_unread: Not read, since one read gives at most {{most}} entries: {{ids}}.
-gap_head: Gap check {{id}}: {{topic}}{{#terms}}, with {{.}}{{/terms}}.
+gap_head: Looked for {{topic}}{{#terms}}, with {{.}}{{/terms}} (look {{id}}).
 gap_place: {{where}}: {{count}} found.
 gap_place_none: {{where}}: nothing found.
 gap_hit: - {{ref}} {{title}}: {{snippet}}{{#meaning}} (found by meaning){{/meaning}}
 gap_failed: {{where}} could not be searched.
-gap_saved: What was searched and what came back is saved as {{path}}.
-gap_unsaved: What was searched and what came back is not saved: this work belongs to no turn.
+gap_saved: What was searched and what came back is kept as {{path}}.
+gap_unsaved: What was searched and what came back is not kept: this work belongs to no turn.
 gap_no_topic: Name the topic to look for.
 no_skill: There is no skill named {{name}}.
 suggest_target: Say what the suggestion is for - a file, a lore entry, or new lore - and name only one.

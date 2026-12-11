@@ -22,7 +22,7 @@ repeat: once per turn
 # Skills by name whose whole text follows the rule's own whenever it is given, laid out by the skills part; the body may then be empty. With any trigger, or none. None when left out.
 # skills: [combat]
 # TRIGGER, a question, in place of `condition`. Asked yes or no of a judging model about what `scope` names; the rule fires on yes.
-# question: Does the reply speak for the player's character?
+# question: Does the reply play the player's character past what the player allowed?
 # Goes with `question`. The name of the connection the judging model runs on; left out, the agent's own.
 # judge: cheap
 # TRIGGER, a moment, in place of `condition`. `turn-start`; `run-start`, the start of each run of an agent it names (a sub-agent, a piece of `task`, a job's agent and the writer as well as the lead), the rule's text going in with its first call; `run-end`, `before-compaction`, or `after-message`: after each message of the agent that made tool calls, the rule's text going in with its next call.

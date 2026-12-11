@@ -14,10 +14,10 @@ turn-start:
   - name: say-the-hour
     command: sh /path/to/say-the-hour.sh
 
-# Before each tool call, for any agent. Also given `tool`, `callId` and `args`. A block stops the call and the agent is told the reason; `input` changes the arguments it goes with. This is the hook that refuses a write with no source: see check-source.sh beside this file.
+# Before each tool call, for any agent. Also given `tool`, `callId` and `args`. A block stops the call and the agent is told the reason; `input` changes the arguments it goes with.
 before-tool:
-  - name: sourced-writes
-    command: sh /path/to/check-source.sh
+  - name: check-the-call
+    command: sh /path/to/check-call.sh
     timeout: 10
 
 # After each tool call. Also given `tool`, `callId`, `args` and `result`, the answer's `text` and `error` where it was one. A block is shown to the agent in place of the answer's own words (the whole answer is kept); `context` adds a line after them.

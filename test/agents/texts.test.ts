@@ -152,7 +152,7 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
   // Each path a sub-agent's work may take is in these requests.
   const all = requests.flatMap((req) => sentTexts(req.messages, req.tools)).join("\n");
   for (const expected of [
-    "You are working for the lead on one turn of a roleplay.",
+    "You are working for the one that started you, on one turn of a roleplay.",
     "## What to send back",
     "Fixture view: the lamp room",
     "#1 Wren Hale: The far ledge glistens in the rain.",
@@ -173,7 +173,7 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
     "You are a fork: everything above this message is your own work",
     "This is the call that started you, a fork of the agent that made it.",
     "This call's answer went to the agent that made it, not to you.",
-    "# Do not fill gaps on your own",
+    "# Improvising",
   ]) {
     expect(all).toContain(expected);
   }

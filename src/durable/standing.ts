@@ -1587,13 +1587,17 @@ class StandingRecord implements SessionRecord {
           if (data !== undefined && !takenAtWork.has(data.id)) takenAtWork.set(data.id, inboxItemOf(data));
         }
       }
+      // Check whether `base` is an earlier-build (`rph.view`) stretch.
+      const baseConv = (base?.conversation ?? (conversation as number)) as ConversationId;
       const queuedNow = await seat.queuedSaid(conversation, seat.own);
       for (const one of queuedNow) {
         if (!takenAtWork.has(one.data.id)) takenAtWork.set(one.data.id, inboxItemOf(one.data));
       }
-
-      // Check whether `base` is an earlier-build (`rph.view`) stretch.
-      const baseConv = (base?.conversation ?? (conversation as number)) as ConversationId;
+      if (baseConv !== conversation) {
+        for (const one of await seat.queuedSaid(baseConv, seat.own)) {
+          if (places.has(one.data.turn) && !takenAtWork.has(one.data.id)) takenAtWork.set(one.data.id, inboxItemOf(one.data));
+        }
+      }
       const baseEntries = entriesByConv.get(baseConv as number) ?? entries;
       let isEarlierBuild = false;
       for (let at = base; at?.last !== undefined; at = at.base !== undefined ? byId.get(at.base) : undefined) {
@@ -1641,6 +1645,7 @@ class StandingRecord implements SessionRecord {
         }
       }
 
+      let migratedFromBase: InboxItem[] = [];
       if (needsFork) {
         // Migrate any live waking `rph.said` generation + queued `rph.said` off `conversation` onto the forked/fresh conversation cleanly.
         const retryNotifies = new Map<string, SubmissionNotify>();
@@ -1663,9 +1668,21 @@ class StandingRecord implements SessionRecord {
           migratedLive = true;
         }
         const queuedExisting = await seat.queuedSaid(conversation, seat.own);
+        const movedIds = new Set<string>();
         for (const one of queuedExisting) {
           await seat.withdraw(one.submissionId);
           queuedToMove.push({ data: one.data });
+          movedIds.add(one.data.id);
+        }
+        // `turnShown` re-submits withdrawn `rph.said` items onto the conversation they left (`baseConv`).
+        if (baseConv !== conversation) {
+          for (const one of await seat.queuedSaid(baseConv, seat.own)) {
+            if (!places.has(one.data.turn) || movedIds.has(one.data.id)) continue;
+            await seat.withdraw(one.submissionId);
+            queuedToMove.push({ data: one.data });
+            movedIds.add(one.data.id);
+            migratedFromBase.push(inboxItemOf(one.data));
+          }
         }
 
         targetConv = await seat.harness.commit(async (tx) => {
@@ -1803,6 +1820,7 @@ class StandingRecord implements SessionRecord {
         ...(pieces.length > 0 ? { pieces } : {}),
         ...(shownClosedScenes.length > 0 ? { shownClosedScenes } : {}),
         ...(pendingHand !== undefined && pendingHand.length > 0 ? { hand: pendingHand } : {}),
+        ...(migratedFromBase.length > 0 ? { migratedItems: migratedFromBase } : {}),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.

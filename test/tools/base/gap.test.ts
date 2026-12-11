@@ -26,7 +26,7 @@ function host(searchers: Searcher[]): { extra: Extra; told: GapCheck[] } {
 
 /** The evidence file the answer names, read back as the agents see it. */
 async function evidence(answer: string): Promise<GapCheck> {
-  const path = /saved as (\S+\.json)\./.exec(answer)?.[1];
+  const path = /kept as (\S+\.json)\./.exec(answer)?.[1];
   expect(path).toBeDefined();
   const read = await b.host.files.read(SCOPE, path!);
   expect(read.status).toBe("read");

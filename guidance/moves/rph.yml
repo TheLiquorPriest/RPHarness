@@ -1,4 +1,13 @@
 # The shipped files of RPH's guidance that an update moves: a user's own copy of a file named under
 # `from` is offered carried to its new name under `to`, at his press. Paths are below the shipped
-# level. RPH lists here each shipped file it moves; it has moved none.
-moves: []
+# level. RPH lists here each shipped file it moves.
+moves:
+  - from: .rules/consent.md
+    to: .rules/improvising.md
+
+# added: the tools and the families of tools that this build adds. A definition a user keeps whole
+# from an earlier build was written before they existed, so none of them reaches it unless its own
+# `tools:` names it, or a `tools.yml` of the user's at that file's level or nearer does.
+added:
+  tools: [session]
+  families: []

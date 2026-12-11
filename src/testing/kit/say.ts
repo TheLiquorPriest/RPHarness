@@ -3,7 +3,7 @@
 // for it, whether the words name the character or the id; words said into a window go to its owner
 // and its writers, and a reader is never woken by them and sees them in the window; an answer to a
 // `say` that did not wait comes back through `listen`; `speaks:` narrows whom an agent speaks to; a
-// one-off helper reaches no session and speaks into a window it is a member of. Every text is
+// one-off helper reaches a session and speaks into a window it is a member of. Every text is
 // invented.
 
 import { expect } from "bun:test";
@@ -97,25 +97,26 @@ export function sayCases(make: KitFactory, gives: KitGives): void {
     ),
   );
 
-  caseNeeding(gives, ["standing"], "a one-off helper reaches no session, and what it says into a window it is a member of reaches the window's writer as a payload that wakes nothing", () =>
+  caseNeeding(gives, ["standing"], "a one-off helper reaches a session, and what it says into a window it is a member of with `wake: false` lands in the window without waking the writer", () =>
     played(
       make,
       {
         "kit-chief": [
           calls("window", { make: { name: "kit-desk", life: "turn", members: [{ who: "kit-scribe", as: "writer" }, { who: "@kit-gm", as: "writer" }] } }, "w-1"),
-          calls("delegate", { agent: "kit-scribe", brief: "Kit brief: leave the keeper of rulings a note." }, "d-1"),
+          calls("delegate", { agent: "kit-scribe", brief: "Kit brief: consult the keeper of rulings and leave it a note." }, "d-1"),
           reply("A note is left."),
         ],
-        "kit-scribe": [says({ to: "@kit-gm", text: "Kit scribe to the keeper.", wait: true }, "s-1"), says({ to: "kit-desk", text: "Kit scribe's note: the ledger is short." }, "s-2"), words("Kit scribe: done.")],
+        "kit-scribe": [says({ to: "@kit-gm", text: "Kit scribe to the keeper.", wait: true }, "s-1"), says({ to: "kit-desk", text: "Kit scribe's note: the ledger is short.", wake: false }, "s-2"), words("Kit scribe: done.")],
+        "kit-gm": [words("Kit keeper: noted.")],
       },
       async (play) => {
         await play.turn("kit-play-1", "kit-chief");
-        expect(play.of("stretch_began")).toEqual([]);
-        expect(play.of("tool_ended").find((r) => r.event.callId === "s-1")?.event.result.error).toBe(true);
+        expect(play.of("stretch_began").map((r) => r.event.stretch.key)).toEqual(["kit-gm"]);
+        expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "s-1"))).toContain("Kit keeper: noted.");
         const desk = await play.harness.windows.read(play.scope, "kit-desk");
         expect(desk?.conversation.map((line) => line.text)).toEqual(["Kit scribe's note: the ledger is short."]);
         const [gm] = await play.harness.sessions.standing(play.scope.user, play.scope.chat);
-        expect(gm).toMatchObject({ key: "kit-gm", stretches: 0, waiting: { words: 0, payloads: 1 } });
+        expect(gm).toMatchObject({ key: "kit-gm", stretches: 1, waiting: { words: 0, payloads: 0 } });
       },
     ),
   );

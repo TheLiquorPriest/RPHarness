@@ -143,6 +143,8 @@ export interface BegunStretch {
   shownClosedScenes?: string[];
   /** Changes made to this session's window by another's hand since its last piece (`4.48 (d)`), laid once in `inbox.md`'s `{{#hand}}` section. */
   hand?: HandNotice[];
+  /** Queued `rph.said` items migrated from `baseConv` onto a forked conversation during `begin()`. */
+  migratedItems?: InboxItem[];
 }
 
 /** Result of admitting words as a Pi `input` submission (`rph.said`). */

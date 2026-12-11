@@ -44,6 +44,7 @@ type Began = Extract<TraceEvent, { kind: "stretch_began" }>["stretch"];
 export class RunSessions {
   readonly #d: RunSessionsDeps;
   readonly #sessions = new Map<string, string>();
+  readonly #conversations = new Map<string, ConversationId>();
   readonly #asked = new Map<string, { kind: "agent" | "job" | "talk" | "standing"; parent: SessionParent; stretch?: Began; laidAt?: number }>();
   readonly #opened = new Map<string, Opened>();
   readonly #turn: string;
@@ -69,6 +70,7 @@ export class RunSessions {
 
   /** Associates a Pi conversation id with an agent handle once its loop is created. */
   attach(agentId: string, conversationId: ConversationId): void {
+    this.#conversations.set(agentId, conversationId);
     const opened = this.#opened.get(agentId);
     if (opened !== undefined) opened.conversationId = conversationId;
   }
@@ -103,7 +105,7 @@ export class RunSessions {
     }
     if (event.kind === "intent") {
       const seat = this.#d.seat?.();
-      const conv = opened.conversationId ?? this.#d.conversationOf?.(agent.id);
+      const conv = opened.conversationId ?? this.#conversations.get(agent.id) ?? this.#d.conversationOf?.(agent.id);
       if (seat !== undefined && conv !== undefined) {
         const call = opened.call > 0 ? opened.call : undefined;
         this.#queue(opened, () => this.#d.store.recordIntent(seat, conv, this.#turn, event.text, this.#d.run, call).then(() => undefined));
@@ -116,7 +118,7 @@ export class RunSessions {
     if (asked === undefined || this.#opened.has(agent.id)) return;
     const own = sessionScope(this.#d.scope, session);
     const began = asked.stretch;
-    const conv = this.#d.conversationOf?.(agent.id);
+    const conv = this.#conversations.get(agent.id) ?? this.#d.conversationOf?.(agent.id);
     const seat = this.#d.seat?.();
     if (began !== undefined) {
       const opened: Opened = { scope: own, root: own.session, open: true, chain: Promise.resolve(), ...(conv !== undefined ? { conversationId: conv } : {}), call: 0 };
@@ -127,7 +129,7 @@ export class RunSessions {
           own.session,
           { kind: "standing", parent: asked.parent, agent: agent.definition, key: began.key, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) },
           began.turn,
-          opened.conversationId ?? this.#d.conversationOf?.(agent.id),
+          opened.conversationId ?? this.#conversations.get(agent.id) ?? this.#d.conversationOf?.(agent.id),
           seat,
         ),
       );
@@ -150,7 +152,7 @@ export class RunSessions {
           ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}),
         },
         this.#turn,
-        opened.conversationId ?? this.#d.conversationOf?.(agent.id),
+        opened.conversationId ?? this.#conversations.get(agent.id) ?? this.#d.conversationOf?.(agent.id),
         seat,
       ),
     );
@@ -167,7 +169,7 @@ export class RunSessions {
     if (opened === undefined) return undefined;
     await opened.chain;
     const seat = this.#d.seat?.();
-    const conv = opened.conversationId ?? this.#d.conversationOf?.(agent.id);
+    const conv = opened.conversationId ?? this.#conversations.get(agent.id) ?? this.#d.conversationOf?.(agent.id);
     return this.#d.store.recordedResult(opened.scope, callId, {
       root: opened.root,
       ...(seat !== undefined ? { seat } : {}),
@@ -181,7 +183,7 @@ export class RunSessions {
     if (opened === undefined) return;
     const seat = this.#d.seat?.();
     if (seat === undefined) return;
-    const conv = opened.conversationId ?? this.#d.conversationOf?.(agent.id);
+    const conv = opened.conversationId ?? this.#conversations.get(agent.id) ?? this.#d.conversationOf?.(agent.id);
     this.#queue(opened, () =>
       this.#d.store.recordRunCompaction(
         seat,
@@ -213,6 +215,7 @@ export class RunSessions {
 
   /** One agent ended before its run did: closes its Pi session record now. */
   end(agent: AgentRef): void {
+    this.#conversations.delete(agent.id);
     const opened = this.#opened.get(agent.id);
     if (opened === undefined) return;
     this.#opened.delete(agent.id);
@@ -223,6 +226,7 @@ export class RunSessions {
   async close(): Promise<void> {
     const opened = [...this.#opened.values()];
     this.#opened.clear();
+    this.#conversations.clear();
     await Promise.allSettled(opened.map((one) => this.#closed(one)));
   }
 

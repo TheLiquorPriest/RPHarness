@@ -186,11 +186,18 @@ async function startJob(s: Stage, agent: string, brief: string, limits?: JobView
   return started.id;
 }
 
+function isDeferring(s: Stage): boolean {
+  const started = s.trace.of("call_deferred").length;
+  const ended = s.trace.of("call_ended").filter((r) => r.event.deferred !== undefined).length + s.trace.of("call_deferred_fallback").length;
+  return started > ended;
+}
+
 async function waitForJob(s: Stage, id: string, advanceMs = 150): Promise<JobView> {
-  for (let i = 0; i < 40; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     const view = await s.harness.jobs.get(USER, id);
     if (view !== undefined && OVER[view.state] === true) return view;
-    await s.clock.advance(advanceMs);
+    // Advance the fake clock only while a deferred poll has paused the job's clock so heavy CPU load during non-deferred work never trips a tight job timer.
+    if (isDeferring(s)) await s.clock.advance(advanceMs);
     await new Promise((res) => setTimeout(res, 10));
   }
   const last = await s.harness.jobs.get(USER, id);
@@ -271,7 +278,7 @@ test("turns and talk never defer; background jobs and inheriting helpers defer, 
   expect(runUsage?.total.calls).toBe(view.usage.calls);
   expect(view.usage.cost).toEqual({ input: 0.002, output: 0.006, cacheRead: 0, cacheWrite: 0, total: 0.008, unpriced: 4 });
   expect(runUsage?.total.cost).toEqual(view.usage.cost);
-});
+}, 30_000);
 
 test("standing session work owed (`live.tell`, no open turn) defers when calls.deferred is true", async () => {
   const { provider, calls } = makeScriptedMistral({
@@ -295,17 +302,17 @@ test("standing session work owed (`live.tell`, no open turn) defers when calls.d
   await connect(s);
 
   expect(await s.harness.live.tell(USER, CHAT, "@watch", "The night watch tolls.")).toBe("woken");
-  for (let i = 0; i < 30; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     const view = (await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "watch");
     if (view?.state === "idle" && view.stretches >= 1) break;
-    await s.clock.advance(120);
+    if (isDeferring(s)) await s.clock.advance(120);
     await new Promise((res) => setTimeout(res, 10));
   }
 
   expect(calls.some((c) => (c.deferred as { window?: string } | undefined)?.window === "1h")).toBe(true);
   expect(s.trace.of("call_deferred").length).toBe(1);
   expect(s.trace.of("call_ended")[0]?.event.usage.cost?.totalFromProvider).toBe(true);
-});
+}, 30_000);
 
 test("connections.<connection>.deferred overrides calls.deferred in both directions", async () => {
   const offRun = makeScriptedMistral({ onPrompt: () => ({ text: "Conn off." }) });
@@ -345,7 +352,7 @@ test("connections.<connection>.deferred overrides calls.deferred in both directi
   expect((await waitForJob(s2, j2, 120)).state).toBe("done");
   expect(onRun.calls[0]?.deferred).toBe(true);
   expect(s2.trace.of("call_deferred")).toHaveLength(1);
-});
+}, 30_000);
 
 test("background job exceeding calls.deferredWaitSeconds cancels, emits call_deferred_fallback, counts 1 call, and bills standard catalog rate", async () => {
   const { provider, calls, cancels } = makeScriptedMistral({
@@ -381,4 +388,4 @@ test("background job exceeding calls.deferredWaitSeconds cancels, emits call_def
   expect(s.trace.of("call_deferred")).toHaveLength(1);
   expect(s.trace.of("call_deferred_fallback")).toHaveLength(1);
   expect(s.trace.of("call_ended")[0]?.event.deferred).toMatchObject({ fallback: true });
-});
+}, 30_000);

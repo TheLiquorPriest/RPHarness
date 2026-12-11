@@ -3,9 +3,13 @@
 // its result, a long result clipped, and a call that cannot run or whose tool failed, each answered
 // in the words of a file, never in pi's or an exception's own.
 import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ApprovalAnswer, ApprovalsPort, LanePermission, RuleFiring, SwitchesPort } from "../../src/contract";
-import { request, said, type Stage, stage, textOf, USER } from "./support";
+import { Seat } from "../../src/durable/seat";
+import { buildSessionLog, isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
+import { CHARACTER, CHAT, request, said, type Stage, stage, textOf, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -284,9 +288,9 @@ describe("the bound on one answer", () => {
   const OFF = Array.from({ length: 2_000 }, (_, at) => `Fixture: square ${at + 1} is off the map.`);
 
   test("a tool's reports count with its text: what the model reads, what the session file keeps and what the next turn carries stay within the setting, and the line says how much was left out and where the whole answer is", async () => {
-    // What the session file keeps is read off its `.jsonl`: the session in memory and its file, as before build 2. With no door, so that the owner's ceiling is what holds the answer.
+    // With no door, so that the owner's ceiling is what holds the answer; what the session record keeps is read from Pi's session record in the chat's database (4.90).
     const s = (open = await stage({
-      durable: false,
+      durable: true,
       drafted: true,
       config: "results:\n  clipChars: 200\n  doorTokens: ~\n",
       tools: { world_apply: { tier: "read", description: "Fixture: paints a floor.", run: async () => ({ content: [{ type: "text", text: DONE }], reports: OFF }) } },
@@ -303,18 +307,24 @@ describe("the bound on one answer", () => {
     const read = answered(s.model.requests[1]!.messages, "call_1_1");
     expect(read).toBe(`${DONE}${OFF.slice(0, 5).join("")}${OFF[5]!.slice(0, 10)}${line}`);
 
-    const file = await s.host.files.read(request("t1").scope, "sessions/s1/s1.jsonl");
-    const entries = (file.status === "read" ? file.text : "").split("\n").flatMap((raw) => (raw.trim() === "" ? [] : [JSON.parse(raw) as { type: string; callId?: string; text?: string; reports?: string[] }]));
-    const result = entries.find((entry) => entry.type === "result" && entry.callId === "call_1_1");
-    expect(result?.text).toBe(DONE);
-    expect(result?.reports).toEqual([...OFF.slice(0, 5), OFF[5]!.slice(0, 10), line]);
-    expect(s.trace.of("tool_ended")[0]?.event.result.reports).toEqual(result?.reports);
-
     const carried = s.model.requests[2]!.messages.map((message) => textOf(message)).join("\n");
     expect(carried).toContain(line);
     expect(carried).not.toContain(OFF[6]!);
     const whole = await s.host.files.read(request("t1").scope, kept);
     expect(whole.status === "read" ? whole.text : "").toBe([DONE, ...OFF].join("\n"));
+
+    await s.harness.close();
+    const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+    try {
+      const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+      const log = await buildSessionLog(seat, isStoredSessionDoc(snap) ? snap : undefined, []);
+      const result = log.result("call_1_1");
+      expect(result?.text).toBe(DONE);
+      expect(result?.reports).toEqual([...OFF.slice(0, 5), OFF[5]!.slice(0, 10), line]);
+      expect(s.trace.of("tool_ended")[0]?.event.result.reports).toEqual(result?.reports);
+    } finally {
+      await seat.close();
+    }
   });
 
   test("an answer that reported something is not clean though the bound left out every report, and with the notices file's line taken out: a closing call on it goes on for one more call", async () => {

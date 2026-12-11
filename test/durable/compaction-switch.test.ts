@@ -13,7 +13,7 @@ import { keepRecentFor, Summarizer } from "../../src/sessions/compact";
 import { CODEMODE_SWITCH } from "../../src/tools/codemode";
 import { RunTrace } from "../../src/loop/trace";
 import { FakeClock, TraceRecorder } from "../loop/support";
-import type { Reply } from "../../src/testing/rig";
+import { gate, type Reply } from "../../src/testing/rig";
 import { call, REPLY } from "../harness/door-support";
 import { CHARACTER, CHAT, type RecordedRequest, request, said, type Stage, stage, textOf } from "../harness/support";
 import { PI_WORDS } from "../harness/wire-record";
@@ -36,6 +36,7 @@ test("background compaction (Q5, Q11): triggers ahead of blocking threshold, emi
   // Delay Call 3's stream slightly so the background compaction finishes and lands at Call 3's boundary before Call 4 goes out.
   let summaryDone = false;
   let step = 0;
+  const holdCall3 = gate();
   const s = (open = await stage({
     durable: true,
     config: "compaction:\n  reserveTokens: 48000\n  keepRecentTokens: 500\n  backgroundTokens: 4000\n",
@@ -47,16 +48,16 @@ test("background compaction (Q5, Q11): triggers ahead of blocking threshold, emi
       step += 1;
       if (step === 1) return noted(1);
       if (step === 2) return noted(2);
-      if (step === 3) return { pieces: [{ wait: 50 }, { call: "todo", args: { items: [{ text: "Short follow-up.", done: false }] }, id: "c-short" }] };
+      if (step === 3) return { pieces: [{ hold: holdCall3 }, { call: "todo", args: { items: [{ text: "Short follow-up.", done: false }] }, id: "c-short" }] };
       return REPLY;
     }),
   }));
 
   const running = s.turn(request("t1", { lead: "lead" }));
-  for (let i = 0; i < 40 && !summaryDone; i += 1) await Bun.sleep(10);
+  await s.model.received((req) => req.tools.length === 0);
   expect(summaryDone).toBe(true);
-  await Bun.sleep(20);
-  s.clock.advance(100);
+  await Bun.sleep(150);
+  holdCall3.open();
   const { outcome } = await running;
   expect(outcome.status).toBe("released");
 
@@ -100,12 +101,12 @@ test("stale background compaction (Q5): a background compaction invalidated by a
 
   const running = s.turn(request("t1", { lead: "chief" }));
   // Wait for both the background summary call and the post-handoff Call 4 to be in flight.
-  for (let i = 0; i < 60 && !(sawSummary && sawPostHandoff); i += 1) await Bun.sleep(10);
+  for (let i = 0; i < 500 && !(sawSummary && sawPostHandoff); i += 1) await Bun.sleep(10);
   expect(sawSummary).toBe(true);
   expect(sawPostHandoff).toBe(true);
   // Release the delayed background summary while Call 4 is still running (after the handoff reset committed).
   s.clock.advance(60);
-  await Bun.sleep(50);
+  await Bun.sleep(150);
   // Finish Call 4 so Pi processes the boundary and settles the stale background write.
   s.clock.advance(200);
   const { outcome } = await running;

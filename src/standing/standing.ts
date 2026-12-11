@@ -208,6 +208,7 @@ interface Waking {
   turn: string;
   /** The session its words were said in: the stretch it wakes works there. */
   session: string;
+  purpose?: string;
   cause?: CauseState;
 }
 
@@ -293,6 +294,7 @@ interface TrackedAsyncHelper {
   readonly conversation: ConversationId;
   readonly stop: () => void;
   readonly done: Promise<unknown>;
+  owed?: boolean;
   held?: { release(): void; close(): Promise<void> };
   left?: boolean;
 }
@@ -671,7 +673,7 @@ export class Standing implements StandingApi {
         at,
       };
       if (say.wake) {
-        session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(cause !== undefined ? { cause } : {}) });
+        session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
         if (cause !== undefined) {
           cause.pending.add(itemId);
           this.#itemCause.set(itemId, cause);
@@ -780,7 +782,7 @@ export class Standing implements StandingApi {
         session: say.scope.session,
         at,
       };
-      session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(cause !== undefined ? { cause } : {}) });
+      session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
       if (cause !== undefined) {
         cause.pending.add(itemId);
         this.#itemCause.set(itemId, cause);
@@ -1410,7 +1412,7 @@ export class Standing implements StandingApi {
         if (words.wake) {
           if (untold !== undefined) chat.untold.set(item.id, untold);
           untold = undefined;
-          session.waking.set(item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(words.cause !== undefined ? { cause: words.cause } : {}) });
+          session.waking.set(item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
           if (words.cause !== undefined) {
             words.cause.pending.add(item.id);
             this.#itemCause.set(item.id, words.cause);
@@ -1427,7 +1429,7 @@ export class Standing implements StandingApi {
       words.waiter?.items.add(preId);
       if (words.wake) {
         if (untold !== undefined) chat.untold.set(preId, untold);
-        session.waking.set(preId, { from: speakerId(words.from), owner: "owner" in words.from, turn: payload.turn, session: words.scope.session, ...(words.cause !== undefined ? { cause: words.cause } : {}) });
+        session.waking.set(preId, { from: speakerId(words.from), owner: "owner" in words.from, turn: payload.turn, session: words.scope.session, ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
         if (words.cause !== undefined) {
           words.cause.pending.add(preId);
           this.#itemCause.set(preId, words.cause);
@@ -1445,7 +1447,7 @@ export class Standing implements StandingApi {
         });
       } catch (error) {
         chat.untold.delete(preId);
-        this.#unwake(session, preId);
+        this.#unwake(session, preId, { keepWaiter: true });
         throw error;
       }
       const item = admitted.item;
@@ -1485,7 +1487,7 @@ export class Standing implements StandingApi {
     }
     let became: "at-work" | "inbox" | "woken" = session.listening > 0 ? "at-work" : "inbox";
     if (words.wake) {
-      session.waking.set(item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(words.cause !== undefined ? { cause: words.cause } : {}) });
+      session.waking.set(item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
       if (words.cause !== undefined) {
         words.cause.pending.add(item.id);
         this.#itemCause.set(item.id, words.cause);
@@ -1550,32 +1552,95 @@ export class Standing implements StandingApi {
     NO_RUN(() => this.#hold(next));
   }
 
+  /** Picks the anchor item governing a Pi generation's chat line: newest active lead waiter, else newest waking item, else newest item. */
+  #pickAnchor(list: readonly SaidData[]): SaidData {
+    return list.findLast((one) => this.#leadWaiters.has(one.id)) ?? list.findLast((one) => one.wake) ?? list.at(-1)!;
+  }
+
+  /** Resolves and removes a pending `wakeLead` waiter for `id`, if one exists. */
+  #resolveLeadWaiter(id: string, end: { status: StretchStatus; words?: string; error?: string; limit?: LimitHit; usage?: Usage }): void {
+    const waiter = this.#leadWaiters.get(id);
+    if (waiter === undefined) return;
+    this.#leadWaiters.delete(id);
+    waiter({
+      status: end.status,
+      words: end.words ?? "",
+      ...(end.error !== undefined && end.error !== "" ? { error: end.error } : {}),
+      ...(end.limit !== undefined ? { limit: end.limit } : {}),
+      usage: end.usage ?? emptyUsage(),
+    });
+  }
+
+  /** Settles in-memory waiters (`#leadWaiters` and `chat.waiters`) and durable `waits: true` submissions for items that will not run a stretch. */
+  async #settleDropped(
+    chat: ChatState,
+    session: Session,
+    record: SessionRecord | undefined,
+    dropped: readonly { submissionId?: SubmissionId; data: SaidData }[],
+    status: "stopped" | "failed",
+    why?: string,
+  ): Promise<void> {
+    if (dropped.length === 0) return;
+    const answer = { by: session.key, stretch: "", status, words: "", ...(why !== undefined && why !== "" ? { why } : {}) };
+    const subIds: SubmissionId[] = [];
+    for (const one of dropped) {
+      this.#unwake(session, one.data.id, { end: { status, ...(why !== undefined ? { error: why } : {}) } });
+      if (one.data.waits === true && one.submissionId !== undefined) subIds.push(one.submissionId);
+      for (const waiter of chat.waiters) {
+        if (waiter.done || !waiter.items.has(one.data.id)) continue;
+        if (waiter.window !== undefined) {
+          if (!waiter.members.has(session.key)) continue;
+          waiter.members.set(session.key, answer);
+          if ([...waiter.members.values()].every((entry) => entry !== undefined)) {
+            this.#finish(waiter, { kind: "window", window: waiter.window, answers: [...waiter.members.values()].map((entry) => entry!) });
+          }
+        } else {
+          this.#finish(waiter, { kind: "answered", ...answer });
+        }
+      }
+    }
+    if (subIds.length > 0 && record?.settleSaid !== undefined) {
+      await record.settleSaid(subIds, status, why !== undefined ? { why } : undefined).catch(() => undefined);
+    }
+  }
+
   /** Takes up a surviving `#fromRestart` run on `session` when waking words arrive for it. */
   #resumeGeneration(chat: ChatState, session: Session, runKey: SubmissionId, words: Words, item: InboxItem): void {
-    if (this.#closed) return;
+    if (this.#closed) {
+      this.#resolveLeadWaiter(item.id, { status: "stopped" });
+      return;
+    }
     const id = String(runKey);
     if (session.claimed.has(id)) return;
     session.claimed.add(id);
     session.activeGenerations += 1;
     const prev = session.tail;
+    let record: SessionRecord | undefined;
+    let placed: { submissionId: SubmissionId; entryId: EntryId; data: SaidData }[] | undefined;
     const next = outsideCall(() =>
       prev
         .catch(() => undefined)
         .then(async () => {
-          if (this.#closed) return;
-          const record = await session.record;
-          const placed = await record.generationSaid?.(runKey);
+          if (this.#closed) {
+            this.#resolveLeadWaiter(item.id, { status: "stopped" });
+            return;
+          }
+          record = await session.record;
+          placed = await record.generationSaid?.(runKey);
           const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [{ ...item, session: words.scope.session } as SaidData];
           const items = dataList.map(inboxItemOf);
           const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
-          const waker = dataList.find((one) => one.wake) ?? dataList[0]!;
+          const waker = this.#pickAnchor(dataList);
           const wakerCause = words.cause ?? (waker.cause !== undefined ? this.#causes.get(waker.cause.run) : undefined);
           const turn = words.turn !== BEFORE_ANY ? words.turn : waker.turn;
           const pickSession = words.scope.session || waker.session || record.session;
           await this.#stretch(chat, session, { turn, session: pickSession, ...(wakerCause !== undefined ? { cause: wakerCause } : {}) }, { runKey, items, entryIds, data: dataList, resume: true });
         })
-        .catch((error: unknown) => {
-          this.#d.log.error("A standing session's resumed piece could not be taken up.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+        .catch(async (error: unknown) => {
+          const why = errorText(error);
+          this.#d.log.error("A standing session's resumed piece could not be taken up.", { user: chat.user, chat: chat.chat, key: session.key, error: why });
+          const toSettle = placed !== undefined && placed.length > 0 ? placed : [{ data: { ...item, session: words.scope.session } as SaidData }];
+          await this.#settleDropped(chat, session, record, toSettle, "failed", why);
         })
         .finally(() => {
           session.activeGenerations -= 1;
@@ -1592,11 +1657,13 @@ export class Standing implements StandingApi {
   async #runGeneration(chat: ChatState, session: Session, runKey: SubmissionId): Promise<void> {
     if (this.#closed) return;
     let wakerCause: CauseState | undefined;
+    let record: SessionRecord | undefined;
+    let placed: { submissionId: SubmissionId; entryId: EntryId; data: SaidData }[] | undefined;
     try {
-      const record = await session.record;
-      const placed = await record.generationSaid?.(runKey);
+      record = await session.record;
+      placed = await record.generationSaid?.(runKey);
       if (placed === undefined || placed.length === 0) return;
-      const wakingData = placed.find((one) => one.data.wake)?.data ?? placed[0]!.data;
+      const wakingData = this.#pickAnchor(placed.map((one) => one.data));
       const turn = wakingData.turn;
       const line = this.#lineOf(chat, record.session, turn);
       const turns = [...new Set(placed.map((one) => one.data.turn))];
@@ -1604,44 +1671,88 @@ export class Standing implements StandingApi {
       const on = new Set(turns.filter((_, at) => places[at] !== null && places[at] !== undefined));
       const kept = placed.filter((one) => on.has(one.data.turn));
       const off = placed.filter((one) => !on.has(one.data.turn));
-      if (off.length > 0) await record.omitEntries?.(off.map((one) => one.entryId));
-      for (const one of off) this.#unwake(session, one.data.id);
+      if (off.length > 0) {
+        await record.omitEntries?.(off.map((one) => one.entryId));
+        await this.#settleDropped(chat, session, record, off, "stopped");
+      }
       if (!kept.some((one) => one.data.wake)) {
-        await record.giveBackSaid?.(runKey, kept.map((one) => one.entryId), kept.map((one) => ({ data: one.data, wake: false })));
+        await this.#settleDropped(chat, session, record, kept, "stopped");
+        await record.giveBackSaid?.(
+          runKey,
+          kept.map((one) => one.entryId),
+          kept.map((one) => ({ data: one.data, wake: false })),
+          { status: "stopped", words: "", stretch: "" },
+        );
         return;
       }
       const dataList = kept.map((one) => one.data);
       const items = dataList.map(inboxItemOf);
       const entryIds = kept.map((one) => one.entryId);
-      // Resolve the waking cause: first active cause among waking items, else owner (unless every waking item belongs to a stopped cause).
+      // Resolve the waking cause: prefer any active lead waiter first, else newest-to-oldest waking item,
+      // so a live newer turn governs `#stretch` even when an older batched item's cause already ended.
+      const orderedWakers: SaidData[] = [];
+      const seenWakers = new Set<string>();
+      for (let i = dataList.length - 1; i >= 0; i -= 1) {
+        const one = dataList[i]!;
+        if (this.#leadWaiters.has(one.id)) {
+          orderedWakers.push(one);
+          seenWakers.add(one.id);
+        }
+      }
+      for (let i = dataList.length - 1; i >= 0; i -= 1) {
+        const one = dataList[i]!;
+        if (one.wake && !seenWakers.has(one.id)) {
+          orderedWakers.push(one);
+          seenWakers.add(one.id);
+        }
+      }
       let hasOwnerWake = false;
       let hasStoppedCauseOnly = true;
-      for (const one of dataList) {
-        if (!one.wake) continue;
+      let pickWaker: SaidData | undefined;
+      for (const one of orderedWakers) {
         if (isOwnerWords(one)) {
           hasOwnerWake = true;
           hasStoppedCauseOnly = false;
+          pickWaker ??= one;
           continue;
         }
         const local = session.waking.get(one.id)?.cause ?? (one.cause !== undefined ? this.#causes.get(one.cause.run) : undefined);
         const turnStopped = one.cause !== undefined && one.cause.job === undefined && chat.over.get(one.turn)?.stopped === true;
         if (local !== undefined && !local.stopped && !local.run.signal.aborted && !turnStopped) {
-          wakerCause ??= local;
+          if (wakerCause === undefined) {
+            wakerCause = local;
+            pickWaker = one;
+          }
           hasStoppedCauseOnly = false;
         } else if (local === undefined && !turnStopped) {
+          pickWaker ??= one;
           hasStoppedCauseOnly = false;
         }
       }
       if (wakerCause === undefined && !hasOwnerWake && hasStoppedCauseOnly) {
-        for (const one of dataList) this.#unwake(session, one.id);
-        await record.giveBackSaid?.(runKey, entryIds, dataList.map((data) => ({ data, wake: false })));
+        await this.#settleDropped(chat, session, record, kept, "stopped");
+        await record.giveBackSaid?.(
+          runKey,
+          entryIds,
+          dataList.map((data) => ({ data, wake: false })),
+          { status: "stopped", words: "", stretch: "" },
+        );
         return;
       }
-      const pickWaker = dataList.find((one) => one.wake) ?? dataList[0]!;
-      const pickSession = (pickWaker.session ?? (await this.#d.head(chat.user, chat.chat)).session) || record.session;
-      await this.#stretch(chat, session, { turn, session: pickSession, ...(wakerCause !== undefined ? { cause: wakerCause } : {}) }, { runKey, items, entryIds, data: dataList, resume: false });
+      const chosenWaker = pickWaker ?? this.#pickAnchor(dataList);
+      const stretchTurn = chosenWaker.turn !== BEFORE_ANY ? chosenWaker.turn : turn;
+      const pickSession = (chosenWaker.session ?? (await this.#d.head(chat.user, chat.chat)).session) || record.session;
+      await this.#stretch(chat, session, { turn: stretchTurn, session: pickSession, ...(wakerCause !== undefined ? { cause: wakerCause } : {}) }, { runKey, items, entryIds, data: dataList, resume: false });
     } catch (error) {
-      this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+      const why = errorText(error);
+      this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: why });
+      if (placed !== undefined && placed.length > 0) {
+        await this.#settleDropped(chat, session, record, placed, "failed", why);
+      } else {
+        for (const id of [...session.waking.keys()]) {
+          this.#unwake(session, id, { end: { status: "failed", error: why } });
+        }
+      }
       const run = wakerCause?.run;
       if (run?.trace !== undefined && failedOpen(error) !== undefined) {
         const definition = await this.#runsAs({ user: chat.user, chat: chat.chat, session: session.session, ...(run.ids.turn !== undefined ? { turn: run.ids.turn } : {}) }, session.definition);
@@ -1698,8 +1809,11 @@ export class Standing implements StandingApi {
   }
 
   /** An item no longer counts as waking in this process: a stretch took it, or it waits off the line or for its cause's next words. */
-  #unwake(session: Session, item: string): void {
+  #unwake(session: Session, item: string, options?: { keepWaiter?: boolean; end?: { status: StretchStatus; error?: string } }): void {
     session.waking.delete(item);
+    if (options?.keepWaiter !== true) {
+      this.#resolveLeadWaiter(item, options?.end ?? { status: "stopped" });
+    }
     const cause = this.#itemCause.get(item);
     if (cause === undefined) return;
     cause.pending.delete(item);
@@ -1886,8 +2000,25 @@ export class Standing implements StandingApi {
         return { kind: "answered", by: session.key, stretch: stretch.id, status: "failed", words };
       }
       stretch.ref = made.ref;
-      if (own !== undefined) about = () => ({ run: ownId(), what: "stretch", scope: where, agent: made.ref });
-      else if (job !== undefined && wakerCause !== undefined) about = () => ({ run: wakerCause.run.ids.job ?? wakerCause.run.ids.run, what: "job", scope: wakerCause.run.scope, agent: made.ref });
+      if (own !== undefined) {
+        about = () => ({
+          run: ownId(),
+          what: "stretch",
+          scope: where,
+          agent: made.ref,
+          ...(stretch.purpose !== undefined ? { purpose: stretch.purpose } : {}),
+          ...(this.#isOwedStretch(stretch) ? { owed: true as const } : {}),
+        });
+      } else if (job !== undefined && wakerCause !== undefined) {
+        about = () => ({
+          run: wakerCause.run.ids.job ?? wakerCause.run.ids.run,
+          what: "job",
+          scope: wakerCause.run.scope,
+          agent: made.ref,
+          ...(stretch.purpose !== undefined ? { purpose: stretch.purpose } : {}),
+          ...(wakerCause.run.owed === true ? { owed: true as const } : {}),
+        });
+      }
       stretch.about = about?.()?.run;
       stretch.runner = made.runner;
       warm = made.warmAfter === true;
@@ -2052,11 +2183,13 @@ export class Standing implements StandingApi {
         this.#again(session, stretch, wakings);
       }
       for (const item of stretch.took) {
-        const waiter = this.#leadWaiters.get(item.id);
-        if (waiter !== undefined) {
-          this.#leadWaiters.delete(item.id);
-          waiter({ status: stretch.left === true ? "stopped" : finalStatus, words, ...(failure !== undefined ? { error: failure } : {}), ...(outcome?.limit !== undefined ? { limit: outcome.limit } : {}), usage: outcome?.usage ?? emptyUsage() });
-        }
+        this.#resolveLeadWaiter(item.id, {
+          status: stretch.left === true ? "stopped" : finalStatus,
+          words,
+          ...(failure !== undefined ? { error: failure } : {}),
+          ...(outcome?.limit !== undefined ? { limit: outcome.limit } : {}),
+          usage: outcome?.usage ?? emptyUsage(),
+        });
       }
       if (stretch.left !== true) {
         this.#answer(chat, session, stretch, finalStatus, words, failure, beforeFirst, failureKind);
@@ -2148,7 +2281,7 @@ export class Standing implements StandingApi {
   #took(chat: ChatState, session: Session, stretch: Stretch, item: InboxItem): void {
     stretch.took.push(item);
     const cause = this.#itemCause.get(item.id);
-    this.#unwake(session, item.id);
+    this.#unwake(session, item.id, { keepWaiter: true });
     const from = speakerId(item.from);
     if (item.wake) stretch.wokenBy.add(from);
     if (!("owner" in item.from) && item.window === undefined && (item.wake || item.waits === true || this.#waited(chat, item.id))) stretch.callers.set(from, item.from);
@@ -2428,7 +2561,7 @@ export class Standing implements StandingApi {
           const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
           const items = dataList.map(inboxItemOf);
           const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
-          const waker = dataList.find((one) => one.wake) ?? dataList[0];
+          const waker = dataList.length > 0 ? this.#pickAnchor(dataList) : undefined;
           const turn = resume.scope.turn ?? waker?.turn ?? BEFORE_ANY;
           const pickSession = resume.scope.session || waker?.session || record.session;
           const done = await this.#stretch(chat, session, { turn, session: pickSession, ...(cause !== undefined ? { cause } : {}) }, { runKey: resume.runKey, items, entryIds, data: dataList, resume: true });
@@ -2464,35 +2597,84 @@ export class Standing implements StandingApi {
     return true;
   }
 
-  /** Stops every live or parked piece tagged with `turn` (not jobs'), immediately or before its next request (`4.45 (d)`). */
-  async stopTurn(user: string, chatId: string, turn: string, options?: { atNextRequest?: boolean }): Promise<boolean> {
+  /** Whether `stretch` is owed work (`purpose === "owed"` or an owed job's own session stretch). */
+  #isOwedStretch(stretch: Stretch | undefined): boolean {
+    if (stretch === undefined) return false;
+    if (stretch.purpose === "owed") return true;
+    return stretch.cause.run.owed === true && (stretch.cause.run.own === undefined || stretch.key === stretch.cause.run.own);
+  }
+
+  /** Whether a queued waking item on `session` is owed work. */
+  #isOwedWaking(session: Session, waking: Waking): boolean {
+    if (waking.purpose === "owed") return true;
+    return waking.cause?.run.owed === true && (waking.cause.run.own === undefined || session.key === waking.cause.run.own);
+  }
+
+  /** Stops live or parked pieces tagged with `turn` (all, or only owed work when `only: "owed"`), immediately or before their next request (`4.45 (d)`). */
+  async stopTurn(user: string, chatId: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
     const atNext = options?.atNextRequest === true;
+    const onlyOwed = options?.only === "owed";
     let hit = false;
-    for (const stretch of this.#tagged({ user, chat: chatId, turn })) {
-      hit = true;
-      this.#stopStretch(stretch, atNext);
+    const durableOptions = { excludeJobs: false, ...(onlyOwed ? { only: "owed" as const } : {}) };
+    // Disarm matching queued waking `rph.said` submissions BEFORE aborting active stretches so Pi Durable does not spawn follow-up waves.
+    if (!atNext && this.#d.records?.disarmTurnSaid !== undefined) {
+      if (await this.#d.records.disarmTurnSaid(user, chatId, turn, durableOptions)) hit = true;
+    }
+    if (!atNext && !onlyOwed) {
+      this.turnEnded({ user, chat: chatId, session: "", turn }, { stopped: true });
+      for (const cause of this.#causes.values()) {
+        if (cause.run.scope.user === user && cause.run.scope.chat === chatId && cause.run.ids.turn === turn) {
+          cause.stopped = true;
+        }
+      }
+    } else if (!atNext && onlyOwed) {
+      for (const cause of this.#causes.values()) {
+        if (cause.run.scope.user === user && cause.run.scope.chat === chatId && cause.run.ids.turn === turn && cause.run.owed === true) {
+          cause.stopped = true;
+        }
+      }
     }
     const chat = this.#chats.get(chatKey(user, chatId));
-    if (chat !== undefined && !atNext) {
-      for (const helper of chat.asyncHelpers) {
-        if (helper.turn !== turn) continue;
-        hit = true;
-        helper.stop();
-      }
+    const owedSessions = new Set<SessionKey>();
+    if (chat !== undefined) {
       for (const session of [...chat.sessions.values()]) {
-        for (const [id, waking] of [...session.waking]) {
-          if (waking.turn !== turn || waking.cause?.run.ids.job !== undefined) continue;
-          hit = true;
-          this.#unwake(session, id);
+        const stretch = session.stretch;
+        if (stretch !== undefined && stretch.turn === turn) {
+          if (!onlyOwed || this.#isOwedStretch(stretch)) {
+            hit = true;
+            if (onlyOwed) owedSessions.add(session.key);
+            this.#stopStretch(stretch, atNext);
+          }
         }
-        this.#rest(chat, session);
+      }
+      if (!atNext) {
+        for (const helper of chat.asyncHelpers) {
+          if (helper.turn !== turn) continue;
+          if (onlyOwed && helper.owed !== true) continue;
+          hit = true;
+          helper.stop();
+        }
+        for (const session of [...chat.sessions.values()]) {
+          for (const [id, waking] of [...session.waking]) {
+            if (waking.turn !== turn) continue;
+            if (onlyOwed && !this.#isOwedWaking(session, waking)) continue;
+            hit = true;
+            if (onlyOwed) owedSessions.add(session.key);
+            this.#unwake(session, id);
+          }
+          this.#rest(chat, session);
+        }
       }
     }
-    if (!atNext && this.#d.records?.abortTurnHelpers !== undefined) {
-      await this.#d.records.abortTurnHelpers(user, chatId, turn);
-    }
-    if (!atNext && this.#d.records?.stopTurnParked !== undefined) {
-      if (await this.#d.records.stopTurnParked(user, chatId, turn, { excludeJobs: true })) hit = true;
+    if (!atNext) {
+      if (!onlyOwed && this.#d.records?.abortTurnHelpers !== undefined) {
+        await this.#d.records.abortTurnHelpers(user, chatId, turn);
+      } else if (onlyOwed && this.#d.records?.abortSessionHelpers !== undefined) {
+        for (const key of owedSessions) await this.#d.records.abortSessionHelpers(user, chatId, key);
+      }
+      if (this.#d.records?.stopTurnParked !== undefined) {
+        if (await this.#d.records.stopTurnParked(user, chatId, turn, durableOptions)) hit = true;
+      }
     }
     if (hit) this.#pulse();
     return hit;
@@ -2966,25 +3148,47 @@ export class Standing implements StandingApi {
     const session = chatState?.sessions.get(key);
     const left = this.#leftStretches.get(`${cKey}\u0000${key}`);
     const stretch = session?.stretch ?? left?.stretch;
+    let clearedWaking = false;
+    if (session !== undefined) {
+      for (const id of [...session.waking.keys()]) {
+        clearedWaking = true;
+        this.#unwake(session, id);
+      }
+    }
     if (stretch !== undefined) {
       // One RPH's close is leaving, or left, parked: his stop is kept for the next open, which ends its run before anything can take it up. One the close is done with is stopped in its database, below.
-      let kept: boolean;
-      if (stretch.left !== true) {
-        kept = true;
-      } else if (stretch.about !== undefined) {
-        const rec = session?.recordNow ?? left?.recordNow ?? (await (session?.record ?? left!.record));
-        kept = await rec.stopLeft(stretch.id, stretch.about);
+      if (stretch.left === true) {
+        let kept = false;
+        if (stretch.about !== undefined) {
+          const rec = session?.recordNow ?? left?.recordNow ?? (await (session?.record ?? left!.record));
+          kept = await rec.stopLeft(stretch.id, stretch.about);
+        }
+        this.#stopStretch(stretch);
+        if (!this.#closed) await this.#d.records?.abortSessionHelpers?.(user, chat, key);
+        if (kept) {
+          if (chatState !== undefined && session !== undefined) this.#rest(chatState, session);
+          this.#pulse();
+          return true;
+        }
       } else {
-        kept = false;
+        if (!this.#closed) await this.#d.records?.disarmSession?.(user, chat, key);
+        this.#stopStretch(stretch);
+        if (!this.#closed) {
+          await this.#d.records?.abortSessionHelpers?.(user, chat, key);
+          await this.#d.records?.stopParked(user, chat, key);
+        }
+        if (chatState !== undefined && session !== undefined) this.#rest(chatState, session);
+        this.#pulse();
+        return true;
       }
-      this.#stopStretch(stretch);
-      if (!this.#closed) await this.#d.records?.abortSessionHelpers?.(user, chat, key);
-      if (kept) return true;
     } else if (!this.#closed) {
       await this.#d.records?.abortSessionHelpers?.(user, chat, key);
     }
     // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
-    return ((await this.#d.records?.stopParked(user, chat, key)) ?? false) || stoppedAsync;
+    const stoppedParked = (await this.#d.records?.stopParked(user, chat, key)) ?? false;
+    if (chatState !== undefined && session !== undefined) this.#rest(chatState, session);
+    if (clearedWaking || stoppedParked || stoppedAsync) this.#pulse();
+    return stoppedParked || stoppedAsync || clearedWaking;
   }
 
   /** Whether a standing session is currently at work and what piece/purpose it is working on (`4.48 (d)`). */
@@ -3061,7 +3265,8 @@ export class Standing implements StandingApi {
 
   trackAsyncHelper(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void {
     const chat = this.#chat(entry.scope.user, entry.scope.chat);
-    const tracked: TrackedAsyncHelper = { key: entry.key, turn: entry.turn, conversation: entry.conversation, stop: entry.stop, done: entry.done };
+    const owed = this.#isOwedStretch(chat.sessions.get(entry.key)?.stretch);
+    const tracked: TrackedAsyncHelper = { key: entry.key, turn: entry.turn, conversation: entry.conversation, stop: entry.stop, done: entry.done, ...(owed ? { owed: true } : {}) };
     chat.asyncHelpers.add(tracked);
     const holdPromise = this.#d.records?.holdWork?.(chat.user, chat.chat, entry.key);
     const finish = (async () => {
@@ -3302,6 +3507,7 @@ export class Standing implements StandingApi {
     }
     this.#pulse();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
+    for (const [id] of [...this.#leadWaiters]) this.#resolveLeadWaiter(id, { status: "stopped" });
   }
 
   /** Leaves a stretch at work for the next start: its seat closed under it (`SessionRecord.leave`), waited for with the rest of the close. */

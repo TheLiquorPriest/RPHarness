@@ -390,6 +390,18 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           }
           break;
         }
+        const earlyUpd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
+        if (earlyUpd?.kind === "value" && earlyUpd.value.action === "status") {
+          answers[String(i)] = {
+            by: target.key,
+            stretch: earlyUpd.value.stretch ?? "",
+            status: earlyUpd.value.status,
+            words: earlyUpd.value.words,
+            ...(earlyUpd.value.why !== undefined && earlyUpd.value.why !== "" ? { why: earlyUpd.value.why } : {}),
+            ...(earlyUpd.value.back === true ? { back: true as const } : {}),
+          };
+          continue;
+        }
         const sig = await runtime.readSignal(SubmissionSettled, keys[i]!, phaseContext);
         if (sig?.kind !== "value") continue;
         // Re-check `SAID_UPDATE` after `SubmissionSettled` arrived (in case a retry/status update committed right before abort).
@@ -472,7 +484,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           const ready = input.targets.map((_, i) => i).filter((i) => answers[String(i)] !== undefined && lateDelivered[String(i)] !== true);
           if (ready.length > 0) await deliverLate(ready);
         }
-        const signals = pending.map((i) => SubmissionSettled.key(keys[i]!));
+        const signals = pending.flatMap((i) => [SubmissionSettled.key(keys[i]!), SAID_UPDATE.key(keys[i]!)]);
         await runtime.commit(
           () => ({
             status: "sleeping",

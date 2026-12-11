@@ -688,3 +688,241 @@ test("4.06: standing job asking across restart ends cleanly on jobs.answer({ go:
     await s.close();
   }
 });
+
+// ---------------------------------------------------------------- (f) 1.2.2.4.09 — Generation anchor batching, waiter settlement, halt race, stopTurn & stopSession draining
+
+function treeLine(parents: Record<string, string | null>, discarded: ReadonlySet<string> = new Set()) {
+  return async (scope: { turn?: string }, turns: readonly string[]): Promise<(number | null)[]> => {
+    const tip = scope.turn;
+    if (tip === undefined || discarded.has(tip)) return turns.map(() => null);
+    const chain: string[] = [];
+    let cur: string | null | undefined = tip;
+    while (cur !== null && cur !== undefined) {
+      if (discarded.has(cur)) return turns.map(() => null);
+      chain.unshift(cur);
+      cur = parents[cur];
+    }
+    const place = new Map(chain.map((t, idx) => [t, idx]));
+    return turns.map((t) => place.get(t) ?? null);
+  };
+}
+
+test("4.09 (a): queued older-turn T1 passive item on standing lead + child turn T2 wakeLead runs T2 on-path without omitting T2", async () => {
+  const asked: RecordedRequest[] = [];
+  const line = treeLine({ t1: null, t2: "t1" });
+  const s = await stage({
+    durable: true,
+    around: (env) => ({ ...env, chat: { ...env.chat, line } }),
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "" }),
+    },
+    answers: byName(
+      ["author"] as const,
+      {
+        author: [reply("Reply on turn one."), reply("Reply on turn two with T1 notice.")],
+      },
+      asked,
+    ),
+  });
+
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Reply on turn one." });
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t1");
+
+  // Leave an unplaced passive rph.said item under older turn T1 in the standing lead's inbox.
+  expect(await s.harness.live.tell(USER, CHAT, "@author", "Passive notice from T1.", { wake: false, turn: "t1" })).toBe("inbox");
+
+  // Child turn T2 wakes the standing lead; Pi Durable batches [item_T1, item_T2] FIFO.
+  // Anchor must pick T2 (newest lead waiter), so both T1 and T2 are on-path and T2 releases cleanly.
+  const t2 = await s.turn(request("t2", { lead: "author", parent: "t1" }));
+  expect(t2.outcome).toMatchObject({ status: "released", reply: "Reply on turn two with T1 notice." });
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t2");
+
+  const authorReqs = asked.filter((r) => whose(r).includes("Fixture author:"));
+  expect(authorReqs).toHaveLength(2);
+  expect(all(authorReqs[1]!)).toContain("Passive notice from T1.");
+});
+
+test("4.09 (b): queued older-turn T1 item on @gm + child turn T2 say(wait: true) runs on-path, and truly discarded off-path items settle wakeLead and say(wait: true) promptly", async () => {
+  const asked: RecordedRequest[] = [];
+  const line = treeLine({ t1: null, t2: "t1", t_off: null }, new Set(["t_off"]));
+  const s = await stage({
+    durable: true,
+    around: (env) => ({ ...env, chat: { ...env.chat, line } }),
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "" }),
+      ".agents/chief.md": plainDef("chief", { tools: "say" }),
+      ".agents/gm.md": standingDef("gm", { tools: "" }),
+    },
+    answers: byName(
+      ["author", "chief", "gm"] as const,
+      {
+        author: [words("Never called on discarded turn.")],
+        chief: [
+          reply("Chief turn one."),
+          call("say", { to: "@gm", text: "Rule on child turn T2.", wait: true }, "say-gm-t2"),
+          reply("Chief got GM answer on T2."),
+          call("say", { to: "@gm", text: "Off-path question for GM.", wait: true }, "say-gm-off"),
+          reply("Chief recovered after off-path stop."),
+        ],
+        gm: [words("GM ruling for T2 with T1 context.")],
+      },
+      asked,
+    ),
+  });
+
+  // Establish turn T1 and leave an unplaced passive item under T1 in @gm's inbox.
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Background T1 ledger note.", { wake: false, turn: "t1" })).toBe("inbox");
+
+  // Child turn T2 calls say({ to: "@gm", wait: true }); Pi batches [item_T1, item_T2] FIFO.
+  const t2 = await s.turn(request("t2", { lead: "chief", parent: "t1" }));
+  expect(t2.outcome).toMatchObject({ status: "released", reply: "Chief got GM answer on T2." });
+  const gmReqs = asked.filter((r) => whose(r).includes("Fixture gm:"));
+  expect(gmReqs).toHaveLength(1);
+  expect(all(gmReqs[0]!)).toContain("Background T1 ledger note.");
+  expect(all(gmReqs[0]!)).toContain("Rule on child turn T2.");
+  const chiefAfterGm = asked.filter((r) => whose(r).includes("Fixture chief:")).at(-1)!;
+  expect(all(chiefAfterGm)).toContain("GM ruling for T2 with T1 context.");
+
+  // Discarded off-path turn on standing lead resolves wakeLead promptly as stopped (no hang, 0 calls).
+  const offLead = await s.turn(request("t_off", { lead: "author" }));
+  expect(offLead.outcome.status).toBe("stopped");
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(0);
+
+  // Discarded off-path say(wait: true) to @gm settles parked waiter promptly (no hang, 0 extra GM calls).
+  const offChief = await s.turn(request("t_off", { lead: "chief" }));
+  expect(offChief.outcome).toMatchObject({ status: "released", reply: "Chief recovered after off-path stop." });
+  expect(asked.filter((r) => whose(r).includes("Fixture gm:"))).toHaveLength(1);
+});
+
+test("4.09 (c): full stopTurn halts turn-spawned offscreen job and disarms queued rph.said waking waves (while only: 'owed' spares offscreen jobs), and #playStandingLead exits immediately on halt", async () => {
+  const offscreenGate = gate();
+  const keeperGate = gate();
+  const busyAuthorGate = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say, job_start" }),
+      ".agents/scout.md": plainDef("scout", { tools: "" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "" }),
+    },
+    answers: byName(
+      ["author", "scout", "keeper"] as const,
+      {
+        author: [
+          call("job_start", { agent: "scout", brief: "Scout the northern cove.", for: "offscreen" }, "job-off"),
+          call("say", { to: "@keeper", text: "Wave 1: hold the lighthouse.", wait: false }, "wave-1"),
+          call("say", { to: "@keeper", text: "Wave 2: queued follow-up.", wait: false }, "wave-2"),
+          call("say", { to: "@keeper", text: "Wave 3: second queued follow-up.", wait: false }, "wave-3"),
+          reply("Turn one released while offscreen job and keeper waves run."),
+          { pieces: [{ hold: busyAuthorGate }, { text: "Owner busy stretch finished." }] },
+          words("Never reached on halted turn two."),
+        ],
+        scout: [{ pieces: [{ hold: offscreenGate }, { text: "Scout never finishes." }] }],
+        keeper: [
+          { pieces: [{ hold: keeperGate }, { text: "Wave 1 never finishes." }] },
+          words("Wave 2 must never start."),
+          words("Wave 3 must never start."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  // 1. Run t1: spawns an offscreen job + 3 waking waves to @keeper, then releases reply.
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Turn one released while offscreen job and keeper waves run." });
+  await calling(s, "keeper", 1);
+  await s.trace.seen((r) => r.event.kind === "call_started" && r.agent?.definition === "scout");
+  const offscreenJob = (await s.harness.jobs.list({ user: USER, chat: CHAT })).jobs.find((j) => j.agent === "scout" && j.scope.turn === "t1");
+  expect(offscreenJob).toBeDefined();
+  expect(offscreenJob!.owed).not.toBe(true);
+
+  // Stopping only owed work must leave the offscreen job running.
+  await s.harness.live.stopTurn(USER, CHAT, "t1", { only: "owed" });
+  expect((await s.harness.jobs.get(USER, offscreenJob!.id))?.state).toBe("running");
+
+  // Full stopTurn halts the offscreen job AND stops @keeper + disarms waves 2 and 3.
+  expect(await s.harness.live.stopTurn(USER, CHAT, "t1")).toBe(true);
+  offscreenGate.open();
+  keeperGate.open();
+  const endedOffscreen = await jobOver(s, offscreenJob!.id);
+  expect(endedOffscreen.state).toBe("cancelled");
+  await s.trace.seen((r) => r.event.kind === "agent_ended" && r.agent?.key === "keeper" && r.event.status === "stopped");
+  await s.clock.idle();
+  // Zero follow-up stretches ran on @keeper after stopTurn, and @author was NOT woken by a said_failed notice!
+  expect(asked.filter((r) => whose(r).includes("Fixture keeper:"))).toHaveLength(1);
+  expect((await s.harness.sessions.stretches(USER, CHAT, "t1")).filter((st) => st.key === "keeper")).toHaveLength(1);
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "author")?.state === "idle");
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(5);
+
+  // 2. #playStandingLead halt race: make @author busy on an owner stretch, start t2 so wakeLead queues behind it,
+  // then abort t2 while busyAuthorGate is still closed -> t2 must exit immediately as "stopped" without hanging!
+  expect(await s.harness.live.tell(USER, CHAT, "@author", "Hold author busy.")).toBe("woken");
+  await calling(s, "author", 6);
+  const stopT2 = new AbortController();
+  const t2Promise = s.turn(request("t2", { lead: "author", parent: "t1" }), new WatchedSink(s.clock), stopT2.signal);
+  await until(s, async () => ((await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "author")?.waiting.words ?? 0) >= 1);
+  stopT2.abort();
+  const t2 = await t2Promise;
+  expect(t2.outcome.status).toBe("stopped");
+  expect(busyAuthorGate.isOpen).toBe(false);
+
+  // Release busyAuthorGate so the owner stretch finishes cleanly without running t2.
+  busyAuthorGate.open();
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "author")?.state === "idle");
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(6);
+});
+
+test("4.09 (d): stopSession aborts an active stretch, drains queued waking waves with zero follow-up stretches, and settles parked say(wait: true) callers", async () => {
+  const k1 = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/chief.md": plainDef("chief", { tools: "say" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "" }),
+    },
+    answers: byName(
+      ["chief", "keeper"] as const,
+      {
+        chief: [
+          call("say", { to: "@keeper", text: "Third wave waited by chief.", wait: true }, "say-wait-k"),
+          reply("Chief woke cleanly after keeper stop."),
+        ],
+        keeper: [
+          { pieces: [{ hold: k1 }, { text: "First watch never finishes." }] },
+          words("Queued wave must never run."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  // Start stretch 1 on @keeper and hold it in flight.
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "First watch.")).toBe("woken");
+  await calling(s, "keeper", 1);
+
+  // Queue a second waking wave (live.tell) AND a third waited waking wave (chief calling say(wait: true)).
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Second wave queued.")).toBe("inbox");
+  const chiefTurn = s.turn(request("t1", { lead: "chief" }));
+  await s.trace.seen((r) => r.event.kind === "spoke" && r.event.to === "keeper");
+  await until(s, async () => ((await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper")?.waiting.words ?? 0) >= 2);
+
+  // Pressing Stop on @keeper must abort stretch 1, disarm both queued waves, and wake chief's parked say(wait: true)!
+  expect(await s.harness.live.stopSession(USER, CHAT, "keeper")).toBe(true);
+  k1.open();
+  await s.trace.seen((r) => r.event.kind === "agent_ended" && r.agent?.key === "keeper" && r.event.status === "stopped");
+  const chiefRes = await chiefTurn;
+  expect(chiefRes.outcome).toMatchObject({ status: "released", reply: "Chief woke cleanly after keeper stop." });
+  await s.clock.idle();
+
+  // Zero follow-up stretches ran on @keeper, and chief received the stopped answer rather than wave 2!
+  expect(asked.filter((r) => whose(r).includes("Fixture keeper:"))).toHaveLength(1);
+  const chiefReqs = asked.filter((r) => whose(r).includes("Fixture chief:"));
+  expect(all(chiefReqs.at(-1)!)).not.toContain("Queued wave must never run.");
+  const keeperView = (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper");
+  expect(keeperView).toMatchObject({ key: "keeper", state: "idle", stretches: 1, last: { status: "stopped" } });
+});

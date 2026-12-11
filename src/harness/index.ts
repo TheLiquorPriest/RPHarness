@@ -566,9 +566,11 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
           open.stop();
           hit = true;
         }
-        if (await standing.stopTurn(user, chat, turn, options)) hit = true;
       }
-      if (await jobs.stopTurn(user, chat, turn, options)) hit = true;
+      const jobsStopping = jobs.stopTurn(user, chat, turn, options);
+      const standingStopping = standing.stopTurn(user, chat, turn, options);
+      const [jobsHit, standingHit] = await Promise.all([jobsStopping, standingStopping]);
+      if (jobsHit || standingHit) hit = true;
       return hit;
     },
     ownsJob: (user, job) => jobs.ownsJob(user, job),

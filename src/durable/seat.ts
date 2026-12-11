@@ -343,6 +343,10 @@ export interface RunAbout {
   operation?: AgentOperation;
   /** The connection its calls start on. */
   connection?: string;
+  /** What the piece or job is for (`for`), e.g. `"owed"`, `"offscreen"`, `"tidy"`. */
+  purpose?: string;
+  /** True when this run is work owed (`JobsApi.owe` / `say { for: "owed" }`). */
+  owed?: true;
 }
 
 /** What a dead run spent on one conversation, read from Pi's entries and active task state (`spent.ts`). */
@@ -1192,15 +1196,15 @@ export class Seat {
   }
 
   /** Queued `rph.said` items currently in `conversation`'s `pi.inbox`, oldest first. */
-  async queuedSaid(conversation: ConversationId, context: Context): Promise<{ submissionId: SubmissionId; requestId?: string; data: SaidData }[]> {
+  async queuedSaid(conversation: ConversationId, context: Context): Promise<{ submissionId: SubmissionId; requestId?: string; startsRun: boolean; data: SaidData }[]> {
     const inbox = await this.harness.snapshot(InboxDoc, conversation, context);
-    const out: { submissionId: SubmissionId; requestId?: string; data: SaidData }[] = [];
+    const out: { submissionId: SubmissionId; requestId?: string; startsRun: boolean; data: SaidData }[] = [];
     for (const item of inbox?.items ?? []) {
       if (item.mode === "write") continue;
       const data = saidDataOf(item.entry);
       if (data === undefined) continue;
       const record = await this.submitted(item.id);
-      out.push({ submissionId: item.id, ...(record?.requestId !== undefined ? { requestId: record.requestId } : {}), data });
+      out.push({ submissionId: item.id, ...(record?.requestId !== undefined ? { requestId: record.requestId } : {}), startsRun: item.startsRun !== false, data });
     }
     return out;
   }
@@ -1350,22 +1354,93 @@ export class Seat {
         if (placed.some((one) => one.data.turn === turn)) return true;
       }
     }
-    for (const key of await this.keysOf(KEYS.definition.kind)) {
+    for (const key of await this.scanDocKeys(KEYS.definition.kind, context)) {
       if (!key.startsWith("standing:")) continue;
       const conv = await this.find(key, context);
       if (conv === undefined) continue;
       const queued = await this.queuedSaid(conv, context);
-      if (queued.some((one) => one.data.wake && one.data.turn === turn)) return true;
+      if (queued.some((one) => one.startsRun && one.data.wake && one.data.turn === turn)) return true;
     }
     return false;
   }
 
   /**
-   * Stops every live or parked generation on this seat tagged with `turn` through Pi Durable
-   * (reaching all child helper tasks each generation owns). Returns true where any was stopped.
+   * Disarms queued unplaced waking `rph.said` submissions on `conversation` matching `predicate`:
+   * signals `SAID_UPDATE` (`stopped`) and withdraws each matching submission (settling any `waits: true`
+   * waiter immediately as `"stopped"`), then re-admits the words passively (`wake: false`, `startsRun: false`)
+   * so Pi Durable never spawns follow-up stretches from them. Returns true if any submission was disarmed.
    */
-  async stopTurnGenerations(turn: string, context: Context, options?: { excludeJobs?: boolean }): Promise<boolean> {
+  async disarmQueuedSaid(
+    conversation: ConversationId,
+    context: Context,
+    predicate: (item: { submissionId: SubmissionId; startsRun: boolean; data: SaidData }) => boolean = (item) => item.startsRun || item.data.wake,
+  ): Promise<boolean> {
+    const queued = await this.queuedSaid(conversation, context);
+    let disarmed = false;
+    for (const one of queued) {
+      if (!predicate(one)) continue;
+      if (one.data.waits === true) await this.settleSaidSubmissions([one.submissionId], "stopped");
+      const res = await this.withdraw(one.submissionId);
+      if (res !== "aborted") continue;
+      disarmed = true;
+      const passiveData: SaidData = { ...one.data, wake: false };
+      await this.admitSaid(conversation, passiveData, {
+        passive: true,
+        requestId: `disarm:${one.data.id}:${crypto.randomUUID()}`,
+        standalone: true,
+      });
+    }
+    return disarmed;
+  }
+
+  /** Disarms queued unplaced waking `rph.said` submissions matching `turn` (and `only: "owed"` when set) across standing conversations on this seat. */
+  async disarmTurnSaid(turn: string, context: Context, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean> {
     await this.#recovered;
+    const onlyOwed = options?.only === "owed";
+    const matchesSaid = (data: SaidData, about?: RunAbout): boolean => {
+      if (data.turn !== turn) return false;
+      if (onlyOwed) return data.purpose === "owed" || about?.purpose === "owed" || about?.owed === true;
+      if (options?.excludeJobs === true && data.cause?.job !== undefined) return false;
+      return true;
+    };
+    let disarmed = false;
+    for (const key of await this.scanDocKeys(KEYS.definition.kind, context)) {
+      if (!key.startsWith("standing:")) continue;
+      const conv = await this.find(key, context);
+      if (conv === undefined) continue;
+      const about = onlyOwed ? await this.about(conv, context) : undefined;
+      const did = await this.disarmQueuedSaid(
+        conv,
+        context,
+        (one) => (one.startsRun || one.data.wake) && matchesSaid(one.data, onlyOwed && one.data.cause?.job !== undefined ? about : undefined),
+      );
+      if (did) disarmed = true;
+    }
+    return disarmed;
+  }
+
+  /**
+   * Stops every live or parked generation on this seat tagged with `turn` through Pi Durable
+   * (reaching all child helper tasks each generation owns) and disarms queued waking `rph.said`
+   * submissions of `turn` on standing conversations so Pi Durable spawns no follow-up waves.
+   * Returns true where any generation was stopped or queued wave disarmed.
+   */
+  async stopTurnGenerations(turn: string, context: Context, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean> {
+    await this.#recovered;
+    const onlyOwed = options?.only === "owed";
+    const matchesSaid = (data: SaidData, about?: RunAbout): boolean => {
+      if (data.turn !== turn) return false;
+      if (onlyOwed) return data.purpose === "owed" || about?.purpose === "owed" || about?.owed === true;
+      if (options?.excludeJobs === true && data.cause?.job !== undefined) return false;
+      return true;
+    };
+    const matchesAbout = (about: RunAbout | undefined): boolean => {
+      if (about === undefined || about.scope.turn !== turn) return false;
+      if (onlyOwed) return about.purpose === "owed" || about.owed === true;
+      if (options?.excludeJobs === true && about.what === "job") return false;
+      return true;
+    };
+    let stopped = await this.disarmTurnSaid(turn, context, options);
     const inspected = await this.harness.inspect(context);
     const targets = new Set<ConversationId>();
     for (const task of inspected.tasks) {
@@ -1373,20 +1448,20 @@ export class Seat {
       const conv = task.record.conversationId;
       const about = await this.about(conv, context);
       if (options?.excludeJobs === true && about?.what === "job") continue;
-      if (about?.scope.turn === turn) {
+      if (matchesAbout(about)) {
         targets.add(conv);
         continue;
       }
       const live = await this.liveGeneration(conv, context);
       if (live !== undefined) {
         const placed = await this.placedSaidOf(conv, live.inputs, context);
-        if (placed.some((one) => one.data.turn === turn && (options?.excludeJobs !== true || one.data.cause?.job === undefined))) targets.add(conv);
+        if (placed.some((one) => matchesSaid(one.data, about))) targets.add(conv);
       }
     }
-    let stopped = false;
     for (const conv of targets) {
       if (await this.stop(conv, context)) stopped = true;
     }
+    if (targets.size > 0 && (await this.disarmTurnSaid(turn, context, options))) stopped = true;
     return stopped;
   }
 
@@ -1494,11 +1569,13 @@ export class Seat {
     return waiters;
   }
 
-  /** Signals `SAID_UPDATE` (`status`) on any submission in `conversation`'s active run whose `notify` points to a `SAID_REPORTER` before aborting on limit/failure. */
-  async signalRunStatus(conversation: ConversationId, status: "limit" | "failed" | "stopped", words = "", stretch?: string, why?: string, back?: boolean): Promise<void> {
-    const live = await this.liveGeneration(conversation, this.own);
-    if (live === undefined) return;
-    for (const subId of live.inputs) {
+  /** Signals `SAID_UPDATE` (`status`) on specific `rph.said` submissions whose `notify` points to a `SAID_REPORTER`. */
+  async settleSaidSubmissions(
+    submissionIds: readonly SubmissionId[],
+    status: "limit" | "failed" | "stopped",
+    options?: { words?: string; stretch?: string; why?: string; back?: boolean },
+  ): Promise<void> {
+    for (const subId of submissionIds) {
       const sub = await this.submitted(subId);
       if (sub?.notify === undefined) continue;
       await this.harness.signal(
@@ -1508,14 +1585,21 @@ export class Seat {
         {
           action: "status",
           status,
-          words,
-          ...(stretch !== undefined ? { stretch } : {}),
-          ...(why !== undefined && why !== "" ? { why } : {}),
-          ...(back === true ? { back: true } : {}),
+          words: options?.words ?? "",
+          ...(options?.stretch !== undefined ? { stretch: options.stretch } : {}),
+          ...(options?.why !== undefined && options.why !== "" ? { why: options.why } : {}),
+          ...(options?.back === true ? { back: true } : {}),
         },
         this.own,
       );
     }
+  }
+
+  /** Signals `SAID_UPDATE` (`status`) on any submission in `conversation`'s active run whose `notify` points to a `SAID_REPORTER` before aborting on limit/failure. */
+  async signalRunStatus(conversation: ConversationId, status: "limit" | "failed" | "stopped", words = "", stretch?: string, why?: string, back?: boolean): Promise<void> {
+    const live = await this.liveGeneration(conversation, this.own);
+    if (live === undefined) return;
+    await this.settleSaidSubmissions(live.inputs, status, { words, ...(stretch !== undefined ? { stretch } : {}), ...(why !== undefined ? { why } : {}), ...(back === true ? { back: true } : {}) });
   }
 
   /** Waits briefly for any active (non-sleeping) `rph.said` reporter tasks on `conversation` to finish committing late answers. */

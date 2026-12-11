@@ -194,6 +194,8 @@ export interface SessionRecord {
   fromRestart?(): Promise<SubmissionId | undefined>;
   /** Omits entries from this session's conversation context (e.g. off-line items placed by a boundary). */
   omitEntries?(entryIds: readonly EntryId[]): Promise<void>;
+  /** Signals `SAID_UPDATE` (`status`) on dropped/omitted `rph.said` submissions so parked `say(wait: true)` callers wake immediately. */
+  settleSaid?(submissionIds: readonly SubmissionId[], status: "stopped" | "failed" | "limit", options?: { words?: string; why?: string }): Promise<void>;
   /** Aborts a pre-first-request failed/stopped run, omits its placed `rph.said` entries, and re-submits them (waking for retry or passive for waiting). */
   giveBackSaid?(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string; why?: string; back?: boolean }): Promise<void>;
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
@@ -233,8 +235,10 @@ export interface SessionRecords {
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
   /** Opens a key's record, its index made at the first (its chat's database too, which a branched chat begins as a copy of its nearest ancestor's). */
   open(scope: Scope, key: SessionKey): Promise<SessionRecord>;
-  /** Stops the key's piece that a restart or a close left parked in its chat's database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
+  /** Stops the key's piece that a restart or a close left parked in its chat's database (and disarms any queued waking `rph.said` submissions on it), opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
   stopParked(user: string, chat: string, key: SessionKey): Promise<boolean>;
+  /** Disarms queued unplaced waking `rph.said` submissions on `key`'s conversation without blocking on any active generation. */
+  disarmSession?(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Subscribes to newly created unclaimed runs (`pi.live.run.inputs[0]`) on standing conversations (not from restarts). */
   onWake?(listener: (user: string, chat: string, key: SessionKey, runKey: SubmissionId) => void): () => void;
   /** Admits `rph.said` directly to a conversation on the chat's seat (a lead's, a helper's, or `lead:<key>` between runs). */
@@ -275,8 +279,10 @@ export interface SessionRecords {
   holdWork?(user: string, chat: string, key: SessionKey): Promise<{ loops: TeamLoops; release(): void; close(): Promise<void> }>;
   /** Whether Pi Durable's record on the chat's seat holds any live generation, async helper, or queued waking words tagged with `turn`. */
   hasLiveTurnWork?(user: string, chat: string, turn: string): Promise<boolean>;
-  /** Stops every live or parked generation on the chat's seat tagged with `turn` through Pi Durable. */
-  stopTurnParked?(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean }): Promise<boolean>;
+  /** Disarms queued unplaced waking `rph.said` submissions tagged with `turn` on the chat's seat without blocking on any active generation. */
+  disarmTurnSaid?(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean>;
+  /** Stops every live or parked generation on the chat's seat tagged with `turn` through Pi Durable and disarms queued waking `rph.said` waves. */
+  stopTurnParked?(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean>;
   /** Surviving parked run (`fromRestart`) on `standing:<key>` after a restart, if any. */
   standingRestartRun?(user: string, chat: string, key: SessionKey): Promise<SubmissionId | undefined>;
   /** Latest stretch record of `standing:<key>` caused by `jobId`, if any. */
@@ -637,8 +643,8 @@ export interface StandingApi {
   resumeJobStretch?(ask: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[]; signal?: AbortSignal }): Promise<SayAnswer>;
   /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */
   leaveStretch?(user: string, chat: string, key: SessionKey): Promise<boolean>;
-  /** Stops every live or parked standing stretch tagged with `turn` (not non-owed jobs' pieces); with `atNextRequest`, lets in-flight calls finish before stopping. */
-  stopTurn?(user: string, chat: string, turn: string, options?: { atNextRequest?: boolean }): Promise<boolean>;
+  /** Stops live or parked standing stretches tagged with `turn` (all, or only owed work when `only: "owed"`); with `atNextRequest`, lets in-flight calls finish before stopping. */
+  stopTurn?(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean>;
   /** Evicts per-turn in-memory state for a turn that has settled (`4.45`). */
   forgetTurn?(user: string, chat: string, turn: string): void;
   /** The session key of the lead of the turn `scope.turn` (standing lead or open turn-run lead), or the chat's most recent lead if none. */

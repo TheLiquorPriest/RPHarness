@@ -548,7 +548,7 @@ export class StandingRecords implements SessionRecords {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, key);
     // A chat with no database has nothing parked: none is made by looking.
-    if (!existsSync(await placeOf(this.#port, owner))) return false;
+    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
     let held: HeldSeat;
     try {
       held = await this.#seats.hold(owner, this.#settings());
@@ -558,7 +558,32 @@ export class StandingRecords implements SessionRecords {
     }
     try {
       const conversation = await held.seat.find(conversationKey(key), held.seat.own);
-      return conversation !== undefined && (await held.seat.stop(conversation, held.seat.own));
+      if (conversation === undefined) return false;
+      const disarmedBefore = await held.seat.disarmQueuedSaid(conversation, held.seat.own);
+      const stoppedGen = await held.seat.stop(conversation, held.seat.own);
+      const disarmedAfter = stoppedGen ? await held.seat.disarmQueuedSaid(conversation, held.seat.own) : false;
+      return stoppedGen || disarmedBefore || disarmedAfter;
+    } finally {
+      await held.letGo();
+    }
+  }
+
+  /** Disarms queued unplaced waking `rph.said` submissions on `key`'s conversation without blocking on any active generation. */
+  async disarmSession(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    if (this.#seats.ended) return false;
+    const owner = this.#owner(user, chat, key);
+    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
+      throw error;
+    }
+    try {
+      const conversation = await held.seat.find(conversationKey(key), held.seat.own);
+      if (conversation === undefined) return false;
+      return await held.seat.disarmQueuedSaid(conversation, held.seat.own);
     } finally {
       await held.letGo();
     }
@@ -583,11 +608,30 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  /** Stops every live or parked generation on the chat's seat tagged with `turn` through Pi Durable. */
-  async stopTurnParked(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean }): Promise<boolean> {
+  /** Disarms queued unplaced waking `rph.said` submissions tagged with `turn` on the chat's seat without blocking on active generations. */
+  async disarmTurnSaid(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean> {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, "_");
-    if (!existsSync(await placeOf(this.#port, owner))) return false;
+    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
+      throw error;
+    }
+    try {
+      return await held.seat.disarmTurnSaid(turn, held.seat.own, options);
+    } finally {
+      await held.letGo();
+    }
+  }
+
+  /** Stops every live or parked generation on the chat's seat tagged with `turn` through Pi Durable and disarms queued waking `rph.said` waves. */
+  async stopTurnParked(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean> {
+    if (this.#seats.ended) return false;
+    const owner = this.#owner(user, chat, "_");
+    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
     let held: HeldSeat;
     try {
       held = await this.#seats.hold(owner, this.#settings());
@@ -1382,6 +1426,13 @@ class StandingRecord implements SessionRecord {
     });
   }
 
+  async settleSaid(submissionIds: readonly SubmissionId[], status: "stopped" | "failed" | "limit", options?: { words?: string; why?: string }): Promise<void> {
+    if (submissionIds.length === 0) return;
+    await this.#use(async (seat) => {
+      await seat.settleSaidSubmissions(submissionIds, status, options);
+    });
+  }
+
   async giveBackSaid(runKey: SubmissionId, entryIds: readonly EntryId[], items: readonly { data: SaidData; wake: boolean }[], end?: { status: StretchStatus; words: string; stretch: string; why?: string; back?: boolean }): Promise<void> {
     await this.#use(async (seat) => {
       const conv = await this.#ensureConversation(seat);
@@ -1447,7 +1498,7 @@ class StandingRecord implements SessionRecord {
         await seat.admitSaid(conv, data, { passive: !wake, requestId: `retry:${crypto.randomUUID()}`, ...(notify !== undefined ? { notify } : {}), standalone: true });
       }
       for (const one of existing) {
-        await seat.admitSaid(conv, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
+        await seat.admitSaid(conv, one.data, { passive: !one.startsRun, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
       }
     });
   }

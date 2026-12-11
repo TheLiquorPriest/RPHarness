@@ -1044,7 +1044,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     const goesOn = ask.goOn === undefined ? undefined : { work: true };
     // While the open of the chat's database carries its earlier databases, the job says how far it is, on its trace.
     const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress: CarryProgress) => trace.event(asJob, ask.parent, { kind: "carry", ...progress })) : () => undefined;
-    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob })).finally(unwatch).catch(async (error: unknown) => {
+    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob, ...(ask.call.for !== undefined ? { purpose: ask.call.for } : {}), ...(ask.owed === true ? { owed: true as const } : {}) })).finally(unwatch).catch(async (error: unknown) => {
       if (env.durable === undefined) throw error;
       const words = error instanceof Error ? error.message : String(error);
       if (scope.chat !== undefined) env.log.error("The database of the job's chat could not be opened; the job's agents run on a seat in memory.", { job: ask.id, chat: scope.chat, error: words });

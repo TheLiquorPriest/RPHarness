@@ -2,6 +2,20 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.09 (patch of "Michel Delving", alpha), 11 Dec 2026
+
+**Mended**
+
+- Standing sessions that batch an older unplaced inbox item with a newer child turn's waking words now anchor their chat-line check and waking cause on the newest active standing-lead waiter or waking item rather than the oldest item, preventing live child turns and waited calls (`say` with `wait: true`) from being dropped as off-path.
+- Dropped, off-path, stopped, or failed standing-generation items now always settle pending standing-lead waiters and parked `say` (`wait: true`) callers immediately instead of leaving turns or agents blocked indefinitely.
+- Standing-lead turns now race their wait against the turn's halt signal so stopping a turn or hitting its time limit exits promptly even while the standing lead's piece is still queued behind earlier work.
+- `LiveApi.stopTurn` now stops standing work in both owed-only (`only: "owed"`) and full-turn stop modes, halts turn-spawned jobs alongside standing stretches on a full stop without waking the lead with a failure notice, and disarms queued waking inbox waves before and after stopping active generations.
+- `LiveApi.stopSession` now clears queued waking items and disarms queued inbox waves on the session even while an active stretch is running, settling any parked `say` (`wait: true`) waiters and bringing the session completely to rest with zero follow-up stretches.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.08 (patch of "Michel Delving", alpha), 11 Dec 2026
 
 **Mended**

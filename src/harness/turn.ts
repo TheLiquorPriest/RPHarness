@@ -2027,13 +2027,24 @@ export class Turn {
     const lastAny = req.prompt.at(-1);
     const turnText = (lastUser !== undefined ? promptText(lastUser) : lastAny !== undefined ? promptText(lastAny) : req.asked?.join("\n") ?? "").trim() || req.kind;
     const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause, ...(req.purpose !== undefined ? { purpose: req.purpose } : {}) });
-    const winner = await Promise.race([
-      this.#releasedSignal.promise.then(() => ({ kind: "released" as const })),
-      woke.done.then((end) => ({ kind: "ended" as const, end })),
-    ]);
+    const halt = Promise.withResolvers<{ kind: "halt" }>();
+    const onHalt = (): void => halt.resolve({ kind: "halt" });
+    if (this.#halt.signal.aborted) halt.resolve({ kind: "halt" });
+    else this.#halt.signal.addEventListener("abort", onHalt, { once: true });
+    let winner: { kind: "released" } | { kind: "ended"; end: Awaited<typeof woke.done> } | { kind: "halt" };
+    try {
+      winner = await Promise.race([
+        this.#releasedSignal.promise.then(() => ({ kind: "released" as const })),
+        woke.done.then((end) => ({ kind: "ended" as const, end })),
+        halt.promise,
+      ]);
+    } finally {
+      this.#halt.signal.removeEventListener("abort", onHalt);
+    }
     await this.#judges?.settled();
     await keepMemory(this.#c.sessions.of(scope), env, scope, rules.memory(), new Set(pathTurns(loaded.log, loaded.log.tip(scope.turn) ?? null).map((turn) => turn.entry.turn)));
     if (winner.kind === "released" || this.#desk.released) return this.#outcome({ status: "released" });
+    if (winner.kind === "halt") return this.#timeUp !== undefined ? this.#outcome({ status: "limit", limit: this.#timeUp }) : this.#outcome({ status: "stopped" });
     const { end } = winner;
     if (end.status === "limit") return this.#outcome({ status: "limit", ...(end.limit !== undefined ? { limit: end.limit } : {}) });
     if (end.status === "stopped") return this.#outcome({ status: "stopped" });

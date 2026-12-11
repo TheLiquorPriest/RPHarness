@@ -100,7 +100,7 @@ test("4.48 (a): a non-lead standing session piece tagged with the open turn writ
         standing: true,
         writer: "narrator",
         tools: ["write_reply", "reply_release"],
-        permissions: 'reply:\n  release: "yes"\n',
+        permissions: 'windows:\n  reply: "write"\nreply:\n  release: "yes"\n',
         body: "Fixture keeper: you write and release the reply.",
       }),
       ...folderAgent("watcher", {
@@ -557,7 +557,7 @@ test("4.48 (d): referee with own-table permissions pauses, resumes, and stops a 
     files: {
       ...folderAgent("referee", {
         tools: ["window", "say", "listen", "session"],
-        permissions: 'speak:\n  "@mara": "yes"\nsessions:\n  read: "own-table"\n  pause: "own-table"\n  stop: "own-table"\n  tidy: "no"\n',
+        permissions: 'speak:\n  "@mara": "yes"\nwindows:\n  duel: "write"\nsessions:\n  read: "own-table"\n  pause: "own-table"\n  stop: "own-table"\n  tidy: "no"\n',
         body: "Fixture referee: you hold the table.",
       }),
       ".agents/mara.md": standingDef("mara", { tools: "hold_one, hold_two" }),

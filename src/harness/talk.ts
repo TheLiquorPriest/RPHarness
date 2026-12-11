@@ -165,7 +165,7 @@ export class Talks {
    * `sink`; or, where the thread's agent is at work, a message into that work as `talk.whileBusy`
    * says, settled once it is stored.
    */
-  async talk(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal): Promise<void> {
+  async talk(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }): Promise<void> {
     const key = threadKey(scope);
     await this.#written(scope, agent, message);
     for (;;) {
@@ -193,7 +193,7 @@ export class Talks {
     }
     const thread: Thread = { made: made.promise, done: done.promise, stop };
     this.#threads.set(key, thread);
-    const run = this.#run(scope, agent, message, sink, thread, made.resolve).finally(() => {
+    const run = this.#run(scope, agent, message, sink, thread, made.resolve, options?.purpose).finally(() => {
       made.resolve();
       if (this.#threads.get(key) === thread) this.#threads.delete(key);
       done.resolve();
@@ -238,7 +238,7 @@ export class Talks {
     });
   }
 
-  async #run(scope: RunScope, agent: string, message: string, sink: ReplySink, thread: Thread, made: () => void): Promise<void> {
+  async #run(scope: RunScope, agent: string, message: string, sink: ReplySink, thread: Thread, made: () => void, purpose?: string): Promise<void> {
     const { core, seats } = this.#d;
     const { env } = core;
     await this.#d.starting(scope.user);
@@ -282,7 +282,7 @@ export class Talks {
       thread.stored = () => seat.queued(conversation, context);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       await seat.give(conversation, userMessage(message, env.clock.now()), context);
-      if ((await guidance.definition(agent)) === undefined) {
+      if ((await guidance.definition(agent, { ways: ["talk"], ...(purpose !== undefined ? { purpose } : {}) })) === undefined) {
         sink.error({ code: "no-definition", agent });
         return;
       }
@@ -292,7 +292,7 @@ export class Talks {
       const untold = held.untold?.() ?? [];
       const goesOn = (): boolean => !thread.stop.signal.aborted && thread.left !== true;
       while (answer !== undefined && goesOn()) {
-        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0), carried.splice(0));
+        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0), carried.splice(0), purpose);
         answer = worked && goesOn() && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
@@ -303,7 +303,7 @@ export class Talks {
   }
 
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
-  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[], carried: CarryProgress[]): Promise<boolean> {
+  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[], carried: CarryProgress[], purpose?: string): Promise<boolean> {
     const { core } = this.#d;
     const id = core.ids();
     const loop = await seat.loop(conversation, { fresh: false }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
@@ -320,7 +320,7 @@ export class Talks {
         opening.now = now;
       },
     };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(scope.session), memory, opened, ...(untold.length > 0 ? { untold } : {}), ...(carried.length > 0 ? { carried } : {}) } });
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(scope.session), memory, opened, ...(untold.length > 0 ? { untold } : {}), ...(carried.length > 0 ? { carried } : {}), ...(purpose !== undefined ? { purpose } : {}) } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });

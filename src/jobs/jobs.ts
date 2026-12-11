@@ -22,7 +22,7 @@
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, OwedStart, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import type { SayAnswer, SessionKey } from "../standing/api";
-import { givenFor, loadGuidance, mayStart, permittedNames, purposeFields } from "../files";
+import { givenFor, loadGuidance, permittedNames, purposeFields, startPermission } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
 import { type ConnectionCounts, jobCountsFor, readSettings, type Settings } from "../harness/settings";
@@ -64,6 +64,8 @@ interface Live {
   connections: { key: string; atOnce?: number }[];
   /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`, `PreparedJob.atOnce`), where they set it. */
   ofDefinition?: number;
+  /** Optional host per-purpose concurrency bound (`Environment.jobBound`, `PreparedJob.purposeBound`). */
+  purposeBound?: { group: string; atOnce: number };
   /** The point at which it asks the owner whether to go on, in tokens as `JobLimits.askAt` counts them; none once he answered that it asks no more. */
   askAt?: number;
   /** Stops its run; the state it ends in is the reason's. */
@@ -183,9 +185,14 @@ export class Jobs implements JobsApi, JobsWork {
       // A definition named by a name that moved is the new one. A definition's `start` (a whole file's `starts:`) names the profiles its agent may start, a job's agent among them; a whole file without the line, any.
       const moved: DelegateCall = { ...found.asked, agent: (await guidance.moved()).definition(found.asked.agent) };
       const own = await guidance.definition(ctx.agent.definition);
-      if (own !== undefined && !mayStart(own, moved.agent)) {
+      const perm = own === undefined ? { allowed: true } : startPermission(own, moved.agent);
+      if (!perm.allowed) {
         run.started -= 1;
-        const starts = permittedNames(own, "start");
+        if (perm.closed !== undefined) {
+          const delegation = lines(await guidance.as(ctx.agent.definition).part("delegation"));
+          return answer(delegation?.line("not_allowed", { agent: moved.agent, closed: true, file: perm.closed.path, level: perm.closed.level }), true);
+        }
+        const starts = own === undefined ? [] : permittedNames(own, "start");
         return answer(part?.line("not_allowed", { agent: moved.agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }), true);
       }
       const { limits } = found;
@@ -222,7 +229,7 @@ export class Jobs implements JobsApi, JobsWork {
     const { view } = begun;
     const started = answer(part?.line("started", { job: view.id, agent: view.agent, ...(view.state === "queued" ? { queued: true } : {}) }));
     // A purpose its definition does not have is a line after the answer: its agent was handed its `given:`.
-    const definition = view.for === undefined ? undefined : await guidance.definition(view.agent);
+    const definition = view.for === undefined ? undefined : await guidance.definition(view.agent, { ways: ["job"], purpose: view.for });
     const unknown = definition !== undefined && view.for !== undefined && givenFor(definition, view.for).unknown ? part?.line("no_purpose", { agent: view.agent, ...purposeFields(definition, view.for) }) : undefined;
     // Each name nobody could find is one line after the answer, as `delegate` reports one.
     const missing = (view.missing ?? []).map((ref) => part?.line("missing", { agent: view.agent, ref }));
@@ -884,11 +891,13 @@ export class Jobs implements JobsApi, JobsWork {
   #enqueue(view: JobView, prepared: PreparedJob, own: readonly ConnectionCounts[]): Live {
     const { promise, resolve } = Promise.withResolvers<JobView>();
     const ofDefinition = prepared.atOnce;
+    const purposeBound = prepared.purposeBound;
     const live: Live = {
       view,
       prepared,
       connections: own.map(({ key, counts }) => ({ key, ...(counts.atOnce !== undefined ? { atOnce: counts.atOnce } : {}) })),
       ...(ofDefinition !== undefined ? { ofDefinition } : {}),
+      ...(purposeBound !== undefined ? { purposeBound } : {}),
       ...(view.limits?.askAt !== undefined ? { askAt: view.limits.askAt } : {}),
       controller: new AbortController(),
       done: promise,
@@ -942,7 +951,10 @@ export class Jobs implements JobsApi, JobsWork {
       // One piece per standing session at a time (4.45 (c)).
       if (live.view.key !== undefined && running.some((other) => other.view.scope.chat === live.view.scope.chat && other.view.key === live.view.key)) continue;
       const full = live.connections.some(({ key, atOnce }) => atOnce !== undefined && running.filter((other) => other.connections.some((c) => c.key === key)).length >= atOnce);
-      if (full || (live.ofDefinition !== undefined && running.filter((other) => other.view.agent === live.view.agent).length >= live.ofDefinition)) continue;
+      const groupFull =
+        live.purposeBound !== undefined &&
+        running.filter((other) => other.view.scope.chat === live.view.scope.chat && other.purposeBound?.group === live.purposeBound!.group).length >= live.purposeBound.atOnce;
+      if (full || groupFull || (live.ofDefinition !== undefined && running.filter((other) => other.view.agent === live.view.agent).length >= live.ofDefinition)) continue;
       this.#queue.splice(this.#queue.indexOf(live), 1);
       this.#run(live);
     }

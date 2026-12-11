@@ -24,7 +24,8 @@ import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { AttachMoment, CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleasedPart, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, type PiCacheTarget, PROMPT_MAP_KEY, readCached, standing as legacyStandingCache } from "../sessions/cache";
-import { createFacts, loadGuidance, type PartFields } from "../files";
+import { canUseTool, createFacts, filterPermittedTools, loadGuidance, type PartFields, rightState, windowRight } from "../files";
+import { noteGeneralRun, type RecordGeneralRun } from "./general-runs";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
 import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
@@ -353,6 +354,8 @@ export interface TurnCore {
   windows?: ProcessWindows;
   /** The ratio each connection's own reports show, every count of the turn's agents' is made at; none: every count is at `tokens.charsPerToken`. */
   ratios?: Ratios;
+  /** Records runs that fell back to general keys for `DefinitionsApi.generalRuns`. */
+  recordGeneralRun?: RecordGeneralRun;
 }
 
 /**
@@ -529,6 +532,8 @@ export class Turn {
   /** How each agent of the turn is made: its gate, its kept requests, its transcript. */
   #runs: AgentRuns | undefined;
   #opening: Opening | undefined;
+  /** The scenario (`RunAs`) the turn's lead is resolved under. */
+  #leadRun: RunAs = {};
   /** The turn's prompt, its parts named (§4.8): what `prompt`, a `prompt:` name and the views read. */
   #prompt: TurnPrompt | undefined;
   /** The views of the prompt being written in the turn's folder, alongside the lead's run (§10.1). */
@@ -1005,7 +1010,7 @@ export class Turn {
       Object.assign(this.#lead, { definition: named, key: named });
     }
     const req = this.#req;
-    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote] = await Promise.race([stoppedBy(this.#halt.signal), Promise.all([
+    const [settings, places, initialDef, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote] = await Promise.race([stoppedBy(this.#halt.signal), Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
       guidance.definition(req.lead),
@@ -1018,6 +1023,20 @@ export class Turn {
       guidance.part("carried"),
       guidance.part("role-note"),
     ])]);
+    this.#leadRun = {
+      ...(initialDef?.standing === true ? { session: req.lead, ways: ["session"] as const } : {}),
+      ...(req.purpose !== undefined ? { purpose: req.purpose } : {}),
+    };
+    const definition = Object.keys(this.#leadRun).length === 0 ? initialDef : await guidance.definition(req.lead, this.#leadRun);
+    if (definition !== undefined && definition.standing !== true) {
+      noteGeneralRun(definition, this.#leadRun, {
+        scope,
+        at: env.clock.now(),
+        startedBy: "user",
+        log: env.log,
+        ...(this.#c.recordGeneralRun !== undefined ? { record: this.#c.recordGeneralRun } : {}),
+      });
+    }
     this.#settings = settings;
     // Its definition's lane and tier on the lead's ref, before its first record.
     Object.assign(this.#lead, laneOf(definition));
@@ -1056,6 +1075,10 @@ export class Turn {
         ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}),
         moves,
         earlierTurns: () => this.#earlierTurns(),
+        windowRight: async (agent, name) => {
+          const def = await guidance.definition(agent.definition, this.#runOf(agent));
+          return def === undefined ? undefined : windowRight(def, name);
+        },
       },
       async () => {
         const layout = template(await guidance.part("window-kept"));
@@ -1092,6 +1115,11 @@ export class Turn {
           ...(this.#seat !== undefined ? { seat: this.#seat.seat } : {}),
           ...(this.#conversation !== undefined ? { conversationId: this.#conversation } : {}),
         });
+      },
+      resolveRight: async (agent, tool) => {
+        if (tool.right === undefined) return undefined;
+        const def = await guidance.definition(agent.definition, this.#runOf(agent));
+        return def === undefined ? undefined : rightState(def, tool.right, { ...(this.#registry !== undefined ? { registry: this.#registry } : {}), tool, played: agent.plays !== undefined });
       },
     });
     // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the session is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
@@ -1241,7 +1269,7 @@ export class Turn {
       },
       // Whether a rule that interrupts stops the agent's call, by its connection's setting (`remind` reminds instead).
       stops: async (agent) => {
-        const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition);
+        const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition, this.#runOf(agent));
         // The lead and every agent it started, in the general run: the turn runs no standing session's piece.
         return interruptFor(settings, own === undefined ? { id: null, name: null } : (await this.#means(guidance, own.name)).connection) === "stop";
       },
@@ -1328,6 +1356,8 @@ export class Turn {
       shared,
       cause: () => this.#cause,
       ...(this.#c.jobs.oweFor !== undefined ? { oweFor: (call, ctx) => this.#c.jobs.oweFor!(call, ctx) } : {}),
+      registry: { all: () => this.#registry?.all() ?? [] },
+      ...(this.#c.recordGeneralRun !== undefined ? { recordGeneralRun: this.#c.recordGeneralRun } : {}),
     };
     const team = new Team(teamDeps);
     this.#team = team;
@@ -1341,8 +1371,8 @@ export class Turn {
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
 
-    // The lead runs in the general run, or its standing session's run where it stands: on its own connection, model and effort, held to its own limits, with its own sampling.
-    const leadMeans = await this.#means(guidance, definition.name, this.#standingLead !== undefined ? { session: this.#standingLead.key, ways: ["session"] } : {});
+    // The lead runs in its scenario (`#leadRun`): on its own connection, model and effort, held to its own limits, with its own sampling.
+    const leadMeans = await this.#means(guidance, definition.name, this.#leadRun);
     const { connection } = leadMeans;
     const judges = new Judges({
       env,
@@ -1375,13 +1405,13 @@ export class Turn {
     let openingUpdated = false;
     let currentLeadBlock: OpeningBlock | undefined;
     if (opening === undefined) {
-      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
+      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice, run: this.#leadRun });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       await this.#c.sessionStore.recordOpening(this.#seat.seat, scope, req.lead, opening as unknown as JsonObject);
     } else {
       const [nowTools, sameToolsBlock] = await Promise.all([
-        worded(registry.hold(definition.tools).tools, guidance.as(definition.name)),
+        worded(filterPermittedTools(registry.hold(definition.tools).tools, definition, { registry, played: this.#lead.plays !== undefined }), guidance.as(definition.name)),
         this.#leadBlock(guidance, definition, template(contract), opening),
       ]);
       const nowOwn = await ownFolderOf(this.#env.files, this.scope, this.#lead, nowTools);
@@ -1395,6 +1425,7 @@ export class Turn {
         skills: definition.skills,
         ...(contract !== undefined ? { contract: { part: template(contract)!, form: opening.form } } : {}),
         ...(nowOwn !== undefined ? { own: nowOwn } : {}),
+        run: this.#leadRun,
       });
       const measured = openingChangedShare(opening, nowBlock, nowTools.map(toToolDeclaration), this.#opensAt);
       const sameChange = guidanceChange(opening, sameToolsBlock);
@@ -1402,7 +1433,7 @@ export class Turn {
       const keptDeclared = opening.declared;
       const ownToolRevoked = opening.snapshot.parts.some((p) => p.part.startsWith("tools/") && Object.hasOwn(keptDeclared, p.part.slice("tools/".length)) && !registry.has(p.part.slice("tools/".length)));
       if (ownToolRevoked || shouldRemakeOpening(settings.sessions.openingChangedShare, measured)) {
-        const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
+        const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice, run: this.#leadRun });
         if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
         opening = opened;
         await this.#c.sessionStore.recordOpening(this.#seat.seat, scope, req.lead, opening as unknown as JsonObject);
@@ -1473,7 +1504,8 @@ export class Turn {
     const at = env.clock.now();
     // Its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
     const ratio = leadRatio();
-    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states);
+    const leadCanUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { registry, played: this.#lead.plays !== undefined });
+    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states, leadCanUse);
     const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0], (name) => leavesOf(guidance.as(this.#lead.definition), name)));
     const messages: Message[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
@@ -1526,7 +1558,7 @@ export class Turn {
     }
     // Every other name the lead is given, found as a sub-agent's is, and each file pinned for it, read
     // whole now, at each run's start (R-174): after the briefing, outside the cached front.
-    const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log))];
+    const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log, this.#leadRun))];
     let givenFound: readonly HandedText[] = [];
     let givenMessage: Message | undefined;
     if (wanted.length > 0) {
@@ -1955,7 +1987,7 @@ export class Turn {
     const lastUser = req.prompt.findLast((message) => message.role === "user");
     const lastAny = req.prompt.at(-1);
     const turnText = (lastUser !== undefined ? promptText(lastUser) : lastAny !== undefined ? promptText(lastAny) : req.asked?.join("\n") ?? "").trim() || req.kind;
-    const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause });
+    const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause, ...(req.purpose !== undefined ? { purpose: req.purpose } : {}) });
     const winner = await Promise.race([
       this.#releasedSignal.promise.then(() => ({ kind: "released" as const })),
       woke.done.then((end) => ({ kind: "ended" as const, end })),
@@ -2062,6 +2094,7 @@ export class Turn {
       skills: definition.skills,
       ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
       ...(own !== undefined ? { own } : {}),
+      run: this.#leadRun,
     });
   }
 
@@ -2318,8 +2351,8 @@ export class Turn {
       member: (who) => this.#c.standing.member(this.scope, who),
       loreKept: (id) => this.#loreKept(id),
       skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
-      // The lead's run is the general one; each agent the team made, the one it was made for.
-      runOf: (agent) => this.#team?.runOf(agent.id) ?? {},
+      // The lead's run is its scenario (`#leadRun`); each agent the team made, the one it was made for.
+      runOf: (agent) => this.#runOf(agent),
       workflows: {
         traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
         handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
@@ -2329,7 +2362,7 @@ export class Turn {
           const parsed = lines(await guidance.part("session"));
           return (name, fields) => parsed?.line(name, fields);
         },
-        definition: (name) => guidance.definition(name),
+        definition: (name, agent) => guidance.definition(name, agent !== undefined ? this.#runOf(agent) : undefined),
         resolve: (scope, definition, plays) => this.#c.standing.resolve({ ...scope, chat: scope.chat ?? this.scope.chat }, definition, plays),
         ...(this.#shared?.ownsMember !== undefined ? { ownsMember: (caller, targetKey) => this.#shared!.ownsMember!(caller, targetKey) } : {}),
         holding: (scope, targetKey) => this.#c.standing.holding(scope.user, scope.chat ?? this.scope.chat, targetKey),
@@ -2426,15 +2459,22 @@ export class Turn {
    * the session. A definition that keeps the reply tools from its agent names their family in
    * `out_of_reach:`, as it does any family (§10.6, Appendix C).
    */
+  /** The scenario (`RunAs`) an agent of this turn runs under. */
+  #runOf(agent: AgentRef): RunAs {
+    return agent.id === this.#lead.id ? this.#leadRun : (this.#team?.runOf(agent.id) ?? {});
+  }
+
   async #reach(agent: AgentRef): Promise<AgentReach> {
     const opening = this.#opening;
     const lead = agent.id === this.#lead.id ? opening : undefined;
-    const definition = lead === undefined ? await this.#guidance?.definition(agent.definition) : undefined;
+    const definition = lead === undefined ? await this.#guidance?.definition(agent.definition, this.#runOf(agent)) : undefined;
     const fixed = lead?.tools ?? definition?.tools ?? [];
     const outOfReach = lead?.outOfReach ?? definition?.outOfReach ?? [];
     const states = lead !== undefined ? lead.states : definition?.toolStates;
     const tools = this.#registry?.all() ?? [];
-    return { tools, fixed, outOfReach, ...(states !== undefined ? { states } : {}) };
+    // For the lead, right-closed tools at session open are frozen into `opening.states`, while live revocations are refused by `TurnGate` with `not_held`.
+    const canUse = lead !== undefined || definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(this.#registry !== undefined ? { registry: this.#registry } : {}), played: agent.plays !== undefined });
+    return { tools, fixed, outOfReach, ...(states !== undefined ? { states } : {}), ...(canUse !== undefined ? { canUse } : {}) };
   }
 
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */
@@ -3001,7 +3041,7 @@ export class Turn {
     const replyMoment = { part, ...(call.beats !== undefined ? { beats: call.beats } : {}) };
     // Resolve who writes before checking concurrency slots when needed for error wording.
     const writerNameForBusy = async (): Promise<string> =>
-      this.#writer?.ref.definition ?? this.#standingWriter?.definition.name ?? (guidance === undefined ? "" : ((await guidance.definition(ctx.agent.definition))?.writer ?? ""));
+      this.#writer?.ref.definition ?? this.#standingWriter?.definition.name ?? (guidance === undefined ? "" : ((await guidance.definition(ctx.agent.definition, this.#runOf(ctx.agent)))?.writer ?? ""));
     if (partsAtOnce <= 1) {
       // The turn's writer, where one was made and has not ended: a stretch of its work under way is not set going again.
       const kept = this.#writer !== undefined && this.#team?.gone(this.#writer.ref.id) !== true ? this.#writer : undefined;
@@ -3055,11 +3095,12 @@ export class Turn {
         ref = { id: this.#c.ids(), definition: fresh.name, parent: ctx.agent.id, ...laneOf(fresh) };
       } else {
         // Who writes is in the definitions (§10.6): the writer the caller's own definition names; code names none of its own.
-        const writer = guidance === undefined ? undefined : (await guidance.definition(ctx.agent.definition))?.writer;
-        const definition = writer === undefined || guidance === undefined ? undefined : await guidance.definition(writer);
+        const writer = guidance === undefined ? undefined : (await guidance.definition(ctx.agent.definition, this.#runOf(ctx.agent)))?.writer;
+        const writerRun: RunAs = { ways: ["helper"] };
+        const definition = writer === undefined || guidance === undefined ? undefined : await guidance.definition(writer, writerRun);
         if (writer === undefined || guidance === undefined || definition === undefined) {
           // Why there is none, for the file's line to say: none is named, or the one named is missing, switched off or broken.
-          const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer)).entries.find((entry) => entry.kind === "definition")?.left;
+          const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer, { run: writerRun })).entries.find((entry) => entry.kind === "definition")?.left;
           return answer(words("no_writer", { ...(writer !== undefined ? { writer } : {}), ...(left !== undefined ? { [left]: true } : {}) }), true);
         }
         // A writer that stands is the chat's session (RPH 4.1), where the host keeps standing sessions: each call is words said to it.
@@ -3306,14 +3347,16 @@ export class Turn {
     const req = this.#req;
     const name = definition.name;
     const session = this.#c.ids();
+    const writerRun: RunAs = { ways: ["helper"] };
     const held = this.#registry?.hold(definition.tools) ?? { tools: [], missing: [] };
-    // Its tools as its definition words them.
-    const tools = await worded(held.tools, guidance.as(name));
+    // Its tools as its definition words them, filtered by its rights.
+    const permitted = filterPermittedTools(held.tools, definition, { ...(this.#registry !== undefined ? { registry: this.#registry } : {}), played: ref.plays !== undefined });
+    const tools = await worded(permitted, guidance.as(name));
     // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others), naming its own folder where its host gives it one.
     const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
-    // The writer runs in the general run, with no sampling of its own: the preset's comes by its settings.
-    const means = await this.#means(guidance, name);
-    const block = await openingOf({ guidance, agent: name, definition, tools, ratio: ratioOn(callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), means.connection.label), isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
+    // The writer runs as a helper, with no sampling of its own: the preset's comes by its settings.
+    const means = await this.#means(guidance, name, writerRun);
+    const block = await openingOf({ guidance, agent: name, definition, tools, ratio: ratioOn(callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), means.connection.label), isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}), run: writerRun });
     const { connection } = means;
     const model = await this.#c.models.agentModel(connection.choice);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
@@ -3327,7 +3370,8 @@ export class Turn {
     const counted = (): number => this.#trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const ratio = counted();
     // What it reaches through tool_use, judged as a sub-agent's is: by its fixed list, what is out of its reach, and its definition's tool states.
-    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0], definition.toolStates);
+    const writerCanUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(this.#registry !== undefined ? { registry: this.#registry } : {}), played: ref.plays !== undefined });
+    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0], definition.toolStates, writerCanUse);
     const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<Message, number>();
@@ -3353,7 +3397,7 @@ export class Turn {
     const writerOpening = { first: !givesPrompt || promptContext.length === 0, baseline: block.sections };
     // Everything else its definition's `given:` names but its own blocks (the prompt, the brief), and
     // each file pinned for it, read whole now, as a sub-agent's run is handed them (R-174).
-    const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item.replaceAll("<part>", start.replyMoment.part), from: "definition" as const })), ...(await pinsOf(guidance, name, env.log))];
+    const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item.replaceAll("<part>", start.replyMoment.part), from: "definition" as const })), ...(await pinsOf(guidance, name, env.log, writerRun))];
     let givenFound: readonly NamedText[] = [];
     if (wanted.length > 0) {
       const found = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance, this.#reading()), undefined, { task: start.briefText, reply: start.replyMoment });
@@ -3540,6 +3584,10 @@ export class Turn {
    */
   async #editPart(call: EditCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const words = this.#words;
+    if (ctx.right === "lent") {
+      const role = this.#shared?.role(ctx.agent, "reply");
+      if (role !== "owner" && role !== "writer") return answer(words("not_held", { tool: "reply_edit" }), true);
+    }
     if (this.#desk.released || (this.#desk.taken && this.#desk.form !== "narrator")) return answer(words("second_reply"), true);
     if (!isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const draft = this.#draft;

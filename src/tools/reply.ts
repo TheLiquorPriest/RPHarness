@@ -59,6 +59,7 @@ export function writeReply(work: ReplyWork, own: ToolText | undefined, parallel 
     name: "write_reply",
     family: REPLY_FAMILY,
     tier: "read",
+    right: "windows.reply",
     description: own?.description ?? "",
     parameters: argumentsOf({ brief: { type: "string" }, part: { type: "string" }, beats: { type: "array", items: { type: "string" } }, attach: { type: "array", items: { type: "string" } }, live: { type: "boolean" } }, ["brief"], own),
     // At `reply.partsAtOnce === 1`, one writer writes parts sequentially; above 1, distinct parts may run concurrently.
@@ -87,6 +88,7 @@ export function replyEdit(work: ReplyWork, own: ToolText | undefined): OwnTool {
     name: "reply_edit",
     family: REPLY_FAMILY,
     tier: "read",
+    right: "reply.mend",
     description: own?.description ?? "",
     parameters: argumentsOf({ part: { type: "string" }, old: { type: "string" }, new: { type: "string" }, all: { type: "boolean" }, text: { type: "string" } }, ["part"], own),
     sequential: true,
@@ -103,6 +105,7 @@ export function replyRelease(work: ReplyWork, own: ToolText | undefined): OwnToo
     name: "reply_release",
     family: REPLY_FAMILY,
     tier: "read",
+    right: "reply.release",
     description: own?.description ?? "",
     parameters: argumentsOf({ path: { type: "string" }, through: { type: "string" } }, [], own),
     sequential: true,

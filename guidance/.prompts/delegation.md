@@ -10,8 +10,8 @@ limit_floor: {{agent}} stopped before it answered: of its limit of {{max}} on {{
 failed: {{agent}} could not go on: {{#model}}a call to its model failed{{/model}}{{^model}}the system that runs it failed{{/model}}.
 missing: {{agent}} was not given {{ref}}: it could not be found.
 missing_window: {{agent}} was not given {{ref}}: there is no shared window of that name, or {{agent}} is not a member who may read it.
-withheld: {{agent}} was not given {{ref}}: you play a character, and hand on only what you hold or could read yourself.
-no_purpose: {{agent}} has no purpose {{for}}{{#listed}}: its purposes are {{purposes}}{{/listed}}{{^listed}}: its definition names none{{/listed}}. It was handed what its definition gives a start that names no purpose.
+withheld: {{agent}} was not given {{ref}}: you play a person, and hand on only what you hold or could read yourself.
+no_purpose: {{agent}} has no purpose {{for}}{{#listed}}: its purposes are {{purposes}}{{/listed}}{{^listed}}: its own files name none{{/listed}}. It was handed what its files give a start that names no purpose.
 no_agent: There is no agent definition named {{agent}}.
 no_model: {{agent}} was not started: there is no model for it to run on.
 no_handle: No agent you started this turn goes by {{agent}}.
@@ -26,7 +26,7 @@ nobody_to_ask: There is no one above you to ask.
 preview: Nobody was started. {{agent}}{{#for}}, started for {{for}},{{/for}} would be handed {{tokens}} tokens of what it is given by name.{{#unknown}} It has no purpose {{for}}{{#listed}} (its purposes are {{purposes}}){{/listed}}, so it would be handed what its definition gives a start that names no purpose.{{/unknown}}
 preview_item: {{ref}}: {{tokens}} tokens, {{#definition}}named by its definition{{/definition}}{{#caller}}added by you{{/caller}}{{#pin}}pinned for it by the player{{/pin}}.
 preview_missing: {{ref}}: it could not be found, so it would not be handed over.
-preview_withheld: {{ref}}: it would not be handed over, since you play a character and hand on only what you hold or could read yourself.
+preview_withheld: {{ref}}: it would not be handed over, since you play a person and hand on only what you hold or could read yourself.
 preview_left: {{ref}}: its definition names it, and you leave it out.
 chat_message: #{{index}} {{name}}{{#hidden}} (hidden){{/hidden}}{{#summarized}} (summarized){{/summarized}}{{#outside_story}} (outside the story){{/outside_story}}: {{text}}
 lore_entry: {{title}} ({{source}})
@@ -43,7 +43,7 @@ piece_heading: ## {{agent}}{{#name}} ({{name}}){{/name}}
 piece_not_started: {{#name}}{{name}}: {{/name}}{{why}}
 piece_stopped: {{#name}}{{name}}: {{/name}}{{agent}} was stopped before it started.
 piece_session: {{agent}}{{#name}} ({{name}}){{/name}} answered from its own continuing session.{{#file}} Its whole answer is lines {{from}} to {{to}} of {{file}}, {{tokens}} tokens{{#cut}}; its first {{shown}} follow{{/cut}}.{{/file}}
-not_allowed: {{agent}} was not started: you may start {{#listed}}{{starts}}{{/listed}}{{^listed}}no agent{{/listed}}.
+not_allowed: {{agent}} was not started: {{#closed}}the player has closed whom you may start, in {{file}}{{#level}} ({{level}}){{/level}}{{/closed}}{{^closed}}you may start {{#listed}}{{starts}}{{/listed}}{{^listed}}no agent{{/listed}}{{/closed}}.
 fork_other: {{agent}} was not started: a fork is of your own definition, {{definition}}.
 fork_none: {{agent}} was not started as a fork: there is no work of yours for it to start from.
 fork_plays: {{agent}} was not started as a fork: a fork is you at work on a piece, and you play nobody, so it cannot play {{asked}}. Leave fork out to start an agent that plays {{asked}}.
@@ -68,7 +68,7 @@ hear_nobody: {{who}} is no member of {{window}} that a line wakes{{#near}}; its 
 said_helper: Your words were not said to {{to}}: you were started for one task, and speak only into the shared windows you are a member of.
 said_self: {{to}} is you: say speaks to another session, or into a shared window.
 said_refused: Nothing was said into {{window}}: {{#no_window}}there is no shared window of that name{{/no_window}}{{#not_member}}you are not a member of it{{/not_member}}{{#not_writer}}you may not write in it{{/not_writer}}{{#locked}}it is locked{{/locked}}.
-speaks: You do not speak to {{to}}: your definition lets you speak to {{#listed}}{{speaks}}{{/listed}}{{^listed}}nobody{{/listed}}.
+speaks: You do not speak to {{to}}: {{#closed}}the player has closed whom you may speak to, in {{file}}{{#level}} ({{level}}){{/level}}{{/closed}}{{^closed}}your definition lets you speak to {{#listed}}{{speaks}}{{/listed}}{{^listed}}nobody{{/listed}}{{/closed}}.
 listen_none: Nothing was said to you that you have not heard, and nobody you woke is at work.
 listen_nobody: There is no session {{who}}, so nothing is heard from it{{#near}}; the nearest there are: {{near}}{{/near}}.
 heard: {{#owner}}The player{{/owner}}{{^owner}}{{from}}{{/owner}}{{#window}} in {{window}}{{/window}}{{#urgent}} (urgent){{/urgent}}: {{text}}

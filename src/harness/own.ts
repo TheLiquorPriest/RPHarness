@@ -121,6 +121,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     ? {
         files: env.files,
         guidance,
+        runOf: (agent) => d.runOf(agent),
         text: texts.get(DRAW_TOOL),
         notices: d.words,
         pictures: settings.model.pictures,

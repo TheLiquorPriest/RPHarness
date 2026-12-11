@@ -31,7 +31,9 @@ export type CallRefusal =
   | { by: "hold"; rule: string }
   | { by: "unasked"; error: string }
   /** A hook before the call blocked it (§5.4 "Hooks"): its name and its reason, which is the call's answer. */
-  | { by: "hook"; hook: string; reason: string };
+  | { by: "hook"; hook: string; reason: string }
+  /** A right in `permissions.yml` is closed to the calling agent for this tool (`4.01-definitions.md`, section 5). */
+  | { by: "right"; right: string };
 
 /**
  * A tool call a model made: the model's id for it, the tool, and its arguments. `began`: when the

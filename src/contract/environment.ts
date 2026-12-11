@@ -6,7 +6,7 @@
 
 import type { ApprovalsPort } from "./approvals";
 import type { ChatPort } from "./chat";
-import type { AgentRef, Clock, Log, Scope } from "./common";
+import type { AgentRef, Clock, Log, RunScope, Scope } from "./common";
 import type { TurnEvents } from "./events";
 import type { FactsPort } from "./facts";
 import type { FilesPort } from "./files";
@@ -88,6 +88,12 @@ export interface Environment {
    * and for a seat in memory in memory while it is open.
    */
   telemetry?: TelemetryContext;
+  /**
+   * Optional per-purpose concurrency bound for jobs (`4.01-definitions.md`, task 4.49): asked when a
+   * job is about to start, the host may name a group and its bound (`atOnce`), and a job past that
+   * group's bound waits queued for a place just as one past `jobs.atOnce` does.
+   */
+  jobBound?(scope: RunScope, job: { agent: string; for?: string; plays?: string }): Promise<{ group: string; atOnce: number } | undefined> | { group: string; atOnce: number } | undefined;
   clock: Clock;
   log: Log;
 }
@@ -132,7 +138,7 @@ export interface NamesPort {
    * for that person. A standing session of a definition that plays one is keyed by the id. Without
    * it, no call that names `plays` reaches a standing session: it starts a one-off agent.
    */
-  played?(scope: Scope, plays: string, definition?: string): Promise<{ id: string; name: string } | undefined>;
+  played?(scope: Scope, plays: string, definition?: string): Promise<{ id: string; name: string; user?: true } | undefined>;
   /**
    * The names the host holds for `definition` that are nearest to `name`, a name `played` found
    * nobody for, nearest first. Asked only then; its names go into the answer to whoever named

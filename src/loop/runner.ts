@@ -457,6 +457,8 @@ interface Stint {
   readonly permissions: Map<string, CallPermission>;
   /** For a call of a tool that gives its lanes: each lane's permission, in the tool's order, by call id: given the tool (`ToolCtx.permissions`) and recorded at its end. */
   readonly lanes: Map<string, CallPermission[]>;
+  /** For a call of a tool declaring `right`: the caller's resolved state of that right, by call id: given the tool (`ToolCtx.right`). */
+  readonly rights: Map<string, string>;
   /** Why each call that never ran did not, by call id, for the record of its end (C1's note). */
   readonly refusals: Map<string, CallRefusal>;
   /** Calls pi answered in its own words, reworded by the runner and waiting to be held to the bound before the next request (`#finishTurn`), by call id. */
@@ -916,6 +918,7 @@ export class AgentRunner {
       sent: new Map(),
       permissions: new Map(),
       lanes: new Map(),
+      rights: new Map(),
       refusals: new Map(),
       reworded: new Map(),
       argued: new Map(),
@@ -2750,6 +2753,7 @@ export class AgentRunner {
     // It waits for the user's word: asked about again when it comes, or at the next wake.
     if (before.wait !== undefined) return { sleep: before.wait };
     if (before.permissions !== undefined) stint.lanes.set(id, before.permissions);
+    if (before.right !== undefined) stint.rights.set(id, before.right);
     if (before.refuse !== undefined) {
       if (before.refused !== undefined) stint.refusals.set(id, before.refused);
       return this.#blocked(stint, call, before.refuse, []);
@@ -3300,6 +3304,8 @@ export class AgentRunner {
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);
     if (lanes !== undefined) ctx.permissions = Object.fromEntries(lanes.map((one) => [one.lane, one]));
+    const right = stint.rights.get(callId);
+    if (right !== undefined) ctx.right = right;
     // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
     const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
     let readerPark: ToolPark | undefined;

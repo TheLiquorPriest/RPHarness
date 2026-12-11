@@ -86,7 +86,7 @@ describe("the one order", () => {
     expect((await g.definition("keeper"))?.effort).toBe("high");
     const job = await g.definition("keeper", { ways: ["job"] });
     expect(job?.effort).toBe("low");
-    expect(job?.keys.key("config", "effort")?.source).toEqual({ key: "as.job.effort", path: "@global/.agents/keeper/config.yml", level: "global", line: 4 });
+    expect(job?.keys.key("config", "effort")?.source).toEqual({ key: "as.job.effort", path: "@global/.agents/keeper/config.yml", level: "global", line: 4, value: "low" });
   });
 
   test('an entry named outright stands over `"*"`, whatever level and folder each is in', async () => {
@@ -109,9 +109,9 @@ describe("the one order", () => {
     });
     const keeper = await loadGuidance(b.host.files, scope).definition("keeper");
     expect(keeper?.effort).toBe("low");
-    expect(keeper?.keys.key("config", "effort")?.source).toEqual({ key: "effort", path: "@character/agents/keeper/config.yml", level: "character", line: 1 });
+    expect(keeper?.keys.key("config", "effort")?.source).toEqual({ key: "effort", path: "@character/agents/keeper/config.yml", level: "character", line: 1, value: "low" });
     expect(keeper?.limits.calls).toBe(7);
-    expect(keeper?.keys.key("config", "limits.calls")).toEqual({ value: 7, ours: false, section: "", source: { key: "limits.calls", path: "@global/.agents/keeper/config.yml", level: "global", line: 3 } });
+    expect(keeper?.keys.key("config", "limits.calls")).toEqual({ value: 7, ours: false, section: "", source: { key: "limits.calls", path: "@global/.agents/keeper/config.yml", level: "global", line: 3, value: 7 } });
   });
 
   test("at one level the agent's own folder decides over its lane's, its lane's over its tier's, and its tier's over every agent's", async () => {
@@ -141,7 +141,7 @@ describe("the one order", () => {
     });
     const keeper = await loadGuidance(b.host.files, scope).definition("keeper");
     expect(keeper?.effort).toBe("high");
-    expect(keeper?.keys.key("config", "effort")?.source).toEqual({ key: "effort", path: "agents/_all/config.yml", level: "chat", line: 1 });
+    expect(keeper?.keys.key("config", "effort")?.source).toEqual({ key: "effort", path: "agents/_all/config.yml", level: "chat", line: 1, value: "high" });
   });
 
   test('the sections in their order, session.<key>, playing.user, for.<purpose>, as.<way>, then the general keys; and a section whose "*" is set takes nothing from those below it', async () => {
@@ -302,7 +302,7 @@ describe("read", () => {
     expect(keeper?.limits).toEqual({ calls: 4 });
     expect((await g.problems()).filter((one) => one.path === "agents/keeper/config.yml").map((one) => [one.line, one.message])).toEqual([
       [4, "`limits.rounds` is no key of `config.yml`: under `limits` it takes `calls`, `tokensIn`, `tokensOut`, `seconds`, `callTokensIn`, `callTokensOut`, `callSeconds`, `toolRounds`, `toolsPerAnswer`, `toolsAtOnce` and `messages`. It is left out."],
-      [5, "`temper` is no key of `config.yml`: at its top it takes `connection`, `model`, `effort`, `sampling`, `cacheRetention`, `toolsAs`, `limits` and `jobs`. It is left out."],
+      [5, "`temper` is no key of `config.yml`: at its top it takes `connection`, `model`, `effort`, `sampling`, `cacheRetention`, `deferred`, `toolsAs`, `limits` and `jobs`. It is left out."],
     ]);
   });
 
@@ -443,7 +443,7 @@ describe("a whole file of its name", () => {
     expect(keeper?.source.path).toBe("@character/agents/keeper.md");
     expect(keeper?.parts.map((part) => [part.part, part.source.path])).toEqual([["agents/keeper", "@character/agents/keeper.md"]]);
     expect(keeper?.keys.key("config", "effort")).toMatchObject({ value: "low", ours: false, source: { path: "@global/.agents/keeper/config.yml", level: "global" } });
-    expect(keeper?.sources).toContainEqual({ key: "description", path: "@global/.agents/keeper/agent.yml", level: "global", line: 1, heldBy: "@character/agents/keeper.md" });
+    expect(keeper?.sources).toContainEqual({ key: "description", path: "@global/.agents/keeper/agent.yml", level: "global", line: 1, value: "Farther than the copy.", heldBy: "@character/agents/keeper.md" });
   });
 
   test("beside it the user's rights, standing, writer and given do not stand, nor a part of his farther than it, each listed as held; what the host added is out of its reach unless its own tools: or a tools.yml of the user's at its level or nearer names it", async () => {
@@ -475,12 +475,12 @@ describe("a whole file of its name", () => {
     expect(keeper.standing).toBeUndefined();
     expect(mayStart(keeper, "lamp")).toBe(false);
     for (const key of [
-      { key: 'start."*"', path: "agents/keeper/permissions.yml", level: "chat", line: 2 },
-      { key: "standing", path: "agents/keeper/agent.yml", level: "chat", line: 1 },
-      { key: "writer", path: "agents/keeper/agent.yml", level: "chat", line: 2 },
-      { key: 'given."world:since"', path: "agents/keeper/context.yml", level: "chat", line: 2 },
+      { key: 'start."*"', path: "agents/keeper/permissions.yml", level: "chat", line: 2, value: "yes" },
+      { key: "standing", path: "agents/keeper/agent.yml", level: "chat", line: 1, value: true },
+      { key: "writer", path: "agents/keeper/agent.yml", level: "chat", line: 2, value: "lamp" },
+      { key: 'given."world:since"', path: "agents/keeper/context.yml", level: "chat", line: 2, value: "on" },
       // A tools.yml of the user's farther than the file is held too: tools.yml stands over it from its level or nearer.
-      { key: "tools.kit_lantern", path: "@global/.agents/keeper/tools.yml", level: "global", line: 2 },
+      { key: "tools.kit_lantern", path: "@global/.agents/keeper/tools.yml", level: "global", line: 2, value: "reach" },
     ] satisfies DefinitionKeySource[])
       expect(keeper.sources).toContainEqual({ ...key, heldBy });
     expect(keeper.parts.map((part) => part.part)).toEqual(["agents/keeper"]);

@@ -10,7 +10,7 @@
 // made-up configurations; nothing in a run calls the order of today.
 
 import type { ConnectionList, DefinitionLimitsView, Effort, JsonObject, JsonValue, RunAs, RunsOnCompared, RunsOnResolved, RunSource, Scope, SkillMode, UserScope } from "../contract";
-import type { DefinitionKeys, DefinitionLimits, Guidance, SkillChoices } from "../files/api";
+import type { DefinitionKeys, DefinitionLimits, Guidance, SettledEntry, SkillChoices } from "../files/api";
 import { EVERY_SKILL } from "../files/definitions";
 import { LIMITS, WAYS } from "../files/folder";
 import type { Moves } from "../files/moved";
@@ -24,6 +24,75 @@ import { movedSession } from "./settings/carried";
 import { type LevelConfig, mergedConfig, readModelSettings, settingLevels, type SettingsHost, type SettingsOf, settingsFrom } from "./settings/index";
 import { agentConnection, agentEffort, agentModel, PROFILES, profileInForce, type RunAt, type RunOf } from "./settings/profiles";
 import { STANDING } from "./settings/standing";
+
+const RULES_READ = "rules";
+
+function formatGivenEntry(entry: Pick<SettledEntry, "name" | "state">): string {
+  return entry.state === "on" ? entry.name : `${entry.state}:${entry.name}`;
+}
+
+/** Collects `stack.off`, `stack.instructions`, and `stack.pins` from the scope's config files, as the old order reads them. */
+function stackConfigOf(levels: readonly LevelConfig[], agent: string, moves: Moves): { off: boolean; instructionsForAll: string[]; instructionsForAgent: string[]; pins: string[] } {
+  let off = false;
+  const instructionsForAll: string[] = [];
+  const instructionsForAgent: string[] = [];
+  const pins: string[] = [];
+  const agentKey = `agents/${agent}`;
+  for (const level of levels) {
+    const stack = level.config.stack;
+    if (!isMapping(stack)) continue;
+    if (Array.isArray(stack.off)) {
+      for (const item of stack.off) {
+        if (typeof item !== "string") continue;
+        const clean = item.replace(/\.md$/, "");
+        if (clean === agentKey || clean === `agents/${moves.definition(clean.replace(/^agents\//, ""))}`) off = true;
+      }
+    }
+    if (Array.isArray(stack.instructions)) {
+      for (const item of stack.instructions) if (typeof item === "string") instructionsForAll.push(item.replace(/\.md$/, ""));
+    } else if (isMapping(stack.instructions)) {
+      for (const [k, v] of Object.entries(stack.instructions)) {
+        if (moves.definition(k) !== agent || !Array.isArray(v)) continue;
+        for (const item of v) if (typeof item === "string") instructionsForAgent.push(item.replace(/\.md$/, ""));
+      }
+    }
+    if (Array.isArray(stack.pins)) {
+      for (const pin of stack.pins) {
+        if (isMapping(pin) && typeof pin.file === "string" && typeof pin.agent === "string" && moves.definition(pin.agent) === agent) {
+          pins.push(pin.file);
+        }
+      }
+    }
+  }
+  return { off, instructionsForAll, instructionsForAgent, pins };
+}
+
+function dedupe(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/** What an agent is laid (`enabled`, `reads`, `opening`, `given`, `pins`) under a given `DefinitionKeys` view plus config `stack.*`. */
+function laidFrom(keys: DefinitionKeys, levels: readonly LevelConfig[], agent: string, moves: Moves): NonNullable<RunsOnResolved["laid"]> {
+  const cfg = stackConfigOf(levels, agent, moves);
+  const enabled = !cfg.off && keys.key("agent", "enabled")?.value !== false;
+  const rawReads = keys.entries("context", "reads").filter((e) => e.state === "on").map((e) => e.name.replace(/\.md$/, ""));
+  const readsInstruction = rawReads.some((r) => r !== RULES_READ);
+  const reads = dedupe([...rawReads, ...(readsInstruction ? cfg.instructionsForAll : []), ...cfg.instructionsForAgent]);
+  const opening = dedupe(keys.entries("context", "opening").filter((e) => e.state === "on").map((e) => e.name));
+  const given = dedupe(keys.entries("context", "given").filter((e) => e.state !== "off").map(formatGivenEntry));
+  const folderPins = keys.entries("context", "pins").filter((e) => e.state === "on").map((e) => e.name);
+  const configPins = cfg.pins.filter((file) => keys.entry("context", "pins", [file])?.state !== "off");
+  const pins = dedupe([...configPins, ...folderPins]);
+  return { enabled, reads, opening, given, pins };
+}
 
 /** The groups the order of today reads an agent's run by. */
 const TODAY = [AGENTS, CALLS, PROFILES, STANDING] as const;
@@ -140,6 +209,7 @@ function today(input: Comparing, settings: SettingsOf<typeof TODAY>): RunsOnReso
     limits,
     ...(typeof atOnce === "number" ? { jobsAtOnce: { value: atOnce, from: setting } } : {}),
     skills,
+    laid: laidFrom(input.keys.ours(), input.levels, name, input.moves),
     profile: profileInForce(settings),
   };
 }
@@ -159,6 +229,13 @@ function flat(r: RunsOnResolved): Map<string, JsonValue> {
   }
   out.set("jobs.atOnce", r.jobsAtOnce?.value ?? null);
   for (const [skill, one] of Object.entries(r.skills)) out.set(`skills.${skill}`, one.mode);
+  if (r.laid !== undefined) {
+    out.set("enabled", r.laid.enabled);
+    out.set("reads", r.laid.reads);
+    out.set("opening", r.laid.opening);
+    out.set("given", r.laid.given);
+    out.set("pins", r.laid.pins);
+  }
   out.set("profile", r.profile);
   return out;
 }
@@ -167,7 +244,8 @@ function flat(r: RunsOnResolved): Map<string, JsonValue> {
 export function compareRunsOn(input: Comparing): RunsOnCompared {
   const settings = settingsFrom(TODAY, input.levels.map((level) => ({ ...level, config: movedConfig(level.config, input.moves) })));
   const before = today(input, settings);
-  const now = runsOn({ keys: input.keys, agent: input.agent, run: input.run, profiles: input.profiles, profile: settings.profile, efforts: settings.efforts }, input.connections);
+  const nowBase = runsOn({ keys: input.keys, agent: input.agent, run: input.run, profiles: input.profiles, profile: settings.profile, efforts: settings.efforts }, input.connections);
+  const now: RunsOnResolved = { ...nowBase, laid: laidFrom(input.keys, input.levels, input.agent.name, input.moves) };
   const a = flat(before);
   const b = flat(now);
   const differ: RunsOnCompared["differ"] = [];
@@ -190,7 +268,7 @@ export function runsToCompare(keys: DefinitionKeys, levels: readonly LevelConfig
   const runs: RunAs[] = [{}, ...WAYS.map((way): RunAs => ({ ways: [way] }))];
   const sessions = new Set<string>();
   for (const level of levels) if (isMapping(level.config.standing)) for (const key of Object.keys(level.config.standing)) sessions.add(movedSession(key, moves));
-  const sections = [...keys.sections("config"), ...keys.sections("skills")];
+  const sections = [...keys.sections("config"), ...keys.sections("skills"), ...keys.sections("context"), ...keys.sections("tools"), ...keys.sections("permissions")];
   for (const section of sections) if (section.startsWith("session.")) sessions.add(section.slice("session.".length));
   for (const session of sessions) runs.push({ session, ways: ["session"] }, { session, ways: ["session", "job"] });
   for (const section of new Set(sections)) {

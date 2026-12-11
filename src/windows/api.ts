@@ -104,6 +104,8 @@ export interface OpenWindowsDeps {
   moves?: Moves;
   /** Earlier turns on the same line, newest first, for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51). */
   earlierTurns?: () => Promise<EarlierTurnFolder[]>;
+  /** Resolves an agent's `windows.<name>` right (`4.01-definitions.md`, section 5): `"open"` for whole-file definitions, `"read" | "write" | "lent" | undefined` for folder definitions. */
+  windowRight?(agent: AgentRef, window: string): Promise<"read" | "write" | "lent" | "open" | undefined>;
 }
 
 /** What reads a window whole outside any run (`Harness.windows.read`). */

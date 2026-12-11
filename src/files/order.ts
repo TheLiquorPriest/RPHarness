@@ -97,7 +97,7 @@ function matches(pattern: string, name: string): boolean {
 
 /** The mappings whose entries a pattern matches (section 3.1, point 2). */
 function patterned(kind: FolderFileKind, mapping: string): boolean {
-  return kind === "permissions" && (mapping === "speak" || mapping === "start");
+  return kind === "permissions" && (mapping === "speak" || mapping === "start" || mapping === "windows");
 }
 
 /** An entry for one run, with the section it is set in, whether the agent's own folder (or a whole file of its) sets it, and the entry it is laid before where its file says. */
@@ -135,13 +135,13 @@ export class Keys implements DefinitionKeys {
     return this.#chain.places.filter((place) => !isUsers(place) || reach === "every" || (reach === "near" && LEVEL_ORDER.indexOf(place.level) >= rank));
   }
 
-  #source(place: Place, kind: FolderFileKind, section: string, path: readonly string[], line: number | undefined): DefinitionKeySource {
+  #source(place: Place, kind: FolderFileKind, section: string, path: readonly string[], line: number | undefined, value?: JsonValue): DefinitionKeySource {
     const file = place.files[kind];
-    return { key: pathText([...sectionParts(section), ...path]), path: file?.path ?? "", level: place.level, ...(line !== undefined ? { line } : {}) };
+    return { key: pathText([...sectionParts(section), ...path]), path: file?.path ?? "", level: place.level, ...(line !== undefined ? { line } : {}), ...(value !== undefined ? { value } : {}) };
   }
 
   #settled(place: Place, kind: FolderFileKind, section: string, path: string, value: JsonValue, line: number | undefined): Settled {
-    return { value, source: this.#source(place, kind, section, path.split("."), line), ours: !isUsers(place), section };
+    return { value, source: this.#source(place, kind, section, path.split("."), line, value), ours: !isUsers(place), section };
   }
 
   /** A key's value for this run by the one order; with `only`, in that one section of the run's alone (`""` its general keys), as a section's own key is put before the profile it names. */
@@ -192,7 +192,7 @@ export class Keys implements DefinitionKeys {
   }
 
   #entry(place: Place, kind: FolderFileKind, section: string, mapping: string, name: string, written: WrittenEntry): Ordered {
-    return { name, state: written.state, source: this.#source(place, kind, section, [...mapping.split("."), name], written.line), ours: !isUsers(place), section, own: place.own, ...(written.before !== undefined ? { before: written.before } : {}) };
+    return { name, state: written.state, source: this.#source(place, kind, section, [...mapping.split("."), name], written.line, written.state), ours: !isUsers(place), section, own: place.own, ...(written.before !== undefined ? { before: written.before } : {}) };
   }
 
   /** The pattern of `speak` or `start` in `section` that matches one of `names` with the longest part that is not `*`, the nearer first between two as long. */
@@ -393,13 +393,14 @@ export class Keys implements DefinitionKeys {
         const file = place.files[kind];
         if (file === undefined) continue;
         for (const [section, keys] of file.sections) {
-          for (const [path, written] of [...keys.keys, ...keys.back]) if (!this.#places(kind, path).includes(place)) out.push({ ...this.#source(place, kind, section, path.split("."), written.line), heldBy: whole.path });
+          for (const [path, written] of keys.keys) if (!this.#places(kind, path).includes(place)) out.push({ ...this.#source(place, kind, section, path.split("."), written.line, written.value), heldBy: whole.path });
+          for (const [path, written] of keys.back) if (!this.#places(kind, path).includes(place)) out.push({ ...this.#source(place, kind, section, path.split("."), written.line, null), heldBy: whole.path });
           for (const [mapping, entries] of keys.entries) {
             if (this.#places(kind, mapping).includes(place)) continue;
-            for (const [name, written] of entries) out.push({ ...this.#source(place, kind, section, [...mapping.split("."), name], written.line), heldBy: whole.path });
+            for (const [name, written] of entries) out.push({ ...this.#source(place, kind, section, [...mapping.split("."), name], written.line, written.state), heldBy: whole.path });
           }
           if (keys.own.size > 0 && !this.#places(kind, "settings").includes(place)) {
-            for (const [tool, settings] of keys.own) for (const [key, written] of settings) out.push({ ...this.#source(place, kind, section, ["settings", tool, key], written.line), heldBy: whole.path });
+            for (const [tool, settings] of keys.own) for (const [key, written] of settings) out.push({ ...this.#source(place, kind, section, ["settings", tool, key], written.line, written.value), heldBy: whole.path });
           }
         }
       }

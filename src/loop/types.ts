@@ -702,6 +702,8 @@ export interface GateBefore {
   args?: JsonValue;
   /** It waits for the user's word on these keys (`CallPass.answer`), each a question kept by the host: asked about again at the next pass. */
   wait?: string[];
+  /** For a tool declaring `right`: the caller's resolved state of that right in `permissions.yml` (`ToolCtx.right`). */
+  right?: string;
 }
 
 /**

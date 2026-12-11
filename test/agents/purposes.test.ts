@@ -86,7 +86,7 @@ test("a start is handed its definition's list for its purpose, less what it leav
   const kept = (await s.kept("events")).filter((line) => line["kind"] === "attachments");
   expect(kept.map((line) => line["purpose"])).toEqual([undefined, "take-in", "take-in", "take-in", "take-out"]);
   // A purpose the definition lacks is said after the answer, with the purposes it has.
-  expect(answerTo(s, "d-5")).toBe("gm-5 answered:\n\nTaken out.gm-5 has no purpose take-out: its purposes are take-in. It was handed what its definition gives a start that names no purpose.");
+  expect(answerTo(s, "d-5")).toBe("gm-5 answered:\n\nTaken out.gm-5 has no purpose take-out: its purposes are take-in. It was handed what its files give a start that names no purpose.");
   expect(answerTo(s, "d-2")).toBe("gm-2 answered:\n\nTaken in.");
 });
 

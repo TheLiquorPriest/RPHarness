@@ -14,6 +14,7 @@ export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
     touches: (args, agent, callId) => work.named("say", text(fieldsOf(args), "to") ?? "", agent, callId),
     family: "agents",
     tier: "read",
+    right: "speak",
     replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf(

@@ -216,7 +216,7 @@ interface Session {
   readonly key: SessionKey;
   readonly definition: string;
   readonly session: string;
-  plays?: { id: string; name: string };
+  plays?: { id: string; name: string; user?: true };
   readonly record: Promise<SessionRecord>;
   stretch?: Stretch;
   /** Number of Pi generations currently queued/running in sequence on this session (`#onGeneration` / `#resumeGeneration`). */
@@ -314,7 +314,7 @@ interface ChatState {
   readonly waiters: Set<Waiter>;
   readonly windows: Map<string, WindowLine[]>;
   /** What `plays` each routed key names. */
-  readonly named: Map<SessionKey, { id: string; name: string }>;
+  readonly named: Map<SessionKey, { id: string; name: string; user?: true }>;
   /** The owner's records of words that woke a stretch, traced in that stretch's run once it begins. */
   readonly untold: Map<string, TraceEvent[]>;
   /** Without the host's line: each turn in the order first met. */
@@ -387,7 +387,7 @@ export class Standing implements StandingApi {
 
   // ---------------------------------------------------------------- routing
 
-  async route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string } } | undefined> {
+  async route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string; user?: true } } | undefined> {
     const routed = await this.#resolved(scope, definition, plays);
     return routed === undefined || !("key" in routed) || routed.key === caller.key ? undefined : routed;
   }
@@ -1844,6 +1844,7 @@ export class Standing implements StandingApi {
         key: session.key,
         session: record.session,
         ...(plays !== undefined ? { plays } : {}),
+        ...(run.ids.job !== undefined ? { asJob: true as const } : {}),
         handle,
         loop: begun.loop,
         loops: begun.loops,
@@ -2111,7 +2112,7 @@ export class Standing implements StandingApi {
   }
 
   /** What a session plays, by the id its key names, where the host names it. */
-  async #plays(chat: ChatState, scope: Scope, session: Session): Promise<{ id: string; name: string } | undefined> {
+  async #plays(chat: ChatState, scope: Scope, session: Session): Promise<{ id: string; name: string; user?: true } | undefined> {
     const { definition, plays } = splitKey(session.key);
     if (plays === undefined) return undefined;
     const named = chat.named.get(session.key) ?? (await this.#d.names?.played?.(scope, plays, definition));
@@ -2303,7 +2304,7 @@ export class Standing implements StandingApi {
   }
 
   /** Wakes a standing lead session for a turn (`4.45 (a)`): delivers the turn's message under the turn's cause and resolves when the stretch ends. */
-  async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
+  async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
     const chat = this.#chat(wake.scope.user, wake.scope.chat);
     chat.turnLead.set(wake.scope.turn, wake.key);
     chat.lastLead = wake.key;
@@ -2324,6 +2325,7 @@ export class Standing implements StandingApi {
           wake: true,
           urgent: false,
           turn: wake.scope.turn,
+          ...(wake.purpose !== undefined ? { purpose: wake.purpose } : {}),
           ...(cause !== undefined ? { cause } : {}),
         },
         false,

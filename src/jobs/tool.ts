@@ -60,6 +60,7 @@ export function jobStart(work: JobsWork, own: ToolText | undefined, max: number 
     touches: () => ["job:"],
     family: "jobs",
     tier: "read",
+    right: "start",
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

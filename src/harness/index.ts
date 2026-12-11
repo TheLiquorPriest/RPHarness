@@ -10,11 +10,12 @@
 // restart cut off is found in the host's store.
 import { existsSync } from "node:fs";
 import { guardedLive } from "../loop/telemetry-guard";
-import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, Usage, UserScope } from "../contract";
+import type { Environment, GeneralRunView, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunAs, RunScope, Scope, Usage, UserScope } from "../contract";
 import { jobSpentKey, type JobSpent, readJobSpent } from "../jobs/run";
 import { addUsage, costless, emptyUsage } from "../loop/budget";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
-import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
+import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } from "../files";
+import { GeneralRuns } from "./general-runs";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
@@ -360,22 +361,22 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     return out;
   };
   // The chat's shared windows in `where`'s session, on the line of its turn; those its turn keeps too, where `turn` names their folder.
-  const windowsIn = async (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string): Promise<SharedWindows> => {
+  const windowsIn = async (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string, windowRight?: import("../windows/api").OpenWindowsDeps["windowRight"]): Promise<SharedWindows> => {
     // What `text` lays a window out by: the window-kept part, as the files for the scope stand.
     const layout = async () => {
       const kept = template(await loadGuidance(env.files, where).part("window-kept"));
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
     // The names that moved, read before the windows open, so a call that names a window by an old name finds the new from the first.
-    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess, moves: await readMoves(env.files, where), earlierTurns: () => earlierTurnsOf(where) }, layout);
+    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess, moves: await readMoves(env.files, where), earlierTurns: () => earlierTurnsOf(where), ...(windowRight !== undefined ? { windowRight } : {}) }, layout);
   };
   // A job's shared windows as they stand at the chat's head (its scenes' and its own), on the line of `scope`'s turn where it names one; a stretch's (`ofTurn`), in the session its waking words were said in, with those the turn it is tagged with keeps.
-  const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn = false): Promise<SharedWindows> => {
-    if (ofTurn) return windowsIn(scope, trace, track, scope.turn !== undefined ? (await env.files.places(scope)).turn : undefined);
+  const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn = false, windowRight?: import("../windows/api").OpenWindowsDeps["windowRight"]): Promise<SharedWindows> => {
+    if (ofTurn) return windowsIn(scope, trace, track, scope.turn !== undefined ? (await env.files.places(scope)).turn : undefined, windowRight);
     const at = await head(scope.user, scope.chat);
     const turn = scope.turn ?? at.turn;
     const where: Scope = { user: scope.user, chat: scope.chat, session: at.session !== "" ? at.session : scope.session, ...(turn !== undefined ? { turn } : {}) };
-    return windowsIn(where, trace, track);
+    return windowsIn(where, trace, track, undefined, windowRight);
   };
   // Where the owner's words go outside a turn: the session and turn the host names, else the chat's head; none where neither names a session.
   const ownerAt = async (user: string, chat: string, at: { session?: string; turn?: string }): Promise<Scope | undefined> => {
@@ -468,13 +469,16 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     onStretchEnded: (scope) => checkTurnSettled(scope, true),
     windowRatio: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).tokens.charsPerToken,
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
+  const generalRuns = new GeneralRuns();
+  const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnActive, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
   let closing = false;
@@ -614,21 +618,23 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
   // the briefing) the reply contract in the form its connection's replies take, its tools as its definition words them, each family
   // guide and held tool's description, the skills' index, and the briefing's parts with the situations that add them.
-  const blockFor = async (scope: Scope, agent: string) => {
+  const blockFor = async (scope: Scope, agent: string, opts?: { situations?: readonly string[]; run?: RunAs }) => {
+    const run = opts?.run;
     const { guidance, settings, registry } = await registryOf(scope);
-    const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
+    const [definition, contract] = await Promise.all([guidance.definition(agent, run), guidance.part("reply-contract")]);
     const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
-    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, {})).form;
-    const tools = definition === undefined ? [] : await worded(registry.hold(definition.tools).tools, guidance.as(agent));
+    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, run ?? {})).form;
+    const permitted = definition === undefined ? [] : filterPermittedTools(registry.hold(definition.tools).tools, definition, { registry, played: run?.playsUser === true });
+    const tools = definition === undefined ? [] : await worded(permitted, guidance.as(agent));
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
-    const ratio = await ratioFor(scope, agent, guidance, settings);
-    const block = await openingOf({ guidance, agent, definition, tools, ratio, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
+    const ratio = await ratioFor(scope, agent, guidance, settings, run);
+    const block = await openingOf({ guidance, agent, definition, tools, ratio, isTool: (name) => registry.has(name), skills: definition?.skills, ...(opts?.situations !== undefined ? { situations: opts.situations } : {}), ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}), ...(run !== undefined ? { run } : {}) });
     return { block, tools, settings, registry, ratio };
   };
   // The characters to a token an agent of the definition is counted at, as its runs count it: its connection's own reports' ratio, else `tokens.charsPerToken`.
-  const ratioFor = async (scope: Scope, agent: string, guidance: RunsOnDeps["guidance"], settings: RunsOnDeps["settings"] & Pick<Settings, "tokens">): Promise<number> => {
-    const connection = await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, {}).catch(() => undefined);
+  const ratioFor = async (scope: Scope, agent: string, guidance: RunsOnDeps["guidance"], settings: RunsOnDeps["settings"] & Pick<Settings, "tokens">, run?: RunAs): Promise<number> => {
+    const connection = await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, run ?? {}).catch(() => undefined);
     return (connection !== undefined ? ratios.of(scope.user, connection.label) : undefined) ?? settings.tokens.charsPerToken;
   };
   // A lead's opening as its session holds it, where the session in the scope is open: what its runs send until Apply now or a new session.
@@ -659,7 +665,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     parts: partsApi(env),
     approvals: approvalsApi(seats, env.durable, () => closing),
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
-    ...(talks !== undefined ? { talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => (closing ? sink.error({ code: "closed", agent }) : talks.talk(scope, agent, message, sink, signal)), talks: talks.api } : {}),
+    ...(talks !== undefined ? { talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }) => (closing ? sink.error({ code: "closed", agent }) : talks.talk(scope, agent, message, sink, signal, options)), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
       // A turn asked once the close has begun starts nothing: its caller is told the application stopped, as a turn the close left is.
@@ -886,21 +892,21 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     definitions: {
       // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
-      list: async (scope) => {
+      list: async (scope, run) => {
         const guidance = loadGuidance(env.files, scope);
-        const [views, connections, settings] = await Promise.all([guidance.definitions(), layer.api.list(scope.user), readSettings(guidance, env, scope)]);
+        const [views, connections, settings] = await Promise.all([guidance.definitions(run), layer.api.list(scope.user), readSettings(guidance, env, scope)]);
         return Promise.all(
           views.map(async (view) => {
-            const means = await runMeans({ connections: { list: async () => connections }, scope, log: env.log, guidance, settings }, view.name, {});
-            const run = definitionRun(means.resolved);
+            const means = await runMeans({ connections: { list: async () => connections }, scope, log: env.log, guidance, settings }, view.name, run ?? {});
+            const resolved = definitionRun(means.resolved);
             // The level its model is really sent: the nearest it has where it has none as high as the one set.
-            const sent = run.connection === null || run.effort === null ? null : await layer.sentEffort({ user: scope.user, scope, connectionId: run.connection.id, model: isConnectionOwn(run.from.model) ? null : run.model, effort: run.effort });
-            return { ...view, runsOn: { ...run, sent, ...(means.limits !== undefined ? { limits: limitsWritten(means.limits) } : {}) } };
+            const sent = resolved.connection === null || resolved.effort === null ? null : await layer.sentEffort({ user: scope.user, scope, connectionId: resolved.connection.id, model: isConnectionOwn(resolved.from.model) ? null : resolved.model, effort: resolved.effort });
+            return { ...view, runsOn: { ...resolved, sent, ...(means.limits !== undefined ? { limits: limitsWritten(means.limits) } : {}) } };
           }),
         );
       },
       // Every part of what the agent gets, as the one builder makes it for a run.
-      stack: async (scope, agent) => (await blockFor(scope, agent)).block.parts,
+      stack: async (scope, agent, options) => (await blockFor(scope, agent, options)).block.parts,
       // "Apply now", at the press (R-119): each lead whose block the session holds has its block made
       // afresh now, from the files as they stand (its definition's tool list and `given:` included),
       // and kept in the session file as its newest, so the first run of it that starts after the press
@@ -930,12 +936,19 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         for (const [lead, opening] of made) memory.set(lead, opening);
       },
       // What an agent's requests carry as its fixed list, as a run declares it: a lead's as its session opened it, else its definition's as the registry holds it now, worded as its definition words it; with its size.
-      declared: async (scope, agent) => {
+      declared: async (scope, agent, run) => {
         const { guidance, settings, registry } = await registryOf(scope);
-        const opening = await openedOf(scope, agent);
-        const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : await worded(registry.hold((await guidance.definition(agent))?.tools ?? []).tools, guidance.as(agent));
+        const opening = run === undefined ? await openedOf(scope, agent) : undefined;
+        let held;
+        if (opening !== undefined) {
+          held = registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools;
+        } else {
+          const def = await guidance.definition(agent, run);
+          const permitted = def === undefined ? [] : filterPermittedTools(registry.hold(def.tools).tools, def, { registry, played: run?.playsUser === true });
+          held = await worded(permitted, guidance.as(agent));
+        }
         const tools = held.map(declarationOf);
-        return { tools, tokens: tokensOf(JSON.stringify(tools), await ratioFor(scope, agent, guidance, settings)), most: settings.fixedTokens };
+        return { tools, tokens: tokensOf(JSON.stringify(tools), await ratioFor(scope, agent, guidance, settings, run)), most: settings.fixedTokens };
       },
       tools: async (scope) => {
         const { registry } = await registryOf(scope);
@@ -951,8 +964,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // held tool's description is its declaration's, counted with its tool; what `opening:` names is counted as the open session holds
       // it, and outside one has no text yet), the block whole as `openingTokens` counts it; each declared tool and the list whole as
       // `toolTokens` counts it. A part the briefing is handed for a situation is listed with its situations and counted in neither.
-      handed: async (scope, agent) => {
-        const [{ block, tools, settings, registry, ratio: per }, opened] = await Promise.all([blockFor(scope, agent), openedOf(scope, agent)]);
+      handed: async (scope, agent, run) => {
+        const [{ block, tools, settings, registry, ratio: per }, opened] = await Promise.all([blockFor(scope, agent, run !== undefined ? { run } : undefined), run === undefined ? openedOf(scope, agent) : Promise.resolve(undefined)]);
         const sized = (text: string) => ({ chars: text.length, tokens: tokensOf(text, per) });
         const parts = block.parts.flatMap((part): HandedPart[] => {
           if (part.left !== undefined || part.kind === "description") return [];
@@ -966,6 +979,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         const kept = opened === undefined ? undefined : { opening: tokensOf(opened.text, per), tools: tokensOf(JSON.stringify(registry.opened(opened.tools, opened.declared, async () => ({ content: [], error: true })).tools.map(declarationOf)), per) };
         return { agent, opening, tools: { list, ...whole, most: settings.fixedTokens }, total: opening.tokens + whole.tokens, ...(kept !== undefined ? { kept } : {}) };
       },
+      generalRuns: async (scope) => generalRuns.list(scope),
       // The order of today against the one order of the agent's files (`compare.ts`), as a host runs it at install.
       compare: async (scope, agent, run) => {
         const guidance = loadGuidance(env.files, scope);

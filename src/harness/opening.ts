@@ -14,10 +14,11 @@ import { createHash } from "node:crypto";
 import { createInitialSystemMessage, toToolDeclaration, type Tool } from "@earendil-works/pi-ai";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
-import type { AgentRef, Environment, FilesPort, Log, RunScope, Scope, StackPart } from "../contract";
+import type { AgentRef, Environment, FilesPort, Log, RunAs, RunScope, Scope, StackPart } from "../contract";
 import type { OpeningKey } from "../durable/context";
 import type { AgentDefinition, Fields, FrontPart, Guidance, LinesPart, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart, ToolStates } from "../files/api";
 import { skillStanding } from "../files/definitions";
+import { canUseTool, filterPermittedTools } from "../files/rights";
 import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
 import { listOnce } from "../files/template";
@@ -91,6 +92,8 @@ export interface OpeningOf {
   log?: Log;
   /** Its own folder, which its opening names after its tools' guides (`ownFolderOf`); none where it holds no file tool or its host gives it none. */
   own?: string;
+  /** The scenario this opening is built for (`RunAs`): passed to `guidance.stack`. */
+  run?: RunAs;
 }
 
 /**
@@ -167,7 +170,7 @@ function sectionKey(prefix: "part" | "desc" | "given", raw: string): string {
 export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   const { definition, log } = o;
   const guidance = o.guidance.as(o.agent);
-  const stack = await guidance.stack(o.agent, o.situations !== undefined ? { situations: o.situations } : {});
+  const stack = await guidance.stack(o.agent, { ...(o.situations !== undefined ? { situations: o.situations } : {}), ...(o.run !== undefined ? { run: o.run } : {}) });
   for (const problem of stack.problems) log?.warn("A file of an agent's stack cannot be used.", { agent: o.agent, path: problem.path, problem: problem.message });
   const parts: StackPart[] = [];
   const front: FrontPart[] = [];
@@ -437,8 +440,8 @@ export function guidanceChangedLine(change: GuidanceChange, notices: LinesPart |
  * the host as a pin. Each that cannot be handed is logged by the run, in its own words, naming the
  * file and the agent it is pinned for.
  */
-export async function pinsOf(guidance: Guidance, agent: string, log: Log): Promise<Wanted[]> {
-  const pins = await guidance.pins(agent);
+export async function pinsOf(guidance: Guidance, agent: string, log: Log, run?: RunAs): Promise<Wanted[]> {
+  const pins = await guidance.pins(agent, run);
   for (const pin of pins) if (pin.problem !== undefined) log.warn("A file pinned for an agent cannot be handed.", { agent, file: pin.file, problem: pin.problem.message });
   return pins.map((pin) => ({ ref: `${FILE}${pin.file}`, from: "pin" as const }));
 }
@@ -469,6 +472,8 @@ export interface LeadOpeningOf {
   slice: (ref: string, reader: AgentRef) => Promise<string | undefined>;
   /** The characters to a token the lead's own counts are made at, on `connection`. */
   ratio: number;
+  /** The scenario the lead is opened for (`RunAs`). */
+  run?: RunAs;
 }
 
 /**
@@ -487,27 +492,41 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
     intentFile = typeof file === "string" && file !== "" ? file : undefined;
   }
   if (form === "tags" && tags === undefined) return "no-tags";
-  // Its tools as its definition words them, which its session declares from now on.
-  const held = await worded(registry.hold(definition.tools).tools, guidance.as(definition.name));
+  // Its tools as its definition words them, filtered by its rights (`4.01-definitions.md`, section 5), which its session declares from now on.
+  const permitted = filterPermittedTools(registry.hold(definition.tools).tools, definition, { registry, played: o.lead.plays !== undefined });
+  const held = await worded(permitted, guidance.as(definition.name));
   const [layout, delegation] = await Promise.all([guidance.as(definition.name).part(GIVEN_PART), guidance.as(definition.name).part(DELEGATION_PART)]);
   const items = await attach({ env, scope: o.scope, lines: lines(delegation), most: settings.perCall, moment: { task: "" }, slice: o.slice }, o.lead, definition.opening.map((ref) => ({ ref, from: "opening" as const })));
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
   // The skills and the workflows in the block stand as the session opened it, and the briefing says when either list no longer does. Its own folder is named where its host gives it one.
   const own = await ownFolderOf(env.files, o.scope, o.lead, held);
-  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, ratio: o.ratio, isTool: (name) => registry.has(name), skills: definition.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
+  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, ratio: o.ratio, isTool: (name) => registry.has(name), skills: definition.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}), ...(o.run !== undefined ? { run: o.run } : {}) });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
+  // Record tools whose `right` is closed to this scenario as `"off"` in `opening.states`, so `tool_search` and `tool_use` never surface them while the session is open, while tools that WERE open when the session opened are still checked live at call time by `TurnGate`.
+  const closedByRight = Object.fromEntries(
+    registry
+      .all()
+      .filter((tool) => !canUseTool(definition, tool, { registry, played: o.lead.plays !== undefined }))
+      .map((tool) => [tool.name, "off" as const]),
+  );
+  const hasClosedByRight = Object.keys(closedByRight).length > 0;
+  const states: ToolStates | undefined = !hasClosedByRight
+    ? definition.toolStates
+    : definition.toolStates !== undefined && definition.toolStates.sections.length > 0
+      ? { sections: [{ tools: closedByRight, families: {} }, ...definition.toolStates.sections] }
+      : { sections: [{ tools: closedByRight, families: Object.fromEntries(definition.outOfReach.map((family) => [family, "out" as const])) }] };
   return {
     text: block.text,
     sections: block.sections,
     snapshot: block.snapshot,
     ...(block.skills !== "" ? { skills: block.skills } : {}),
     ...(block.workflows !== "" ? { workflows: block.workflows } : {}),
-    tools: [...definition.tools],
+    tools: held.map((tool) => tool.name),
     given: [...definition.given],
     ...(opened.length > 0 ? { items: opened } : {}),
     outOfReach: [...definition.outOfReach],
-    ...(definition.toolStates !== undefined ? { states: definition.toolStates } : {}),
+    ...(states !== undefined ? { states } : {}),
     declared: Object.fromEntries(held.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters, ...(tool.leftOut !== undefined ? { leftOut: [...tool.leftOut] } : {}) }])),
     form,
     stream,

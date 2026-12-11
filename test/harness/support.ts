@@ -128,6 +128,8 @@ export interface HostToolFixture {
   dataSchema?: JsonSchema;
   /** A call a restart cut off may simply run again (`HostTool.replay`). */
   replay?: "safe";
+  /** The permission key in `permissions.yml` this tool exercises (`HostTool.right`). */
+  right?: string;
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -161,6 +163,14 @@ export interface StageOptions {
   approvals?: ApprovalsPort;
   /** More files, by their path under the agents' tree on disk (`files/`). */
   files?: Record<string, string>;
+  /** Extra shipped-level files, written under `files/defaults/`. */
+  shipped?: Record<string, string>;
+  /** Extra global-level files, written under `files/`. */
+  global?: Record<string, string>;
+  /** Extra chat-level files, written under `files/chats/<character>/<chat>/`. */
+  chatFiles?: Record<string, string>;
+  /** Optional host concurrency bound per job purpose (`Environment.jobBound`). */
+  jobBound?: Environment["jobBound"];
   /** How the host is told each thing: tests can hold one back. */
   events?: (inner: TurnEvents) => TurnEvents;
   /** How the agents' files are read and written: tests can hold a read back. */
@@ -288,6 +298,19 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   if (options.drafted === true) await cp(DRAFTED, shipped, { recursive: true });
   await mkdir(join(files, "chats", CHARACTER, CHAT), { recursive: true });
   if (options.config !== undefined) await writeFile(join(files, "config.yml"), options.config, "utf8");
+  for (const [path, text] of Object.entries(options.shipped ?? {})) {
+    await mkdir(dirname(join(shipped, path)), { recursive: true });
+    await writeFile(join(shipped, path), text, "utf8");
+  }
+  for (const [path, text] of Object.entries(options.global ?? {})) {
+    await mkdir(dirname(join(files, path)), { recursive: true });
+    await writeFile(join(files, path), text, "utf8");
+  }
+  for (const [path, text] of Object.entries(options.chatFiles ?? {})) {
+    const dest = join(files, "chats", CHARACTER, CHAT, path);
+    await mkdir(dirname(dest), { recursive: true });
+    await writeFile(dest, text, "utf8");
+  }
   for (const [path, text] of Object.entries(options.files ?? {})) {
     await mkdir(dirname(join(files, path)), { recursive: true });
     await writeFile(join(files, path), text, "utf8");
@@ -349,13 +372,16 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const dataSchemas = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.dataSchema !== undefined ? [[name, tool.dataSchema] as const] : [])));
   // Nor of whether a call a restart cut off may simply run again, which is the tool's code's to say.
   const replays = new Set(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.replay === "safe" ? [name] : [])));
+  // Nor of the permission key in `permissions.yml` a tool exercises, which is the tool's code's to say.
+  const rights = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.right !== undefined ? [[name, tool.right] as const] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
         const given = lanes.get(tool.name);
         const dataSchema = dataSchemas.get(tool.name);
-        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}), ...(replays.has(tool.name) ? { replay: "safe" as const } : {}) };
+        const right = rights.get(tool.name);
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}), ...(replays.has(tool.name) ? { replay: "safe" as const } : {}), ...(right !== undefined ? { right } : {}) };
       }),
   };
   const env: Environment = {
@@ -369,6 +395,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.web !== undefined ? { web: options.web } : {}),
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
+    ...(options.jobBound !== undefined ? { jobBound: options.jobBound } : {}),
   };
   const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), ...(options.cost !== undefined ? { cost: options.cost } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}), ...(options.speaks !== undefined ? { speaks: options.speaks } : {}) });
   const listed = rigModels([model]);

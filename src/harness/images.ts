@@ -12,7 +12,7 @@
 // was looked for, and every picture is had without it: its size unknown, and nothing made ready for a
 // model. Where no worker can start, Pi fits on the calling thread, which the log says once; a fit there
 // cannot be ended, and its bound (`calls.pictureFitSeconds`) is judged as it returns.
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,11 +52,18 @@ export interface PicturePlaces {
 /** The types of picture a model takes: of those pi-images decodes, all but BMP. */
 const TAKEN: Readonly<Record<string, true>> = { "image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true };
 
+/** Validated WebAssembly module paths cached by file identity (`mtimeMs` and `size`) across harness instances. */
+const VALIDATED = new Map<string, { mtimeMs: number; size: number }>();
+
+/** Compiled WebAssembly modules cached by file identity (`mtimeMs` and `size`) across harness instances. */
+const COMPILED = new Map<string, { mtimeMs: number; size: number; module: WebAssembly.Module }>();
+
 /** The picture processor, loaded at its first use. */
 export class Images {
   readonly #log: Log;
   readonly #at: string | undefined;
   readonly #worker: string | undefined;
+  #place: Promise<string | undefined> | undefined;
   #module: Promise<{ module: WebAssembly.Module; at: string } | undefined> | undefined;
   #threads: Promise<ImageProcessor | undefined> | undefined;
   /** Whether Pi said no worker could start: pictures are fitted on the calling thread. */
@@ -69,9 +76,9 @@ export class Images {
     this.#worker = places.worker === undefined ? undefined : fromBundle(places.worker);
   }
 
-  /** The compiled module and its place, found and compiled once; none where neither place holds it, which the log was told the first time. */
-  #compiled(): Promise<{ module: WebAssembly.Module; at: string } | undefined> {
-    this.#module ??= (async () => {
+  /** The validated module's place, found once; none where neither place holds a valid WebAssembly module, which the log was told the first time. */
+  #located(): Promise<string | undefined> {
+    this.#place ??= (async () => {
       const looked: string[] = [];
       // The place given is a path, never an address: a `#` or a `?` in a folder's name is part of it. A relative one is read from the built file's folder.
       const given = this.#at === undefined ? [] : [() => fromBundle(this.#at as string)];
@@ -80,9 +87,15 @@ export class Images {
         let path: string | undefined;
         try {
           path = place();
-          const compiled = await compileImages(new Uint8Array(await readFile(path)));
+          const info = await stat(path);
+          const cached = VALIDATED.get(path);
+          if (cached === undefined || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+            const bytes = new Uint8Array(await readFile(path));
+            if (!WebAssembly.validate(bytes)) throw new Error("not a WebAssembly module");
+            VALIDATED.set(path, { mtimeMs: info.mtimeMs, size: info.size });
+          }
           this.#log.debug("The picture processor was found.", { at: path });
-          return { module: compiled, at: path };
+          return path;
         } catch (error) {
           looked.push(path !== undefined ? `${path}: ${String(error)}` : `${WASM}: ${String(error)}`);
           // The place the host gave holds no module: said once, before the installed package is tried.
@@ -91,6 +104,27 @@ export class Images {
       }
       this.#log.warn("The picture processor was not found: no picture is sized or made ready for a model.", { looked });
       return undefined;
+    })();
+    return this.#place;
+  }
+
+  /** The compiled module and its place, found and compiled once; none where neither place holds it, which the log was told the first time. */
+  #compiled(): Promise<{ module: WebAssembly.Module; at: string } | undefined> {
+    this.#module ??= (async () => {
+      const at = await this.#located();
+      if (at === undefined) return undefined;
+      try {
+        const info = await stat(at);
+        const cached = COMPILED.get(at);
+        if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+          return { module: cached.module, at };
+        }
+        const module = await compileImages(new Uint8Array(await readFile(at)));
+        COMPILED.set(at, { mtimeMs: info.mtimeMs, size: info.size, module });
+        return { module, at };
+      } catch {
+        return undefined;
+      }
     })();
     return this.#module;
   }
@@ -102,10 +136,10 @@ export class Images {
    */
   async processor(): Promise<ImageProcessor | undefined> {
     this.#threads ??= (async () => {
-      const found = await this.#compiled();
-      if (found === undefined) return undefined;
+      const at = await this.#located();
+      if (at === undefined) return undefined;
       return createNodePiImages({
-        module: found.at,
+        module: at,
         ...(this.#worker !== undefined ? { workerFile: this.#worker } : {}),
         onFallback: (cause) => {
           this.#fellBack = true;

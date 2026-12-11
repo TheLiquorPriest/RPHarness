@@ -7,6 +7,8 @@ What each published build of RPH added, changed and mended, newest first, in the
 **Mended**
 
 - Detached background jobs (`job_start` and `say` with `for: "owed"` and `wait: false`), background and parked helpers, and standing session generations no longer inherit the caller tool's Pi Durable call context, and `Seat` clears a tool call's active handle as soon as the call finishes so late background work never fails with `"Task <n> invocation has ended"`.
+- `Images.processor()` now validates and locates `pi-images.wasm` without compiling the WebAssembly module on the harness's own thread, caching validated and compiled modules by file identity across harness instances.
+- `NodeFileWatcher` in the patched `@earendil-works/pi-durable` environment now detects renames and recreations of watched ancestor folders on macOS and schedules multi-step FSEvents settle rescans under heavy load.
 
 **For a host**
 

@@ -1155,7 +1155,7 @@ export class Turn {
     // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
     const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(loaded, req.resume, settings);
     if (refusal === undefined && this.#seat.seat.kept) {
-      if (req.resume !== undefined) {
+      if (req.resume !== undefined && !(definition?.standing === true && this.#resuming?.cause === "restart")) {
         const conv = await this.#seat.seat.find(scope.session, this.#waits(this.#seat.seat));
         if (conv !== undefined) await this.#seat.seat.settleParked(conv, true, this.#waits(this.#seat.seat));
       }
@@ -1174,7 +1174,7 @@ export class Turn {
       await flushTurnDead(this.#c.sessionStore, this.#seat.seat, this.#seat.seat.takeTurnDead());
     }
     // A lead whose definition stands (`standing: true`) runs as a piece of its own standing session (`4.45 (a)`), not in a turn's own run (`run: "turn"`).
-    const leadStanding = refusal === undefined && definition?.standing === true && req.resume === undefined ? await this.#c.standing.resolve(scope, definition.name, undefined) : undefined;
+    const leadStanding = refusal === undefined && definition?.standing === true ? await this.#c.standing.resolve(scope, definition.name, undefined) : undefined;
     const standingLeadKey = leadStanding !== undefined && "key" in leadStanding ? leadStanding.key : undefined;
     if (standingLeadKey !== undefined && definition !== undefined) {
       this.#standingLead = { key: standingLeadKey, definition, channel: new SwitchedReply(new SilentReply()), laid: false };
@@ -1408,6 +1408,11 @@ export class Turn {
 
     // The lead runs in its scenario (`#leadRun`): on its own connection, model and effort, held to its own limits, with its own sampling.
     const leadMeans = await this.#means(guidance, definition.name, this.#leadRun);
+    this.#leadOn = {
+      connection: leadMeans.connection.label,
+      model: leadMeans.resolved.model.value ?? "",
+      ...(leadMeans.resolved.effort.value !== null ? { effort: leadMeans.resolved.effort.value } : {}),
+    };
     const { connection } = leadMeans;
     const judges = new Judges({
       env,
@@ -2026,7 +2031,7 @@ export class Turn {
     const lastUser = req.prompt.findLast((message) => message.role === "user");
     const lastAny = req.prompt.at(-1);
     const turnText = (lastUser !== undefined ? promptText(lastUser) : lastAny !== undefined ? promptText(lastAny) : req.asked?.join("\n") ?? "").trim() || req.kind;
-    const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause, ...(req.purpose !== undefined ? { purpose: req.purpose } : {}) });
+    const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause, ...(req.purpose !== undefined ? { purpose: req.purpose } : {}), ...(req.resume !== undefined ? { resume: true } : {}) });
     const halt = Promise.withResolvers<{ kind: "halt" }>();
     const onHalt = (): void => halt.resolve({ kind: "halt" });
     if (this.#halt.signal.aborted) halt.resolve({ kind: "halt" });
@@ -2175,7 +2180,7 @@ export class Turn {
   }
 
   /** What an agent of a definition runs on and is held to in `run` (the general run where none is named), by the one order over the turn's files (`runMeans`). */
-  #means(guidance: Guidance, agent: string, run: RunAs = {}): Promise<RunMeans> {
+  #means(guidance: Guidance, agent: string, run: RunAs = {}) {
     return runMeans({ connections: this.#c.connections, scope: this.scope, log: this.#c.env.log, guidance, settings: this.#settings }, agent, run);
   }
 

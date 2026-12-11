@@ -2,6 +2,18 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.11 (patch of "Michel Delving", alpha), 11 Dec 2026
+
+**Mended**
+
+- `SAID_REPORTER` now reads settled answers from `settled.conversationId` (and tracks `nextConversation` across `SAID_UPDATE` `retry` signals when `StandingRecord.begin` forks a standing session onto a new conversation on swipe or branch), fixing silently dropped empty answers (`"@gm answered:"`) across conversation forks.
+- Pi Durable parked `listen()` calls now register and clear parked-listen task IDs on the caller's standing session, notify sleeping peers via `HEARD_SIGNAL` after the tool task commits `sleeping`, and consult durable parked `listen` and `say` tool states during `pollListen` / `#resting`, eliminating mutual-wait deadlocks between concurrent listening or waiting agents.
+- Standing-lead turns now record `#leadOn` before `#playStandingLead` so orderly closes (`SIGTERM` / `harness.close()`) persist `halted` records, leave mid-setup and in-flight stretches cleanly without `"Session is closed"` error logs, report `parked: true` in `Harness.resumable` for standing-lead work, and resume both the standing lead and its parked peer stretches on `TurnRequest.resume` without replaying completed calls or duplicating the turn's input.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.10 (patch of "Michel Delving", alpha), 11 Dec 2026
 
 **Mended**

@@ -587,11 +587,33 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     }
   };
   /** Whether the session's lead's run, which a restart cut, is parked as it stood, to be taken up whole: its database is opened to see. */
-  const parkedLead = async (scope: Scope): Promise<boolean> =>
-    (await onSessionSeat(scope, async (seat) => {
-      const conversation = await seat.find(scope.session, seat.own);
-      return conversation !== undefined && (await seat.parked(conversation, seat.own));
-    })) ?? false;
+  const parkedLead = async (scope: Scope, leadDefinition?: string, turn?: string): Promise<boolean> => {
+    const leadParked =
+      (await onSessionSeat(scope, async (seat) => {
+        const conversation = await seat.find(scope.session, seat.own);
+        if (conversation !== undefined && (await seat.parked(conversation, seat.own))) return true;
+        if (leadDefinition !== undefined && leadDefinition !== "") {
+          for (const candidate of [`standing:${leadDefinition}`, standingSession(leadDefinition)]) {
+            const standingConv = await seat.find(candidate, seat.own);
+            if (standingConv === undefined || !(await seat.parked(standingConv, seat.own))) continue;
+            if (turn === undefined) return true;
+            const about = await seat.about(standingConv, seat.own);
+            if (about?.scope.turn === turn) return true;
+            const live = await seat.liveGeneration(standingConv, seat.own);
+            if (live !== undefined) {
+              const placed = await seat.placedSaidOf(standingConv, live.inputs, seat.own);
+              if (placed.some((one) => one.data.turn === turn)) return true;
+            }
+          }
+        }
+        return false;
+      })) ?? false;
+    if (leadParked) return true;
+    if (scope.chat !== undefined && turn !== undefined && records !== undefined) {
+      return await records.hasLiveTurnWork(scope.user, scope.chat, turn);
+    }
+    return false;
+  };
   /**
    * Ends the lead's run of the turn that a restart left parked, by what the chat's database holds
    * (its run's record of what it is): opened where it is there, as a stop of a session opens one, and
@@ -609,10 +631,17 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     }
     await onSessionSeat(scope, async (seat) => {
       const conversation = await seat.find(scope.session, seat.own);
-      if (conversation === undefined) return;
-      const about = await seat.about(conversation, seat.own);
-      if (about?.what !== "turn" || !("turn" in about.scope) || about.scope.turn !== turn) return;
-      if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run left parked by a restart was ended: its turn left the chat's path.", { session: scope.session, turn });
+      if (conversation !== undefined) {
+        const about = await seat.about(conversation, seat.own);
+        if (about?.what === "turn" && "turn" in about.scope && about.scope.turn === turn) {
+          if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run left parked by a restart was ended: its turn left the chat's path.", { session: scope.session, turn });
+        }
+      }
+      if (scope.chat !== undefined) {
+        if (await seat.stopTurnGenerations(turn, seat.own, { excludeJobs: true })) {
+          env.log.info("A standing turn's run left parked by a restart was ended: its turn left the chat's path.", { session: scope.session, turn });
+        }
+      }
       await flushTurnDead(sessionStore, seat, seat.takeTurnDead());
     });
   };
@@ -748,7 +777,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         const now = await runMeans({ connections: layer.api, scope, log: env.log, guidance, settings }, name, {});
         lead = { definition: name, connection: now.connection.name ?? "default", model: now.resolved.model.value ?? "" };
       }
-      return resumableOf(loaded.log, scope, run, lead, whole, whole && run.cause === "restart" && (await parkedLead(scope)));
+      return resumableOf(loaded.log, scope, run, lead, whole, whole && run.cause === "restart" && (await parkedLead(scope, lead.definition, run.turn)));
     },
 
     async turnLeft(scope) {
@@ -1047,7 +1076,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // From now no seat is held for new work, and a step that opens a database answers once it is closed again.
       seats.begin();
       // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.
-      await Promise.allSettled([jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close(), standing.close()]);
+      const standingClosing = standing.close();
+      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close()]);
       // The close waits for each to its end, never for an answer.
       await Promise.allSettled([...answering]);
       // And every run of the owner's words to a standing session, its pieces left already.

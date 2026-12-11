@@ -18,7 +18,7 @@ import {
   type SubmissionNotify,
   type TaskId,
 } from "@earendil-works/pi-durable";
-import { arr, bool, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { arr, bool, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { AgentRef } from "../contract";
 import type { CauseIds, Heard, InboxItem, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
 import type { InboxEntry } from "../standing/inbox";
@@ -230,7 +230,7 @@ export const SAID_UPDATE = defineSignal({
   name: "rph.said-update",
   version: 1,
   schema: union([
-    obj({ action: lit("retry"), nextKey: str() }),
+    obj({ action: lit("retry"), nextKey: str(), nextConversation: opt(num()) }),
     obj({ action: lit("status"), status: union([lit("failed"), lit("limit"), lit("stopped")]), words: str(), stretch: opt(str()), why: opt(str()), back: opt(bool()) }),
   ]),
 });
@@ -339,6 +339,7 @@ export interface SaidReporterAnswer {
 export interface SaidReporterState {
   phase: "wait";
   keys: string[];
+  conversations?: ConversationId[];
   answers: Record<string, SaidReporterAnswer>;
   lateDelivered: Record<string, boolean>;
 }
@@ -362,6 +363,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
   initial: (input) => ({
     phase: "wait",
     keys: input.targets.map((target) => target.signalKey),
+    conversations: input.targets.map((target) => target.conversation),
     answers: {},
     lateDelivered: {},
   }),
@@ -371,10 +373,12 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
       const prev = task.state.checkpoint ?? {
         phase: "wait" as const,
         keys: input.targets.map((target) => target.signalKey),
+        conversations: input.targets.map((target) => target.conversation),
         answers: {},
         lateDelivered: {},
       };
       const keys = [...prev.keys];
+      const conversations: ConversationId[] = input.targets.map((target, idx) => prev.conversations?.[idx] ?? target.conversation);
       const answers: Record<string, SaidReporterAnswer> = { ...prev.answers };
       const lateDelivered: Record<string, boolean> = { ...prev.lateDelivered };
 
@@ -386,6 +390,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           const upd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
           if (upd?.kind === "value" && upd.value.action === "retry") {
             keys[i] = upd.value.nextKey;
+            if (upd.value.nextConversation !== undefined) conversations[i] = upd.value.nextConversation as ConversationId;
             continue;
           }
           break;
@@ -408,6 +413,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
         const upd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
         if (upd?.kind === "value" && upd.value.action === "retry") {
           keys[i] = upd.value.nextKey;
+          if (upd.value.nextConversation !== undefined) conversations[i] = upd.value.nextConversation as ConversationId;
           // Check whether the retried submission already settled too.
           const retrySig = await runtime.readSignal(SubmissionSettled, keys[i]!, phaseContext);
           if (retrySig?.kind !== "value") continue;
@@ -423,7 +429,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
             };
             continue;
           }
-          answers[String(i)] = await settledAnswerOf(runtime, target, retrySig.value, phaseContext);
+          answers[String(i)] = await settledAnswerOf(runtime, target, conversations[i]!, retrySig.value, phaseContext);
           continue;
         }
         if (upd?.kind === "value" && upd.value.action === "status") {
@@ -437,7 +443,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           };
           continue;
         }
-        answers[String(i)] = await settledAnswerOf(runtime, target, sig.value, phaseContext);
+        answers[String(i)] = await settledAnswerOf(runtime, target, conversations[i]!, sig.value, phaseContext);
       }
 
       const callerTask = await runtime.getTask(input.callerTaskId, phaseContext);
@@ -489,7 +495,7 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           () => ({
             status: "sleeping",
             signals,
-            checkpoint: { phase: "wait", keys, answers, lateDelivered },
+            checkpoint: { phase: "wait", keys, conversations, answers, lateDelivered },
           }),
           phaseContext,
         );
@@ -529,13 +535,15 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
 async function settledAnswerOf(
   runtime: Parameters<Parameters<typeof defineTask<SaidReporterInput, SaidReporterState, null>>[0]["phases"]["wait"]>[1],
   target: SaidReporterTarget,
+  conversation: ConversationId,
   settled: SettledSubmissionRecord,
   phaseContext: Parameters<Parameters<typeof defineTask<SaidReporterInput, SaidReporterState, null>>[0]["phases"]["wait"]>[2],
 ): Promise<SaidReporterAnswer> {
   if (settled.status === "done" && settled.type === "input") {
     let words = "";
     try {
-      const view = await runtime.context(target.conversation, phaseContext, { at: settled.answer });
+      const answerConv = settled.conversationId ?? conversation;
+      const view = await runtime.context(answerConv, phaseContext, { at: settled.answer });
       const entry = view.entries.findLast((one) => one.id === settled.answer);
       const msg = entry?.model?.[0];
       words = assistantTextOf(entry);

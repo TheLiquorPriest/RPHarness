@@ -1292,3 +1292,161 @@ test("4.10 (d): post-turn non-waiting say to a resting standing lead lands passi
   expect(authorReqs).toHaveLength(3);
   expect(all(authorReqs[2]!)).toContain("Recorded.");
 });
+
+// ---------------------------------------------------------------- 4.11 Swipe fork SAID_REPORTER, parked listen deadlock, standing-lead close & resume
+
+test("4.11 (a): SAID_REPORTER reads settled.conversationId after a swipe forks @gm onto a new conversation so the full multi-kilobyte answer reaches @author", async () => {
+  const bigRuling = `RULING_START: ${"Friday ledger verified in full detail across all harbor posts. ".repeat(70)}RULING_END`;
+  expect(bigRuling.length).toBeGreaterThan(3600);
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say" }),
+      ".agents/gm.md": standingDef("gm", { tools: "" }),
+    },
+    answers: byName(
+      ["author", "gm"] as const,
+      {
+        author: [
+          call("say", { to: "@gm", text: "Check Thursday's order.", wait: true }, "say-t1"),
+          reply("Turn one reply."),
+          call("say", { to: "@gm", text: "Rule on Friday's order.", wait: true }, "say-t2"),
+          reply("Swipe reply with full GM ruling."),
+        ],
+        gm: [
+          words("Thursday ruling: lantern lit."),
+          words(bigRuling),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  // Turn 1 runs @author and @gm so @gm has an ended tip stretch on its initial conversation.
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Turn one reply." });
+  await until(s, async () => {
+    const views = await s.harness.sessions.standing(USER, CHAT);
+    return views.find((v) => v.key === "author")?.state === "idle" && views.find((v) => v.key === "gm")?.state === "idle";
+  });
+
+  // Swipe Turn 1 (parent: null): @gm wakes on t2, forks off its pre-swipe conversation onto a new conversation, and replies with bigRuling.
+  await s.harness.turnLeft(request("t1").scope);
+  const t2 = await s.turn(request("t2", { lead: "author", parent: null }));
+  expect(t2.outcome).toMatchObject({ status: "released", reply: "Swipe reply with full GM ruling." });
+
+  // @author's second call on t2 (call index 3 overall) must receive @gm's COMPLETE multi-kilobyte ruling, never an empty "@gm answered:".
+  const authorReqs = asked.filter((r) => whose(r).includes("Fixture author:"));
+  expect(authorReqs).toHaveLength(4);
+  const swipeAfterSay = all(authorReqs[3]!);
+  expect(swipeAfterSay).toContain("RULING_START:");
+  expect(swipeAfterSay).toContain("RULING_END");
+  expect(swipeAfterSay).toContain(bigRuling);
+});
+
+test("4.11 (b): Pi Durable parked listen() tracks resting state and notifies peers so author listen({ from: ['@gm'] }) + co-writer listen({}) never deadlock", async () => {
+  const coGate = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say, listen" }),
+      ".agents/gm.md": standingDef("gm", { tools: "say" }),
+      ".agents/co-writer.md": standingDef("co-writer", { tools: "listen" }),
+    },
+    answers: byName(
+      ["author", "gm", "co-writer"] as const,
+      {
+        author: [
+          call("say", { to: "@gm", text: "Assess the scene and brief co-writer.", wait: true }, "say-gm"),
+          call("listen", { from: ["@gm"] }, "author-listen"),
+          reply("Triangle completed without deadlock."),
+        ],
+        gm: [
+          call("say", { to: "@co-writer", text: "Draft side notes when ready.", wait: false }, "gm-to-co"),
+          words("GM assessment complete."),
+        ],
+        "co-writer": [
+          { pieces: [{ hold: coGate }, { call: "listen", args: {} as never, id: "co-listen" }] },
+          words("Co-writer finished after listen_none."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  const t1Promise = s.turn(request("t1", { lead: "author" }));
+  // Wait until @co-writer is in flight behind coGate AND @author has parked in Pi Durable listen({ from: ["@gm"] }).
+  await calling(s, "co-writer", 1);
+  await until(s, async () => {
+    const views = await s.harness.sessions.standing(USER, CHAT);
+    return views.find((v) => v.key === "author")?.state === "listening";
+  });
+
+  // Release @co-writer: it calls listen({}), sees @author is resting in parked listen, returns listen_none, finishes, and wakes @author!
+  coGate.open();
+  const t1 = await t1Promise;
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Triangle completed without deadlock." });
+  await until(s, async () => {
+    const views = await s.harness.sessions.standing(USER, CHAT);
+    return views.find((v) => v.key === "author")?.state === "idle" && views.find((v) => v.key === "co-writer")?.state === "idle";
+  });
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(3);
+  expect(asked.filter((r) => whose(r).includes("Fixture co-writer:"))).toHaveLength(2);
+});
+
+test("4.11 (c): standing-lead open turn closes cleanly with 0 'Session is closed' errors, persists halted + parked: true, and resumes @gm and @author without replaying call 1", async () => {
+  const gmGate = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say" }),
+      ".agents/gm.md": standingDef("gm", { tools: "" }),
+    },
+    answers: byName(
+      ["author", "gm"] as const,
+      {
+        author: [
+          call("say", { to: "@gm", text: "Check the harbor tide.", wait: true }, "say-gm-1"),
+          reply("Harbor reply after resume: High tide at 19:00."),
+        ],
+        gm: [
+          { pieces: [{ hold: gmGate }, { text: "GM cut off before finish." }] },
+          words("High tide at 19:00."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  const t1Req = request("t1", { lead: "author" });
+  const t1Promise = s.turn(t1Req);
+  // Wait until @author has finished call 1 and parked in say(wait: true), and @gm is in flight behind gmGate.
+  await calling(s, "gm", 1);
+  await s.clock.idle();
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(1);
+
+  // Orderly harness close leaves both @author and @gm parked with 0 "Session is closed" error logs.
+  await s.harness.close();
+  const t1Closed = await t1Promise;
+  expect(t1Closed.outcome).toMatchObject({ status: "failed", error: { code: "closed" } });
+  expect(s.logged.filter((entry) => entry.level === "error" && JSON.stringify(entry).includes("Session is closed"))).toEqual([]);
+
+  // Reopen the harness: Harness.resumable reports cause: "restart" and parked: true for the standing-lead turn!
+  await s.restart(true);
+  gmGate.open();
+  const resumable = await s.harness.resumable(t1Req.scope);
+  expect(resumable).toMatchObject({ scope: t1Req.scope, cause: "restart", parked: true });
+
+  // Resume the turn via TurnRequest.resume: @gm finishes, @author receives the ruling without replaying call 1, and the turn releases!
+  const t1Resumed = await s.turn({ ...t1Req, resume: {} });
+  expect(t1Resumed.outcome).toMatchObject({ status: "released", reply: "Harbor reply after resume: High tide at 19:00." });
+
+  // @author made only 2 calls total (call 1 before close, call 2 after resume — call 1 was NOT replayed!) and received @gm's answer.
+  const authorReqs = asked.filter((r) => whose(r).includes("Fixture author:"));
+  expect(authorReqs).toHaveLength(2);
+  expect(all(authorReqs[1]!)).toContain("High tide at 19:00.");
+  expect(await s.harness.resumable(t1Req.scope)).toBeUndefined();
+});

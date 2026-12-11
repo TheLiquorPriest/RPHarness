@@ -429,12 +429,23 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async notifyHeard(user: string, chat: string): Promise<void> {
+  async notifyHeard(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): Promise<void> {
     const owner = this.#owner(user, chat, "_");
     if (!(await this.#seats.stored(owner))) return;
     const held = await this.#seats.hold(owner, this.#settings());
     try {
-      await held.seat.notifyHeard();
+      await held.seat.notifyHeard(options);
+    } finally {
+      held.release();
+    }
+  }
+
+  async parkedStates(user: string, chat: string): Promise<{ listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> }> {
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return { listening: new Set(), waitingOn: new Map() };
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      return await held.seat.parkedStates();
     } finally {
       held.release();
     }
@@ -656,6 +667,27 @@ export class StandingRecords implements SessionRecords {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
       if (conv === undefined) return undefined;
       return await held.seat.fromRestart(conv, held.seat.own);
+    } finally {
+      held.release();
+    }
+  }
+
+  /** All standing sessions on `chat`'s seat that currently have a surviving parked run (`fromRestart`). */
+  async standingRestartRuns(user: string, chat: string): Promise<{ key: SessionKey; runKey: SubmissionId }[]> {
+    if (this.#seats.ended) return [];
+    const owner = this.#owner(user, chat, "_");
+    if (!(await this.#seats.stored(owner))) return [];
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const out: { key: SessionKey; runKey: SubmissionId }[] = [];
+      for (const docKey of await held.seat.scanDocKeys(KEYS.definition.kind, held.seat.own)) {
+        if (!docKey.startsWith("standing:")) continue;
+        const conv = await held.seat.find(docKey, held.seat.own);
+        if (conv === undefined) continue;
+        const runKey = await held.seat.fromRestart(conv, held.seat.own);
+        if (runKey !== undefined) out.push({ key: docKey.slice("standing:".length), runKey });
+      }
+      return out;
     } finally {
       held.release();
     }
@@ -1450,7 +1482,7 @@ class StandingRecord implements SessionRecord {
         if (re?.wake === true) {
           const nextKey = `${sub.notify.key}:r`;
           retryNotifies.set(itemId, { taskId: sub.notify.taskId, key: nextKey });
-          await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
+          await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey, nextConversation: conv as number }, seat.own);
         } else if (end !== undefined && (end.status === "failed" || end.status === "limit" || end.status === "stopped")) {
           await seat.harness.signal(
             sub.notify.taskId,
@@ -1775,44 +1807,7 @@ class StandingRecord implements SessionRecord {
 
       let migratedFromBase: InboxItem[] = [];
       if (needsFork) {
-        // Migrate any live waking `rph.said` generation + queued `rph.said` off `conversation` onto the forked/fresh conversation cleanly.
-        const retryNotifies = new Map<string, SubmissionNotify>();
-        let placedToMove: { data: SaidData; notify?: SubmissionNotify }[] = [];
-        let queuedToMove: { data: SaidData }[] = [];
-        if (liveNow !== undefined) {
-          const placedNow = await seat.placedSaidOf(conversation, liveNow.inputs, seat.own);
-          for (const one of placedNow) {
-            const sub = await seat.submitted(one.submissionId);
-            if (sub?.notify !== undefined) {
-              const nextKey = `${sub.notify.key}:f`;
-              retryNotifies.set(one.data.id, { taskId: sub.notify.taskId, key: nextKey });
-              await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
-            }
-            const notify = retryNotifies.get(one.data.id);
-            placedToMove.push({ data: one.data, ...(notify !== undefined ? { notify } : {}) });
-          }
-          await seat.harness.abortTask(liveNow.taskId, seat.own);
-          await seat.harness.waitForTask(liveNow.taskId, seat.own);
-          migratedLive = true;
-        }
-        const queuedExisting = await seat.queuedSaid(conversation, seat.own);
-        const movedIds = new Set<string>();
-        for (const one of queuedExisting) {
-          await seat.withdraw(one.submissionId);
-          queuedToMove.push({ data: one.data });
-          movedIds.add(one.data.id);
-        }
-        // `turnShown` re-submits withdrawn `rph.said` items onto the conversation they left (`baseConv`).
-        if (baseConv !== conversation) {
-          for (const one of await seat.queuedSaid(baseConv, seat.own)) {
-            if (!places.has(one.data.turn) || movedIds.has(one.data.id)) continue;
-            await seat.withdraw(one.submissionId);
-            queuedToMove.push({ data: one.data });
-            movedIds.add(one.data.id);
-            migratedFromBase.push(inboxItemOf(one.data));
-          }
-        }
-
+        // Create the forked/fresh target conversation first so `SAID_UPDATE` `retry` signals carry `nextConversation: targetConv`.
         targetConv = await seat.harness.commit(async (tx) => {
           const created =
             base !== undefined && base.last !== undefined
@@ -1836,13 +1831,59 @@ class StandingRecord implements SessionRecord {
         }, seat.own);
 
         stateOf(seat).keys.set(targetConv, this.key);
+
+        // Migrate any live waking `rph.said` generation + queued `rph.said` off `conversation` onto the forked/fresh conversation cleanly.
+        const retryNotifies = new Map<string, SubmissionNotify>();
+        const placedToMove: { data: SaidData; notify?: SubmissionNotify }[] = [];
+        const queuedToMove: { data: SaidData; notify?: SubmissionNotify }[] = [];
+        if (liveNow !== undefined) {
+          const placedNow = await seat.placedSaidOf(conversation, liveNow.inputs, seat.own);
+          for (const one of placedNow) {
+            const sub = await seat.submitted(one.submissionId);
+            if (sub?.notify !== undefined) {
+              const nextKey = `${sub.notify.key}:f`;
+              retryNotifies.set(one.data.id, { taskId: sub.notify.taskId, key: nextKey });
+              await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey, nextConversation: targetConv as number }, seat.own);
+            }
+            const notify = retryNotifies.get(one.data.id);
+            placedToMove.push({ data: one.data, ...(notify !== undefined ? { notify } : {}) });
+          }
+          await seat.harness.abortTask(liveNow.taskId, seat.own);
+          await seat.harness.waitForTask(liveNow.taskId, seat.own);
+          migratedLive = true;
+        }
+        const queuedExisting = await seat.queuedSaid(conversation, seat.own);
+        const movedIds = new Set<string>();
+        for (const one of queuedExisting) {
+          const sub = await seat.submitted(one.submissionId);
+          let notify: SubmissionNotify | undefined;
+          if (sub?.notify !== undefined) {
+            const nextKey = `${sub.notify.key}:f`;
+            notify = { taskId: sub.notify.taskId, key: nextKey };
+            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey, nextConversation: targetConv as number }, seat.own);
+          }
+          await seat.withdraw(one.submissionId);
+          queuedToMove.push({ data: one.data, ...(notify !== undefined ? { notify } : {}) });
+          movedIds.add(one.data.id);
+        }
+        // `turnShown` re-submits withdrawn `rph.said` items onto the conversation they left (`baseConv`).
+        if (baseConv !== conversation) {
+          for (const one of await seat.queuedSaid(baseConv, seat.own)) {
+            if (!places.has(one.data.turn) || movedIds.has(one.data.id)) continue;
+            await seat.withdraw(one.submissionId);
+            queuedToMove.push({ data: one.data });
+            movedIds.add(one.data.id);
+            migratedFromBase.push(inboxItemOf(one.data));
+          }
+        }
+
         for (const one of placedToMove) {
           if (one.notify !== undefined) {
             await seat.admitSaid(targetConv, one.data, { passive: true, requestId: `fork:${crypto.randomUUID()}`, notify: one.notify, standalone: true });
           }
         }
         for (const one of queuedToMove) {
-          await seat.admitSaid(targetConv, one.data, { passive: true, requestId: `requeue:${crypto.randomUUID()}`, standalone: true });
+          await seat.admitSaid(targetConv, one.data, { passive: true, requestId: `requeue:${crypto.randomUUID()}`, ...(one.notify !== undefined ? { notify: one.notify } : {}), standalone: true });
         }
       }
 

@@ -264,7 +264,9 @@ export interface SessionRecords {
   /** Waits for any running `rph.said` reporter tasks on `key`'s conversation to finish delivering late answers before opening a new stretch. */
   waitForReadyReporters?(user: string, chat: string, key: SessionKey): Promise<void>;
   /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on the chat's seat. */
-  notifyHeard?(user: string, chat: string): Promise<void>;
+  notifyHeard?(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): Promise<void>;
+  /** Returns caller keys currently sleeping in parked `listen` or `say` tool tasks on the chat's seat. */
+  parkedStates?(user: string, chat: string): Promise<{ listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> }>;
   /** Whether `standing:<key>` currently has a live Pi generation on the chat's seat (including one surviving a restart). */
   isSessionLive?(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Omits any placed `rph.said` entries in `conversation` whose `data.id` is in `itemIds` so `listen`ed words are never laid twice. */
@@ -285,6 +287,8 @@ export interface SessionRecords {
   stopTurnParked?(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean>;
   /** Surviving parked run (`fromRestart`) on `standing:<key>` after a restart, if any. */
   standingRestartRun?(user: string, chat: string, key: SessionKey): Promise<SubmissionId | undefined>;
+  /** All standing sessions on `chat`'s seat that currently have a surviving parked run (`fromRestart`). */
+  standingRestartRuns?(user: string, chat: string): Promise<{ key: SessionKey; runKey: SubmissionId }[]>;
   /** Latest stretch record of `standing:<key>` caused by `jobId`, if any. */
   standingJobStretch?(user: string, chat: string, key: SessionKey, jobId: string): Promise<StretchRecord | undefined>;
   /** Sets a sub-turn begin/fork point for one standing session (`SessionsApi.beginAt`, RPE 4.75), forking at that entry and cutting untaken post-cutoff `rph.said` words. */
@@ -609,6 +613,10 @@ export interface StandingApi {
   listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]>;
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard, steered? }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
   pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }>;
+  /** Registers a Pi Durable parked `listen` tool task on `who`'s standing session and notifies sleeping peers once parked. */
+  enterParkedListen?(scope: Scope, who: Speaker, taskId: number): void;
+  /** Clears a Pi Durable parked `listen` tool task from `who`'s standing session when resumed, cancelled, or finished. */
+  leaveParkedListen?(scope: Scope, who: Speaker, taskId: number): void;
   cause(run: CauseRun): CauseHandle;
   /** A turn's lead as session `<its definition>` while its run works: `waiting()`, the words said to it between its runs, laid out in its next run's first request. */
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle, conversation?: ConversationId): { waiting(): Promise<Heard[]>; end(): void };
@@ -638,7 +646,7 @@ export interface StandingApi {
   /** Tracks a `wait: false` helper started by a standing session (or resumed after restart) so it can outlast its starting piece, hold the chat seat open, stop with its session or turn, and be left cleanly on harness close. */
   trackAsyncHelper?(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void;
   /** Wakes a standing lead's session for a turn's message (`4.45 (a)`): resolves `done` when the stretch that took it ends. */
-  wakeLead?(ask: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }>;
+  wakeLead?(ask: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string; resume?: boolean }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }>;
   /** Takes up a surviving parked standing generation for a resumed job (`4.45 (c)`), resolving when that stretch ends. */
   resumeJobStretch?(ask: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[]; signal?: AbortSignal }): Promise<SayAnswer>;
   /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */

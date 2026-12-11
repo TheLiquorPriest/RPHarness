@@ -235,6 +235,8 @@ interface Session {
   waits: number;
   readonly waitingOn: Map<string, number>;
   listening: number;
+  /** Pi Durable parked `listen` tool task ids currently sleeping for this session. */
+  readonly parkedListens: Set<number>;
   /** Its last words on their way back to those it answers: it is not idle until they are given. */
   answering: number;
   /** Words being given to it now, until its record holds them. */
@@ -955,9 +957,30 @@ export class Standing implements StandingApi {
   }
 
   /** Signals sleeping parked `listen` tool tasks on `chat`'s seat whenever new words arrive or a session finishes work. */
-  #notifyHeard(chat: ChatState): void {
+  #notifyHeard(chat: ChatState, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): void {
     if (this.#closed || this.#d.records?.notifyHeard === undefined) return;
-    this.#hold(this.#d.records.notifyHeard(chat.user, chat.chat).catch(() => undefined));
+    this.#hold(this.#d.records.notifyHeard(chat.user, chat.chat, options).catch(() => undefined));
+  }
+
+  /** Registers a Pi Durable parked `listen` tool task on `who`'s standing session and notifies sleeping peers once parked. */
+  enterParkedListen(scope: Scope, who: Speaker, taskId: number): void {
+    const chat = this.#chat(scope.user, scope.chat);
+    if ("key" in who) {
+      const session = chat.sessions.get(who.key);
+      if (session !== undefined) session.parkedListens.add(taskId);
+    }
+    this.#pulse();
+    NO_RUN(() => this.#notifyHeard(chat, { waitForTask: taskId as TaskId, excludeTaskId: taskId as TaskId }));
+  }
+
+  /** Clears a Pi Durable parked `listen` tool task from `who`'s standing session when resumed, cancelled, or finished. */
+  leaveParkedListen(scope: Scope, who: Speaker, taskId: number): void {
+    const chat = this.#chats.get(chatKey(scope.user, scope.chat));
+    if (chat === undefined) return;
+    if ("key" in who) {
+      chat.sessions.get(who.key)?.parkedListens.delete(taskId);
+    }
+    this.#pulse();
   }
 
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
@@ -990,7 +1013,8 @@ export class Standing implements StandingApi {
       return { ready: false };
     }
     if (found.length > 0) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation) };
-    if (!this.#busyFor(chat, whoId, cause)) return { ready: true, heard: [] };
+    const parked = await this.#d.records?.parkedStates?.(chat.user, chat.chat);
+    if (!this.#busyFor(chat, whoId, cause, parked)) return { ready: true, heard: [] };
     return { ready: false };
   }
 
@@ -1156,7 +1180,12 @@ export class Standing implements StandingApi {
    * those woke; for a lead or a job's first agent, any stretch of its cause. A stretch that is
    * listening, or waiting in a say on one that is, is not at work.
    */
-  #busyFor(chat: ChatState, whoId: string, cause: CauseState | undefined): boolean {
+  #busyFor(
+    chat: ChatState,
+    whoId: string,
+    cause: CauseState | undefined,
+    parked?: { listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> },
+  ): boolean {
     const found = new Set([whoId]);
     const marked = new Set<Session>();
     for (let grew = true; grew; ) {
@@ -1171,19 +1200,34 @@ export class Standing implements StandingApi {
         grew = true;
       }
     }
-    return [...marked].some((session) => !this.#resting(chat, session, new Set()));
+    return [...marked].some((session) => !this.#resting(chat, session, new Set(), parked, whoId));
   }
 
   /** Whether a session at work is not at work for `listen`: it listens, or waits in a say on sessions that all are not. */
-  #resting(chat: ChatState, session: Session, seen: Set<Session>): boolean {
-    if (session.listening > 0) return true;
-    if (session.waits === 0 || seen.has(session)) return false;
+  #resting(
+    chat: ChatState,
+    session: Session,
+    seen: Set<Session>,
+    parked?: { listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> },
+    listener?: string,
+  ): boolean {
+    if (session.key === listener || session.listening > 0 || session.parkedListens.size > 0 || parked?.listening.has(session.key) === true) return true;
+    const parkedOn = parked?.waitingOn.get(session.key);
+    const hasWaits = session.waits > 0 || (parkedOn !== undefined && parkedOn.size > 0);
+    if (!hasWaits || seen.has(session)) return false;
     seen.add(session);
-    const on = [...session.waitingOn.keys()];
-    return on.length > 0 && on.every((key) => {
-      const other = chat.sessions.get(key);
-      return other !== undefined && other.stretch !== undefined && this.#resting(chat, other, seen);
-    });
+    const on = new Set<SessionKey>(session.waitingOn.keys());
+    if (parkedOn !== undefined) for (const key of parkedOn) on.add(key);
+    return (
+      on.size > 0 &&
+      [...on].every((key) => {
+        if (key === listener) return true;
+        const other = chat.sessions.get(key);
+        if (other !== undefined && other.stretch !== undefined) return this.#resting(chat, other, seen, parked, listener);
+        if (parked?.listening.has(key) === true) return true;
+        return false;
+      })
+    );
   }
 
   // ---------------------------------------------------------------- delivering words
@@ -1650,6 +1694,10 @@ export class Standing implements StandingApi {
           await this.#stretch(chat, session, { turn, session: pickSession, ...(wakerCause !== undefined ? { cause: wakerCause } : {}) }, { runKey, items, entryIds, data: dataList, resume: true });
         })
         .catch(async (error: unknown) => {
+          if (this.#closed) {
+            this.#resolveLeadWaiter(item.id, { status: "stopped" });
+            return;
+          }
           const why = errorText(error);
           this.#d.log.error("A standing session's resumed piece could not be taken up.", { user: chat.user, chat: chat.chat, key: session.key, error: why });
           const toSettle = placed !== undefined && placed.length > 0 ? placed : [{ data: { ...item, session: words.scope.session } as SaidData }];
@@ -1757,6 +1805,7 @@ export class Standing implements StandingApi {
       const pickSession = (chosenWaker.session ?? (await this.#d.head(chat.user, chat.chat)).session) || record.session;
       await this.#stretch(chat, session, { turn: stretchTurn, session: pickSession, ...(wakerCause !== undefined ? { cause: wakerCause } : {}) }, { runKey, items, entryIds, data: dataList, resume: false });
     } catch (error) {
+      if (this.#closed) return;
       const why = errorText(error);
       this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: why });
       if (placed !== undefined && placed.length > 0) {
@@ -1936,6 +1985,7 @@ export class Standing implements StandingApi {
     /** Its maker keeps its session warm after it (`MadeStretch.warmAfter`); and whether its end told the model layer its session ended. */
     let warm = false;
     let endedWithIt = false;
+    const isLeft = (): boolean => stretch.left === true || (this.#closed && !stretch.stopped);
     try {
       let run: CauseRun;
       if (job !== undefined && wakerCause !== undefined) {
@@ -1954,6 +2004,10 @@ export class Standing implements StandingApi {
       if (places !== undefined) {
         stretch.place = new HeldPlace(places, stretch.halt.signal, run.lined);
         await stretch.place.take();
+      }
+      if (isLeft()) {
+        stretch.left = true;
+        return { kind: "off", why: "stopped" };
       }
       const plays = session.plays ?? (await this.#plays(chat, asked, session));
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
@@ -2003,6 +2057,10 @@ export class Standing implements StandingApi {
         onExternalSaid,
       };
       const made = await this.#make(team, wakerCause, run, session.key, start);
+      if (isLeft()) {
+        stretch.left = true;
+        return { kind: "off", why: "stopped" };
+      }
       if (!("runner" in made)) {
         // Its agent could not be made: why is its failure's cause, on its record and in its run's outcome; it said nothing, and whoever waits on it is told it failed.
         const why = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -2047,6 +2105,10 @@ export class Standing implements StandingApi {
       if ((own !== undefined && this.#binding(chat, own, turn, ofTurn)?.stopped === true) || causeStoppedNow || run.signal.aborted) this.#stopStretch(stretch);
       // The owner's pause of the session that a restart came after is in before its agent's first request.
       await this.#d.holds.ready(chat.user);
+      if (isLeft()) {
+        stretch.left = true;
+        return { kind: "off", why: "stopped" };
+      }
       const usage = emptyUsage();
       if (piRun?.resume === true) {
         if (stretch.stopped) {
@@ -2055,7 +2117,10 @@ export class Standing implements StandingApi {
         } else {
           stretch.work = made.runner.start({ resume: true }, { given: made.given, sent: made.sent, resumed: true, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
           const done = await stretch.work.done;
-          if (stretch.left === true) return { kind: "off", why: "stopped" };
+          if (stretch.left === true || (this.#closed && !stretch.stopped && done.status === "failed")) {
+            stretch.left = true;
+            return { kind: "off", why: "stopped" };
+          }
           if (stretch.stopped && !this.#closed) await this.#d.records?.stopParked(chat.user, chat.chat, session.key);
           status = done.status;
           words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
@@ -2083,6 +2148,10 @@ export class Standing implements StandingApi {
             first = { message: joined([made.handed, inboxText(inboxPart, inboxEntries, begun.hand)]) };
           }
         }
+        if (isLeft()) {
+          stretch.left = true;
+          return { kind: "off", why: "stopped" };
+        }
         if (first !== undefined && !stretch.stopped) {
           await record.handed(stretch.id, made.items);
           if (shownClosedNow !== undefined && shownClosedNow.length > 0) {
@@ -2107,7 +2176,10 @@ export class Standing implements StandingApi {
           if (hit !== undefined) made.runner.limit(hit);
           const done = await stretch.work.done;
           // Left by RPH's orderly stop: its run stays parked in its session's database, its record at work, as a restart leaves it; nothing of its end is written or told here.
-          if (stretch.left === true) return { kind: "off", why: "stopped" };
+          if (stretch.left === true || (this.#closed && !stretch.stopped && done.status === "failed")) {
+            stretch.left = true;
+            return { kind: "off", why: "stopped" };
+          }
           // Refused for its size as its first request was about to go: its input was taken out of its work, and what it took goes back to the inbox for its next piece.
           if (done.tooLarge !== undefined) givenBack = true;
           // As its work ended: a stop that reached it once its agent's work had ended whole stopped nothing of it.
@@ -2125,7 +2197,7 @@ export class Standing implements StandingApi {
           if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
         }
       }
-      if (status === "done" && !givenBack && !stretch.stopped && stretch.left !== true && made.compactAtClose !== undefined) {
+      if (status === "done" && !givenBack && !stretch.stopped && !isLeft() && made.compactAtClose !== undefined) {
         await made.compactAtClose();
       }
       const tokens = made.runner.windowSize().tokens;
@@ -2136,6 +2208,10 @@ export class Standing implements StandingApi {
         endedWithIt = true;
       }
     } catch (error) {
+      if (isLeft()) {
+        stretch.left = true;
+        return { kind: "off", why: "stopped" };
+      }
       // A failure's cause goes on its record, in its run's outcome and in the log; never in its words, which go back to whoever spoke to it.
       failure = errorText(error);
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
@@ -2148,6 +2224,7 @@ export class Standing implements StandingApi {
       // Its stop's signal ends any wait for a place it was in line for again.
       stretch.halt.abort();
       session.stretch = undefined;
+      session.parkedListens.clear();
       for (const one of stretch.causes) {
         one.stretches.delete(stretch);
         this.#pruneCause(one);
@@ -2476,12 +2553,64 @@ export class Standing implements StandingApi {
   }
 
   /** Wakes a standing lead session for a turn (`4.45 (a)`): delivers the turn's message under the turn's cause and resolves when the stretch ends. */
-  async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
+  async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string; resume?: boolean }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
     const chat = this.#chat(wake.scope.user, wake.scope.chat);
     chat.over.delete(wake.scope.turn);
     chat.turnLead.set(wake.scope.turn, wake.key);
     chat.lastLead = wake.key;
     const cause = this.#causes.get(wake.cause.ids.run);
+
+    if (wake.resume === true && this.#d.records !== undefined) {
+      const session = this.#session(chat, wake.key);
+      const record = await session.record;
+      const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
+      if (restartRun !== undefined) {
+        const placed = await record.generationSaid?.(restartRun);
+        const turnMatch =
+          placed?.some((one) => one.data.turn === wake.scope.turn) === true ||
+          (await record.stretches()).findLast((one) => one.status === "working" || one.status === "cut")?.turn === wake.scope.turn;
+        if (turnMatch) {
+          // First resume any peer standing sessions on this chat that have surviving parked runs for this turn
+          // (e.g. `@gm` or `@director` that the standing lead was parked waiting on when orderly close hit).
+          const allRestartRuns = (await this.#d.records.standingRestartRuns?.(chat.user, chat.chat)) ?? [];
+          const seenPeers = new Set<SessionKey>([wake.key]);
+          for (const peer of allRestartRuns) {
+            if (seenPeers.has(peer.key)) continue;
+            seenPeers.add(peer.key);
+            const peerSession = this.#session(chat, peer.key);
+            if (peerSession.stretch !== undefined || peerSession.claimed.has(String(peer.runKey))) continue;
+            const peerRecord = await peerSession.record;
+            const peerPlaced = await peerRecord.generationSaid?.(peer.runKey);
+            if (peerPlaced?.some((one) => one.data.cause?.job !== undefined) === true) continue;
+            const peerTurnMatch =
+              peerPlaced?.some((one) => one.data.turn === wake.scope.turn) === true ||
+              (await peerRecord.stretches()).findLast((one) => one.status === "working" || one.status === "cut")?.turn === wake.scope.turn;
+            if (!peerTurnMatch) continue;
+            this.#resumeTurnRun(chat, peerSession, peer.runKey, {
+              scope: wake.scope,
+              turn: wake.scope.turn,
+              ...(cause !== undefined ? { cause } : {}),
+              ...(peerPlaced !== undefined ? { placed: peerPlaced } : {}),
+            });
+          }
+
+          // Now resume the standing lead's own surviving parked run without admitting a duplicate user message.
+          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
+          const waitId = dataList.findLast((one) => one.wake)?.id ?? dataList.at(-1)?.id ?? this.#d.ids();
+          const { promise, resolve } = Promise.withResolvers<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }>();
+          this.#leadWaiters.set(waitId, resolve);
+          this.#resumeTurnRun(chat, session, restartRun, {
+            scope: wake.scope,
+            turn: wake.scope.turn,
+            ...(cause !== undefined ? { cause } : {}),
+            ...(placed !== undefined ? { placed } : {}),
+            leadWaiterId: waitId,
+          });
+          return { item: waitId, done: promise };
+        }
+      }
+    }
+
     const itemId = this.#d.ids();
     const { promise, resolve } = Promise.withResolvers<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }>();
     this.#leadWaiters.set(itemId, resolve);
@@ -2513,6 +2642,77 @@ export class Standing implements StandingApi {
       this.#leadWaiters.delete(itemId);
       throw error;
     }
+  }
+
+  /** Takes up a surviving `#fromRestart` run on `session` for a resumed standing-lead turn (or one of its parked peer sessions). */
+  #resumeTurnRun(
+    chat: ChatState,
+    session: Session,
+    runKey: SubmissionId,
+    options: {
+      scope: Scope & { turn: string };
+      turn: string;
+      cause?: CauseState;
+      placed?: { submissionId: SubmissionId; entryId: EntryId; data: SaidData }[];
+      leadWaiterId?: string;
+    },
+  ): void {
+    const id = String(runKey);
+    if (this.#closed || session.claimed.has(id)) {
+      if (options.leadWaiterId !== undefined) this.#resolveLeadWaiter(options.leadWaiterId, { status: "stopped" });
+      return;
+    }
+    session.claimed.add(id);
+    session.activeGenerations += 1;
+    const prev = session.tail;
+    const next = outsideCall(() =>
+      prev
+        .catch(() => undefined)
+        .then(async () => {
+          if (this.#closed) {
+            if (options.leadWaiterId !== undefined) this.#resolveLeadWaiter(options.leadWaiterId, { status: "stopped" });
+            return;
+          }
+          const record = await session.record;
+          const placed = options.placed ?? (await record.generationSaid?.(runKey));
+          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
+          const items = dataList.map(inboxItemOf);
+          const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
+          const pickSession = options.scope.session || dataList.at(-1)?.session || record.session;
+          const done = await this.#stretch(
+            chat,
+            session,
+            { turn: options.turn, session: pickSession, ...(options.cause !== undefined ? { cause: options.cause } : {}) },
+            { runKey, items, entryIds, data: dataList, resume: true },
+          );
+          if (options.leadWaiterId !== undefined) {
+            this.#resolveLeadWaiter(options.leadWaiterId, {
+              status: done.kind === "answered" ? (done.status as StretchStatus) : "stopped",
+              words: done.kind === "answered" ? done.words : "",
+              ...(done.kind === "answered" && done.why !== undefined ? { error: done.why } : {}),
+            });
+          }
+        })
+        .catch((error: unknown) => {
+          if (this.#closed) {
+            if (options.leadWaiterId !== undefined) this.#resolveLeadWaiter(options.leadWaiterId, { status: "stopped" });
+            return;
+          }
+          const why = errorText(error);
+          this.#d.log.error("A standing session's resumed piece could not be taken up.", { user: chat.user, chat: chat.chat, key: session.key, error: why });
+          if (options.leadWaiterId !== undefined) {
+            this.#resolveLeadWaiter(options.leadWaiterId, { status: "failed", error: why });
+          }
+        })
+        .finally(() => {
+          session.activeGenerations -= 1;
+          this.#rest(chat, session);
+          this.#pulse();
+          this.#notifyHeard(chat);
+        }),
+    );
+    session.tail = next;
+    NO_RUN(() => this.#hold(next));
   }
 
   /** Takes up a surviving parked Pi generation of a standing job after a restart (`4.45 (c)`). */
@@ -2580,6 +2780,10 @@ export class Standing implements StandingApi {
           resolve(done);
         })
         .catch((error: unknown) => {
+          if (this.#closed) {
+            resolve({ kind: "off", why: "stopped" });
+            return;
+          }
           this.#d.log.error("A standing job's resumed piece could not be taken up.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
           resolve({ kind: "answered", by: session.key, stretch: "", status: "failed", words: errorText(error) });
         })
@@ -3051,13 +3255,13 @@ export class Standing implements StandingApi {
   #stateOf(user: string, chat: string, key: SessionKey, session: Session | undefined): StandingView["state"] {
     if (this.#d.holds.sessionHeld(user, chat, key)) return "paused";
     if (session?.stretch === undefined) return "idle";
-    if (session.listening > 0) return "listening";
+    if (session.listening > 0 || session.parkedListens.size > 0) return "listening";
     return session.waits > 0 ? "waiting" : "working";
   }
 
   /** Whether a session is at work: a stretch of it at work or being begun, words of it waking or being given, its last words on their way back, or a say waiting on it. */
   #busy(chat: ChatState, session: Session): boolean {
-    if (session.stretch !== undefined || session.activeGenerations > 0 || session.drivingFake || session.waking.size > 0 || session.answering > 0 || session.giving > 0 || session.waits > 0 || session.listening > 0) return true;
+    if (session.stretch !== undefined || session.activeGenerations > 0 || session.drivingFake || session.waking.size > 0 || session.answering > 0 || session.giving > 0 || session.waits > 0 || session.listening > 0 || session.parkedListens.size > 0) return true;
     for (const waiter of chat.waiters) if (!waiter.done && (waiter.target === session.key || waiter.members.has(session.key))) return true;
     return false;
   }
@@ -3421,7 +3625,7 @@ export class Standing implements StandingApi {
       return opened;
     })();
     const plays = chat.named.get(key);
-    const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, activeGenerations: 0, tail: Promise.resolve(), claimed: new Set(), drivingFake: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, answering: 0, giving: 0, again: new Set() };
+    const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, activeGenerations: 0, tail: Promise.resolve(), claimed: new Set(), drivingFake: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, parkedListens: new Set(), answering: 0, giving: 0, again: new Set() };
     void record.then(
       (opened) => {
         session.recordNow = opened;
@@ -3507,7 +3711,7 @@ export class Standing implements StandingApi {
       for (const session of chat.sessions.values()) {
         const stretch = session.stretch;
         if (stretch === undefined) continue;
-        if (stretch.work !== undefined && !stretch.stopped) this.#leave(chat, session, stretch);
+        if (!stretch.stopped) this.#leave(chat, session, stretch);
         else this.#stopStretch(stretch);
       }
       for (const helper of chat.asyncHelpers) {
@@ -3527,6 +3731,7 @@ export class Standing implements StandingApi {
   #leave(chat: ChatState, session: Session, stretch: Stretch): void {
     if (stretch.left === true) return;
     stretch.left = true;
+    if (stretch.work === undefined) stretch.halt.abort();
     const entry: { stretch: Stretch; record: Promise<SessionRecord>; recordNow?: SessionRecord } = {
       stretch,
       record: session.record,

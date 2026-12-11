@@ -803,6 +803,7 @@ export class Team implements TeamWork {
   readonly #outcomes = new Map<string, Promise<AgentOutcome>>();
   /** Yielded places of callers while their parked tool tasks sleep on `SubmissionSettled`, keyed by `taskId`. */
   readonly #awayHolds = new Map<number, { back: () => Promise<void>; drop: () => void }>();
+  readonly #parkedListens = new Map<number, () => void>();
 
   constructor(deps: TeamDeps) {
     this.#d = deps;
@@ -2785,6 +2786,12 @@ export class Team implements TeamWork {
       const helpersPending = untilHelpers.some((u) => active.some((h) => h.input.agent.id === u || h.input.name === u));
       const parkListen = (): LoopToolResult => {
         this.#parkAway(pi.api.taskId, ctx, "listen");
+        if (standing.enterParkedListen !== undefined) {
+          const tid = pi.api.taskId as number;
+          const who = this.#speaker(ctx.agent);
+          standing.enterParkedListen(scope, who, tid);
+          this.#parkedListens.set(tid, () => standing.leaveParkedListen?.(scope, who, tid));
+        }
         const checkpoint: ParkedListenCheckpoint = {
           rphListen: 1,
           callId: ctx.callId,
@@ -3886,6 +3893,8 @@ export class Team implements TeamWork {
 
   /** The turn's work is over once every agent of it has ended (§13.4): waits for each member's work still going, then ends every member, and waits for what holds a kept one on a seat to end. Standing-session `wait: false` helpers outlast their starting piece and are awaited separately via `asyncOver()`. */
   async over(): Promise<void> {
+    for (const leave of [...this.#parkedListens.values()]) leave();
+    this.#parkedListens.clear();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
     for (const member of this.#members.values()) {
       if (member.async === true && member.runner.working) continue;
@@ -4087,6 +4096,11 @@ export class Team implements TeamWork {
   /** Reclaims (or drops on abort) the caller's yielded place for parked tool task `taskId`. */
   async #unparkAway(taskId: TaskId, aborted = false): Promise<void> {
     const id = taskId as number;
+    const leaveListen = this.#parkedListens.get(id);
+    if (leaveListen !== undefined) {
+      this.#parkedListens.delete(id);
+      leaveListen();
+    }
     const hold = this.#awayHolds.get(id);
     if (hold === undefined) return;
     this.#awayHolds.delete(id);
@@ -4424,6 +4438,14 @@ export class Team implements TeamWork {
       if (isParkedListenCheckpoint(task.checkpoint)) {
         const cp = task.checkpoint;
         this.#parkAway(task.taskId, { agent: cp.caller, callId: cp.callId, signal: new AbortController().signal }, "listen");
+        const scope = this.#chat();
+        const standing = this.#d.standing;
+        if (scope !== undefined && standing?.enterParkedListen !== undefined) {
+          const tid = task.taskId as number;
+          const who = this.#speaker(cp.caller);
+          standing.enterParkedListen(scope, who, tid);
+          this.#parkedListens.set(tid, () => standing.leaveParkedListen?.(scope, who, tid));
+        }
         continue;
       }
       if (!isParkedCheckpoint(task.checkpoint)) continue;

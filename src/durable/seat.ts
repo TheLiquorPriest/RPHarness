@@ -1618,14 +1618,48 @@ export class Seat {
   }
 
   /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on this seat. */
-  async notifyHeard(): Promise<void> {
+  async notifyHeard(options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): Promise<void> {
+    if (options?.waitForTask !== undefined) {
+      for (let step = 0; step < 50; step += 1) {
+        if (this.#closing) return;
+        const current = await this.harness.getTask(options.waitForTask, this.own);
+        if (current === undefined || current.state.status !== "running") break;
+        await Bun.sleep(2);
+      }
+    }
+    if (this.#closing) return;
     const inspection = await this.harness.inspect(this.own);
     for (const task of inspection.tasks) {
+      if (options?.excludeTaskId !== undefined && task.record.id === options.excludeTaskId) continue;
       if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
       const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
       await this.harness.signal(task.record.id, HEARD_SIGNAL, `heard:${toolState.checkpoint.seq}`, {}, this.own);
     }
+  }
+
+  /** Returns caller keys currently sleeping in parked `listen` or `say` tool tasks on this seat. */
+  async parkedStates(): Promise<{ listening: Set<SessionKey>; waitingOn: Map<SessionKey, Set<SessionKey>> }> {
+    const listening = new Set<SessionKey>();
+    const waitingOn = new Map<SessionKey, Set<SessionKey>>();
+    if (this.#closing) return { listening, waitingOn };
+    const inspection = await this.harness.inspect(this.own);
+    for (const task of inspection.tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
+      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+      if (toolState?.phase !== "parked") continue;
+      if (isParkedListenCheckpoint(toolState.checkpoint)) {
+        listening.add(toolState.checkpoint.callerKey);
+      } else if (isParkedSayCheckpoint(toolState.checkpoint)) {
+        let targets = waitingOn.get(toolState.checkpoint.callerKey);
+        if (targets === undefined) {
+          targets = new Set();
+          waitingOn.set(toolState.checkpoint.callerKey, targets);
+        }
+        for (const key of toolState.checkpoint.waitingOn) targets.add(key);
+      }
+    }
+    return { listening, waitingOn };
   }
 
   /** Omits any placed `rph.said` entries in `conversation`'s active context whose `data.id` is in `itemIds`. */

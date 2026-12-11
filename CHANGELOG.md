@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.05 (patch of "Michel Delving", alpha), 10 Dec 2026
+
+**Mended**
+
+- Detached background jobs (`job_start` and `say` with `for: "owed"` and `wait: false`), background and parked helpers, and standing session generations no longer inherit the caller tool's Pi Durable call context, and `Seat` clears a tool call's active handle as soon as the call finishes so late background work never fails with `"Task <n> invocation has ended"`.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.04 (patch of "Michel Delving", alpha), 10 Dec 2026
 
 **Added**

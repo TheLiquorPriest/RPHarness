@@ -7,7 +7,7 @@
 // kept (a session file's mark of a turn, a day's book) is read on, so a total that spans the update
 // is right. Every text, key and number is invented.
 import { afterEach, expect, test } from "bun:test";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
@@ -17,9 +17,10 @@ import type { ConnectionInput, JsonValue, StorePort, TraceEvent, TraceRecord, Us
 import { Seat } from "../../src/durable/seat";
 import { UsageBook } from "../../src/harness/usage";
 import { addUsage, Budget, emptyUsage, usageSince } from "../../src/loop/budget";
+import { lineOf } from "../../src/sessions/file";
 import { FakeClock } from "../../src/testing/rig/clock";
 import { anthropicStream, anthropicTurn, chatStream, chunk, configFiles } from "../model/support";
-import { CHAT, request, type Stage, stage, USER } from "./support";
+import { CHARACTER, CHAT, request, type Stage, stage, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -550,37 +551,23 @@ test("a day's book of the published build is read on: what it held counts with w
   expect(day.cost?.total).toBeCloseTo((2_200 * rate.input + 220 * rate.output) / 1e6, 12);
 });
 
-/** Every file under `dir`, by path. */
-async function walk(dir: string): Promise<string[]> {
-  const found: string[] = [];
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) found.push(...(await walk(path)));
-    else found.push(path);
-  }
-  return found;
-}
-
 test("a session file's mark of a turn as the published build wrote it is read on: a later run of the turn counts its limits on from it and carries its own cost alone", async () => {
-  const s = await staged((_who, n) => streamed(anthropicStream(anthropicTurn(n === 1 ? { tool: TODO, usage: { input: 1_000, output: 200 } } : { text: "<reply>Seven gulls.</reply>", usage: { input: 2_000, output: 100 } }))), "limits:\n  turn:\n    calls: 1\n", false);
+  const s = await staged((_who, _n) => streamed(anthropicStream(anthropicTurn({ text: "<reply>Seven gulls.</reply>", usage: { input: 2_000, output: 100 } }))), "limits:\n  turn:\n    calls: 1\n", true);
   await connect(s);
-  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("limit");
-  // The mark made again as the published build kept it: no cost, and no count of the limits apart.
-  let rewritten = 0;
-  for (const path of await walk(join(s.dir, "files"))) {
-    const text = await readFile(path, "utf8");
-    if (!text.includes('"type":"spent"')) continue;
-    const lines = text.split("\n");
-    const published = lines.map((line) => {
-      if (!line.startsWith("{") || !line.includes('"type":"spent"')) return line;
-      rewritten += 1;
-      const { limits: _limits, ...mark } = JSON.parse(line) as { usage: Usage; limits?: unknown };
-      const { cost: _cost, ...usage } = mark.usage;
-      return JSON.stringify({ ...mark, usage });
-    });
-    await writeFile(path, published.join("\n"), "utf8");
-  }
-  expect(rewritten).toBeGreaterThan(0);
+  // Seed a Build 4 `.jsonl` session file with t1 halted at its call limit and a published spent mark: no cost, and no count of the limits apart.
+  const folder = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1");
+  await mkdir(folder, { recursive: true });
+  const lines = [
+    lineOf({ type: "session", version: 1, id: "s1", user: USER, chat: CHAT, at: 0 }),
+    lineOf({ type: "opened", id: "o-1", parent: null, at: 0 }),
+    lineOf({ type: "turn", id: "tr-1", parent: "o-1", at: 0, turn: "t1", kind: "new", lead: "chief" }),
+    lineOf({ type: "spent", id: "sp-1", parent: "tr-1", at: 10, turn: "t1", usage: { calls: 1, input: 1_000, cacheRead: 0, cacheWrite: 0, output: 200 }, rounds: 1, ms: 10 }),
+    lineOf({ type: "halted", id: "h-1", parent: "tr-1", at: 10, turn: "t1", cause: "limit", limit: { level: "turn", limit: "calls", used: 1, max: 1 }, shown: "", lead: { definition: "chief", connection: "Harbour", model: "claude-sonnet-4-6" }, from: "tr-1", whole: false }),
+  ];
+  await writeFile(join(folder, "s1.jsonl"), `${lines.join("\n")}\n`, "utf8");
+  // Without extra calls, resuming counts on from the published `.jsonl` mark (1 call already used) and hits the 1-call limit immediately.
+  expect((await s.turn(request("t1", { lead: "chief", resume: {} }))).outcome.status).toBe("limit");
+  // Given 1 more call, the later run releases and carries its own priced cost alone.
   const later = (await s.turn(request("t1", { lead: "chief", resume: { more: { calls: 1 } } }))).outcome;
   expect(later.status).toBe("released");
   const second = (s.trace.of("call_ended") as Of<"call_ended">[]).at(-1)!.event.usage;

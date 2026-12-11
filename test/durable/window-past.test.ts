@@ -254,7 +254,7 @@ test("1. named past (piece, scene, thinking, under_way), durable let_go & bring_
   } finally {
     await s2.harness.close();
   }
-});
+}, 30_000);
 
 test("2. sizes.thinkingCrosses: false omits previous piece thinking at boundary while keeping thinking:<piece> listed and restorable whole", async () => {
   const files: Record<string, string> = {
@@ -574,7 +574,7 @@ test("5. the net (compactAtWorkTokens mid-work and compactAtCloseTokens at close
   expect(t6Call1Text).toContain("Net summary at close: breakwater inspection complete.");
   const t6Call2Text = allMessagesText(gmCloseReqs.at(-1)!.messages);
   expect(t6Call2Text).toContain("Second stretch detailed findings about the south breakwater");
-});
+}, 30_000);
 
 test("6. attachment door on words said to a session: piece first input, urgent steered words at work, and lead waiting words", async () => {
   const bigLedger = Array.from({ length: 40 }, (_, i) => `Line ${i + 1}: ledger record of cargo manifest and harbour tolls for vessel #${100 + i}.`).join("\n");
@@ -592,7 +592,7 @@ test("6. attachment door on words said to a session: piece first input, urgent s
   let gmStep = 0;
   let chiefStep = 0;
   const gmCall1Started = Promise.withResolvers<void>();
-  const urgentDelivered = Promise.withResolvers<void>();
+  let stageRef: Stage | undefined;
 
   const doorHandler: Answer = async (req) => {
     const full = allMessagesText(req.messages);
@@ -614,7 +614,6 @@ test("6. attachment door on words said to a session: piece first input, urgent s
       if (chiefStep === 2) {
         // Wait until gm is inside its first call, then send urgent steered words WITH a large attachment and wait for gm to finish!
         await gmCall1Started.promise;
-        setTimeout(() => urgentDelivered.resolve(), 40);
         return {
           pieces: [
             call("say", "s-urgent", {
@@ -637,9 +636,14 @@ test("6. attachment door on words said to a session: piece first input, urgent s
     if (full.includes("Fixture GM receiving doored attachments.")) {
       gmStep += 1;
       if (gmStep === 1) {
-        // Signal chief to deliver the urgent steered say, wait briefly for chief to send it, then call window bring_back!
+        // Signal chief to deliver the urgent steered say, wait until s-urgent has queued the urgent steer on @gm's inbox, then call window bring_back!
         gmCall1Started.resolve();
-        await urgentDelivered.promise;
+        await stageRef!.trace.seen((r) => r.event.kind === "tool_started" && r.event.callId === "s-urgent");
+        for (let i = 0; i < 400; i += 1) {
+          const gmView = (await stageRef!.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "gm");
+          if ((gmView?.waiting.words ?? 0) >= 1) break;
+          await Bun.sleep(10);
+        }
         return { pieces: [call("window", "w-bring-att", { bring_back: ["given:file:persistent-workspace/big-ledger.md"] })] };
       }
       if (gmStep === 2) {
@@ -664,7 +668,7 @@ test("6. attachment door on words said to a session: piece first input, urgent s
     return { pieces: [{ text: "<reply>Done.</reply>" }] };
   };
 
-  const s = (open = await stage({
+  const s = (open = stageRef = await stage({
     durable: true,
     files,
     answers: Array.from({ length: 20 }, () => doorHandler),
@@ -701,8 +705,11 @@ test("6. attachment door on words said to a session: piece first input, urgent s
   // Subcase C: Lead's first request of a turn with waiting words carrying a large attachment!
   const told = await s.harness.live.tell(USER, CHAT, "@gm", "Leave a waiting report for chief.", { wake: true, session: "s1" });
   expect(told).toBe("woken");
-  for (let i = 0; i < 100 && gmStep < 4; i += 1) await Bun.sleep(10);
-  await Bun.sleep(80);
+  for (let i = 0; i < 400; i += 1) {
+    const gmView = (await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "gm");
+    if (gmStep >= 4 && gmView?.state === "idle") break;
+    await Bun.sleep(10);
+  }
 
   const beforeT2 = s.model.requests.length;
   await s.turn(request("t2", { lead: "chief", parent: "t1", prompt: [{ role: "user", content: "Turn two for lead." }] }));
@@ -711,4 +718,4 @@ test("6. attachment door on words said to a session: piece first input, urgent s
   expect(leadT2Text).toContain("Waiting report for the chief.");
   expect(leadT2Text).toContain("more than is laid before you whole (50 tokens).");
   expect(leadT2Text).not.toContain("vessel #139");
-});
+}, 30_000);

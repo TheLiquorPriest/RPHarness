@@ -340,6 +340,7 @@ export function projectTurnEntries(
   turn: StoredTurnRecord,
   parentEntryId: string | null,
   convEntries: readonly EntryRecord[],
+  effectiveStartAfterId: number,
   effectiveEndId: number,
   knownCompactions: Set<string>,
 ): { entries: SessionEntry[]; lastWorkId: string; tipAt: (piEntryId: number) => string } {
@@ -365,7 +366,7 @@ export function projectTurnEntries(
   let tip = turn.legacyContinued === true ? (parentEntryId ?? turnEntry.id) : turnEntry.id;
   const tipByPiEntry: { piId: number; id: string }[] = [{ piId: turn.firstEntryId, id: tip }];
 
-  const slice = convEntries.filter((entry) => (entry.id as number) > turn.firstEntryId && (entry.id as number) <= effectiveEndId);
+  const slice = convEntries.filter((entry) => (entry.id as number) > effectiveStartAfterId && (entry.id as number) <= effectiveEndId);
   // Pre-scan tool results so `tool_use` carrier calls can be projected with their real tool name/args.
   const resultsByCallId = new Map<string, { tool?: string; args?: unknown; via?: "tool_use" }>();
   for (const entry of slice) {
@@ -626,11 +627,13 @@ export async function buildSessionLog(
 
   // Load entries once per unique conversation id referenced by turns.
   const entriesByConv = new Map<number, EntryRecord[]>();
-  const latestTurnOnConv = new Map<number, string>();
+  const turnsByConv = new Map<number, StoredTurnRecord[]>();
   for (const turnId of doc.turnOrder) {
     const turn = doc.turns[turnId];
     if (turn === undefined) continue;
-    latestTurnOnConv.set(turn.conversationId, turnId);
+    const list = turnsByConv.get(turn.conversationId) ?? [];
+    list.push(turn);
+    turnsByConv.set(turn.conversationId, list);
   }
   if (seat !== undefined) {
     const uniqueConvs = new Set<number>();
@@ -704,19 +707,29 @@ export async function buildSessionLog(
       seq: turn.seq,
       kind: "turn",
       run: () => {
+        const resolvedParentTurn = turn.parentTurn ?? turn.follows ?? null;
         const parentEntryId =
-          turn.legacyParent !== undefined
+          turn.legacyParent !== undefined && turn.legacyParent !== null
             ? turn.legacyParent
-            : turn.parentTurn === null
+            : resolvedParentTurn === null
               ? (log.opened?.id ?? null)
               : turn.parentAtEntryId !== undefined
-                ? (turnTipAt.get(turn.parentTurn)?.(turn.parentAtEntryId) ?? log.tip(turn.parentTurn) ?? log.opened?.id ?? null)
-                : (log.tip(turn.parentTurn) ?? log.opened?.id ?? null);
+                ? (turnTipAt.get(resolvedParentTurn)?.(turn.parentAtEntryId) ?? log.tip(resolvedParentTurn) ?? log.opened?.id ?? null)
+                : (log.tip(resolvedParentTurn) ?? log.opened?.id ?? null);
         const convEntries = entriesByConv.get(turn.conversationId) ?? [];
-        const isLastOnConv = latestTurnOnConv.get(turn.conversationId) === turn.turn;
+        const convTurns = turnsByConv.get(turn.conversationId) ?? [];
+        const convIdx = convTurns.indexOf(turn);
+        const nextOnConv = convIdx >= 0 ? convTurns[convIdx + 1] : undefined;
         const maxConvEntry = convEntries.at(-1)?.id as number | undefined;
-        const effectiveEnd = isLastOnConv && maxConvEntry !== undefined && maxConvEntry > turn.lastEntryId ? maxConvEntry : turn.lastEntryId;
-        const projected = projectTurnEntries(turn, parentEntryId, convEntries, effectiveEnd, emittedCompactions);
+        const isNonSceneFirst = convIdx === 0 && doc.header.kind !== undefined;
+        const effectiveStartAfter = isNonSceneFirst ? 0 : turn.firstEntryId;
+        const effectiveEnd =
+          nextOnConv !== undefined
+            ? Math.max(turn.lastEntryId, nextOnConv.firstEntryId - 1)
+            : maxConvEntry !== undefined && maxConvEntry > turn.lastEntryId
+              ? maxConvEntry
+              : turn.lastEntryId;
+        const projected = projectTurnEntries(turn, parentEntryId, convEntries, effectiveStartAfter, effectiveEnd, emittedCompactions);
         turnTipAt.set(turn.turn, projected.tipAt);
         for (const entry of projected.entries) log.add(entry);
       },

@@ -7,12 +7,13 @@
 // The door and the rescue hold for every kind of agent: a job's, a fork, a standing session's piece.
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { RunScope } from "../../src/contract";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { Seat } from "../../src/durable/seat";
+import { buildSessionLog, isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
 import { WINDOW } from "../../src/durable/edits";
 import { entriesOf } from "../../src/durable/view";
 import type { KeptWindow } from "../../src/loop/window";
@@ -155,7 +156,7 @@ test("a provider that read the request past the model's window and answered: the
 test("an answer cut to fit whose whole could not be kept is kept in the session as such, for a rescue in a later turn to leave as it is", async () => {
   const HUGE = Array.from({ length: 20 }, (_, n) => shelf(n + 1)).join("\n\n").repeat(5);
   const s = (open = await stage({
-    durable: false,
+    durable: true,
     config: "results:\n  clipChars: 30000\n",
     files: { ".agents/chief.md": lead(["survey"]) },
     // Nothing can be written where a cut answer's whole is kept.
@@ -164,10 +165,17 @@ test("an answer cut to fit whose whole could not be kept is kept in the session 
     answers: [call("survey", { whole: true }, "x-1"), REPLY],
   }));
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
-  const [file] = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).filter((path) => readFileSync(path, "utf8").includes(`"callId":"x-1"`));
-  const entry = readFileSync(file!, "utf8").split("\n").filter((line) => line.includes(`"type":"result"`)).map((line) => JSON.parse(line) as { callId: string; notKept?: true; file?: string }).find((one) => one.callId === "x-1");
-  expect(entry).toMatchObject({ notKept: true });
-  expect(entry?.file).toBeUndefined();
+  await s.harness.close();
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+  try {
+    const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+    const log = await buildSessionLog(seat, isStoredSessionDoc(snap) ? snap : undefined, []);
+    const entry = log.result("x-1");
+    expect(entry).toMatchObject({ notKept: true });
+    expect(entry?.file).toBeUndefined();
+  } finally {
+    await seat.close();
+  }
 });
 
 test("back by name: after a rescue, window brings the answer back by its name, and the next request holds it whole again", async () => {

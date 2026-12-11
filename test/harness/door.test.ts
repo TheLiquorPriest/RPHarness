@@ -6,12 +6,16 @@
 // with `into` writes its window's part and lays a line; the count follows what the connection's own
 // reports show; and a reader handed a source past the door reads a part of it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { FilesPort, JsonValue, RunScope } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
+import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
 import type { KeptWindow } from "../../src/loop/window";
 import { contentTokens, promptChars, tokensOf } from "../../src/model/tokens";
 import { all, answered, call, CHIEF, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, TOO_LONG } from "./door-support";
-import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
+import { CHARACTER, CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -266,20 +270,26 @@ test("a turn's writer whose tools.yml holds tool_search and tool_use and sets fi
 });
 
 test("a lead's session opened before its tools took whole and into: its gate goes by the schema it was declared, acts on neither, and its line names neither", async () => {
-  const s = (open = await stage({ durable: false, files: { ".agents/chief.md": CHIEF, [`${PLACE}ledger.md`]: LEDGER }, answers: [REPLY, call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), REPLY] }));
+  // openingChangedShare: 1 keeps the session on its opening as declared (4.88 otherwise remakes the opening when a schema diff exceeds 25% of a small opening).
+  const s = (open = await stage({ durable: true, config: "sessions:\n  openingChangedShare: 1\n", files: { ".agents/chief.md": CHIEF, [`${PLACE}ledger.md`]: LEDGER }, answers: [REPLY, call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), REPLY] }));
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
-  // As a build before kept it: file_read declared with neither argument.
-  const [file] = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).filter((path) => readFileSync(path, "utf8").includes(`"type":"opening"`));
-  const lines = readFileSync(file!, "utf8").split("\n").map((line) => {
-    if (!line.includes(`"type":"opening"`)) return line;
-    const entry = JSON.parse(line) as { opening: { declared: Record<string, { parameters: { properties: Record<string, unknown> } }> } };
-    const properties = entry.opening.declared["file_read"]!.parameters.properties;
-    delete properties["whole"];
-    delete properties["into"];
-    return JSON.stringify(entry);
-  });
-  writeFileSync(file!, lines.join("\n"));
-  await s.restart(false);
+  // As a build before kept it: file_read declared with neither argument in the stored opening.
+  await s.harness.close();
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    await seat.harness.commit(async (tx) => {
+      const doc = await tx.doc(SESSION_DOC, "s1", null);
+      if (!isStoredSessionDoc(doc)) throw new Error("Missing session doc");
+      const openings = JSON.parse(JSON.stringify(doc.openings)) as Record<string, { opening: { declared: Record<string, { parameters: { properties: Record<string, unknown> } }> } }>;
+      const properties = openings["chief"]!.opening.declared["file_read"]!.parameters.properties;
+      delete properties["whole"];
+      delete properties["into"];
+      doc.openings = openings as unknown as typeof doc.openings;
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    await seat.close();
+  }
+  await s.restart(true);
   const { outcome } = await s.turn(request("t2", { lead: "chief" }));
   expect(outcome.status).toBe("released");
   const line = answered(s.model.requests.at(-1)!.messages, "r-1");
@@ -499,9 +509,19 @@ test("a turn with a lead and a helper that let nothing go keeps no thing in the 
     expect(all(s.model.requests[1]!)).toMatch(/\[At hand: given:file:persistent-workspace\/note\.md, \d+ tokens/);
     const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/**/*.json").scan({ cwd: s.dir, absolute: true }));
     for (const path of kept) expect([durable, ((await Bun.file(path).json()) as KeptWindow).things]).toEqual([durable, []]);
-    if (!durable) {
-      const opening = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).map((path) => JSON.parse(readFileSync(path, "utf8").split("\n")[0]!) as { type: string; agent?: string; laidAt?: number }).find((header) => header.type === "session" && header.agent === "helper");
-      expect(opening?.laidAt).toBe(3.2);
+    if (durable) {
+      const helperSession = s.trace.of("agent_started").find((record) => record.agent?.definition === "helper")?.event.session;
+      expect(helperSession).toBeDefined();
+      await s.harness.close();
+      const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+      try {
+        const snap = await seat.harness.snapshot(SESSION_DOC, helperSession!, BACKGROUND_CONTEXT);
+        expect(isStoredSessionDoc(snap)).toBe(true);
+        expect(isStoredSessionDoc(snap) ? snap.header.agent : undefined).toBe("helper");
+        expect(isStoredSessionDoc(snap) ? snap.header.laidAt : undefined).toBe(3.2);
+      } finally {
+        await seat.close();
+      }
     }
     await s.close();
     open = undefined;

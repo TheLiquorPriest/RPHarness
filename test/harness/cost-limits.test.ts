@@ -5,9 +5,15 @@
 // as with unpriced. On a priced model over Anthropic's API, and on a compatible server that nobody
 // prices, answered from a script. Every name, text and key is invented.
 import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { JobView, TraceRecord, Usage } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
+import { ENTRY_SPENT, isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
+import { entriesOf } from "../../src/durable/view";
 import { anthropicStream, anthropicTurn } from "../model/support";
-import { request, type Stage, stage, USER } from "./support";
+import { CHARACTER, CHAT, request, type Stage, stage, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -79,10 +85,26 @@ test("a job that woke a standing piece: its usage carries its own agents' cost, 
   expect(pieceUsage?.cost?.total).toBeCloseTo(costOf(keeper), 12);
 }, 30_000);
 
-/** A turn's marks in its session file: what its runs had spent (its own count) and what its limits had counted. */
+/** A turn's spend marks in its Pi session record (`rph.spent` entries): what its runs had spent (its own count) and what its limits had counted. */
 async function marks(s: Stage): Promise<{ usage: Usage; limits?: { usage: Usage } }[]> {
-  const lines = (await s.files()).flatMap((text) => text.split("\n")).filter((line) => line.startsWith("{") && line.includes('"type":"spent"'));
-  return lines.map((line) => JSON.parse(line) as { usage: Usage; limits?: { usage: Usage } });
+  await s.harness.close();
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+  try {
+    const snap = await seat.harness.snapshot(SESSION_DOC, "s1", BACKGROUND_CONTEXT);
+    if (!isStoredSessionDoc(snap)) return [];
+    const convId = snap.turns["t1"]?.conversationId;
+    if (convId === undefined) return [];
+    const handle = await seat.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT);
+    if (handle === undefined) return [];
+    const out: { usage: Usage; limits?: { usage: Usage } }[] = [];
+    for (const entry of await entriesOf(handle, BACKGROUND_CONTEXT)) {
+      if (entry.kind !== ENTRY_SPENT || typeof entry.data !== "object" || entry.data === null || Array.isArray(entry.data)) continue;
+      out.push(entry.data as unknown as { usage: Usage; limits?: { usage: Usage } });
+    }
+    return out;
+  } finally {
+    await seat.close();
+  }
 }
 
 test("a turn's report carries its own agents' cost across a continue, and its limits count, carried on with, holds their calls and tokens and no cost", async () => {
@@ -93,7 +115,7 @@ test("a turn's report carries its own agents' cost across a continue, and its li
       return n === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "todo", input: { items: [{ text: "look at the sea", done: false }] } }, usage: { input: 1_000, output: 200 } }) : anthropicTurn({ text: "<reply>The sea is grey.</reply>", usage: { input: 2_000, output: 100 } });
     }),
     PRICED,
-    { durable: false, config: "limits:\n  turn:\n    calls: 1\n" },
+    { durable: true, config: "limits:\n  turn:\n    calls: 1\n" },
   );
   const first = (await s.turn(request("t1", { lead: "lead" }))).outcome;
   expect(first.status).toBe("limit");

@@ -882,7 +882,17 @@ export class SeatWork implements AgentWork {
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;
-    const context = [...(await this.#seat.laid(this)), ...this.laidNow().after];
+    const laid = [...(await this.#seat.laid(this))];
+    const now = this.laidNow();
+    if (!this.openingFirst && this.#laidOpening !== undefined) {
+      const at = laid.indexOf(this.#laidOpening.message);
+      const target = Math.min(now.fixed.length, laid.length - 1);
+      if (at > target) {
+        laid.splice(at, 1);
+        laid.splice(target, 0, this.#laidOpening.message);
+      }
+    }
+    const context = [...laid, ...now.after];
     this.#requests += 1;
     this.#prepared = { context: normalizeContext({ messages: context }), model: this.#model, thinkingLevel: this.#thinkingLevel };
     return [...this.#prepared.context.messages];

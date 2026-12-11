@@ -79,20 +79,38 @@ test("a skill switched off is listed for no agent", async () => {
   }
 });
 
-test("a skill switched off in the middle of a session: the next turn's opening block is made afresh with the list as it stands, and its briefing says the list is another", async () => {
-  const s = (open = await stage({ files: FILES, answers: [{ pieces: [{ text: "<reply>Calm.</reply>" }] }, { pieces: [{ text: "<reply>Still calm.</reply>" }] }] }));
-  await s.turn(request("t1", { lead: "chief" }));
-  const opening = textOf(s.model.requests[0]!.messages[0]!);
+test("a skill switched off in the middle of a session: under default openingChangedShare the opening stays cached and skills_changed is laid after the briefing; with openingChangedShare 0 the opening is made afresh and the briefing says the list changed", async () => {
+  // Default sessions.openingChangedShare (0.25): switching off one short skill is below the share, so the opening stays cached and a skills_changed update is laid after the briefing.
+  const cached = (open = await stage({ files: FILES, answers: [{ pieces: [{ text: "<reply>Calm.</reply>" }] }, { pieces: [{ text: "<reply>Still calm.</reply>" }] }] }));
+  await cached.turn(request("t1", { lead: "chief" }));
+  const opening = textOf(cached.model.requests[0]!.messages[0]!);
   expect(opening).toContain("fixture-tides");
-  expect(textOf(s.model.requests[0]!.messages.at(-1)!)).not.toContain("The list of skills changed too.");
+  expect(textOf(cached.model.requests[0]!.messages.at(-1)!)).not.toContain("The list of skills changed too.");
 
-  await Bun.write(`${s.dir}/files/config.yml`, "stack:\n  off:\n    - skills/fixture-tides\n");
-  await s.turn(request("t2", { lead: "chief", parent: "t1" }));
+  await Bun.write(`${cached.dir}/files/config.yml`, "stack:\n  off:\n    - skills/fixture-tides\n");
+  await cached.turn(request("t2", { lead: "chief", parent: "t1" }));
 
-  const made = textOf(s.model.requests[1]!.messages[0]!);
+  expect(textOf(cached.model.requests[1]!.messages[0]!)).toBe(opening);
+  const update = textOf(cached.model.requests[1]!.messages.at(-1)!);
+  expect(update).toContain("The list of skills in the opening block no longer stands.");
+  expect(update).toContain("- fixture-knots: Fixture - the chat's own knots.");
+  expect(update).not.toContain("fixture-tides");
+  await cached.close();
+  open = undefined;
+
+  // sessions.openingChangedShare: 0: any opening change remakes the opening block afresh and tells the briefing the list changed.
+  const fresh = (open = await stage({ files: FILES, config: "sessions:\n  openingChangedShare: 0\n", answers: [{ pieces: [{ text: "<reply>Calm.</reply>" }] }, { pieces: [{ text: "<reply>Still calm.</reply>" }] }] }));
+  await fresh.turn(request("t1", { lead: "chief" }));
+  expect(textOf(fresh.model.requests[0]!.messages[0]!)).toContain("fixture-tides");
+  expect(textOf(fresh.model.requests[0]!.messages.at(-1)!)).not.toContain("The list of skills changed too.");
+
+  await Bun.write(`${fresh.dir}/files/config.yml`, "sessions:\n  openingChangedShare: 0\nstack:\n  off:\n    - skills/fixture-tides\n");
+  await fresh.turn(request("t2", { lead: "chief", parent: "t1" }));
+
+  const made = textOf(fresh.model.requests[1]!.messages[0]!);
   expect(made).toContain("- fixture-knots: Fixture - the chat's own knots.");
   expect(made).not.toContain("fixture-tides");
-  expect(textOf(s.model.requests[1]!.messages.at(-1)!)).toContain("The list of skills changed too.");
+  expect(textOf(fresh.model.requests[1]!.messages.at(-1)!)).toContain("The list of skills changed too.");
 });
 
 /** The skills part's body before there were modes: what every agent with no `skills:` and no setting was given, byte for byte. */

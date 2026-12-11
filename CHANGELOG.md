@@ -2,6 +2,35 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.04 (patch of "Michel Delving", alpha), 10 Dec 2026
+
+**Added**
+
+- **Agent definitions and profiles as folders.** An agent definition may be a folder (`<agents>/<name>/`: `agent.yml`, `PROMPT.md`, `config.yml`, `tools.yml`, `skills.yml`, `permissions.yml`, `context.yml`) merged key by key across `_all/`, `_tier.<tier>/`, `_lane.<lane>/` and the four levels, with scenario and purpose overrides (`as.<scenario>.*`, `for.<purpose>.*`); a profile is a folder under `.profiles/<slug>/` (`profile.yml` and `<row>/config.yml`). Single-file `<name>.md` definitions keep working alongside them.
+- **Rights on tools, speech, starts, windows, replies and sessions.** `permissions.yml` governs whom an agent speaks to and starts, whether it draws, which shared windows it reads, writes or owns, whether it mends or releases a reply, which standing sessions it reads, pauses, stops or tidies, and host tool rights (`HostTool.right`). Tools whose right is `no` are neither offered nor found.
+- **Standing leads, work owed and async helpers.** A turn's lead may itself be a standing session (`standing: true`), releasing the reply as soon as prose is ready while post-release housekeeping and owed work (`JobsApi.owe`, `say { for: "owed" }`) finish in the background (`TurnEvents.settled`). `delegate` and `task` accept `wait: false` on a session's seat, delivering finished answers as passive words (`listen { until }`).
+- **Four-tier speech, mid-work hearing and helper speech.** `say` reports true delivery status (`at_work`, `woken`, `queued`, `window`), numbers lines in shared windows, steers waited-on questions into a working session when `hearsAtWork` is on, tells non-waiting speakers and the lead when a target's piece fails with why, lets helpers with `permissions.speak` speak to sessions and windows, and routes `ask_author` across four durable tiers.
+- **Reply parts in flight and the `session` tool.** Any tagged piece holding `reply.mend` or `reply.release` may write, mend or release the turn's reply; `write_reply` takes `beats` and writes up to `reply.partsAtOnce` parts concurrently; `reply_release { through }` streams parts out one at a time when `reply.releaseParts` is on (`TurnEvents.partReleased`). The `session` tool lets permitted agents read, pause, stop, or apply zero-call `let_go` and `handoff` edits directly on another standing session's conversation.
+- **The door on large answers, `into`, named session past and the net.** Reading tools (`HostTool.reading` and RPH's own) and attachments pass `results.doorTokens` (default `6000`), laying oversized texts as one line and an outline (`whole: true` brings the whole; `into: "<window>/<part>"` writes straight into a shared window). In standing sessions, `window` names `piece:<turn>`, `scene:<id>`, `thinking:<turn>` and `work:<n>..<m>`, and Pi Durable's net summarizes older pieces past `sizes.compactAtWorkTokens` or `sizes.compactAtCloseTokens` while keeping them recoverable by `bring_back`.
+- **Code mode, picture drawing, classifier rules, deferred background calls and MCP sign-in.** Built on Pi 1.8.0: `codemode` runs sandboxed JavaScript over an agent's tools once switched on (`codemode.*`); `picture_draw` draws and fits images (`pictures.*`, `calls.pictureFitSeconds`); rule questions can run on a classifier model (`rules.classifier.*`); background jobs and owed work can ask for lower-price deferred execution (`calls.deferred*`); and HTTP MCP servers support OAuth 2.1 + PKCE sign-in (`external.signIn`, `mcp__<server>__<tool>`).
+
+**Changed**
+
+- **Complete Pi 1.8.0 runtime foundation, one database per chat and one session record.** Every chat keeps one SQLite database (`DurablePort.file({ user, chat })`) carrying earlier root-session databases on first open without modifying them (`SessionsApi.earlier`), forgetting sessions cleanly (`SessionsApi.forget`, `compactStore`), and backing up via `copyStore`. Each session's record, cache, window edits (`rph.window`, `pi.reset`), approvals, parked waits, run compaction and swipes/forks live natively in Pi Durable entries and documents; legacy `.jsonl` session files are still read and never written again.
+- **Cached opening threshold.** Each agent's opening block lives in Pi `SystemEntry` prompt sections; changes within `sessions.openingChangedShare` (`0.25`) preserve the cached opening prefix and lay section updates after the briefing.
+- **List coercion and spend recovery.** Any tool schema expecting a list accepts a JSON-encoded list sent as text; cut runs record per-call spend (`jobs/spent/<job>`) and make up unrecorded call ends across restarts without double-counting; RPH requires Bun `1.4.4` or later where `durable` is given (`bun_too_old`).
+
+**Mended**
+
+- `.rules/consent.md` is now `.rules/improvising.md` (`guidance/moves/rph.yml`), grounding improvisation in looking first with `gap_check`.
+- Per-agent settings (`agents.*`), profile tables (`profiles.*`) and session profiles (`standing.<key>.profile`) moved out of `config.yml` into agent and profile folders, with `DefinitionsApi.unread` and `DefinitionsApi.compare` / `compareAll` supporting lossless host migration.
+
+**For a host**
+
+- Require Bun `>= 1.4.4`, carry RPH's `patchedDependencies` and `patches/` (`pi-ai`, `pi-durable`, `pi-codemode`), allow `rp-harness/pi` (MCP protocol types and BM25 `rankDocuments`), and pass `{ codemode, pictures }` worker paths to `createHarness` in bundled builds.
+- Update `DurablePort` (`file({ user, chat } | { user, session })`, `earlier`, `earlierSessions`), `FilesPort` (`readBytes` span, optional `watch`, `moved`, `carried`, `Layer.folders.profiles`), `ApprovalsPort` (`asked`, `settled`, `harness.approvals.answer`), `StorePort.jobs.delete`, `TurnEvents` (`partReleased`, `settled`, `picture`, `forgotten`), `SwitchesPort` (`code-mode`, `mcp-sign-in`), and `NamesPort` (`played.user`, `canRead`), and await `live` pause/letGo/stop promises.
+- Use `harness.watches` (`watchConversation`, `watchLive`, `transcript`, `watchTaskGraph`, `runRecords`, `turnRecords`, `watchTrace`) and `harness.telemetry` instead of reading legacy transcript or trace files by path.
+
 ## 1.2.2.4.03 (patch of "Michel Delving", alpha), 6 Dec 2026
 
 **Mended**

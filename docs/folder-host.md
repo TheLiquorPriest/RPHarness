@@ -8,7 +8,7 @@ with no chat application. It is also what RPH's own tests run on.
 ```
 <dir>/files/                          the agents' tree: the global level
 <dir>/files/config.yml                the global config and settings (docs/settings.md)
-<dir>/files/.agents/ .skills/ .workflows/ .rules/ .hooks/ .prompts/ .tools/   your files of each kind (docs/files.md)
+<dir>/files/.agents/ .profiles/ .skills/ .workflows/ .rules/ .hooks/ .prompts/ .tools/   your files of each kind (docs/files.md)
 <dir>/files/defaults/                 the shipped level: RPH's own files, laid there by the first command
 <dir>/files/chats/<character>/        a character level (agents/, rules/, skills/, workflows/)
 <dir>/files/chats/<character>/<chat>/ a chat level, the agents' root (agents/, rules/, skills/, workflows/, hooks/, config.yml,
@@ -24,6 +24,8 @@ with no chat application. It is also what RPH's own tests run on.
 <dir>/host/config.json                the host's own limits and its web search's address
 <dir>/host/permissions.json           each lane's auto, confirm or never, by chat or "*": { "*": { "world": "confirm" } }
 <dir>/host/switches.json              what is switched on: written by `allow` and `deny` alone
+<dir>/host/moved.json                 shipped file and definition moves the host has recorded (`FilesPort.moved`)
+<dir>/host/carried.json               per-agent and profile keys carried out of `config.yml` (`FilesPort.carried`)
 <dir>/host/stores/<store>/            other stores archive_search reads (*.md, *.txt; ABOUT.md says what it is)
 <dir>/host/records/<name>/            what gap_check searches besides chat and lore, by folder
 <dir>/host/user/<hash>/               each user's connections, secrets, store and job records

@@ -4,6 +4,7 @@
 
 import type { FileText, JsonObject } from "../contract/index";
 import type { Problem, ToolManifest } from "./api";
+import { isKnownRight } from "./rights";
 
 /** A name every provider takes for a tool. */
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
@@ -41,6 +42,8 @@ export function parseManifest(file: FileText, name: string): { manifest?: ToolMa
   if (!isObject(takes) || takes.type !== "object") problem('`takes` is a JSON schema of an object: `{ "type": "object", "properties": { … } }`.');
   const timeout = raw.timeout;
   if (timeout !== undefined && !(typeof timeout === "number" && timeout > 0)) problem("`timeout` is the seconds the tool may take, more than 0.");
+  const right = typeof raw.right === "string" ? raw.right.trim() : undefined;
+  if (raw.right !== undefined && (right === undefined || right === "" || !isKnownRight(right))) problem("`right` names a right from `permissions.yml` (`records.world`, `records.story`, `records.cast`, `speak`, `start`, `windows.<name>`, `reply.mend`, `reply.release`, `sessions`, `sessions.<op>`, `draw`).");
   const command = typeof raw.command === "string" && raw.command.trim() !== "" ? raw.command : undefined;
   const address = typeof raw.address === "string" && raw.address.trim() !== "" ? raw.address.trim() : undefined;
   let runs: ToolManifest["runs"] | undefined;
@@ -72,5 +75,5 @@ export function parseManifest(file: FileText, name: string): { manifest?: ToolMa
   if (problems.length > 0 || runs === undefined) return { problems, ...(written !== undefined ? { written } : {}) };
   // `reading: true`: its answer is something it read, which can be asked again and does nothing twice (`HostTool.reading`); the harness gives it `whole` and `into`.
   // `parallel: true`: it may run beside the other calls of its answer (`HostTool.parallel`); none: it runs alone.
-  return { manifest: { name, family, parameters: takes as JsonObject, runs, ...(typeof timeout === "number" ? { timeout } : {}), ...(raw.reading === true ? { reading: true as const } : {}), ...(raw.parallel === true ? { parallel: true as const } : {}), path: file.path, level: file.level }, problems, ...(written !== undefined ? { written } : {}) };
+  return { manifest: { name, family, parameters: takes as JsonObject, runs, ...(typeof timeout === "number" ? { timeout } : {}), ...(raw.reading === true ? { reading: true as const } : {}), ...(raw.parallel === true ? { parallel: true as const } : {}), ...(right !== undefined ? { right } : {}), path: file.path, level: file.level }, problems, ...(written !== undefined ? { written } : {}) };
 }

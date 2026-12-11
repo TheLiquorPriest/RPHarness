@@ -584,16 +584,20 @@ class TreeGuidance implements Guidance {
     return out;
   }
 
-  async pins(agent: string): Promise<{ file: string; problem?: Problem }[]> {
+  async pins(agent: string, run?: RunAs): Promise<{ file: string; problem?: Problem }[]> {
     const name = (await this.#tree.moves()).definition(agent);
     const config = await this.#tree.config();
     const problems = await this.#pinned();
+    const def = (await this.#definition(name, run))?.item;
     const listed = config.pins.flatMap((pin, i) => {
       if (pin.agent !== name) return [];
+      if (def?.keys.entry("context", "pins", [pin.file])?.state === "off") return [];
       const problem = problems.find((p) => p.at === i)?.problem;
       return [{ file: pin.file, ...(problem !== undefined ? { problem } : {}) }];
     });
-    return [...listed, ...(await this.#folderPins(name))];
+    const seen = new Set(listed.map((p) => p.file));
+    const folder = (await this.#folderPins(name, run)).filter((p) => !seen.has(p.file));
+    return [...listed, ...folder];
   }
 
   /** A pinned file as a run looks for it: in the chat's folder, or failing that the turn's, as `attach` finds a `file:` name; its first line is enough to know it is there. */
@@ -637,10 +641,10 @@ class TreeGuidance implements Guidance {
     });
   }
 
-  /** The files an agent's own keys pin for it (`pins` in its `context.yml`, every level's), each with what keeps it from being handed now; checked once. */
-  #folderPins(agent: string): Promise<{ file: string; problem?: Problem }[]> {
-    return this.#once(`folder pins ${agent}`, async () => {
-      const found = await this.#definition(agent);
+  /** The files an agent's own keys pin for it (`pins` in its `context.yml`, every level's), each with what keeps it from being handed now; checked once per run shape. */
+  #folderPins(agent: string, run?: RunAs): Promise<{ file: string; problem?: Problem }[]> {
+    return this.#once(`folder pins ${agent} ${runKey(run ?? GENERAL)}`, async () => {
+      const found = await this.#definition(agent, run);
       const def = found?.item;
       if (def === undefined) return [];
       return Promise.all(
@@ -650,7 +654,7 @@ class TreeGuidance implements Guidance {
             this.#pinMessage(entry.name, agent).then((message) => {
               if (message === undefined) return { file: entry.name };
               const problem = problemAt({ path: entry.source.path, level: entry.source.level }, entry.source.line, message);
-              this.#problems.push(problem);
+              if (run === undefined) this.#problems.push(problem);
               return { file: entry.name, problem };
             }),
           ];
@@ -659,10 +663,10 @@ class TreeGuidance implements Guidance {
     });
   }
 
-  async definitions(): Promise<DefinitionView[]> {
+  async definitions(run?: RunAs): Promise<DefinitionView[]> {
     const names = [...(await this.#agents()).keys()].sort();
     const out: DefinitionView[] = [];
-    for (const found of await Promise.all(names.map((n) => this.#definition(n)))) {
+    for (const found of await Promise.all(names.map((n) => this.#definition(n, run)))) {
       const d = found?.item;
       if (found === undefined || d === undefined) continue;
       out.push({
@@ -865,12 +869,12 @@ class TreeGuidance implements Guidance {
     return out.sort((a, b) => LEVEL_ORDER.indexOf(a.level) - LEVEL_ORDER.indexOf(b.level) || (a.part < b.part ? -1 : a.part > b.part ? 1 : 0));
   }
 
-  async stack(asked: string, options: { situations?: readonly string[] } = {}): Promise<Stack> {
+  async stack(asked: string, options: { situations?: readonly string[]; run?: RunAs } = {}): Promise<Stack> {
     const agent = (await this.#tree.moves()).definition(asked);
     const entries: StackEntry[] = [];
     // The problems of the `stack.instructions` entries that reach this stack: a run's start logs them. A pin's are its own (`pins`).
     const reached: Problem[] = [];
-    const found = await this.#definition(agent);
+    const found = await this.#definition(agent, options.run);
     await this.#readsNothing(agent);
     const def = found?.item;
     if (found === undefined || def === undefined || found.off) {

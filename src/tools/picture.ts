@@ -12,7 +12,7 @@
 // view (`.prompts/picture-answers.md`), and for a path in `from`, the file tools' lines.
 import { randomBytes } from "node:crypto";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
-import type { DrawAsk, Drawn, DrawFailure, FilesPort, JsonValue, Log, PictureKept, RunScope, ToolContent, TraceEvent, Usage } from "../contract";
+import type { AgentRef, DrawAsk, Drawn, DrawFailure, FilesPort, JsonValue, Log, PictureKept, RunAs, RunScope, ToolContent, TraceEvent, Usage } from "../contract";
 import { DRAW_FAMILY, DRAW_TOOL, type Guidance, type LinesPart } from "../files/api";
 import type { Images } from "../harness/images";
 import { addUsage, emptyUsage, usageSince } from "../loop/budget";
@@ -47,6 +47,8 @@ export function picturesNamed(set: { connection?: string; model?: string }): boo
 export interface PictureToolDeps {
   files: FilesPort;
   guidance: Pick<Guidance, "part" | "definition">;
+  /** The calling agent's scenario (`RunAs`), for resolving scenario-specific `draw` permissions. */
+  runOf?(agent: AgentRef): RunAs | undefined;
   text: ToolText | undefined;
   /** The tool answers' lines (`tool-notices`): a limit spent, and a path in `from` missing, a folder or refused. */
   notices: Words;
@@ -113,6 +115,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
     },
     family: DRAW_FAMILY,
     tier: "external",
+    right: "draw",
     description: own?.description ?? "",
     parameters: argumentsOf(
       {
@@ -134,7 +137,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       const look = typeof given["look"] === "boolean" ? given["look"] : deps.pictures.seen;
       const askedReply = given["reply"] === true;
       // The right is asked at the call, of the caller's definition as its run reads it, before anything is sent or counted: a caller without it holds no such tool, whatever its session declared or its search reached.
-      const right = (await deps.guidance.definition(ctx.agent.definition))?.draw;
+      const right = (await deps.guidance.definition(ctx.agent.definition, deps.runOf?.(ctx.agent)))?.draw;
       if (right === undefined) return answer(deps.notices("not_held", { tool: DRAW_TOOL }), true);
       const answers: LinesPart | undefined = await deps.guidance.part(PICTURE_ANSWERS).then((part) => (part?.format === "lines" ? part : undefined));
       const words: Words = (name, fields) => answers?.line(name, fields);

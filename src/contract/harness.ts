@@ -1152,6 +1152,8 @@ export interface DefinitionKeySource {
   path: string;
   level: LayerLevel;
   line?: number;
+  /** The value or state set at this place (`true`, `"high"`, `"held"`, `"yes"`, `~` as `null`). */
+  value?: JsonValue;
   heldBy?: string;
 }
 
@@ -1310,6 +1312,14 @@ export interface RunsOnResolved {
   limits: Partial<Record<keyof DefinitionLimitsView, { value: number | null; from: RunSource }>>;
   jobsAtOnce?: { value: number; from: RunSource };
   skills: Record<string, { mode: SkillMode; from: RunSource }>;
+  /** What the agent is laid in this run (`4.01-definitions.md`, section 8.1): whether it is enabled, its instruction reads, opening items, given items, and pins. */
+  laid?: {
+    enabled: boolean;
+    reads: string[];
+    opening: string[];
+    given: string[];
+    pins: string[];
+  };
   /** The profile in force; null where none is named, or the name is no profile. */
   profile: string | null;
 }
@@ -1483,11 +1493,24 @@ export interface Handed {
   kept?: { opening: number; tools: number };
 }
 
+/**
+ * A run of an agent in a way or for a purpose its files have no section for (`4.01-definitions.md`,
+ * section 4): it ran on its general keys. Listed by `DefinitionsApi.generalRuns` for the Agents page.
+ */
+export interface GeneralRunView {
+  agent: string;
+  run: RunAs;
+  missing: { ways?: AgentWay[]; purpose?: string };
+  at: number;
+  scope: RunScope;
+  startedBy: AgentRef | "user" | "host";
+}
+
 export interface DefinitionsApi {
-  /** The definitions for a scope, each with what it runs on among the scope's user's connections (C28). */
-  list(scope: Scope): Promise<ListedDefinition[]>;
-  /** The exact stack an agent will get, and where each part came from (§5.2). */
-  stack(scope: Scope, agent: string): Promise<StackPart[]>;
+  /** The definitions for a scope, each with what it runs on among the scope's user's connections (C28), resolved for `run` where given. */
+  list(scope: Scope, run?: RunAs): Promise<ListedDefinition[]>;
+  /** The exact stack an agent will get, and where each part came from (§5.2), resolved for `options.run` where given. */
+  stack(scope: Scope, agent: string, options?: { situations?: readonly string[]; run?: RunAs }): Promise<StackPart[]>;
   /**
    * "Apply now" (R-119), the owner's own press (C-24): at the press, every lead's opening block of the
    * scope's session is made afresh from the files as they stand, the definition's tool list and
@@ -1499,10 +1522,11 @@ export interface DefinitionsApi {
   apply(scope: Scope): Promise<void>;
   /**
    * What `agent`'s requests carry as its fixed list for a scope, built as a run builds it: for a lead
-   * whose session is open, the list as the session opened it; else its definition's list as the
-   * registry holds it now. With its size in tokens.
+   * whose session is open (when no `run` is given), the list as the session opened it; else its
+   * definition's list for `run` as the registry holds it now, with tools closed by its rights omitted.
+   * With its size in tokens.
    */
-  declared(scope: Scope, agent: string): Promise<DeclaredTools>;
+  declared(scope: Scope, agent: string, run?: RunAs): Promise<DeclaredTools>;
   /** Every tool the registry holds for a scope, built as a run builds it (RPH's own and the host's, a host tool under one of RPH's names left out), each name once, in name order (C-T14). A read. */
   tools(scope: Scope): Promise<RegisteredTool[]>;
   /**
@@ -1513,8 +1537,10 @@ export interface DefinitionsApi {
   skills(scope: Scope): Promise<DefinitionSkill[]>;
   /** Every workflow in force for a scope, by name. A read. */
   workflows(scope: Scope): Promise<WorkflowView[]>;
-  /** What `agent` is handed before it does anything, for a scope, counted. A read. */
-  handed(scope: Scope, agent: string): Promise<Handed>;
+  /** What `agent` is handed before it does anything, for a scope (and `run`, where given), counted. A read. */
+  handed(scope: Scope, agent: string, run?: RunAs): Promise<Handed>;
+  /** Every run in `scope` whose agent's files had no section for its way or purpose and fell back to its general keys (`4.01-definitions.md`, section 4). A read. */
+  generalRuns(scope: Scope | UserScope): Promise<GeneralRunView[]>;
   /**
    * What `agent` runs on in one run (`run`; the general run where absent), its skills and its limits,
    * by the order of today (`agents.<definition>.*`, the profiles' tables and `standing.<key>.profile`
@@ -1711,7 +1737,7 @@ export interface Harness {
    * (`Environment.durable`), which keeps the thread's work; `talk` is absent until the harness has it: a host asks
    * whether it is there and offers what depends on it only then. Nothing stands in for a missing one.
    */
-  talk?(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal): Promise<void>;
+  talk?(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }): Promise<void>;
   /** The user's talk threads, there whenever `talk` is. */
   talks?: TalksApi;
   /** Jobs and sessions are always there (Appendix A): a host offers them without asking. */

@@ -55,6 +55,8 @@ export interface AgentRunDeps {
   shared?(): SharedWindows | undefined;
   /** What an agent's session keeps of a call's answer, for an agent whose session is not one of the run's own (the turn's lead's, in the turn's file); none: only those. */
   recorded?(agent: AgentRef, callId: string): Promise<RecordedAnswer | undefined>;
+  /** Resolves a tool's declared `right` (`permissions.yml` key) for `agent` in its scenario (`4.01-definitions.md`, section 5): returns its state string when open, or `undefined` when closed. */
+  resolveRight?(agent: AgentRef, tool: HeldTool): Promise<string | undefined>;
 }
 
 /** What every agent of one run is made with: its gate, its kept requests, its transcript, its session. */
@@ -167,6 +169,7 @@ export class AgentRuns {
       // Where its session keeps each answer whole: its own session's file, else the turn's.
       recorded: async (callId: string) => (await this.#sessions?.result(agent, callId)) ?? (await d.recorded?.(agent, callId)),
       ...(shared !== undefined ? { shared } : {}),
+      ...(d.resolveRight !== undefined ? { resolveRight: (tool: HeldTool) => d.resolveRight!(agent, tool) } : {}),
     });
     const ran = d.ran;
     return {

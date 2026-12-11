@@ -91,6 +91,8 @@ export interface ToolCtx {
   permissions?: Readonly<Record<string, CallPermission>>;
   /** The name of the shared window whose line woke this piece of work, where one did; absent otherwise. */
   wakingWindow?: string;
+  /** For a tool that declares `right`: the caller's resolved state of that right in `permissions.yml` (e.g. `"yes"`, `"own"`, `"perceive"`, `"write"`, `"lent"`, `"own-table"`). */
+  right?: string;
 }
 
 /** One lane a call of a tool writes to, and what of the call the user is shown for it. */
@@ -118,6 +120,14 @@ export interface HostTool {
    * tier, which is under it whatever lane it names.
    */
   lane?: string;
+  /**
+   * The right in `permissions.yml` that gates this tool (`4.01-definitions.md`, section 5): e.g.
+   * `"records.world"`, `"records.story"`, `"records.cast"`, `"speak"`, `"start"`, `"windows.reply"`,
+   * `"reply.mend"`, `"reply.release"`, `"sessions"`, `"sessions.read"`, `"draw"`. When closed to an
+   * agent's scenario, the tool is omitted from its fixed declaration, hidden from `tool_search`, and
+   * refused by `tool_use`; when open, its resolved state is handed to `run` on `ToolCtx.right`.
+   */
+  right?: string;
   /**
    * Its answer is something it read (a record, an entry, a search's hits), not the report of what it
    * did. RPH adds two arguments to its schema and takes them out before it runs: `whole`, for the

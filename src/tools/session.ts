@@ -35,7 +35,7 @@ export interface SessionToolDeps {
   words(): Promise<Words>;
   text: ToolText | undefined;
   /** The calling agent's definition, for checking `permissions.sessions.{read, pause, stop, tidy}`. */
-  definition(name: string): Promise<AgentDefinition | undefined>;
+  definition(name: string, agent?: AgentRef): Promise<AgentDefinition | undefined>;
   /** Resolves a standing session target (`definition`, optional `plays`) via `Standing.resolve`. */
   resolve(scope: RunScope, definition: string, plays: string | undefined): Promise<Resolved>;
   /** Whether `targetKey` is currently a member of any shared window whose `members.owner` is `caller` (`own-table`). */
@@ -91,6 +91,7 @@ export function sessionTool(deps: SessionToolDeps): OwnTool {
     name: SESSION,
     family: "agents",
     tier: "write",
+    right: "sessions",
     description: own?.description ?? "",
     parameters: argumentsOf(
       {
@@ -172,8 +173,13 @@ export function sessionTool(deps: SessionToolDeps): OwnTool {
         return answer(words("self", { session: target }), true);
       }
 
+      // Played-person invariant (`4.01-definitions.md`, section 5): a session playing a character can never read, pause, stop, or tidy another session.
+      if (ctx.agent.plays !== undefined) {
+        return answer(words("not_yours", { what: action, session: target }), true);
+      }
+
       // Permission check: folder definitions enforce `permissions.sessions.{read, pause, stop, tidy}`; `own-table` requires membership in a shared window owned by the caller.
-      const def = await deps.definition(ctx.agent.definition);
+      const def = await deps.definition(ctx.agent.definition, ctx.agent);
       const right = rightFor(def, action);
       if (right === "no") {
         return answer(words("not_yours", { what: action, session: target }), true);

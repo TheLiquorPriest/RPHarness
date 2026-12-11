@@ -35,8 +35,9 @@ import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
 import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, type ParkedListenCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
 import type { HelperReporterInput } from "../durable/helpers";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
-import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, DefinitionKeySource, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
+import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, speakPermission, startPermission } from "../files";
+import { noteGeneralRun, type RecordGeneralRun } from "../harness/general-runs";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { listOnce } from "../files/template";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
@@ -257,6 +258,10 @@ export interface TeamDeps {
   away?(agent: AgentRef): (() => Promise<void>) | undefined;
   /** Begins work owed on a standing session when an agent calls `say` with `for: "owed"` (`4.45 (c)`). */
   oweFor?(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }>;
+  /** Full tool registry for checking whole-file record rights (`4.01-definitions.md`, section 8.2). */
+  registry?: RightRegistry;
+  /** Records runs that fell back to general keys for `DefinitionsApi.generalRuns`. */
+  recordGeneralRun?: RecordGeneralRun;
 }
 
 interface Member {
@@ -482,7 +487,9 @@ interface Origin {
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
    */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string; closedScenes?: string[]; reply?: { part: string; beats?: string[] } };
+  standing?: { key: SessionKey; name?: string; playsUser?: true; asJob?: true; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"]; inboxPart?: StretchInput["inboxPart"]; onExternalSaid?: StretchInput["onExternalSaid"]; weighty?: true; wakingWindow?: string; closedScenes?: string[]; reply?: { part: string; beats?: string[] } };
+  /** Who began this agent, for `GeneralRunView.startedBy`. */
+  startedBy?: AgentRef | "user" | "host";
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -816,8 +823,17 @@ export class Team implements TeamWork {
    */
   async #hands(agent: AgentRef): Promise<Hands | undefined> {
     if (agent.plays === undefined) return undefined;
-    const tools = new Set((await this.#d.guidance.definition(agent.definition))?.tools ?? []);
+    const tools = new Set((await this.#d.guidance.definition(agent.definition, this.runOf(agent.id)))?.tools ?? []);
     return { plays: agent.plays, holds: (tool) => tools.has(tool) };
+  }
+
+  /** Whether `plays` names the user's own character (`NamesPort.played` returning `user: true`). */
+  async #playsUser(definition: string, plays: string | undefined): Promise<boolean> {
+    if (plays === undefined) return false;
+    const scope = this.#chat();
+    const played = this.#d.env.names?.played;
+    if (scope === undefined || played === undefined) return false;
+    return (await played(scope, plays, definition))?.user === true;
   }
 
   /**
@@ -914,10 +930,17 @@ export class Team implements TeamWork {
     const noticeFor = (handle: string): string | undefined =>
       person.redirected !== undefined ? words("started_as_own", { plays: person.ownPlays, agent: handle, asked: person.redirected }) : undefined;
     // A definition's `start` (a whole file's `starts:`) names the profiles its agent may start; a whole file without the line, any.
-    const own = await d.guidance.definition(ctx.agent.definition);
-    if (own !== undefined && !mayStart(own, call.agent)) {
-      const starts = permittedNames(own, "start");
-      return answer(words("not_allowed", { agent: call.agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }), true);
+    const own = await d.guidance.definition(ctx.agent.definition, this.runOf(ctx.agent.id));
+    const perm = own === undefined ? { allowed: true } : startPermission(own, call.agent);
+    if (!perm.allowed) {
+      const starts = own === undefined ? [] : permittedNames(own, "start");
+      return answer(
+        words(
+          "not_allowed",
+          perm.closed !== undefined ? { agent: call.agent, closed: true, file: perm.closed.path, level: perm.closed.level } : { agent: call.agent, starts, ...(starts.length > 0 ? { listed: true } : {}) },
+        ),
+        true,
+      );
     }
     // A definition that stands is reached as its session: the call says the brief to it, and waits for its answer unless `wait: false`.
     const session = await this.#reach(call.agent, call.plays, ctx.agent);
@@ -936,7 +959,7 @@ export class Team implements TeamWork {
     const asyncSpec = isAsync ? this.#asyncSpec(ctx, pi, parent, "delegate", "sub", level, call, loaded, 0) : undefined;
     try {
       const hands = await this.#hands(ctx.agent);
-      made = await this.#make(call, { agent: ctx.agent.id, parent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : pi !== undefined ? { slot: 0 } : {}) }, loaded);
+      made = await this.#make(call, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : pi !== undefined ? { slot: 0 } : {}) }, loaded);
     } catch (error) {
       this.#started -= 1;
       throw error;
@@ -1035,7 +1058,7 @@ export class Team implements TeamWork {
     const loaded = await this.#load(by.definition);
     this.#started += 1;
     const hands = await this.#hands(by);
-    const made = await this.#make(call, { agent: by.id, parent, operation: "sub", session: was.session, id: was.id, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
+    const made = await this.#make(call, { agent: by.id, parent, startedBy: by, operation: "sub", session: was.session, id: was.id, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
     if (!("runner" in made)) {
       this.#started -= 1;
       // Refused for its size, its call is answered with the sizes, as a new one's is; else it stays cut off.
@@ -1081,7 +1104,7 @@ export class Team implements TeamWork {
     const per = d.job !== undefined ? "job" : "turn";
     const profile = call.agent ?? ctx.agent.definition;
     if (level > depth) return this.#limited(ctx, { limit: "depth", per, max: depth, value: level }, words("depth", { agent: profile, max: depth, value: level }));
-    const [definition, places, mine] = await Promise.all([d.guidance.definition(ctx.agent.definition), d.env.files.places(d.trace.scope), d.env.files.places(d.trace.scope, ctx.agent)]);
+    const [definition, places, mine] = await Promise.all([d.guidance.definition(ctx.agent.definition, this.runOf(ctx.agent.id)), d.env.files.places(d.trace.scope), d.env.files.places(d.trace.scope, ctx.agent)]);
     const folder = places.turn ?? places.session;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
     // The notes file the pieces share (`together`): in the turn's `scratch/`, or where the run has no
@@ -1151,7 +1174,7 @@ export class Team implements TeamWork {
         const asyncSpec = isAsync && pi !== undefined && slot !== undefined ? this.#asyncSpec(ctx, pi, parent, "task", "task", level, { brief: piece.brief, ...(piece.keep !== undefined ? { keep: piece.keep } : {}), ...(piece.for !== undefined ? { for: piece.for } : {}) }, loaded, slot, piece.name) : undefined;
         try {
           const hands = await this.#hands(ctx.agent);
-          const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded, slot, asyncSpec) : await this.#make(start, { agent: ctx.agent.id, parent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : slot !== undefined ? { slot } : {}) }, loaded);
+          const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded, slot, asyncSpec) : await this.#make(start, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : slot !== undefined ? { slot } : {}) }, loaded);
           if ("runner" in one) {
             const notice = redirected !== undefined ? words("started_as_own", { plays: ownPlays, agent: one.ref.id, asked: redirected }) : undefined;
             return { piece, agent, askedAgent, ...(notice !== undefined ? { notice } : {}), made: one };
@@ -1389,7 +1412,7 @@ export class Team implements TeamWork {
     const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     const name = d.reader?.();
-    if (name === undefined || (await d.guidance.definition(name)) === undefined) return answer(words("no_reader", name !== undefined ? { agent: name } : {}), true);
+    if (name === undefined || (await d.guidance.definition(name, { ways: ["reader"] })) === undefined) return answer(words("no_reader", name !== undefined ? { agent: name } : {}), true);
     const { agents } = d.settings();
     const per = d.job !== undefined ? "job" : "turn";
     if (agents !== undefined && this.#started >= agents) return this.#limited(ctx, { limit: "agents", per, max: agents, value: this.#started }, words("agents", { agent: name, max: agents, value: this.#started }));
@@ -1398,7 +1421,7 @@ export class Team implements TeamWork {
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
     let made: Made | LoopToolResult;
     try {
-      made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
+      made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
     } catch (error) {
       this.#started -= 1;
       throw error;
@@ -1484,9 +1507,13 @@ export class Team implements TeamWork {
    * started.
    */
   #refusal(ctx: ToolCtx, definition: AgentDefinition | undefined, agent: string, piece: TaskPiece, agents: number | undefined, per: "job" | "turn", words: Words): string | undefined {
-    if (definition !== undefined && !mayStart(definition, agent)) {
-      const starts = permittedNames(definition, "start");
-      return words("not_allowed", { agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
+    const perm = definition === undefined ? { allowed: true } : startPermission(definition, agent);
+    if (!perm.allowed) {
+      const starts = definition === undefined ? [] : permittedNames(definition, "start");
+      return words(
+        "not_allowed",
+        perm.closed !== undefined ? { agent, closed: true, file: perm.closed.path, level: perm.closed.level } : { agent, starts, ...(starts.length > 0 ? { listed: true } : {}) },
+      ) ?? "";
     }
     if (piece.fork === true && agent !== ctx.agent.definition) return words("fork_other", { agent, definition: ctx.agent.definition }) ?? "";
     if (piece.fork === true && piece.plays !== undefined && ctx.agent.plays === undefined) return words("fork_plays", { agent, asked: piece.plays }) ?? "";
@@ -1564,7 +1591,7 @@ export class Team implements TeamWork {
    */
   async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: WorkMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
     const hands = by === undefined ? undefined : await this.#hands(by);
-    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
+    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id, startedBy: by } : { startedBy: "user" }), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent, made.laidAt, made.runner.conversation);
@@ -1590,13 +1617,13 @@ export class Team implements TeamWork {
    * made from at the thread's last message and that changed, its work is told so after the user's
    * message, as a lead's briefing tells it (`guidance_changed`).
    */
-  async talker(agent: string, session: string, loop: WorkMaker, opened?: TalkOpened): Promise<FirstAgent | LoopToolResult> {
+  async talker(agent: string, session: string, loop: WorkMaker, opened?: TalkOpened, purpose?: string): Promise<FirstAgent | LoopToolResult> {
     const seen: { block?: OpeningBlock } = {};
     const opening = (block: OpeningBlock): void => {
       seen.block = block;
     };
     const replaceBaseline = (block: OpeningBlock): boolean => opened?.last !== undefined && guidanceChange(opened.last, block) !== undefined;
-    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening, replaceBaseline }, await this.#load());
+    const made = await this.#make({ agent, brief: "", attach: [], ...(purpose !== undefined ? { for: purpose } : {}) }, { session, operation: "lead", talk: true, startedBy: "user", ...(purpose !== undefined ? { purpose } : {}), loop, opening, replaceBaseline }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "talk", undefined, made.laidAt, made.runner.conversation);
@@ -1614,15 +1641,38 @@ export class Team implements TeamWork {
   /** An agent made from its definition and ready to start, or the answer that says why none can be. */
   async #make(call: Start, origin: Origin, loaded: Loaded): Promise<Made | LoopToolResult> {
     const d = this.#d;
-    const definition = await d.guidance.definition(call.agent);
-    if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
     const on = origin.on;
-    // The run it is made for: a standing session's piece its session's (with `weighty` when woken through a weighty window), a job's first agent a job's, the agent the user talks with a talk's, any other the general run; with its purpose where named, and a connection given outright on that one.
+    const playsUser = origin.standing?.playsUser === true || (await this.#playsUser(call.agent, call.plays));
+    const ways: RunAs["ways"] =
+      origin.standing !== undefined
+        ? origin.standing.asJob === true
+          ? (["session", "job"] as const)
+          : (["session"] as const)
+        : origin.operation === "job"
+          ? (["job"] as const)
+          : origin.talk === true
+            ? (["talk"] as const)
+            : origin.operation === "reader"
+              ? (["reader"] as const)
+              : ([d.job !== undefined ? "job-helper" : "helper"] as const);
+    const runPurpose = call.for ?? (origin.talk === true ? origin.purpose : undefined);
+    // The run it is made for: every way (`session`, `helper`, `job`, `job-helper`, `reader`, `talk`), its purpose where explicitly named, `playsUser`, `session`, `weighty`, and an explicit connection.
     const run: RunAs = {
-      ...(origin.standing !== undefined ? { session: origin.standing.key, ways: ["session"] as const, ...(origin.standing.weighty === true ? { weighty: true as const } : {}) } : origin.operation === "job" ? { ways: ["job"] as const } : origin.talk === true ? { ways: ["talk"] as const } : {}),
-      ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
+      ways,
+      ...(origin.standing !== undefined ? { session: origin.standing.key, ...(origin.standing.weighty === true ? { weighty: true as const } : {}) } : {}),
+      ...(runPurpose !== undefined ? { purpose: runPurpose } : {}),
+      ...(playsUser ? { playsUser: true as const } : {}),
       ...(on?.connection !== undefined ? { connection: on.connection } : {}),
     };
+    const definition = await d.guidance.definition(call.agent, run);
+    if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
+    noteGeneralRun(definition, run, {
+      scope: d.trace.scope,
+      at: d.trace.clock.now(),
+      startedBy: origin.startedBy ?? (origin.talk === true ? "user" : "host"),
+      log: d.env.log,
+      ...(d.recordGeneralRun !== undefined ? { record: d.recordGeneralRun } : {}),
+    });
     const means = await d.means(definition.name, run);
     const { connection } = means;
     let model: AgentModel;
@@ -1652,9 +1702,10 @@ export class Team implements TeamWork {
             stretch: { key: stand.key, first: stand.first, ...(stand.since !== undefined ? { since: stand.since } : {}), ...(stand.sinceAt !== undefined ? { sinceAt: stand.sinceAt } : {}) },
             ...(stand.reply !== undefined ? { reply: stand.reply } : {}),
           };
-    // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
+    // Its tools as its definition words them, filtered by its rights (`4.01-definitions.md`, section 5), its block and its brief's frame as well (`Guidance.as`).
     const held = d.hold(definition.tools);
-    const tools = await worded(held.tools, d.guidance.as(definition.name));
+    const permitted = filterPermittedTools(held.tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
+    const tools = await worded(permitted, d.guidance.as(definition.name));
     const own = await this.#load(definition.name);
     const { limits } = means;
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
@@ -1665,19 +1716,20 @@ export class Team implements TeamWork {
     // What its opening block is counted at: the ratio as the block is made, which the block made again for a change is counted at too.
     const opensAt = ratio();
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
-    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates);
+    const canUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
+    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
     const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
     const fixed = stand?.fixed;
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}), run });
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
     // A writer's or standing lead's stretch is laid the prompt (and briefing) as sent (`StretchInput.fixed`): its definition's `prompt:*` (and excluded lead-only refs) are not handed besides.
-    const asked = await this.#wanted(definition, call);
+    const asked = await this.#wanted(definition, call, run);
     const subPart = (ref: string): string => (stand?.reply !== undefined ? ref.replaceAll("<part>", stand.reply.part) : ref);
     const excluded = new Set(fixed?.excludeGiven ?? []);
     const promptRefs = fixed === undefined ? [] : asked.named.filter((ref) => ref.startsWith("prompt:*"));
@@ -1830,8 +1882,8 @@ export class Team implements TeamWork {
         // An ongoing run (a job, a continued sub-agent, a standing stretch, a talk) updates its opening via Pi's `PromptSection`s after its work so far without invalidating the cached opening.
         current: this.#kept(async () => {
           const now = loadGuidance(d.env.files, d.trace.scope);
-          const [current, forRun, curNotices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
-          const nowBlock = await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
+          const [forRun, curNotices] = await Promise.all([now.definition(definition.name, run), now.as(definition.name).part("notices")]);
+          const nowBlock = await openingOf({ guidance: now, agent: definition.name, definition: forRun, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}), run });
           return { sections: desiredSections(block, nowBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
         }),
       },
@@ -2100,9 +2152,22 @@ export class Team implements TeamWork {
     const caller = this.#members.get(ctx.agent.id)?.runner ?? d.runnerOf?.(ctx.agent);
     const source = caller?.forkOf(ctx.callId);
     if (source === undefined) return answer(loaded.words("fork_none", { agent: start.agent }), true);
-    const definition = await d.guidance.definition(ctx.agent.definition);
+    const playsUser = await this.#playsUser(ctx.agent.definition, ctx.agent.plays);
+    const forkRun: RunAs = {
+      ways: d.job !== undefined ? (["fork", "job-helper"] as const) : (["fork"] as const),
+      ...(start.for !== undefined ? { purpose: start.for } : {}),
+      ...(playsUser ? { playsUser: true as const } : {}),
+    };
+    const definition = await d.guidance.definition(ctx.agent.definition, forkRun);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: ctx.agent.definition }), true);
-    const means = await d.means(definition.name, {});
+    noteGeneralRun(definition, forkRun, {
+      scope: d.trace.scope,
+      at: d.trace.clock.now(),
+      startedBy: ctx.agent,
+      log: d.env.log,
+      ...(d.recordGeneralRun !== undefined ? { record: d.recordGeneralRun } : {}),
+    });
+    const means = await d.means(definition.name, forkRun);
     const { connection } = means;
     let model: AgentModel;
     try {
@@ -2115,13 +2180,17 @@ export class Team implements TeamWork {
     this.#numbers.set(definition.name, number);
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(d.job !== undefined ? { job: d.job } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
+    this.#runs.set(ref.id, forkRun);
     // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
     const { limits } = means;
     const fields = this.#fields(ref);
-    // It holds everything its caller held, and is counted at its caller's connection's ratio, as every agent at its own: its gate is made as every agent's is, for the tools it holds.
-    const tools = source.options.tools ?? [];
+    // It holds everything its caller held that its fork scenario's rights permit, and is counted at its caller's connection's ratio.
+    const callerTools = source.options.tools ?? [];
+    const permittedNames = new Set(filterPermittedTools(d.hold(callerTools.map((t) => t.name)).tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined }).map((t) => t.name));
+    const tools = callerTools.filter((t) => permittedNames.has(t.name));
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(source.options.terms, source.options.connection);
-    const reachable = source.options.reachable?.bind(source.options) ?? (() => false);
+    const canUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
+    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
     const gate = d.gate(ref, parent, d.hold(tools.map((tool) => tool.name)).tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(ctx.agent.definition), name)));
     // What the piece attaches is handed beside its brief, through its door as any agent's is: at hand where it holds a window.
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
@@ -2362,7 +2431,7 @@ export class Team implements TeamWork {
    */
   async #reads(agent: AgentRef, path: string): Promise<boolean> {
     const d = this.#d;
-    const [definition, places] = await Promise.all([d.guidance.definition(agent.definition), d.env.files.places(d.trace.scope, agent)]);
+    const [definition, places] = await Promise.all([d.guidance.definition(agent.definition, this.runOf(agent.id)), d.env.files.places(d.trace.scope, agent)]);
     const tools = definition?.tools ?? [];
     const holds = tools.includes(FILE_READ) || (tools.includes(TOOL_USE) && !(definition?.outOfReach ?? []).includes(FILES_FAMILY));
     return holds && keptReaches(places, path);
@@ -2422,12 +2491,18 @@ export class Team implements TeamWork {
     const person = this.#personOwn(ctx, asked.agent, asked.plays, words);
     if ("refused" in person) return answer(person.refused, true);
     const call: DelegateCall = { ...asked, agent: person.agent, ...(person.plays !== undefined ? { plays: person.plays } : {}) };
-    const definition = await d.guidance.definition(call.agent);
+    const playsUser = await this.#playsUser(call.agent, call.plays);
+    const previewRun: RunAs = {
+      ways: as === "job" ? (["job"] as const) : ([d.job !== undefined ? "job-helper" : "helper"] as const),
+      ...(call.for !== undefined ? { purpose: call.for } : {}),
+      ...(playsUser ? { playsUser: true as const } : {}),
+    };
+    const definition = await d.guidance.definition(call.agent, previewRun);
     if (definition === undefined) return answer(words("no_agent", { agent: call.agent }), true);
     // The agent a start would make, under the handle it would take, which stays free.
     const number = as === "job" ? 1 : (this.#numbers.get(definition.name) ?? 0) + 1;
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(as === "sub" && d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}), ...laneOf(definition) };
-    const wanted = await this.#wanted(definition, call);
+    const wanted = await this.#wanted(definition, call, previewRun);
     const slice = d.slice?.bind(d);
     const hands = await this.#hands(ctx.agent);
     // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
@@ -2437,7 +2512,7 @@ export class Team implements TeamWork {
     const slices = d.slices?.bind(d);
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     // Measured as the agent it would make would be laid them: at the ratio its connection's reports show.
-    const ratio = ratioOn(d.terms(), (await d.means(definition.name, as === "job" ? { ways: ["job"] } : {})).connection.label);
+    const ratio = ratioOn(d.terms(), (await d.means(definition.name, previewRun)).connection.label);
     const laidText = await this.#laidTexts(given.blocks.map((block) => handedText(block, undefined)), ratio);
     // Each name once, as a start hands it: one named twice, under whoever named it first; one that gives each slice of a kind, all of them.
     const seen = new Set<string>();
@@ -2469,12 +2544,12 @@ export class Team implements TeamWork {
    * where it names none, or one its definition does not have), less the names the call leaves out;
    * then what the call attaches, and each file pinned for it.
    */
-  async #wanted(definition: AgentDefinition, call: DelegateCall): Promise<Handed> {
+  async #wanted(definition: AgentDefinition, call: DelegateCall, run?: RunAs): Promise<Handed> {
     const d = this.#d;
     const purpose = givenFor(definition, call.for);
     const leave = new Set((call.leave ?? []).map((name) => name.trim()));
     const named = purpose.names.filter((name) => !leave.has(name));
-    const list: Wanted[] = [...named.map((ref) => ({ ref, from: "definition" as const })), ...call.attach.map((ref) => ({ ref, from: "delegate" as const })), ...(await pinsOf(d.guidance, definition.name, d.env.log))];
+    const list: Wanted[] = [...named.map((ref) => ({ ref, from: "definition" as const })), ...call.attach.map((ref) => ({ ref, from: "delegate" as const })), ...(await pinsOf(d.guidance, definition.name, d.env.log, run))];
     return { list, named, left: purpose.names.filter((name) => leave.has(name)), unknown: purpose.unknown };
   }
 
@@ -2497,7 +2572,8 @@ export class Team implements TeamWork {
     const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
     const standing = {
       key: input.key,
-      ...(input.plays !== undefined ? { name: input.plays.name } : {}),
+      ...(input.plays !== undefined ? { name: input.plays.name, ...(input.plays.user === true ? { playsUser: true as const } : {}) } : {}),
+      ...(input.asJob === true ? { asJob: true as const } : {}),
       first: input.stretch.first,
       ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}),
       ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}),
@@ -2550,8 +2626,9 @@ export class Team implements TeamWork {
     const standing = d.standing;
     if (call.to === "" || scope === undefined || standing === undefined) return answer(words("said_off", { to: call.to, no_session: true }), true);
     const target = targetOf(call.to);
-    const speaker = await d.guidance.definition(ctx.agent.definition);
-    const refused = (to: string): LoopToolResult => {
+    const speaker = await d.guidance.definition(ctx.agent.definition, this.runOf(ctx.agent.id));
+    const refused = (to: string, closed?: DefinitionKeySource): LoopToolResult => {
+      if (closed !== undefined) return answer(words("speaks", { to, closed: true, file: closed.path, level: closed.level }), true);
       const speaks = speaker === undefined ? [] : permittedNames(speaker, "speak");
       return answer(words("speaks", { to, speaks, ...(speaks.length > 0 ? { listed: true } : {}) }), true);
     };
@@ -2560,7 +2637,10 @@ export class Team implements TeamWork {
     const purpose = { ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) };
     const onBehalfOf = this.#members.has(ctx.agent.id) ? this.#starterKey(ctx.agent) : undefined;
     if ("window" in target) {
-      if (speaker !== undefined && !(await maySpeak(speaker, [target.window]))) return refused(target.window);
+      if (speaker !== undefined) {
+        const perm = await speakPermission(speaker, [target.window]);
+        if (!perm.allowed) return refused(target.window, perm.closed);
+      }
       return this.#intoWindow(target.window, { text: call.text, attach: call.attach, ...(call.hear !== undefined ? { hear: call.hear } : {}), wait, wake: call.wake !== false, urgent, ...(onBehalfOf !== undefined ? { onBehalfOf } : {}), ...purpose }, ctx, scope, standing, loaded);
     }
     const resolved = await this.#resolve(standing, scope, target.session.definition, target.session.words, ctx.agent, ctx.callId, true);
@@ -2568,7 +2648,8 @@ export class Team implements TeamWork {
     if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
     const key = resolved?.key ?? target.session.written;
     if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
-    if (!(await this.#speaks(speaker, call.to, key, scope, standing))) return refused(call.to);
+    const speakCheck = await this.#speaks(speaker, call.to, key, scope, standing);
+    if (!speakCheck.allowed) return refused(call.to, speakCheck.closed);
     const to: Reached = { key, ...(resolved?.plays !== undefined ? { plays: resolved.plays } : {}) };
     if (call.for === "owed" && call.wake !== false && d.oweFor !== undefined) {
       const reader = await this.#sessionRef(to);
@@ -2884,9 +2965,9 @@ export class Team implements TeamWork {
   }
 
   /** Whether the caller's definition lets it speak to the session `key`, written `to`: an entry that names either, or one written with a name (`@character:Wren`) the host resolves to that same session; no definition, any. */
-  async #speaks(speaker: AgentDefinition | undefined, to: string, key: SessionKey, scope: Scope, standing: StandingApi): Promise<boolean> {
-    if (speaker === undefined) return true;
-    return maySpeak(speaker, [addressOf(key), to], async (pattern) => {
+  async #speaks(speaker: AgentDefinition | undefined, to: string, key: SessionKey, scope: Scope, standing: StandingApi): Promise<PermissionCheck> {
+    if (speaker === undefined) return { allowed: true };
+    return speakPermission(speaker, [addressOf(key), to], async (pattern) => {
       const target = targetOf(pattern);
       if (!("session" in target) || target.session.words === undefined) return false;
       const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
@@ -3700,7 +3781,7 @@ export class Team implements TeamWork {
     const d = this.#d;
     const reports: string[] = [];
     let names = [...member.again.keys()];
-    const definition = call.for === undefined ? undefined : await d.guidance.definition(member.ref.definition);
+    const definition = call.for === undefined ? undefined : await d.guidance.definition(member.ref.definition, { ...this.runOf(member.ref.id), purpose: call.for });
     if (call.for !== undefined && definition !== undefined) {
       const purpose = givenFor(definition, call.for);
       names = [...purpose.names];
@@ -4347,9 +4428,15 @@ export class Team implements TeamWork {
     const d = this.#d;
     const resumed = await d.loops.resume?.(h.conversation as ConversationId);
     if (resumed === undefined) return undefined;
-    const definition = await d.guidance.definition(h.agent.definition);
+    const playsUser = await this.#playsUser(h.agent.definition, h.agent.plays);
+    const run: RunAs = {
+      ways: h.fork === true ? (d.job !== undefined ? (["fork", "job-helper"] as const) : (["fork"] as const)) : h.operation === "reader" ? (["reader"] as const) : ([d.job !== undefined ? "job-helper" : "helper"] as const),
+      ...(h.for !== undefined ? { purpose: h.for } : {}),
+      ...(playsUser ? { playsUser: true as const } : {}),
+    };
+    const definition = await d.guidance.definition(h.agent.definition, run);
     if (definition === undefined) return undefined;
-    const means = await d.means(definition.name, {});
+    const means = await d.means(definition.name, run);
     const { connection, limits } = means;
     let model: AgentModel;
     try {
@@ -4360,18 +4447,21 @@ export class Team implements TeamWork {
     }
     const ref = h.agent;
     this.#recordHandle(ref);
+    this.#runs.set(ref.id, run);
     const held = d.hold(definition.tools);
-    const tools = await worded(held.tools, d.guidance.as(definition.name));
+    const permitted = filterPermittedTools(held.tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
+    const tools = await worded(permitted, d.guidance.as(definition.name));
     const terms = d.terms(means.sampling);
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const opensAt = ratio();
-    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates);
+    const canUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
+    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
     const gate = d.gate(ref, cp.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     const fields = this.#fields(ref);
     const own = await this.#load(definition.name);
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, { task: h.task, ...(h.for !== undefined ? { purpose: h.for } : {}) }, own);
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}), run });
     const forkInstructions = h.fork === true ? d.runnerOf?.(cp.caller)?.forkOf(cp.callId)?.options.instructions : undefined;
     const instructions = forkInstructions ?? block.text;
     const rescue = rescueOf(gate, ref);

@@ -396,6 +396,10 @@ class Opened implements SharedWindows {
 
   async make(by: AgentRef, name: string, made: { life: WindowLife; weighty?: true; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
     if (name === REPLY || (await this.#fresh(name)) !== undefined) return { refused: "exists", window: name };
+    if (this.#d.windowRight !== undefined) {
+      const right = await this.#d.windowRight(by, name);
+      if (right !== "open" && right !== "write") return { refused: "not_writer", window: name };
+    }
     const bases = isWindowName(name) ? await this.#s.folders() : undefined;
     const folder = bases === undefined ? undefined : this.#folderOf(bases, made.life, name);
     if (folder === undefined) return { refused: "no_window", window: name };
@@ -435,6 +439,7 @@ class Opened implements SharedWindows {
   async read(by: AgentRef, name: string): Promise<WindowAnswer> {
     const fresh = await this.#fresh(name, true, true);
     if (fresh === undefined) return { refused: "no_window", window: name };
+    if (this.#d.windowRight !== undefined && (await this.#d.windowRight(by, name)) === undefined) return { refused: "not_member", window: name };
     return roleIn(fresh.view.members, by, this.#now) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
   }
 
@@ -442,14 +447,15 @@ class Opened implements SharedWindows {
     const fresh = await this.#fresh(name, part === undefined, true);
     const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader, this.#now);
     if (fresh === undefined || role === undefined || (part !== undefined && partText(fresh.view, part) === undefined)) return undefined;
+    if (this.#d.windowRight !== undefined && (await this.#d.windowRight(reader, name)) === undefined) return undefined;
     return laidOut(fresh.view, role, await this.#layout?.(), part).text;
   }
 
   /** Whether `by` may write `part` as the window stands: refused where it is no writer, or the part is locked and it is not the owner, or the owner gives no reason; else whether it is an amendment. */
-  #may(view: SharedWindowView, by: AgentRef, part: string, reason: string | undefined): { refused: WindowRefusal; owner?: string } | { amends: boolean } {
+  #may(view: SharedWindowView, by: AgentRef, part: string, reason: string | undefined, writeGranted = false): { refused: WindowRefusal; owner?: string } | { amends: boolean } {
     const role = roleIn(view.members, by, this.#now);
     if (role === undefined) return { refused: "not_member" };
-    if (role === "reader") return { refused: "not_writer" };
+    if (role === "reader" && !writeGranted) return { refused: "not_writer" };
     const locked = view.lock !== null || view.parts.some((one) => one.name === part && one.lock !== undefined);
     if (!locked) return { amends: false };
     if (role !== "owner") return { refused: "locked", owner: view.members.owner };
@@ -459,6 +465,11 @@ class Opened implements SharedWindows {
   async write(by: AgentRef, name: string, part: string, change: PartEdit, reason?: string): Promise<WindowAnswer> {
     if (!isPartName(part)) return { refused: "no_part", window: name, part };
     if (name === REPLY) return this.#writeReply(by, part, change, reason);
+    if (this.#d.windowRight !== undefined) {
+      const right = await this.#d.windowRight(by, name);
+      if (right === undefined) return { refused: "not_member", window: name, part };
+      if (right === "read") return { refused: "not_writer", window: name, part };
+    }
     const where = await this.#locate(name);
     if (where === undefined) return { refused: "no_window", window: name };
     return this.#serial(where.folder, async () => {
@@ -485,6 +496,13 @@ class Opened implements SharedWindows {
 
   /** A part of the reply written or mended through its window: by the turn's one draft, as `reply_edit` mends it, the writer shown it at its next call. */
   async #writeReply(by: AgentRef, part: string, change: PartEdit, reason: string | undefined): Promise<WindowAnswer> {
+    let writeGranted = false;
+    if (this.#d.windowRight !== undefined) {
+      const right = await this.#d.windowRight(by, REPLY);
+      if (right === undefined) return { refused: "not_member", window: REPLY, part };
+      if (right === "read") return { refused: "not_writer", window: REPLY, part };
+      if (right === "write") writeGranted = true;
+    }
     const draft = await this.#draftNow();
     // The reply went out: a write of a part is a second reply, and nothing is written.
     if (draft.released) return { refused: "released", window: REPLY, part };
@@ -492,7 +510,7 @@ class Opened implements SharedWindows {
     const fresh = await this.#fresh(REPLY);
     const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() }, this.#now);
     if (view === undefined) return { refused: "no_window", window: REPLY };
-    const may = this.#may(view, by, part, reason);
+    const may = this.#may(view, by, part, reason, writeGranted);
     if ("refused" in may) return { refused: may.refused, window: REPLY, part, ...(may.owner !== undefined ? { owner: may.owner } : {}) };
     const amends = may.amends ? reason : undefined;
     const had = draft.part(part);
@@ -558,6 +576,7 @@ class Opened implements SharedWindows {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
       const owner = "owner" in by;
+      if (!owner && this.#d.windowRight !== undefined && (await this.#d.windowRight(by, name)) === undefined) return { refused: "not_member", window: name };
       if (!owner && roleIn(fresh.view.members, by, this.#now) === undefined) return { refused: "not_member", window: name };
       const nextN = newest(fresh.raw) + 1;
       const id = nextLineId(fresh.raw.said);

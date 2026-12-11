@@ -132,6 +132,8 @@ export interface TurnRequest {
   beginAt?: SessionBeginPoint;
   /** The scene this turn belongs to (4.51 / 4.55 (c)); falls back to `ChatPort.scene` or `scope.session`. */
   scene?: string;
+  /** Optional purpose for the lead's run (`RunAs.purpose`, e.g. `"turn"` or a host-named turn purpose). */
+  purpose?: string;
 }
 
 /** Why a turn's run ended without finishing its work: a failure after its tries, a stop, one of the turn's limits, a restart that cut it off. */

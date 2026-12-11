@@ -121,6 +121,8 @@ export interface ToolManifest {
   reading?: true;
   /** `parallel: true`: it may run beside the other calls of its answer (`HostTool.parallel`); none: it runs alone. */
   parallel?: true;
+  /** Optional `permissions.yml` right key gating this tool (`HostTool.right`). */
+  right?: string;
   path: string;
   level: LayerLevel;
 }
@@ -819,16 +821,17 @@ export interface Guidance {
    * hands them: each with what keeps it from being handed now, if anything does (not there, refused,
    * unreadable), found where the run looks for it, the turn's folder included.
    */
-  pins(agent: string): Promise<{ file: string; problem?: Problem }[]>;
-  /** Every definition in force, for the Files page. */
-  definitions(): Promise<DefinitionView[]>;
+  pins(agent: string, run?: RunAs): Promise<{ file: string; problem?: Problem }[]>;
+  /** Every definition in force, for the Files page, resolved for `run` where given. */
+  definitions(run?: RunAs): Promise<DefinitionView[]>;
 
   /**
    * An agent's stack. With `situations` (the turn's kind and what happened since the last one:
    * `swipe`, `delete`), the briefing entries are those added for them; without, every entry the
-   * `stack.added` table could add, each with its situations, for the Files page.
+   * `stack.added` table could add, each with its situations, for the Files page. With `run`,
+   * resolves the definition and its context for that scenario.
    */
-  stack(agent: string, options?: { situations?: readonly string[] }): Promise<Stack>;
+  stack(agent: string, options?: { situations?: readonly string[]; run?: RunAs }): Promise<Stack>;
 
   /** The skills' index: every skill in force, by name. */
   skills(): Promise<SkillEntry[]>;

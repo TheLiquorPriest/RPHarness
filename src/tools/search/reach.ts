@@ -18,6 +18,8 @@ const UNFOUND: ReadonlySet<string> = new Set([TOOL_SEARCH, TOOL_USE, CODEMODE_TO
 /** A tool as tool search reads it: the registry's, with its family. */
 export interface ReachableTool extends LoopTool {
   family: string;
+  /** Optional `permissions.yml` right key gating this tool. */
+  right?: string;
   /**
    * For a tool that runs a command or calls out (an MCP server's tool, a command tool, an HTTP
    * tool): what it runs or calls. It is found and called only while the host's switches say it
@@ -36,6 +38,8 @@ export interface AgentReach {
   outOfReach: readonly string[];
   /** Where each tool stands where its definition says more than `outOfReach` can (`tools.yml`: a tool of its own off or within reach, a family within reach, `tools."*"`); in its place where given. */
   states?: ToolStates;
+  /** Optional right-gate predicate (`4.01-definitions.md`, section 5): returns false when the tool's declared `right` is closed to the caller, hiding it from `tool_search` and refusing `tool_use`. */
+  canUse?: (tool: ReachableTool) => boolean;
 }
 
 /**
@@ -83,14 +87,14 @@ export interface ToolReach {
  * states set off). A tool that runs a command or calls out is not counted (whether the host's
  * switches have it on is asked at its call, and its call by name is answered as before).
  */
-export function reachableName(held: readonly { name: string }[], outOfReach: readonly string[], find: (name: string) => { name: string; family: string; switchable?: Switchable } | undefined, states?: ToolStates): (name: string) => boolean {
+export function reachableName(held: readonly { name: string }[], outOfReach: readonly string[], find: (name: string) => { name: string; family: string; right?: string; switchable?: Switchable } | undefined, states?: ToolStates, canUse?: (tool: { name: string; family: string; right?: string; switchable?: Switchable }) => boolean): (name: string) => boolean {
   const names = new Set(held.map((tool) => tool.name));
   if (!names.has(TOOL_SEARCH) || !names.has(TOOL_USE)) return () => false;
   const out = new Set(outOfReach);
   return (name) => {
     if (UNFOUND.has(name) || names.has(name)) return false;
     const tool = find(name);
-    return tool !== undefined && tool.switchable === undefined && !unreached(tool, out, states);
+    return tool !== undefined && tool.switchable === undefined && !unreached(tool, out, states) && (canUse === undefined || canUse(tool));
   };
 }
 
@@ -103,6 +107,7 @@ export class Reach {
   readonly #fixed: ReadonlySet<string>;
   readonly #outOfReach: ReadonlySet<string>;
   readonly #states: ToolStates | undefined;
+  readonly #canUse: ((tool: ReachableTool) => boolean) | undefined;
   readonly #switches: SwitchesPort | undefined;
   /** The user whose agent's reach this is: the switches are his. */
   readonly #user: string;
@@ -113,6 +118,7 @@ export class Reach {
     this.#fixed = new Set(reach.fixed);
     this.#outOfReach = new Set(reach.outOfReach);
     this.#states = reach.states;
+    this.#canUse = reach.canUse;
     this.#switches = switches;
     this.#user = user;
   }
@@ -124,6 +130,7 @@ export class Reach {
 
   async standing(tool: ReachableTool | undefined): Promise<Standing> {
     if (tool === undefined || UNFOUND.has(tool.name)) return { at: "unreached" };
+    if (this.#canUse !== undefined && !this.#canUse(tool)) return { at: "unreached" };
     const fixed = this.#fixed.has(tool.name);
     if (!fixed && unreached(tool, this.#outOfReach, this.#states)) return { at: "unreached" };
     if (tool.switchable !== undefined) {

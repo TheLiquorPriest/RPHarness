@@ -94,6 +94,8 @@ export interface GateDeps {
   recorded?(callId: string): Promise<RecordedAnswer | undefined>;
   /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
   shared?: SharedWindows;
+  /** Resolves a tool's declared `right` (`permissions.yml` key) for the calling agent (`4.01-definitions.md`, section 5): returns its state string when open, or `undefined` when closed. */
+  resolveRight?(tool: HeldTool): Promise<string | undefined>;
 }
 
 /** Where a call asked its answer to go (`into`): a window of the caller's own, a part of it, and the life of a window it makes. */
@@ -143,6 +145,14 @@ export class TurnGate implements ToolGate {
   async before(call: GateCall, signal: AbortSignal): Promise<GateBefore> {
     const d = this.#d;
     const tool = d.tools.get(call.tool);
+    // Tool right check (`4.01-definitions.md`, section 5): defense-in-depth if a closed tool is invoked (e.g. from an opened session whose permissions changed or a script), and resolves `ToolCtx.right` when open.
+    let right: string | undefined;
+    if (tool?.right !== undefined && d.resolveRight !== undefined) {
+      right = await d.resolveRight(tool);
+      if (right === undefined) {
+        return { refuse: answer(d.words("not_held", { tool: call.tool }), true), refused: { by: "right", right: tool.right }, remind: [] };
+      }
+    }
     // A tool that runs a command or calls out does nothing until the host's switches have its thing on for this user, pinned or found (§16, C31).
     const thing = tool?.switchable;
     if (thing !== undefined) {
@@ -198,7 +208,7 @@ export class TurnGate implements ToolGate {
       if (hooked.added.length > 0) this.#added.set(call.callId, hooked.added);
     }
     const fired = await d.rules.toolCall(d.agent, { id: call.callId, tool: call.tool, args });
-    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(permissions !== undefined ? { permissions } : {}), ...(args !== call.args ? { args } : {}) };
+    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(permissions !== undefined ? { permissions } : {}), ...(args !== call.args ? { args } : {}), ...(right !== undefined ? { right } : {}) };
   }
 
   /**

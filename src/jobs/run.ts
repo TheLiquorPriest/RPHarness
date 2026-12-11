@@ -11,7 +11,8 @@ import type { Message } from "@earendil-works/pi-ai";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, StorePort, ToolCtx, Usage } from "../contract";
-import { createFacts, loadGuidance, type PartFields } from "../files";
+import { canUseTool, createFacts, loadGuidance, type PartFields, rightState, windowRight } from "../files";
+import type { RecordGeneralRun } from "../harness/general-runs";
 import type { Fields, RuleMemory } from "../files/api";
 import type { OpenTurn } from "../harness/turn";
 import { AgentRuns } from "../harness/agent-run";
@@ -50,7 +51,7 @@ import { DRAW_TOOL } from "../files/api";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { CauseHandle, CauseRun, PieceBond, SayAnswer, SessionKey, Speaker, StretchTeam } from "../standing/api";
 import type { OwnerRun, Standing } from "../standing/standing";
-import type { SharedWindows } from "../windows/api";
+import type { OpenWindowsDeps, SharedWindows } from "../windows/api";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
 import { JOB_SEARCHED, jobTools } from "./tools";
 import { jobCauseHold, turnHold } from "./hold";
@@ -95,7 +96,9 @@ export interface JobCore {
   /** The chat's standing sessions: a run's words reach them, and a job whose agent's definition stands is that session's stretch. None: no call reaches a session. */
   standing?: Standing;
   /** The chat's shared windows as they stand at its head (its scenes' and its own), for a run of no turn's folder, its window changes traced on `trace`; with `ofTurn` (a stretch's own run), those of `scope`'s session, where its waking words were said, with those the turn of `scope` keeps too. None: there are none here. */
-  sharedWindows?(scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn?: boolean): Promise<SharedWindows>;
+  sharedWindows?(scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn?: boolean, windowRight?: OpenWindowsDeps["windowRight"]): Promise<SharedWindows>;
+  /** Records runs that fell back to general keys for `DefinitionsApi.generalRuns`. */
+  recordGeneralRun?: RecordGeneralRun;
   /** The ratio each connection's own reports show, every count of its agents' is made at; none: every count is at `tokens.charsPerToken`. */
   ratios?: Ratios;
   /** Called when a job tied to a turn begins, so the harness marks that turn active again (`4.45 (b)`). */
@@ -154,7 +157,7 @@ export interface JobAsk {
    * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
   /** `untold`: what the open of the chat's database could not carry of its earlier databases, which this run of the talk tells on its trace (`HeldSeat.untold`). */
-  talk?: { loop: WorkMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
+  talk?: { loop: WorkMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[]; purpose?: string };
   /** A job a restart cut off, found live in its root session's database (build 2): its agent's work goes on there as it stood, the call the restart cut off answered as cut off, and its run counts on from `goOn.used`. Where the database cannot be opened again, it goes on as `goOn` says. */
   resume?: FoundJob;
   /** Work owed (4.45 (c)): a standing session's piece tied to `scope.turn`; stopping it stops its own stretch and helpers, leaving woken standing sessions to finish. */
@@ -198,6 +201,8 @@ export interface PreparedJob {
   connection: { id: string | null; name: string | null };
   /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`); none where they set none. */
   atOnce?: number;
+  /** Optional host per-purpose concurrency bound (`Environment.jobBound`, task 4.49): group name and max concurrent jobs in that group. */
+  purposeBound?: { group: string; atOnce: number };
   agent: AgentRef;
   trace: RunTrace;
   /** Its limits: what its own agents spend counts here, with what the pieces its words woke spend while it runs and what the jobs its agents start spend (`JobAsk.over`); what it reports is its own agents' alone. */
@@ -347,9 +352,23 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** What an agent of the run runs on and is held to in `run`, by the one order over the run's files (`runMeans`). */
   const means = (agent: string, run: RunAs): Promise<RunMeans> => runMeans({ connections: core.connections, scope, log: env.log, guidance, settings }, agent, run);
   /** The run of the job's first agent: a talk's for the agent the user talks with; else a job's, a piece of its own session's too where its agent stands. */
-  const firstRun = (): RunAs => (ask.talk !== undefined ? { ways: ["talk"] } : firstAt.key !== undefined ? { session: firstAt.key, ways: ["session", "job"] } : { ways: ["job"] });
-  /** The run an agent of the run was made for: a piece of a standing session its session's (the job's own session's, the job's first agent's), the job's first agent the job's, any other the one its team made it for. */
-  const runOf = (agent: AgentRef): RunAs => (agent.key !== undefined ? (agent.key === firstAt.key ? firstRun() : { session: agent.key, ways: ["session"] }) : agent.id === firstAt.id ? firstRun() : team.runOf(agent.id));
+  const firstRun = (): RunAs => {
+    const purpose = ask.talk !== undefined ? ask.talk.purpose : ask.call.for;
+    return {
+      ...(ask.talk !== undefined ? { ways: ["talk"] as const } : firstAt.key !== undefined ? { session: firstAt.key, ways: ["session", "job"] as const } : { ways: ["job"] as const }),
+      ...(purpose !== undefined ? { purpose } : {}),
+    };
+  };
+  /** The run an agent of the run was made for: checks stretch teams and main team first for exact scenario (including `purpose`, `playsUser`, `weighty`). */
+  const runOf = (agent: AgentRef): RunAs => {
+    for (const st of stretchTeams) {
+      const r = st.runOf(agent.id);
+      if (Object.keys(r).length > 0) return r;
+    }
+    const r = team.runOf(agent.id);
+    if (Object.keys(r).length > 0) return r;
+    return agent.key !== undefined ? (agent.key === firstAt.key ? firstRun() : { session: agent.key, ways: ["session"] }) : agent.id === firstAt.id ? firstRun() : {};
+  };
   /** The place the job's first agent holds in the chat's line while it works (`limits.chat.agentsAtOnce`), once it has one. */
   let firstPlace: HeldPlace | undefined;
   /** While its run waits for a place in the chat's line, or for a deferred provider answer, its time does not run: what holds its clock, once its run runs. */
@@ -376,7 +395,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       const left = leftFact(runner?.left() ?? {}, bounds.left());
       // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
       const size = runner?.windowSize();
-      const def = size !== undefined ? await guidance.definition(agent.definition) : undefined;
+      const def = size !== undefined ? await guidance.definition(agent.definition, runOf(agent)) : undefined;
       const over = windowOverFacts(size?.tokens, def?.sizes?.tellTokens, windows.of(agent));
       return {
         // The turn's facts that are no agent's own, while the turn a stretch's run is tagged with is open.
@@ -398,7 +417,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     },
     // A stream rule that interrupts reminds instead where the agent's connection is set to.
     stops: async (agent) => {
-      const definition = await guidance.definition(agent.definition);
+      const definition = await guidance.definition(agent.definition, runOf(agent));
       if (definition === undefined) return interruptFor(settings, { id: null, name: null }) === "stop";
       // On the connection it runs on in the run it was made for.
       return interruptFor(settings, (await means(definition.name, runOf(agent))).connection) === "stop";
@@ -548,7 +567,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     void settled.finally(() => pending.delete(settled));
   };
   // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in its conversation's record (in the job's `cache/window/` where its seat is in memory), so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them; a stretch's own run finds the windows of the turn it is tagged with too.
-  const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell, ask.owner !== undefined) : undefined;
+  const shared =
+    scope.chat !== undefined
+      ? await core.sharedWindows?.(scope, trace, tell, ask.owner !== undefined, async (agent, name) => {
+          const def = await guidance.definition(agent.definition, runOf(agent));
+          return def === undefined ? undefined : windowRight(def, name);
+        })
+      : undefined;
   const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), pictureTokens: () => settings.tokens.pictureTokens, track: tell, log: env.log, ...(shared !== undefined ? { shared } : {}) });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.
   const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: core.external.shell, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
@@ -571,6 +596,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       if (tool?.tier !== "write" || result.error === true) return;
       const first = result.content.find((part) => part.type === "text");
       heard?.wrote({ tool: tool.name, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), line: first?.type === "text" ? (first.text.split("\n")[0] ?? "").trim() : "" });
+    },
+    resolveRight: async (agent, tool) => {
+      if (tool.right === undefined) return undefined;
+      const def = await guidance.definition(agent.definition, runOf(agent));
+      return def === undefined ? undefined : rightState(def, tool.right, { ...(registry !== undefined ? { registry } : {}), tool, played: agent.plays !== undefined });
     },
   });
   const judges = new Judges({
@@ -731,6 +761,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       : {}),
     ...(core.jobs.oweFor !== undefined ? { oweFor: (call, ctx) => core.jobs.oweFor!(call, ctx) } : {}),
     ...(shared !== undefined ? { sharedWindows: shared } : {}),
+    registry: { all: () => registry?.all() ?? [] },
+    ...(core.recordGeneralRun !== undefined ? { recordGeneralRun: core.recordGeneralRun } : {}),
   };
   const team = new Team(teamDeps);
   const stretchTeams: Team[] = [];
@@ -762,7 +794,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       abort: (conversation) => on().abort?.(conversation),
     };
     // A piece of the job's own session (a job whose agent stands) is the job's first agent: it runs as a piece of its session and as a job's first agent.
-    const made = new Team({ ...teamDeps, key, loops: stretchTeamLoops, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
+    const made = new Team({ ...teamDeps, key, loops: stretchTeamLoops, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key && !run.ways?.includes("job") ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
     stretchTeams.push(made);
     const handles: string[] = [];
     return {
@@ -819,6 +851,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ? {
         files: env.files,
         guidance,
+        runOf,
         text: own.get(DRAW_TOOL),
         notices: words,
         pictures: settings.model.pictures,
@@ -851,7 +884,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
               const parsed = lines(await guidance.part("session"));
               return (name, fields) => parsed?.line(name, fields);
             },
-            definition: (name) => guidance.definition(name),
+            definition: (name, agent) => guidance.definition(name, agent !== undefined ? runOf(agent) : undefined),
             resolve: (at, definition, plays) => standing.resolve({ ...at, chat: at.chat ?? chat }, definition, plays),
             ...(shared?.ownsMember !== undefined ? { ownsMember: (caller, targetKey) => shared.ownsMember!(caller, targetKey) } : {}),
             holding: (at, targetKey) => standing.holding(at.user, at.chat ?? chat, targetKey),
@@ -912,8 +945,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ...searchTools({
       reach: {
         of: async (agent) => {
-          const definition = await guidance.definition(agent.definition);
-          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}) };
+          const definition = await guidance.definition(agent.definition, runOf(agent));
+          const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
+          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
         },
         run: runAs,
       },
@@ -1023,7 +1057,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
     const on = ask.goOn?.resume?.options;
     if (session === undefined) {
-      const made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop, ask.talk.opened) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop, on !== undefined && (on.connection !== undefined || on.model !== undefined || on.effort !== undefined) ? { ...(on.connection !== undefined ? { connection: on.connection } : {}), ...(on.model !== undefined ? { model: on.model } : {}), ...(on.effort !== undefined ? { effort: on.effort } : {}) } : undefined);
+      const made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop, ask.talk.opened, ask.talk.purpose) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop, on !== undefined && (on.connection !== undefined || on.model !== undefined || on.effort !== undefined) ? { ...(on.connection !== undefined ? { connection: on.connection } : {}), ...(on.model !== undefined ? { model: on.model } : {}), ...(on.effort !== undefined ? { effort: on.effort } : {}) } : undefined);
       if (!("runner" in made)) {
         await seated?.end();
         return made;
@@ -1031,7 +1065,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       first = made;
       firstAt.id = made.ref.id;
     }
-    const definition = await guidance.definition(ask.call.agent);
+    const definition = await guidance.definition(ask.call.agent, firstRun());
     // Its first agent's, in its run: a job's, a piece of its own session's too where its agent stands; the agent the user talks with's, a talk's.
     const firstMeans = definition === undefined ? undefined : await means(definition.name, firstRun());
     connection = firstMeans?.connection ?? { id: null, name: null };
@@ -1040,6 +1074,18 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     await seated?.end();
     throw error;
   }
+  const rawBound =
+    ask.talk === undefined && ask.owner === undefined && core.env.jobBound !== undefined
+      ? await core.env.jobBound(scope, {
+          agent: ask.call.agent,
+          ...(ask.call.for !== undefined ? { for: ask.call.for } : {}),
+          ...(ask.call.plays !== undefined ? { plays: ask.call.plays } : {}),
+        })
+      : undefined;
+  const purposeBound =
+    rawBound !== undefined && typeof rawBound.group === "string" && rawBound.group.trim() !== "" && Number.isInteger(rawBound.atOnce) && rawBound.atOnce > 0
+      ? { group: rawBound.group.trim(), atOnce: rawBound.atOnce }
+      : undefined;
   if (first !== undefined && first.missing.length > 0) env.log.warn("A job's agent was not given what nobody could find.", { job: ask.id, agent: first.ref.id, missing: first.missing });
   // The job itself speaks to a session that stands for it, as a one-off speaker: never as that session.
   const ref = first?.ref ?? asJob;
@@ -1050,6 +1096,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     settings,
     connection: { id: connection.id, name: connection.name },
     ...(atOnce !== undefined ? { atOnce } : {}),
+    ...(purposeBound !== undefined ? { purposeBound } : {}),
     agent: ref,
     trace,
     limits: bounds,

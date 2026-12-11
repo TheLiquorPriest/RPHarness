@@ -313,7 +313,9 @@ export interface StretchInput {
   definition: string;
   key: SessionKey;
   session: string;
-  plays?: { id: string; name: string };
+  plays?: { id: string; name: string; user?: true };
+  /** True when this standing session stretch runs as a job's first agent (`RunAs.ways = ["session", "job"]`). */
+  asJob?: true;
   /** Its handle in the run: the key's safe form, `-<n>` added for the session's nth stretch in the same run. */
   handle: string;
   loop: WorkMaker;
@@ -566,7 +568,7 @@ export interface Heard {
  * none where the definition does not stand, the host gives no `durable` port, or a name is given and
  * the host gives no `NamesPort.played`.
  */
-export type Resolved = { key: SessionKey; plays?: { id: string; name: string } } | { nobody: true; near?: string[] } | undefined;
+export type Resolved = { key: SessionKey; plays?: { id: string; name: string; user?: true } } | { nobody: true; near?: string[] } | undefined;
 
 /**
  * How the owner's words are said (`LiveApi.tell`): waking or not, urgent or not, and the session and
@@ -587,7 +589,7 @@ export interface OwnerWords {
 /** The standing sessions of a process (`Standing`). */
 export interface StandingApi {
   /** The key a call reaches: where `definition` stands, the host gives `durable`, and `plays` (where named) is named by `NamesPort.played(scope, plays, definition)`; none where the key is the caller's own, or any of these is missing. */
-  route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string } } | undefined>;
+  route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string; user?: true } } | undefined>;
   /** What `definition` playing `plays` names, as `route` finds it, the caller's own included; nobody, with the nearest names, where the host finds none. */
   resolve(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved>;
   say(say: Say): Promise<SayAnswer>;
@@ -626,7 +628,7 @@ export interface StandingApi {
   /** Tracks a `wait: false` helper started by a standing session (or resumed after restart) so it can outlast its starting piece, hold the chat seat open, stop with its session or turn, and be left cleanly on harness close. */
   trackAsyncHelper?(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void;
   /** Wakes a standing lead's session for a turn's message (`4.45 (a)`): resolves `done` when the stretch that took it ends. */
-  wakeLead?(ask: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }>;
+  wakeLead?(ask: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }>;
   /** Takes up a surviving parked standing generation for a resumed job (`4.45 (c)`), resolving when that stretch ends. */
   resumeJobStretch?(ask: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[] }): Promise<SayAnswer>;
   /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */

@@ -12,6 +12,8 @@ export interface OwnTool extends LoopTool {
   family: string;
   tier: ToolTier;
   lane?: string;
+  /** The `permissions.yml` right key gating this tool (`HostTool.right`). */
+  right?: string;
   /** For one of RPH's own that runs code (code mode): what the host's switches must have on for its call to run. */
   switchable?: Switchable;
   /** Code mode's: the most tokens of the declarations of its holder's tools that give data its opening lists (none: all of them), counted at the holder's own ratio. */

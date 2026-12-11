@@ -585,9 +585,9 @@ function placeSources(place: Place): DefinitionKeySource[] {
     const file = place.files[kind];
     const keys = file?.sections.get("");
     if (file === undefined || keys === undefined) continue;
-    const at = (key: readonly string[], line: number | undefined): DefinitionKeySource => ({ key: pathText(key), path: file.path, level: file.level, ...(line !== undefined ? { line } : {}) });
-    for (const [path, written] of keys.keys) out.push(at(path.split("."), written.line));
-    for (const [mapping, entries] of keys.entries) for (const [name, written] of entries) if (written.line !== undefined) out.push(at([mapping, name], written.line));
+    const at = (key: readonly string[], line: number | undefined, value: JsonValue): DefinitionKeySource => ({ key: pathText(key), path: file.path, level: file.level, ...(line !== undefined ? { line } : {}), value });
+    for (const [path, written] of keys.keys) out.push(at(path.split("."), written.line, written.value));
+    for (const [mapping, entries] of keys.entries) for (const [name, written] of entries) if (written.line !== undefined) out.push(at([mapping, name], written.line, written.state));
   }
   return out;
 }
@@ -807,10 +807,24 @@ function purposesOf(chain: Chain, run: RunAs): Record<string, string[]> | undefi
   );
 }
 
+/** Result of checking `start` or `speak`: whether allowed, and if closed by a user file (non-shipped), that file's source (`4.01-definitions.md`, section 5). */
+export interface PermissionCheck {
+  allowed: boolean;
+  /** Present when refused by a user's `permissions.yml` (global, character, or chat level) rather than ours or a whole file. */
+  closed?: DefinitionKeySource;
+}
+
+/** Whether a definition's agents may start `agent`, and if closed by a user's file, which file closed it. */
+export function startPermission(definition: Pick<AgentDefinition, "form" | "starts" | "keys">, agent: string): PermissionCheck {
+  if (definition.form === "file") return { allowed: definition.starts === undefined || definition.starts.includes(agent) };
+  const settled = definition.keys.entry("permissions", "start", [agent]);
+  if (settled?.state === "yes") return { allowed: true };
+  return settled !== undefined && !settled.ours ? { allowed: false, closed: settled.source } : { allowed: false };
+}
+
 /** Whether a definition's agents may start `agent`: a folder's `start` by the one order, closed where nothing is set; a whole file's `starts:`, absent: any. */
 export function mayStart(definition: Pick<AgentDefinition, "form" | "starts" | "keys">, agent: string): boolean {
-  if (definition.form === "file") return definition.starts === undefined || definition.starts.includes(agent);
-  return definition.keys.entry("permissions", "start", [agent])?.state === "yes";
+  return startPermission(definition, agent).allowed;
 }
 
 /**
@@ -826,22 +840,38 @@ export function permittedNames(definition: Pick<AgentDefinition, "form" | "start
 
 /**
  * Whether a definition's agents may speak to whom `names` name (a session's address and the name it
+ * was written by, or a window's name), and if closed by a user's file, which file closed it.
+ * Evaluates in section 3.1 order (section -> exact name / resolved `@character:Name` -> longest pattern -> `*`).
+ */
+export async function speakPermission(definition: Pick<AgentDefinition, "form" | "speaks" | "keys">, names: readonly string[], resolves?: (entry: string) => Promise<boolean>): Promise<PermissionCheck> {
+  if (definition.form === "file") {
+    if (definition.speaks === undefined) return { allowed: true };
+    if (definition.speaks.some((pattern) => names.some((name) => globMatches(pattern, name)))) return { allowed: true };
+    for (const pattern of definition.speaks) if (!pattern.includes("*") && resolves !== undefined && (await resolves(pattern))) return { allowed: true };
+    return { allowed: false };
+  }
+  const allNames = [...names];
+  if (resolves !== undefined) {
+    for (const entry of definition.keys.entries("permissions", "speak")) {
+      if (entry.name.startsWith("@") && !isPattern(entry.name) && !allNames.includes(entry.name) && (await resolves(entry.name))) {
+        allNames.push(entry.name);
+      }
+    }
+  }
+  const settled = definition.keys.entry("permissions", "speak", allNames);
+  if (settled?.state === "yes") return { allowed: true };
+  return settled !== undefined && !settled.ours ? { allowed: false, closed: settled.source } : { allowed: false };
+}
+
+/**
+ * Whether a definition's agents may speak to whom `names` name (a session's address and the name it
  * was written by, or a window's name): `speak`'s closest entry says yes, closed where nothing is set;
  * or for a whole file a pattern of `speaks:` names one (absent: any). `resolves` says whether an
  * entry written with a name the host resolves (`@character:Wren`) names the same session, which
  * counts as the entry's own name.
  */
 export async function maySpeak(definition: Pick<AgentDefinition, "form" | "speaks" | "keys">, names: readonly string[], resolves?: (entry: string) => Promise<boolean>): Promise<boolean> {
-  if (definition.form === "file") {
-    if (definition.speaks === undefined) return true;
-    if (definition.speaks.some((pattern) => names.some((name) => globMatches(pattern, name)))) return true;
-    for (const pattern of definition.speaks) if (!pattern.includes("*") && resolves !== undefined && (await resolves(pattern))) return true;
-    return false;
-  }
-  const own = definition.keys.entries("permissions", "speak").find((entry) => names.includes(entry.name));
-  if (own !== undefined) return own.state === "yes";
-  if (resolves !== undefined) for (const entry of definition.keys.entries("permissions", "speak")) if (entry.name.startsWith("@") && !isPattern(entry.name) && (await resolves(entry.name))) return entry.state === "yes";
-  return definition.keys.entry("permissions", "speak", names)?.state === "yes";
+  return (await speakPermission(definition, names, resolves)).allowed;
 }
 
 /** Whether a pattern (`@character:*`, `@gm`, a window's name; `*` any run of characters) names `name`. */

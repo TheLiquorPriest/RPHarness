@@ -2,6 +2,19 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.10 (patch of "Michel Delving", alpha), 11 Dec 2026
+
+**Mended**
+
+- `Jobs.#recover` now defers starting recovered jobs until recovery finishes and marks the user recovered before calling `#next()`, preventing a mutual-await deadlock whenever a resumed job's `given` view or tool calls `jobs.list()` during startup; sibling standing jobs sharing a `(chat, key)` no longer clobber a resumed job's `standingRestartRun`, pre-aborted `rph.job` tasks whose `pi.generation` already ended `"aborted"` are cleaned up and marked `"interrupted"`, and `Seat.close()` now releases waiting `rph.job` anchors so `Seats.close()` never hangs.
+- Standing-session context reconciliation no longer fails with `"record differs from the agent's work"` after parallel tool-call restarts or window edits: `StandingRecord.begin` reads context up to `fromEntry` (`liveNow.first - 1`) to include recovery `pi.tool-result` entries written after `base.last`, `editsOf` splits multi-entry replacement spans across `assistant`/`toolResult`/`user` boundaries so `pi.assistant` messages are never merged into earlier entries, `Seat.#compared` aligns `wanted` to Pi Durable's `orderToolResults` invariant, and `buildPastPieces` guards against pre-existing merged `replace` entries.
+- Stopped `wait: false` async helpers (`HELPER_REPORTER`) and stopped standing stretches (`Standing.#answer`) now deliver `helper_failed` and `said_failed` notices passively (`wake: false`, `urgent: false`) so stopping a turn, job, or session never wakes resting sessions back up.
+- Non-waiting, unpurposed agent `say` calls to a resting standing turn lead after its turn has ended/released now land passively in the lead's inbox for the next player turn instead of waking a ghost turn between player messages.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.09 (patch of "Michel Delving", alpha), 11 Dec 2026
 
 **Mended**

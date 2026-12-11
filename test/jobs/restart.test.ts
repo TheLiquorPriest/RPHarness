@@ -148,8 +148,8 @@ describe("a job that was waiting", () => {
       ]);
       expect(toldJobs(s).map((job) => [job.id, job.state])).toEqual([
         ["waited-1", "queued"],
-        ["waited-1", "running"],
         ["waited-2", "queued"],
+        ["waited-1", "running"],
       ]);
 
       first.open();

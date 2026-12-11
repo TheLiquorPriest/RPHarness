@@ -1243,6 +1243,19 @@ export class Standing implements StandingApi {
   async #deliver(chat: ChatState, key: SessionKey, words: Words, untold?: TraceEvent[]): Promise<{ id: string; became: "at-work" | "inbox" | "woken" } | undefined> {
     const kind = await this.#target(chat, key, words.scope);
     if (kind === undefined) return undefined;
+    // Non-waiting, unpurposed agent `say` to the turn's resting standing lead after the turn has already ended/released waits passively in its inbox for the player's next turn rather than waking a ghost turn.
+    if (
+      words.wake &&
+      words.waiter === undefined &&
+      words.purpose === undefined &&
+      words.answer !== true &&
+      !("owner" in words.from) &&
+      chat.over.has(words.turn) &&
+      !chat.leads.has(key) &&
+      key === this.turnLead({ ...words.scope, turn: words.turn })
+    ) {
+      words = { ...words, wake: false, urgent: false };
+    }
     const fromId = speakerId(words.from);
     // The one it goes to waits on its speaker: the words end that wait, and are heard there.
     let heard = words.heard === true;
@@ -2407,8 +2420,8 @@ export class Standing implements StandingApi {
                 from: { key: session.key, agent: fromRef },
                 text: line,
                 attached: [],
-                wake: !isHelper && !accountFailure,
-                urgent: isLeadAtWork,
+                wake: status !== "stopped" && !isHelper && !accountFailure,
+                urgent: status !== "stopped" && isLeadAtWork,
                 turn: stretch.turn,
                 cause: stretch.cause,
                 answer: true,
@@ -2454,19 +2467,18 @@ export class Standing implements StandingApi {
   turnEnded(scope: Scope, end: TurnEnd): void {
     if (scope.turn === undefined) return;
     const chat = this.#chat(scope.user, scope.chat);
-    if (end.stopped || end.timeUp !== undefined) {
-      chat.over.set(scope.turn, end);
-      while (chat.over.size > 64) {
-        const oldest = chat.over.keys().next().value;
-        if (oldest === undefined) break;
-        chat.over.delete(oldest);
-      }
-    } else chat.over.delete(scope.turn);
+    chat.over.set(scope.turn, end);
+    while (chat.over.size > 64) {
+      const oldest = chat.over.keys().next().value;
+      if (oldest === undefined) break;
+      chat.over.delete(oldest);
+    }
   }
 
   /** Wakes a standing lead session for a turn (`4.45 (a)`): delivers the turn's message under the turn's cause and resolves when the stretch ends. */
   async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
     const chat = this.#chat(wake.scope.user, wake.scope.chat);
+    chat.over.delete(wake.scope.turn);
     chat.turnLead.set(wake.scope.turn, wake.key);
     chat.lastLead = wake.key;
     const cause = this.#causes.get(wake.cause.ids.run);
@@ -2837,6 +2849,7 @@ export class Standing implements StandingApi {
 
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle, conversation?: ConversationId): { waiting(): Promise<Heard[]>; end(): void } {
     const chat = this.#chat(scope.user, scope.chat);
+    chat.over.delete(scope.turn);
     const key = ref.key ?? ref.definition;
     const lead: Lead = { key, ref, runner, cause: this.#causes.get(cause.ids.run), scope, ...(conversation !== undefined ? { conversation } : {}) };
     chat.leads.set(key, lead);

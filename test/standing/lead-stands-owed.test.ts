@@ -1,9 +1,15 @@
 // RPH 4.45 — The lead may stand; a turn ends at its reply; work owed; turn-tag and job-cause
 // controls, owner-words onward cause, and bounded per-turn memory. Every name and text is invented.
 import { expect, test } from "bun:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable";
 import type { JobView } from "../../src/contract";
+import { editsOf, type LaidRequest } from "../../src/durable/edits";
+import { JOBS } from "../../src/durable/jobs";
+import { Seat } from "../../src/durable/seat";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
-import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
+import { type Answer, gate, type RecordedRequest, rigModels } from "../../src/testing/rig";
 import { runsUnderWay } from "../durable/earlier";
 import { CHAT, type HostToolFixture, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { all, until, whose } from "./support";
@@ -925,4 +931,364 @@ test("4.09 (d): stopSession aborts an active stretch, drains queued waking waves
   expect(all(chiefReqs.at(-1)!)).not.toContain("Queued wave must never run.");
   const keeperView = (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper");
   expect(keeperView).toMatchObject({ key: "keeper", state: "idle", stretches: 1, last: { status: "stopped" } });
+});
+
+// ---------------------------------------------------------------- 1.2.2.4.10 regressions
+
+test("4.10 (a): post-restart Jobs.#recover does not deadlock when a resumed standing job's given view calls jobs.list(), cleans up a pre-aborted rph.job as interrupted, and closes promptly", async () => {
+  const dirGate = gate();
+  const scoutGate = gate();
+  const asked: RecordedRequest[] = [];
+  let stageRef: Stage | undefined;
+  let listedFromGiven = 0;
+
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/director.md": standingDef("director", { given: "file:persistent-workspace/due.md", tools: "" }),
+      ".agents/scout.md": plainDef("scout", { tools: "" }),
+      "chats/wren-hale/lighthouse/persistent-workspace/due.md": "Fixture due list.",
+    },
+    filesPort: (inner) => ({
+      ...inner,
+      read: async (scope, path, options) => {
+        if (path === "persistent-workspace/due.md" && stageRef !== undefined) {
+          await stageRef.harness.jobs.list({ user: USER, chat: CHAT });
+          listedFromGiven += 1;
+        }
+        return inner.read(scope, path, options);
+      },
+    }),
+    answers: byName(
+      ["director", "scout"] as const,
+      {
+        director: [
+          { pieces: [{ hold: dirGate }, { text: "Director before restart." }] },
+          words("Director finished after restart."),
+        ],
+        scout: [
+          { pieces: [{ hold: scoutGate }, { text: "Scout never finishes." }] },
+        ],
+      },
+      asked,
+    ),
+  });
+  stageRef = s;
+
+  // Start standing owed job on @director and plain job on scout; hold both in flight.
+  const dirJob = await s.harness.jobs.owe(request("t1").scope, { agent: "director", brief: "Review due items." });
+  if ("refused" in dirJob) throw new Error(`Refused: ${dirJob.refused}`);
+  const scoutJob = await s.harness.jobs.start(request("t1").scope, { agent: "scout", brief: "Scout the cove." });
+  if ("refused" in scoutJob) throw new Error(`Refused: ${scoutJob.refused}`);
+  await calling(s, "director", 1);
+  await s.trace.seen((r) => r.event.kind === "call_started" && r.agent?.definition === "scout");
+
+  // Close the harness cleanly (leaving both jobs running in SQLite), then simulate `stopTurn`
+  // aborting scout's owned `pi.generation` right before shutdown while leaving `rph.job` live.
+  await s.harness.close();
+  const dbPath = await s.env.durable!.file({ user: USER, chat: CHAT, session: scoutJob.scope.session });
+  const seat = await Seat.open({
+    file: dbPath,
+    restartLimit: 5,
+    progressMs: 100,
+    persistWithinMs: 1000,
+    synchronous: "normal",
+    clock: s.clock,
+    report: () => undefined,
+    models: () => rigModels([s.model]),
+  });
+  try {
+    const kept = await seat.harness.snapshot(JOBS, scoutJob.id, BACKGROUND_CONTEXT);
+    expect(kept).toBeDefined();
+    const inspection = await seat.harness.inspect(BACKGROUND_CONTEXT);
+    const scoutGen = inspection.tasks.find(
+      (t) => t.record.conversationId === (kept!.conversation as ConversationId) && t.record.kind === "pi.generation",
+    );
+    expect(scoutGen).toBeDefined();
+    await seat.harness.abortTask(scoutGen!.record.id as TaskId, BACKGROUND_CONTEXT);
+    await seat.harness.waitForTask(scoutGen!.record.id as TaskId, BACKGROUND_CONTEXT);
+  } finally {
+    // Also verifies `closeAnchors` prevents `Seat.close()` from hanging on an unregistered `rph.job`.
+    await seat.close();
+  }
+
+  // Reopen the harness and trigger `jobs.list()`: must NOT deadlock even when `director`'s `given`
+  // view calls `jobs.list()`, `director` finishes cleanly, and `scout` marks `"interrupted"`.
+  await s.restart(true);
+  dirGate.open();
+  scoutGate.open();
+  const listed = await s.harness.jobs.list({ user: USER, chat: CHAT });
+  expect(listed.jobs.some((j) => j.id === dirJob.id)).toBe(true);
+  await until(s, async () => (await s.harness.jobs.get(USER, dirJob.id))?.state === "done");
+  expect(await s.harness.jobs.get(USER, dirJob.id)).toMatchObject({ state: "done", report: "Director finished after restart." });
+  expect(await s.harness.jobs.get(USER, scoutJob.id)).toMatchObject({ state: "interrupted", stoppedBy: { by: "engine", reason: "restart" } });
+  expect(listedFromGiven).toBeGreaterThanOrEqual(2);
+  await s.harness.close();
+});
+
+test("4.10 (b): out-of-order parallel toolResults across restart and contiguous let_go + thinkingCrosses: false edits resume with 0 record-vs-work mismatches", async () => {
+  // Part 1: Direct `editsOf` invariant — a contiguous span covering an earlier `rph.said` piece
+  // let-go and an adjacent `pi.assistant` thinking strip keeps each message on its own entry.
+  const u1: Message = { role: "user", content: "Piece 1 input.", timestamp: 1 };
+  const a1: AssistantMessage = {
+    role: "assistant",
+    content: [{ type: "text", text: "Piece 1 answer." }],
+    api: "faux",
+    provider: "faux",
+    model: "faux-1",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "stop",
+    timestamp: 2,
+  };
+  const a2WithThinking: AssistantMessage = {
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "Deep thought." },
+      { type: "toolCall", id: "tc-next", name: "fast_read", arguments: {} },
+    ],
+    api: "faux",
+    provider: "faux",
+    model: "faux-1",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "toolUse",
+    timestamp: 3,
+  };
+  const a2Stripped: AssistantMessage = {
+    ...a2WithThinking,
+    content: [{ type: "toolCall", id: "tc-next", name: "fast_read", arguments: {} }],
+  };
+  const tr2: ToolResultMessage = {
+    role: "toolResult",
+    toolCallId: "tc-next",
+    toolName: "fast_read",
+    content: [{ type: "text", text: "Read ok." }],
+    isError: false,
+    timestamp: 4,
+  };
+  const letGoStub: Message = { role: "user", content: "[Let go: piece:t1]", timestamp: 5 };
+  const e1 = 10 as EntryId;
+  const e2 = 11 as EntryId;
+  const e3 = 20 as EntryId;
+  const e4 = 21 as EntryId;
+  const laidMock: LaidRequest = {
+    messages: [u1, a1, a2WithThinking, tr2],
+    sources: [
+      { entry: e1, message: u1 },
+      { entry: e2, message: a1 },
+      { entry: e3, message: a2WithThinking },
+      { entry: e4, message: tr2 },
+    ],
+  };
+  const viewMock = {
+    entries: [{ id: e1 }, { id: e2 }, { id: e3 }, { id: e4 }] as never,
+    contributions: [[u1], [a1], [a2WithThinking], [tr2]],
+  };
+  const placed = editsOf(viewMock, laidMock, [{ from: 0, to: 3, messages: [letGoStub, a2Stripped] }]);
+  expect(placed.edits).toEqual([
+    { target: e1, action: "replace", messages: [letGoStub] },
+    { target: e2, action: "omit" },
+    { target: e3, action: "replace", messages: [a2Stripped] },
+  ]);
+
+  // Part 2: End-to-end standing sessions — (i) out-of-order parallel toolResults (`call_01` commits
+  // before `call_00`, cut across restart + new stretch on tip) and (ii) `thinkingCrosses: false`
+  // with `window(let_go)` across restart both complete with 0 `record differs from the agent's work` errors.
+  const slowDone = Promise.withResolvers<void>();
+  const asked: RecordedRequest[] = [];
+  const tools: Record<string, HostToolFixture> = {
+    slow_read: {
+      tier: "read",
+      parallel: true,
+      description: "Fixture slow parallel read.",
+      run: async () => {
+        await slowDone.promise;
+        return { content: [{ type: "text", text: "Slow result." }] };
+      },
+    },
+    fast_read: {
+      tier: "read",
+      parallel: true,
+      description: "Fixture fast parallel read.",
+      run: async () => ({ content: [{ type: "text", text: "Fast result." }] }),
+    },
+  };
+  const s = await stage({
+    durable: true,
+    tools,
+    files: {
+      ".agents/clerk.md": standingDef("clerk", { tools: "slow_read, fast_read" }),
+      ".agents/keeper.md":
+        "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\nstanding: true\nsizes:\n  thinkingCrosses: false\ntools: [window, fast_read]\n---\nFixture keeper: you keep the log.\n",
+    },
+    answers: byName(
+      ["clerk", "keeper"] as const,
+      {
+        clerk: [
+          {
+            pieces: [
+              { call: "slow_read", args: {} as never, id: "call_00" },
+              { call: "fast_read", args: {} as never, id: "call_01" },
+            ],
+          },
+          words("Clerk second stretch finished cleanly."),
+        ],
+        keeper: [
+          { pieces: [{ thinking: "Keeper piece 1 thought." }, { text: "Keeper piece 1 done." }] },
+          { pieces: [{ thinking: "Keeper piece 2 thought." }, { call: "fast_read", args: {} as never, id: "k-read-1" }] },
+          words("Keeper piece 2 finished."),
+          call("window", { action: "let_go", name: "piece:t1" }, "k-let-go"),
+          words("Keeper piece 3 after let_go."),
+          words("Keeper piece 4 after restart."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  // (i) Start @clerk with parallel [call_00 (slow), call_01 (fast)]. Wait for call_01 to finish
+  // while call_00 is still blocked, then restart so call_00's interrupted result lands after base.last.
+  expect(await s.harness.live.tell(USER, CHAT, "@clerk", "Check both ledgers.", { turn: "t1" })).toBe("woken");
+  await s.trace.seen((r) => r.event.kind === "tool_ended" && r.event.callId === "call_01");
+  await s.clock.idle();
+  await s.restart(true);
+  slowDone.resolve();
+  expect(await s.harness.live.tell(USER, CHAT, "@clerk", "Continue after restart.", { turn: "t2" })).toBe("woken");
+  await until(s, () => asked.filter((r) => whose(r).includes("Fixture clerk:")).length >= 2);
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "clerk")?.state === "idle");
+  const clerkReqs = asked.filter((r) => whose(r).includes("Fixture clerk:"));
+  expect(clerkReqs.length).toBeGreaterThanOrEqual(2);
+  expect(all(clerkReqs.at(-1)!)).toContain("Fast result.");
+  expect(all(clerkReqs.at(-1)!)).toContain("Continue after restart.");
+
+  // (ii) Run @keeper across 3 pieces with thinkingCrosses: false + window(let_go), then restart and run piece 4.
+  const keeperCount = (): number => asked.filter((r) => whose(r).includes("Fixture keeper:")).length;
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Piece one.", { turn: "t1" })).toBe("woken");
+  await until(s, () => keeperCount() >= 1);
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper")?.state === "idle");
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Piece two.", { turn: "t2" })).toBe("woken");
+  await until(s, () => keeperCount() >= 3);
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper")?.state === "idle");
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Piece three.", { turn: "t3" })).toBe("woken");
+  await until(s, () => keeperCount() >= 5);
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper")?.state === "idle");
+  await s.restart(true);
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Piece four after restart.", { turn: "t4" })).toBe("woken");
+  await until(s, () => keeperCount() >= 6);
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper")?.state === "idle");
+
+  // Zero `record differs from the agent's work` errors across both sessions!
+  expect(s.logged.filter((entry) => JSON.stringify(entry).includes("differs from the agent's work"))).toEqual([]);
+  const keeperReqs = asked.filter((r) => whose(r).includes("Fixture keeper:"));
+  expect(all(keeperReqs.at(-1)!)).toContain("Piece four after restart.");
+});
+
+test("4.10 (c): stopTurn delivers helper_failed and said_failed passively (wake: false) with 0 post-stop stretches spawned", async () => {
+  const scoutGate = gate();
+  const keeperGate = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say" }),
+      ".agents/director.md": standingDef("director", { tools: "say" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "delegate" }),
+      ".agents/scout.md": plainDef("scout", { tools: "" }),
+    },
+    answers: byName(
+      ["author", "director", "keeper", "scout"] as const,
+      {
+        author: [
+          call("say", { to: "@director", text: "Coordinate the watch.", wait: false }, "say-dir"),
+          reply("Turn one released."),
+        ],
+        director: [
+          call("say", { to: "@keeper", text: "Send a scout to the cove.", wait: false }, "say-keep"),
+          words("Director handed off to keeper."),
+          words("Director reads passive stop notice later."),
+        ],
+        keeper: [
+          call("delegate", { agent: "scout", brief: "Watch the cove.", wait: false }, "del-scout"),
+          { pieces: [{ hold: keeperGate }, { text: "Keeper never finishes." }] },
+          words("Keeper reads passive helper stop notice later."),
+        ],
+        scout: [
+          { pieces: [{ hold: scoutGate }, { text: "Scout never finishes." }] },
+        ],
+      },
+      asked,
+    ),
+  });
+
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Turn one released." });
+  // Wait for @director to finish and rest, @keeper to start its async helper and reach call 2, and scout to be in flight.
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "director")?.state === "idle");
+  await until(s, () => asked.filter((r) => whose(r).includes("Fixture keeper:")).length >= 2);
+  await s.trace.seen((r) => r.event.kind === "call_started" && r.agent?.definition === "scout");
+
+  // Stop turn t1: aborts @keeper and its async helper scout; neither said_failed nor helper_failed may wake resting sessions!
+  expect(await s.harness.live.stopTurn(USER, CHAT, "t1")).toBe(true);
+  scoutGate.open();
+  keeperGate.open();
+  await s.trace.seen((r) => r.event.kind === "agent_ended" && r.agent?.key === "keeper" && r.event.status === "stopped");
+  await s.clock.idle();
+  await until(s, async () => {
+    const views = await s.harness.sessions.standing(USER, CHAT);
+    return views.find((v) => v.key === "keeper")?.state === "idle" && views.find((v) => v.key === "director")?.state === "idle";
+  });
+
+  // 0 post-stop stretches spawned on @director or @keeper!
+  expect(asked.filter((r) => whose(r).includes("Fixture director:"))).toHaveLength(2);
+  expect(asked.filter((r) => whose(r).includes("Fixture keeper:"))).toHaveLength(2);
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(2);
+});
+
+test("4.10 (d): post-turn non-waiting say to a resting standing lead lands passively in inbox with 0 ghost stretches and is read at the next wakeLead turn", async () => {
+  const keeperGate = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "say" }),
+    },
+    answers: byName(
+      ["author", "keeper"] as const,
+      {
+        author: [
+          call("say", { to: "@keeper", text: "Log the tide after reply.", wait: false }, "say-k"),
+          reply("Turn one reply released."),
+          reply("Turn two reply after reading passive receipt."),
+        ],
+        keeper: [
+          { pieces: [{ hold: keeperGate }, { call: "say", args: { to: "@author", text: "Recorded.", wait: false } as never, id: "say-back" }] },
+          words("Keeper finished closing line."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  // Turn 1 releases and @author comes to rest while @keeper is still held behind keeperGate.
+  const t1 = await s.turn(request("t1", { lead: "author" }));
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Turn one reply released." });
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "author")?.state === "idle");
+  await calling(s, "keeper", 1);
+
+  // Release @keeper: it calls say({ to: "@author", text: "Recorded.", wait: false }) after turnEnded.
+  keeperGate.open();
+  await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "keeper")?.state === "idle");
+  await s.clock.idle();
+
+  // Zero ghost stretches on @author! Its call count is still 2 (from Turn 1 alone) and state is idle.
+  expect(asked.filter((r) => whose(r).includes("Fixture author:"))).toHaveLength(2);
+  const authorResting = (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "author");
+  expect(authorResting).toMatchObject({ key: "author", state: "idle", stretches: 1 });
+
+  // At Turn 2's wakeLead, @author reads "Recorded." passively from its inbox alongside Turn 2!
+  const t2 = await s.turn(request("t2", { lead: "author", parent: "t1" }));
+  expect(t2.outcome).toMatchObject({ status: "released", reply: "Turn two reply after reading passive receipt." });
+  const authorReqs = asked.filter((r) => whose(r).includes("Fixture author:"));
+  expect(authorReqs).toHaveLength(3);
+  expect(all(authorReqs[2]!)).toContain("Recorded.");
 });

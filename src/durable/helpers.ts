@@ -134,7 +134,7 @@ async function formatHelperOutcome(
   updateStatus: { status: "limit" | "failed" | "stopped"; words: string } | undefined,
   runtime: Parameters<Parameters<typeof defineTask<HelperReporterInput, HelperReporterState, null>>[0]["phases"]["wait"]>[1],
   phaseContext: Parameters<Parameters<typeof defineTask<HelperReporterInput, HelperReporterState, null>>[0]["phases"]["wait"]>[2],
-): Promise<string> {
+): Promise<{ text: string; stopped: boolean }> {
   // Prefer explicit outcome persisted by `Team` if already stored for this requestId.
   const outcomeDoc = await runtime.snapshot(HELPER_OUTCOME, helperConv, phaseContext);
   const stored = outcomeDoc?.requestId === input.requestId && isObject(outcomeDoc.outcome) ? outcomeDoc.outcome : undefined;
@@ -143,7 +143,7 @@ async function formatHelperOutcome(
     const storedWrote = isObject(stored?.["worked"]) && typeof stored["worked"]["wrote"] === "string" ? stored["worked"]["wrote"].trim() : "";
     const wrote = updateStatus.words.trim() || storedWrote || (await lastWroteOf(runtime, helperConv, phaseContext));
     const why = updateStatus.status === "failed" && typeof stored?.["error"] === "string" ? stored["error"].trim() : "";
-    return renderFailed(input, updateStatus.status, why, wrote);
+    return { text: renderFailed(input, updateStatus.status, why, wrote), stopped: updateStatus.status === "stopped" };
   }
 
   if (stored !== undefined) {
@@ -151,7 +151,7 @@ async function formatHelperOutcome(
     if (status === "limit" || status === "stopped" || status === "failed") {
       const wrote = (isObject(stored["worked"]) && typeof stored["worked"]["wrote"] === "string" ? stored["worked"]["wrote"].trim() : "") || (await lastWroteOf(runtime, helperConv, phaseContext));
       const why = status === "failed" && typeof stored["error"] === "string" ? stored["error"].trim() : "";
-      return renderFailed(input, status, why, wrote);
+      return { text: renderFailed(input, status, why, wrote), stopped: status === "stopped" };
     }
   }
 
@@ -173,11 +173,11 @@ async function formatHelperOutcome(
     if (msg?.role === "assistant" && msg.stopReason === "error") {
       const wrote = await lastWroteOf(runtime, helperConv, phaseContext);
       const why = (msg.errorMessage ?? "").trim();
-      return renderFailed(input, "failed", why, wrote);
+      return { text: renderFailed(input, "failed", why, wrote), stopped: false };
     }
     if (msg?.role === "assistant" && msg.stopReason === "aborted") {
       const wrote = await lastWroteOf(runtime, helperConv, phaseContext);
-      return renderFailed(input, "stopped", "", wrote);
+      return { text: renderFailed(input, "stopped", "", wrote), stopped: true };
     }
     if (msg?.role === "assistant") {
       const askCall = msg.content.find((part) => part.type === "toolCall" && part.name === "ask_author");
@@ -192,17 +192,17 @@ async function formatHelperOutcome(
           question,
           searched,
         }).text;
-        if (rendered !== undefined && rendered.trim() !== "") return rendered;
+        if (rendered !== undefined && rendered.trim() !== "") return { text: rendered, stopped: false };
       }
     }
     const text = assistantTextOf(entry);
-    return joinParts([input.answerLine, text]);
+    return { text: joinParts([input.answerLine, text]), stopped: false };
   }
 
   const reason = settled.status === "unanswered" ? settled.reason : "failed";
   const kind: "stopped" | "limit" | "failed" = reason === "aborted" ? "stopped" : reason === "turn_limit" ? "limit" : "failed";
   const wrote = await lastWroteOf(runtime, helperConv, phaseContext);
-  return renderFailed(input, kind, "", wrote);
+  return { text: renderFailed(input, kind, "", wrote), stopped: kind === "stopped" };
 }
 
 /**
@@ -247,10 +247,12 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
 
       const upd = await runtime.readSignal(SAID_UPDATE, input.signalKey, phaseContext);
       const updateStatus = upd?.kind === "value" && upd.value.action === "status" ? { status: upd.value.status, words: upd.value.words } : undefined;
-      const formatted = await formatHelperOutcome(input, helperConv, sig.value, updateStatus, runtime, phaseContext);
+      const { text: formatted, stopped } = await formatHelperOutcome(input, helperConv, sig.value, updateStatus, runtime, phaseContext);
 
       const callerHandle = await runtime.conversation(input.callerConversation, phaseContext);
       if (callerHandle !== undefined && formatted.trim() !== "") {
+        // Stopping a helper, turn, job, or session must never wake the starter back up.
+        const wake = !stopped && input.wakeStarter;
         const saidData: SaidData = {
           id: `helper:${task.id}`,
           to: input.callerKey,
@@ -258,7 +260,7 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
           text: formatted,
           attached: [],
           turn: input.turn,
-          wake: input.wakeStarter,
+          wake,
           urgent: false,
           ...(input.cause !== undefined ? { cause: input.cause } : {}),
           session: input.session,
@@ -266,7 +268,7 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
           at: runtime.now(),
         };
         const draft = saidDraft(saidData, {
-          passive: !input.wakeStarter,
+          passive: !wake,
           whenBusy: "followUp",
           requestId: `helper:${task.id}`,
         });

@@ -1893,15 +1893,18 @@ class StandingRecord implements SessionRecord {
         const view = seat.byReference(entries, items);
         loop = await seat.loop(targetConv, start.resume === true ? { fresh: false } : { fresh: true, view }, seat.own, start.about, start.inbox);
       } else if (!migratedLive && liveNow !== undefined) {
-        // Staying on tip with a waking `liveNow` already placed at `liveNow.first`: read context strictly up to `base.last` so `liveNow`'s raw `rph.said` is not duplicated before the formatted inbox input.
+        // Staying on tip with a waking `liveNow` already placed at `liveNow.first`: read context strictly up to `fromEntry` (`liveNow.first - 1`, falling back to `base.last` if `fromEntry` is 0) so recovery entries committed after `base.last` (such as a cut stretch's late `pi.tool-result`) are included while `liveNow`'s raw `rph.said` is not duplicated before the formatted inbox input.
         const targetHandle = await this.#conversation(seat, targetConv);
-        const ctxAt = base?.last !== undefined ? await targetHandle.context(seat.own, { at: base.last as EntryId }) : undefined;
+        const cutoff = fromEntry > 0 && fromEntry >= (base?.last ?? 0) ? fromEntry : (base?.last ?? 0);
+        const pastList = cutoff > 0 ? targetEntries.filter((e) => (e.id as number) <= cutoff) : [];
+        const readAt = pastList.at(-1)?.id;
+        const ctxAt = readAt !== undefined ? await targetHandle.context(seat.own, { at: readAt }) : undefined;
         const under = await seat.callsUnderWay(targetConv, seat.own);
         const view = ctxAt !== undefined ? laidWork(ctxAt, under, start.inbox) : [];
         if (ctxAt !== undefined) holding = new Set(workItems(ctxAt, under, start.inbox).flatMap((item) => ("e" in item ? [item.e] : [])));
         pastView = ctxAt;
         pastUnder = under;
-        pastEntries = base?.last !== undefined ? targetEntries.filter((e) => (e.id as number) <= base.last!) : [];
+        pastEntries = pastList;
         loop = await seat.loop(targetConv, { fresh: true, view }, seat.own, start.about, start.inbox);
       } else {
         // Forked or idle tip: Pi's `ContextView` on `targetConv` ALREADY holds exact `[...base, ...replayed]` natively!
@@ -2365,8 +2368,16 @@ async function buildPastPieces(input: {
 
   const laid = workLaid(view, under, inbox);
   const entryIdsInConv = new Set(entries.map((e) => e.id as number));
+  const entryById = new Map<number, EntryRecord>();
+  const toolResultEntryByCallId = new Map<string, number>();
   const relaidByStretch = new Map<string, EntryRecord>();
   for (const e of entries) {
+    entryById.set(e.id as number, e);
+    if (e.kind === "pi.tool-result" && e.model !== undefined) {
+      for (const m of e.model) {
+        if (m.role === "toolResult") toolResultEntryByCallId.set(m.toolCallId, e.id as number);
+      }
+    }
     if (e.kind === ENTRY_RELAID && isObject(e.data) && typeof e.data["stretch"] === "string") {
       relaidByStretch.set(e.data["stretch"], e);
     }
@@ -2453,11 +2464,27 @@ async function buildPastPieces(input: {
     let minIdx = Number.POSITIVE_INFINITY;
     let maxIdx = -1;
     let firstEntryId: number | undefined;
-    laid.forEach(({ source }, idx) => {
+    const pieceLast = relaidEntry !== undefined ? (relaidEntry.id as number) : stretch.last!;
+    laid.forEach(({ message, source }, idx) => {
       const eid = sourceEntryId(source);
       const grouped = source !== undefined && "entry" in source && source.entries !== undefined ? source.entries.map((x) => x as number) : undefined;
       const matches = (eid !== undefined && ownEntryIds.has(eid)) || (grouped?.some((id) => ownEntryIds.has(id)) === true);
       if (!matches) return;
+      // Guard against any pre-existing merged `replace` entry (`entry.id <= pieceLast`) whose messages include a later stretch's `assistant` message whose `toolCall` IDs belong to `pi.tool-result` entries `> pieceLast`.
+      if (message.role === "assistant" && eid !== undefined) {
+        const rawEntry = entryById.get(eid);
+        const ownCallIds = new Set(
+          (rawEntry?.model ?? []).flatMap((m) =>
+            m.role === "assistant" ? m.content.flatMap((part) => (part.type === "toolCall" ? [part.id] : [])) : [],
+          ),
+        );
+        const mergedFromLater = message.content.some((part) => {
+          if (part.type !== "toolCall" || ownCallIds.has(part.id)) return false;
+          const resEntry = toolResultEntryByCallId.get(part.id);
+          return resEntry !== undefined && resEntry > pieceLast;
+        });
+        if (mergedFromLater) return;
+      }
       if (idx < minIdx) {
         minIdx = idx;
         firstEntryId = eid;

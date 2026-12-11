@@ -94,7 +94,7 @@ import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit"
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { copyInto, openSeatDatabase, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration, schemaVersion } from "./schema";
-import { JOBS } from "./jobs";
+import { closeAnchors, JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, unplaced } from "./view";
 import { type OpeningKey, requestLaid } from "./context";
@@ -624,6 +624,8 @@ export class Seat {
   #restartLimit = Number.POSITIVE_INFINITY;
   /** The conversations whose run the open ended because the owner stopped it while a close left it: their questions are taken down as stopped. */
   readonly #stoppedAtOpen = new Set<ConversationId>();
+  /** Conversations whose earlier-build generation was ended at open so their job/session resumes from its record on the real model. */
+  readonly #endedEarlier = new Set<ConversationId>();
   /** The stops under way, by their conversations: a second stop of one waits for the first. */
   readonly #stopping = new Map<ConversationId, Promise<void>>();
   /** The conversations whose run an open found cut off and counted, until it takes an answer. */
@@ -885,6 +887,7 @@ export class Seat {
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
       // One with no record of what it is was begun by no work of this build (a build before it wrote none): it is ended as an earlier build's is, and what it was part of goes on from its own record.
+      if (earlier || takeable) this.#endedEarlier.add(conversation);
       ended?.(conversation, kind, earlier || takeable);
     }
     // Second pass: propagate survival from surviving parent conversations to helper conversations awaited by their parked tool tasks (transitively for nested helpers), plus `rph.helper` conversations belonging to standing sessions at rest (`wakeStarter: true`).
@@ -2201,7 +2204,7 @@ export class Seat {
       messages.push(message);
       sources.push(source);
     });
-    return { laid, entries, record: { messages, sources }, wanted: [...now.fixed, ...now.work].filter(sent) };
+    return { laid, entries, record: { messages, sources }, wanted: alignToolResults([...now.fixed, ...now.work].filter(sent)) };
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -2760,6 +2763,11 @@ export class Seat {
     return true;
   }
 
+  /** Whether `conversation` had an earlier-build generation ended at open so its job/session should resume from its record rather than be treated as pre-aborted. */
+  endedEarlier(conversation: ConversationId): boolean {
+    return this.#endedEarlier.has(conversation);
+  }
+
   /** The runs of the seat at work or waiting, as the work that ran each said what it is: after the open has ended what nothing can take up. */
   async runs(context: Context): Promise<RunEntry[]> {
     await awaitWithContext(this.#recovered, context);
@@ -2770,6 +2778,7 @@ export class Seat {
   async close(): Promise<void> {
     this.#closing = true;
     try {
+      closeAnchors(this);
       await endKept(this);
       await this.harness.close(BACKGROUND_CONTEXT);
     } finally {
@@ -4567,4 +4576,34 @@ function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
   const callers = Array.isArray(kept["callers"]) ? kept["callers"].filter((one): one is "model" | "tools" => one === "model" || one === "tools") : undefined;
   const sampling = kept["constrainedSampling"];
   return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(callers !== undefined ? { callers } : {}), ...(typeof sampling === "object" && sampling !== null && !Array.isArray(sampling) ? { constrainedSampling: sampling as unknown as LoopHeldTool["constrainedSampling"] } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
+}
+
+/**
+ * Mirrors Pi Durable's `orderToolResults` on `wanted`: places each assistant message's matching
+ * `toolResult`s (from before the next assistant) immediately after it in `toolCall` order, and
+ * drops any orphaned or duplicate `toolResult` whose `toolCallId` is not in the preceding
+ * assistant's `toolCall`s.
+ */
+function alignToolResults(messages: readonly Message[]): Message[] {
+  const ordered: Message[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    if (message.role === "toolResult") continue;
+    ordered.push(message);
+    if (message.role !== "assistant") continue;
+    const calls = message.content.filter((content) => content.type === "toolCall");
+    if (calls.length === 0) continue;
+    const results = new Map<string, Message>();
+    for (let next = index + 1; next < messages.length && messages[next]!.role !== "assistant"; next += 1) {
+      const candidate = messages[next]!;
+      if (candidate.role === "toolResult" && !results.has(candidate.toolCallId)) {
+        results.set(candidate.toolCallId, candidate);
+      }
+    }
+    for (const call of calls) {
+      const found = results.get(call.id);
+      if (found !== undefined) ordered.push(found);
+    }
+  }
+  return ordered;
 }

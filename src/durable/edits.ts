@@ -13,7 +13,7 @@
 // and places every result after its answer. What is the harness's own here is only the mapping from a
 // position in the request the window was shown to the entry it came from, since Pi names no part of
 // a request and the window names its things by where they stand.
-import type { Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import type { ContextEdit, ContextView, EntryId } from "@earendil-works/pi-durable";
 
 /**
@@ -70,6 +70,123 @@ function lastEntryOf(source: Source): EntryId | undefined {
   return entryOf(source);
 }
 
+/** Tool call IDs carried by an assistant message. */
+function toolCallIdsOf(message: AssistantMessage): Set<string> {
+  const ids = new Set<string>();
+  for (const part of message.content) {
+    if (part.type === "toolCall") ids.add(part.id);
+  }
+  return ids;
+}
+
+/** Non-thinking content and stop reason of an assistant message, for matching a thinking-stripped copy back to its own `pi.assistant` entry. */
+function assistantNonThinking(message: AssistantMessage): string {
+  return JSON.stringify([message.content.filter((part) => part.type !== "thinking"), message.stopReason]);
+}
+
+/** Whether a replacement message `wantMsg` belongs to the same `pi.assistant` or `pi.tool-result` source message `hadMsg`. */
+function matchesSourceMessage(hadMsg: Message, wantMsg: Message): boolean {
+  if (wantMsg.role === "toolResult") {
+    return hadMsg.role === "toolResult" && hadMsg.toolCallId === wantMsg.toolCallId;
+  }
+  if (wantMsg.role === "assistant") {
+    if (hadMsg.role !== "assistant") return false;
+    const wantIds = toolCallIdsOf(wantMsg);
+    const hadIds = toolCallIdsOf(hadMsg);
+    if (wantIds.size > 0 || hadIds.size > 0) {
+      if (wantIds.size === 0) return false;
+      for (const id of wantIds) if (hadIds.has(id)) return true;
+      return false;
+    }
+    return assistantNonThinking(hadMsg) === assistantNonThinking(wantMsg);
+  }
+  return false;
+}
+
+/**
+ * Splits a multi-entry replacement span so `assistant` and `toolResult` messages stay on their own
+ * covered source entries and 1-to-1 replacements split whenever `entryOf(laid.sources[at])` changes,
+ * never merging an `assistant` message into an earlier `user`/`rph.said` entry or a `toolResult`
+ * into a `pi.assistant` entry.
+ */
+function splitSpan(laid: LaidRequest, span: Span): Span[] {
+  const n = span.to - span.from;
+  const m = span.messages.length;
+  if (n <= 1 || m === 0) return [span];
+  const firstEntry = entryOf(laid.sources[span.from]);
+  let multiEntry = false;
+  for (let at = span.from + 1; at < span.to; at += 1) {
+    if (entryOf(laid.sources[at]) !== firstEntry) {
+      multiEntry = true;
+      break;
+    }
+  }
+  if (!multiEntry) return [span];
+
+  // Maximum-cardinality monotonic anchor match between covered positions `[span.from, span.to)` and `span.messages`, preferring rightmost source positions on ties.
+  const width = m + 1;
+  const dp = new Uint32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    const hadMsg = laid.messages[span.from + i]!;
+    for (let j = m - 1; j >= 0; j -= 1) {
+      const skipI = dp[(i + 1) * width + j]!;
+      const skipJ = dp[i * width + (j + 1)]!;
+      let best = skipI >= skipJ ? skipI : skipJ;
+      if (matchesSourceMessage(hadMsg, span.messages[j]!)) {
+        const take = 1 + dp[(i + 1) * width + (j + 1)]!;
+        if (take > best) best = take;
+      }
+      dp[i * width + j] = best;
+    }
+  }
+  const anchors: { at: number; j: number }[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    const cur = dp[i * width + j]!;
+    if (cur === 0) break;
+    if (dp[(i + 1) * width + j] === cur) {
+      i += 1;
+      continue;
+    }
+    if (matchesSourceMessage(laid.messages[span.from + i]!, span.messages[j]!) && 1 + dp[(i + 1) * width + (j + 1)]! === cur) {
+      anchors.push({ at: span.from + i, j });
+      i += 1;
+      j += 1;
+      continue;
+    }
+    j += 1;
+  }
+
+  const out: Span[] = [];
+  const emitGap = (fromAt: number, toAt: number, msgs: readonly Message[]): void => {
+    if (fromAt === toAt && msgs.length === 0) return;
+    if (msgs.length === toAt - fromAt && msgs.length > 1) {
+      let runStart = 0;
+      while (runStart < msgs.length) {
+        const entry = entryOf(laid.sources[fromAt + runStart]);
+        let runEnd = runStart + 1;
+        while (runEnd < msgs.length && entryOf(laid.sources[fromAt + runEnd]) === entry) runEnd += 1;
+        out.push({ from: fromAt + runStart, to: fromAt + runEnd, messages: msgs.slice(runStart, runEnd) });
+        runStart = runEnd;
+      }
+      return;
+    }
+    out.push({ from: fromAt, to: toAt, messages: msgs });
+  };
+
+  let curAt = span.from;
+  let curJ = 0;
+  for (const anchor of anchors) {
+    emitGap(curAt, anchor.at, span.messages.slice(curJ, anchor.j));
+    out.push({ from: anchor.at, to: anchor.at + 1, messages: [span.messages[anchor.j]!] });
+    curAt = anchor.at + 1;
+    curJ = anchor.j + 1;
+  }
+  emitGap(curAt, span.to, span.messages.slice(curJ));
+  return out;
+}
+
 /**
  * The spans put in place on `laid` as edits of the entries of `view` they cover, and what is laid
  * after every entry. Each span's messages go to the first entry it covers, at its place among that
@@ -79,13 +196,14 @@ function lastEntryOf(source: Source): EntryId | undefined {
  * message that is no part of the record (the opening), nor overlap another.
  */
 export function editsOf(view: Pick<ContextView, "entries" | "contributions">, laid: LaidRequest, spans: readonly Span[]): Placed {
-  const ordered = [...spans].sort((a, b) => a.from - b.from || a.to - b.to);
+  const validated = [...spans].sort((a, b) => a.from - b.from || a.to - b.to);
   let end = 0;
-  for (const span of ordered) {
+  for (const span of validated) {
     if (!Number.isInteger(span.from) || !Number.isInteger(span.to) || span.from < end || span.to < span.from || span.to > laid.messages.length) throw new Error(`A span of the request is outside it or over another: ${span.from} to ${span.to}.`);
     for (let at = span.from; at < span.to; at += 1) if (laid.sources[at] === undefined) throw new Error(`A span of the request covers a message that is no part of the record, at ${at}.`);
     end = span.to;
   }
+  const ordered = validated.flatMap((span) => splitSpan(laid, span));
   // The position in the request of each message of the record that it lays (including secondary entries of a grouped `rph.said` message).
   const position = new Map<Message, number>();
   const contribById = new Map<EntryId, readonly Message[]>();

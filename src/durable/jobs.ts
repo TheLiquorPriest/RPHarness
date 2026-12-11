@@ -58,7 +58,8 @@ class Anchor {
 class Anchors {
   readonly task: Task<{ job: string }, JobState, JobResult, object>;
   readonly #anchors = new Map<number, Anchor>();
-  readonly #waiting = new Map<number, (anchor: Anchor) => void>();
+  readonly #waiting = new Map<number, { resolve: (anchor: Anchor) => void; reject: (reason?: unknown) => void }>();
+  #closed = false;
 
   constructor() {
     this.task = defineTask<{ job: string }, JobState, JobResult>({
@@ -81,7 +82,7 @@ class Anchors {
 
   register(task: number, anchor: Anchor): void {
     this.#anchors.set(task, anchor);
-    this.#waiting.get(task)?.(anchor);
+    this.#waiting.get(task)?.resolve(anchor);
     this.#waiting.delete(task);
   }
 
@@ -89,12 +90,28 @@ class Anchors {
     this.#anchors.delete(task);
   }
 
+  close(): void {
+    this.#closed = true;
+    const error = new Error("Seat closed while waiting for job anchor.");
+    for (const waiter of this.#waiting.values()) waiter.reject(error);
+    this.#waiting.clear();
+  }
+
   #wait(task: number, signal: AbortSignal): Promise<Anchor> {
     const known = this.#anchors.get(task);
     if (known !== undefined) return Promise.resolve(known);
+    if (this.#closed) return Promise.reject(new Error("Seat closed while waiting for job anchor."));
+    if (signal.aborted) return Promise.reject(signal.reason);
     const { promise, resolve, reject } = Promise.withResolvers<Anchor>();
-    this.#waiting.set(task, resolve);
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    this.#waiting.set(task, { resolve, reject });
+    signal.addEventListener(
+      "abort",
+      () => {
+        if (this.#waiting.get(task)?.reject === reject) this.#waiting.delete(task);
+        reject(signal.reason);
+      },
+      { once: true },
+    );
     return promise;
   }
 }
@@ -112,6 +129,11 @@ const ANCHORS = new WeakMap<Seat, Anchors>();
 /** The `rph.job` task of the seat, installed where it was not: what a carry makes a job's task of (`carry.ts`). */
 export function jobTask(seat: Seat): Anchors["task"] {
   return anchorsOf(seat).task;
+}
+
+/** Rejects any `rph.job` phase still waiting on an unregistered anchor when its seat closes, so `Seats.close()` never blocks on it. */
+export function closeAnchors(seat: Seat): void {
+  ANCHORS.get(seat)?.close();
 }
 
 /** The seat's anchors, its `rph.job` task installed with the first. */
@@ -180,7 +202,7 @@ export interface FoundJob {
  * looking), where no task of the job is kept there (one that ended), or where this process works on
  * it still.
  */
-export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, holdFor: HoldFor): Promise<FoundJob | undefined> {
+export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, holdFor: HoldFor, log?: Log): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
   if (!(await seats.stored(owner))) return undefined;
   // Held for the job's run that goes on with it (`work`), or for a step on its task (`step`: ending it).
@@ -195,6 +217,27 @@ export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner,
       return undefined;
     }
     anchorsOf(held.seat);
+    // If the job's owned conversation has zero non-terminal generation/tool/helper tasks and its latest
+    // `pi.generation` task ended `"aborted"` (e.g. `stopTurn` aborted the generation right before shutdown
+    // before `rph.job` committed terminal), abort `rph.job` now so recovery marks the job `"interrupted"` cleanly.
+    const inspection = await held.seat.harness.inspect(context);
+    const convId = kept.conversation as ConversationId;
+    const hasLiveWork = inspection.tasks.some(
+      (task) =>
+        task.record.conversationId === convId &&
+        (task.record.kind === "pi.generation" || task.record.kind === "pi.tool" || task.record.kind === "rph.helper"),
+    );
+    if (!hasLiveWork && !held.seat.endedEarlier(convId)) {
+      const latestGen = await held.seat.harness.commit(async (tx) => {
+        const page = await tx.scanTasks({ conversationId: convId, kind: "pi.generation", order: "descending" }, 1);
+        return page.items[0];
+      }, context);
+      if (latestGen?.state.status === "terminal" && latestGen.state.outcome.status === "aborted") {
+        await stop(held.seat, kept.task, log);
+        held.release();
+        return undefined;
+      }
+    }
     return { held, task: kept.task, conversation: kept.conversation, release: () => held.release() };
   } catch (error) {
     held.release();
@@ -209,7 +252,7 @@ export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner,
  */
 export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log): Promise<void> {
   // Ending its task is a step, which a close waits for.
-  const found = await liveJob(seats, port, owner, settings, job, "step");
+  const found = await liveJob(seats, port, owner, settings, job, "step", log);
   if (found === undefined) return;
   try {
     await found.held.seat.settleJobEnd(found.conversation as ConversationId, job);
@@ -322,7 +365,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
 }
 
 /** Stops a job's task that is still live, and everything it owns, and waits for it to end; one that ended already is left as it is. */
-async function stop(seat: Seat, task: number, log: Log): Promise<void> {
+async function stop(seat: Seat, task: number, log?: Log): Promise<void> {
   try {
     const context = seat.own;
     const record = await seat.harness.getTask(task as TaskId, context);
@@ -330,7 +373,7 @@ async function stop(seat: Seat, task: number, log: Log): Promise<void> {
     await seat.harness.abortTask(task as TaskId, context);
     await seat.harness.waitForTask(task as TaskId, context);
   } catch (error) {
-    log.warn("An earlier task of a job could not be stopped in its database.", { task, error: error instanceof Error ? error.message : String(error) });
+    log?.warn("An earlier task of a job could not be stopped in its database.", { task, error: error instanceof Error ? error.message : String(error) });
   }
 }
 

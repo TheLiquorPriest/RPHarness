@@ -564,6 +564,8 @@ export interface StandingWindowView {
   atWork: boolean;
   on?: string;
   lastTidyAt?: number;
+  /** Timestamp of the latest `letGo` or `handoff` by another's hand on this standing session. */
+  lastHandAt?: number;
   /** Held items, largest first. */
   items: HeldWindowItem[];
 }

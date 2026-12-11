@@ -2,6 +2,22 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.07 (patch of "Michel Delving", alpha), 11 Dec 2026
+
+**Added**
+
+- `StandingWindowView.lastHandAt`: optional timestamp of the latest `letGo` or `handoff` performed by another's hand on a standing session (`SessionsApi.holding`), persisted in the session's `rph.standing` index.
+
+**Mended**
+
+- `Standing.#windowKey` now resolves a non-empty standing session id before calling `FilesPort` (`guidance` and `windowRatio`) whenever the chat has no known `"scene"` head session (`head().session === ""`), so `SessionsApi.holding`, `letGo`, and `handoff` never fail strict host `safeId` validation after a restart or update before Turn 1.
+- `StandingRecord.begin` now stops classifying a carried earlier-build standing session as an un-reset `rph.view` stretch once a newer `pi.reset` exists after `rph.view` (such as from `SessionsApi.handoff`), and records the post-reset context in `laidAt` so the next piece starts cleanly from the handoff note instead of re-expanding the pre-handoff Build-4 window.
+- `StandingRecords.holding`, `letGoWindow`, and `handoffWindow` now fall back to earlier-build `rph.stretch-window` and `rph.window-text` records when no native `rph.window` entry exists yet, restrict un-reset earlier-build reads to the active `rph.view` slice so dropped pre-`rph.view` tool results are never resurrected, report true context token counts after handoff, and immediately update the tip stretch's `window.tokens` so `SessionsApi.standing` and `SessionsApi.holding` agree without waiting for a model call.
+
+**For a host**
+
+- Optional additive field `StandingWindowView.lastHandAt?: number`; no breaking contract changes.
+
 ## 1.2.2.4.06 (patch of "Michel Delving", alpha), 11 Dec 2026
 
 **Mended**

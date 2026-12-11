@@ -2986,10 +2986,17 @@ export class Standing implements StandingApi {
   /** Resolves a standing session key for window operations (`@gm`, `@Mara`, `gm`, `character:c1`). */
   async #windowKey(user: string, chat: string, named: SessionKey): Promise<{ key: SessionKey; scope: Scope }> {
     const head = await this.#d.head(user, chat);
-    const scope: Scope = { user, chat, session: head?.session ?? "", ...(head?.turn !== undefined ? { turn: head.turn } : {}) };
-    if (!named.startsWith("@")) return { key: named, scope };
-    const resolved = await this.ownerKey(user, chat, named, { session: scope.session, ...(scope.turn !== undefined ? { turn: scope.turn } : {}) });
-    return { key: resolved ?? named.slice(1), scope };
+    const headSession = head?.session !== undefined && head.session !== "" ? head.session : undefined;
+    let key: SessionKey = named;
+    if (named.startsWith("@")) {
+      const written = named.slice(1).trim();
+      const lookupSession = headSession ?? this.#d.records?.sessionOf(written) ?? "standing";
+      const resolved = await this.ownerKey(user, chat, named, { session: lookupSession, ...(head?.turn !== undefined ? { turn: head.turn } : {}) });
+      key = resolved ?? written;
+    }
+    const session = headSession ?? this.#d.records?.sessionOf(key) ?? "standing";
+    const scope: Scope = { user, chat, session, ...(head?.turn !== undefined ? { turn: head.turn } : {}) };
+    return { key, scope };
   }
 
   /** Reads what a standing session currently holds in its Pi conversation window, largest first (`4.48 (d)`). */

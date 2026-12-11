@@ -13,10 +13,14 @@
 //     `pi.reset` handoff + `keep`, `window {"bring_back": [...]}` recovery whole) + host `SessionsApi`
 //     & `LiveApi.tell` (`purpose: "tidy"`) parity.
 // Everything here is invented.
+import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { AttachMoment, ReleasedPart, ThinkingPiece } from "../../src/contract";
+import type { AttachMoment, FilesPort, ReleasedPart, Scope, ThinkingPiece, UserScope } from "../../src/contract";
+import { KEYS, Seat } from "../../src/durable/seat";
+import { INDEX, STRETCH, TEXT, WINDOW } from "../../src/durable/standing";
+import { INPUT, VIEW } from "../../src/durable/view";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
 import { CHARACTER, CHAT, request, said, stage, USER, WatchedSink } from "../harness/support";
 import { all, ended, until, whose } from "./support";
@@ -743,4 +747,383 @@ test("4.48 (d): host SessionsApi (holding, letGo, handoff) and LiveApi.tell (pur
   await until(s, () => s.trace.of("agent_ended").filter((r) => r.agent?.key === "mara").length >= 3);
   expect(all(asked.mara![3]!)).toContain("The player handed you off to a fresh window, with this note: Chapter two begins.. Why: new act.");
   expect(all(asked.mara![4]!)).toContain("END_WATCH_LOG");
+});
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function strictSessionFilesPort(inner: FilesPort): FilesPort {
+  const check = (scope: Scope | UserScope): void => {
+    if ("session" in scope && !/^[A-Za-z0-9_-]+$/.test(scope.session)) {
+      throw new Error(`A session id must be letters, digits, "_" and "-": ${JSON.stringify(scope.session)}`);
+    }
+  };
+  return {
+    layers: (scope) => {
+      check(scope);
+      return inner.layers(scope);
+    },
+    places: (scope, agent) => {
+      check(scope);
+      return inner.places(scope, agent);
+    },
+    ...(inner.moved !== undefined
+      ? {
+          moved: (scope) => {
+            check(scope);
+            return inner.moved!(scope);
+          },
+        }
+      : {}),
+    ...(inner.carried !== undefined
+      ? {
+          carried: (scope) => {
+            check(scope);
+            return inner.carried!(scope);
+          },
+        }
+      : {}),
+    read: (scope, path, range) => {
+      check(scope);
+      return inner.read(scope, path, range);
+    },
+    readBytes: (scope, path, span) => {
+      check(scope);
+      return inner.readBytes(scope, path, span);
+    },
+    find: (scope, query) => {
+      check(scope);
+      return inner.find(scope, query);
+    },
+    write: (scope, path, op, by) => {
+      check(scope);
+      return inner.write(scope, path, op, by);
+    },
+    ...(inner.watch !== undefined
+      ? {
+          watch: (scope, target, onChange) => {
+            check(scope);
+            return inner.watch!(scope, target, onChange);
+          },
+        }
+      : {}),
+  };
+}
+
+test("1.2.2.4.07: holding, letGo, and handoff succeed with zero scene sessions and a strict FilesPort that rejects empty session ids", async () => {
+  const s = await stage({
+    durable: true,
+    chat: [{ id: "t0", role: "user", name: "Player", text: "Earlier turn." }],
+    filesPort: strictSessionFilesPort,
+    files: {
+      ".agents/gm.md": standingDef("gm", { tools: "window" }),
+    },
+    answers: [],
+  });
+
+  // Zero `"scene"` sessions exist (`head()` returns `{ session: "" }`).
+  expect(await s.harness.sessions.list(USER, CHAT)).toEqual({ sessions: [] });
+  await writeFile(join(s.dir, "host", "chats", CHAT, "turns.jsonl"), `${JSON.stringify({ turn: "t0", parent: null, at: 1000 })}\n`, "utf8");
+
+  const dbFile = await s.env.durable!.file({ user: USER, chat: CHAT });
+  const seat = await Seat.open({ file: dbFile, restartLimit: 3, progressMs: 10, persistWithinMs: 10, report: () => {} });
+  try {
+    await seat.harness.commit(async (tx) => {
+      const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const keyDoc = await tx.doc(KEYS, "standing:gm", conv.id as number);
+      keyDoc.id = conv.id as number;
+      await tx.appendEntry(conv.id, { kind: INPUT, model: [{ role: "user", content: "Check the lighthouse log.", timestamp: 1000 }] });
+      await tx.appendEntry(conv.id, {
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "c-old", name: "read_log", arguments: {} }],
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "test",
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "toolUse",
+            timestamp: 1100,
+          },
+        ],
+      });
+      await tx.appendEntry(conv.id, {
+        kind: "pi.tool-result",
+        model: [
+          {
+            role: "toolResult",
+            toolCallId: "c-old",
+            toolName: "read_log",
+            content: [{ type: "text", text: `Old watch log: ${"buoy bell ".repeat(40)}END_OLD_LOG` }],
+            isError: false,
+            timestamp: 1200,
+          },
+        ],
+      });
+      const last = await tx.appendEntry(conv.id, {
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Logged and noted." }],
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "test",
+            usage: { input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            timestamp: 1300,
+          },
+        ],
+      });
+      await tx.doc(STRETCH, "s-empty-head", {
+        id: "s-empty-head",
+        turn: "t0",
+        cause: { kind: "words" },
+        replayed: [],
+        took: [],
+        status: "done",
+        began: 1000,
+        ended: 1300,
+        from: 0,
+        last: last.id as number,
+        window: { tokens: 5000, of: 200000 },
+      });
+      const idx = await tx.doc(INDEX, "gm", null);
+      idx.stretches = ["s-empty-head"];
+    }, seat.own);
+  } finally {
+    await seat.close();
+  }
+  await s.env.store.set({ user: USER }, `standing/${CHAT}/keys`, { gm: { definition: "gm" } });
+
+  // `holding`, `letGo`, and `handoff` all succeed without ever passing `session: ""` to `FilesPort`.
+  const h1 = await s.harness.sessions.holding(USER, CHAT, "@gm");
+  expect(h1).toBeDefined();
+  expect(h1!.key).toBe("gm");
+  expect(h1!.items.map((i) => i.name)).toContain("call:c-old");
+  expect(h1!.lastHandAt).toBeUndefined();
+
+  const lg = await s.harness.sessions.letGo(USER, CHAT, "@gm", [{ name: "call:c-old", note: "trimmed" }], { why: "pre-turn cleanup" });
+  expect(lg).toMatchObject({ ok: true, key: "gm", names: ["call:c-old"] });
+  const h2 = await s.harness.sessions.holding(USER, CHAT, "gm");
+  expect(h2).toBeDefined();
+  expect(h2!.lastHandAt).toBeDefined();
+  const afterLgStanding = await s.harness.sessions.standing(USER, CHAT);
+  expect(afterLgStanding[0]!.window!.tokens).toBeLessThan(5000);
+
+  const ho = await s.harness.sessions.handoff(USER, CHAT, "@gm", { note: "Clean slate before Turn 1." });
+  expect(ho).toEqual({ ok: true, key: "gm", kept: [] });
+  const h3 = await s.harness.sessions.holding(USER, CHAT, "@gm");
+  expect(h3).toBeDefined();
+  expect(h3!.lastHandAt).toBeDefined();
+  expect(h3!.tokens).toBeGreaterThan(0);
+  expect(h3!.tokens).toBeLessThan(200);
+  const afterHoStanding = await s.harness.sessions.standing(USER, CHAT);
+  expect(afterHoStanding[0]!.window!.tokens).toBe(h3!.tokens);
+  expect(afterHoStanding[0]!.window!.of).toBe(200000);
+});
+
+test("1.2.2.4.07: carried Build-4 standing session holding, handoff, window token drop, and post-reset next turn recovery", async () => {
+  const TABLE_TEXT = "GM Table: Watchtower storm front moving east over Gannet Rock.";
+  const SINCE_LINE = "[let go: given:world:since]";
+  const SINCE_FULL_TEXT = "WORLD_SINCE_CARRIED_SECRET: harbor fog bell rang three times at midnight.";
+  const ACTIVE_USER_TEXT = `PRE_HANDOFF_VIEW_ONLY_MARKER\n\n${TABLE_TEXT}\n\n${SINCE_LINE}`;
+  const tableStart = ACTIVE_USER_TEXT.indexOf(TABLE_TEXT);
+  const tableEnd = tableStart + TABLE_TEXT.length;
+  const sinceStart = ACTIVE_USER_TEXT.indexOf(SINCE_LINE);
+  const sinceEnd = sinceStart + SINCE_LINE.length;
+  const sinceFullHash = sha256Hex(SINCE_FULL_TEXT);
+
+  const asked: Partial<Record<"chief" | "gm", RecordedRequest[]>> = {};
+
+  const s = await stage({
+    durable: true,
+    chat: [{ id: "t0", role: "user", name: "Player", text: "Earlier Build-4 turn." }],
+    filesPort: strictSessionFilesPort,
+    files: {
+      ".agents/chief.md": plainDef("chief", { tools: "say" }),
+      ".agents/gm.md": standingDef("gm", { extra: "given:\n  - world:brief\n", tools: "window" }),
+    },
+    events: (inner) => ({
+      ...inner,
+      attachments: async (_scope, _agent, refs) =>
+        refs.flatMap((item) => (item.ref === "world:brief" ? [{ name: "world:brief", text: "FRESH_GIVEN_BRIEF_TURN_1" }] : [])),
+    }),
+    answers: byTag(
+      (r) => (whose(r).includes("Fixture gm:") ? "gm" : "chief"),
+      {
+        chief: [
+          call("say", { to: "@gm", text: "Take over after housekeeping and bring back world:since.", wait: true }, "c-s1"),
+          words("<reply>Turn 1 complete after housekeeping.</reply>"),
+        ],
+        gm: [
+          call("window", { bring_back: ["given:world:since"] }, "g-bb1"),
+          words("GM recovered world:since from carried handoff."),
+        ],
+      },
+      asked,
+    ),
+  });
+
+  await writeFile(join(s.dir, "host", "chats", CHAT, "turns.jsonl"), `${JSON.stringify({ turn: "t0", parent: null, at: 1000 })}\n`, "utf8");
+  // Seed a carried Build-4 standing session (`rph.view` + `rph.stretch` + `rph.stretch-window` + `rph.window-text` + an earlier dropped toolResult before `rph.view`).
+  const dbFile = await s.env.durable!.file({ user: USER, chat: CHAT });
+  const seat = await Seat.open({ file: dbFile, restartLimit: 3, progressMs: 10, persistWithinMs: 10, report: () => {} });
+  try {
+    await seat.harness.commit(async (tx) => {
+      const conv = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const keyDoc = await tx.doc(KEYS, "standing:gm", conv.id as number);
+      keyDoc.id = conv.id as number;
+      // Earlier stretch entries that Build 4 dropped in `rph.view`:
+      await tx.appendEntry(conv.id, { kind: INPUT, model: [{ role: "user", content: "PRE_HANDOFF_OLD_STRETCH_MARKER", timestamp: 500 }] });
+      await tx.appendEntry(conv.id, {
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "dropped-call", name: "read_old", arguments: {} }],
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "test",
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "toolUse",
+            timestamp: 600,
+          },
+        ],
+      });
+      await tx.appendEntry(conv.id, {
+        kind: "pi.tool-result",
+        model: [
+          {
+            role: "toolResult",
+            toolCallId: "dropped-call",
+            toolName: "read_old",
+            content: [{ type: "text", text: "DROPPED_PRE_VIEW_TOOL_RESULT_SECRET" }],
+            isError: false,
+            timestamp: 700,
+          },
+        ],
+      });
+      // Active Build-4 stretch entries referenced by `rph.view`:
+      const activeInput = await tx.appendEntry(conv.id, {
+        kind: INPUT,
+        model: [{ role: "user", content: ACTIVE_USER_TEXT, timestamp: 1000 }],
+      });
+      await tx.appendEntry(conv.id, {
+        kind: VIEW,
+        data: { items: [{ e: activeInput.id as number, i: 0 }] },
+      });
+      const last = await tx.appendEntry(conv.id, {
+        kind: "pi.assistant",
+        model: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Build 4 final ruling before update." }],
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "test",
+            usage: { input: 120000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 120050, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            timestamp: 1500,
+          },
+        ],
+      });
+      await tx.doc(STRETCH, "s-b4-1", {
+        id: "s-b4-1",
+        turn: "t0",
+        cause: { kind: "words" },
+        replayed: [],
+        took: [],
+        status: "done",
+        began: 1000,
+        ended: 1500,
+        from: 0,
+        last: last.id as number,
+        window: { tokens: 120000, of: 200000 },
+      });
+      const winDoc = await tx.doc(WINDOW, "s-b4-1", null);
+      winDoc["kept"] = {
+        things: [
+          {
+            name: "window:gm/table",
+            kind: "window",
+            what: { window: "gm", part: "table" },
+            tokens: 18,
+            since: 0,
+            state: "carried",
+            hash: sha256Hex(TABLE_TEXT),
+            at: { message: sha256Hex(ACTIVE_USER_TEXT), start: tableStart, end: tableEnd, hash: sha256Hex(TABLE_TEXT) },
+          },
+          {
+            name: "given:world:since",
+            kind: "given",
+            what: { name: "world:since" },
+            tokens: 24,
+            since: 0,
+            state: "let_go",
+            textHash: sinceFullHash,
+            hash: sinceFullHash,
+            at: { message: sha256Hex(ACTIVE_USER_TEXT), start: sinceStart, end: sinceEnd, hash: sha256Hex(SINCE_LINE) },
+          },
+        ],
+      };
+      const textDoc = await tx.doc(TEXT, sinceFullHash, null);
+      textDoc["text"] = SINCE_FULL_TEXT;
+      const idx = await tx.doc(INDEX, "gm", null);
+      idx.stretches = ["s-b4-1"];
+    }, seat.own);
+  } finally {
+    await seat.close();
+  }
+  await s.env.store.set({ user: USER }, `standing/${CHAT}/keys`, { gm: { definition: "gm" } });
+
+  // 1. Before handoff: sees `rph.stretch-window` items, does NOT resurrect pre-`rph.view` dropped toolResult, reports 120000 tokens and no `lastHandAt`.
+  const before = await s.harness.sessions.holding(USER, CHAT, "gm");
+  expect(before).toBeDefined();
+  expect(before!.tokens).toBe(120000);
+  expect(before!.lastHandAt).toBeUndefined();
+  expect(before!.items.map((i) => i.name).sort()).toEqual(["given:world:since", "window:gm/table"]);
+  expect(before!.items.some((i) => i.name === "call:dropped-call")).toBe(false);
+  const standingBefore = await s.harness.sessions.standing(USER, CHAT);
+  expect(standingBefore[0]!.window).toEqual({ tokens: 120000, of: 200000 });
+
+  // 2. Handoff by hand: 0 model calls, stamps `lastHandAt`, drops both `holding().tokens` and `standing()[0].window.tokens`, keeps `window:gm/table`, leaves `given:world:since` recoverable as `gone`.
+  const ho = await s.harness.sessions.handoff(USER, CHAT, "gm", { note: "Housekeeping by hand", keep: ["window:gm/table"] });
+  expect(ho).toEqual({ ok: true, key: "gm", kept: ["window:gm/table"] });
+  expect(asked.gm?.length ?? 0).toBe(0);
+
+  const after = await s.harness.sessions.holding(USER, CHAT, "gm");
+  expect(after).toBeDefined();
+  expect(after!.lastHandAt).toBeDefined();
+  expect(after!.tokens).toBeGreaterThan(0);
+  expect(after!.tokens).toBeLessThan(500);
+  expect(after!.items.map((i) => i.name)).toEqual(["window:gm/table"]);
+
+  const standingAfter = await s.harness.sessions.standing(USER, CHAT);
+  expect(standingAfter[0]!.window?.tokens).toBeGreaterThan(0);
+  expect(standingAfter[0]!.window?.tokens).toBeLessThan(500);
+  expect(standingAfter[0]!.window?.of).toBe(200000);
+
+  // 3. Next turn (`say` waking `@gm`): starts from post-handoff `pi.reset` (NOT pre-handoff `rph.view`), lays `{{#hand}}` + fresh `given:*`, and recovers `given:world:since` from carried `rph.window-text`!
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome.status).toBe("released");
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t1");
+
+  expect(asked.gm?.length).toBe(2);
+  const gmReq1 = all(asked.gm![0]!);
+  expect(gmReq1).toContain("Housekeeping by hand");
+  expect(gmReq1).toContain(TABLE_TEXT);
+  expect(gmReq1).toContain("The player handed you off to a fresh window, with this note: Housekeeping by hand.");
+  expect(gmReq1).toContain("FRESH_GIVEN_BRIEF_TURN_1");
+  // Pre-handoff Build-4 messages MUST NOT be re-expanded!
+  expect(gmReq1).not.toContain("PRE_HANDOFF_VIEW_ONLY_MARKER");
+  expect(gmReq1).not.toContain("PRE_HANDOFF_OLD_STRETCH_MARKER");
+  expect(gmReq1).not.toContain("DROPPED_PRE_VIEW_TOOL_RESULT_SECRET");
+  expect(gmReq1).not.toContain("Build 4 final ruling before update.");
+
+  // `window { bring_back: ["given:world:since"] }` restores the carried Build-4 text whole from `rph.window-text`!
+  const gmReq2 = all(asked.gm![1]!);
+  expect(gmReq2).toContain(SINCE_FULL_TEXT);
 });

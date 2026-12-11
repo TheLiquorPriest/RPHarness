@@ -58,7 +58,7 @@ import type { TeamLoops } from "../agents/team";
 import { itemsOf, keptData, keptState, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems, workLaid } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
-import { entriesOf, INPUT, type Item, natural, ownInput, QUEUED, VIEW } from "./view";
+import { entriesOf, INPUT, type Item, messageOf, natural, ownInput, QUEUED, VIEW } from "./view";
 import { WINDOW as WINDOW_KEPT } from "./edits";
 import { tokensOf } from "../model/tokens";
 
@@ -77,7 +77,7 @@ export type StandingBeginAt = {
   at: number;
 };
 
-/** A session's index, by its key: its stretches as they began, its inbox as given, the items of it no stretch took, all forked conversation ids, any pending sub-turn beginAt, scenes already shown `scene_closed`, any pending `{{#hand}}` notices from another's hand, and when it was last asked to tidy itself. */
+/** A session's index, by its key: its stretches as they began, its inbox as given, the items of it no stretch took, all forked conversation ids, any pending sub-turn beginAt, scenes already shown `scene_closed`, any pending `{{#hand}}` notices from another's hand, when it was last asked to tidy itself, and when another's hand last edited its window. */
 export type IndexDoc = {
   stretches: string[];
   inbox: string[];
@@ -87,6 +87,7 @@ export type IndexDoc = {
   shownClosedScenes?: string[];
   hand?: HandNotice[];
   lastTidyAt?: number;
+  lastHandAt?: number;
 };
 
 export const INDEX = defineDocFamily<IndexDoc, null>({
@@ -826,17 +827,23 @@ export class StandingRecords implements SessionRecords {
       const seat = held.seat;
       const idxSnap = await seat.harness.snapshot(INDEX, key, seat.own);
       const lastTidyAt = typeof idxSnap?.["lastTidyAt"] === "number" ? idxSnap["lastTidyAt"] : undefined;
+      const lastHandAt = typeof idxSnap?.["lastHandAt"] === "number" ? idxSnap["lastHandAt"] : undefined;
+      const stamps = { ...(lastTidyAt !== undefined ? { lastTidyAt } : {}), ...(lastHandAt !== undefined ? { lastHandAt } : {}) };
       const conversation = await seat.find(conversationKey(key), seat.own);
       if (conversation === undefined) {
-        return { key, tokens: 0, count: 0, atWork: false, items: [], ...(lastTidyAt !== undefined ? { lastTidyAt } : {}) };
+        return { key, tokens: 0, count: 0, atWork: false, items: [], ...stamps };
       }
       const handle = await seat.harness.conversation(conversation, seat.own);
       if (handle === undefined) {
-        return { key, tokens: 0, count: 0, atWork: false, items: [], ...(lastTidyAt !== undefined ? { lastTidyAt } : {}) };
+        return { key, tokens: 0, count: 0, atWork: false, items: [], ...stamps };
       }
       const [view, allEntries] = await Promise.all([handle.context(seat.own), entriesOf(handle, seat.own)]);
-      const kept = latestKeptOf(allEntries);
-      const collected = collectHeld(view, kept, options.ratio);
+      const tipStretch = await this.#tipEndedStretch(seat, key, conversation, allEntries, idxSnap);
+      const latestKept = latestKeptOf(allEntries);
+      const kept = latestKept ?? (tipStretch !== undefined ? await readEarlierStretchKept(seat, tipStretch.id, this.#log, this.sessionOf(key)) : undefined);
+      const lastView = lastEarlierViewIndex(allEntries);
+      const activeView = activeContextView(view, allEntries, lastView);
+      const collected = collectHeld(activeView, kept, options.ratio);
       const items: HeldWindowItem[] = [...collected.values()]
         .map((item): HeldWindowItem => ({
           name: item.name,
@@ -847,8 +854,16 @@ export class StandingRecords implements SessionRecords {
           ...(item.lineTokens !== undefined ? { line: item.lineTokens } : {}),
         }))
         .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
-      const tokens = items.reduce((sum, item) => sum + (item.state === "let_go" ? (item.line ?? 0) : item.tokens), 0);
-      return { key, tokens, count: items.length, atWork: false, items, ...(lastTidyAt !== undefined ? { lastTidyAt } : {}) };
+      const itemsTokens = items.reduce((sum, item) => sum + (item.state === "let_go" ? (item.line ?? 0) : item.tokens), 0);
+      const tipWindow = tipStretch !== undefined && isObject(tipStretch.snap["window"]) ? tipStretch.snap["window"] : undefined;
+      const tipWindowTokens = typeof tipWindow?.["tokens"] === "number" ? tipWindow["tokens"] : undefined;
+      const tokens =
+        lastView >= 0 && tipWindowTokens !== undefined
+          ? latestKept === undefined
+            ? tipWindowTokens
+            : Math.max(itemsTokens, tipWindowTokens)
+          : Math.max(itemsTokens, contextTokensOf(activeView, options.ratio));
+      return { key, tokens, count: items.length, atWork: false, items, ...stamps };
     } finally {
       held.release();
     }
@@ -878,8 +893,10 @@ export class StandingRecords implements SessionRecords {
       if (handle === undefined) return { ok: false, why: "not_held", name: items[0]!.name };
       const [view, allEntries, idxSnap] = await Promise.all([handle.context(seat.own), entriesOf(handle, seat.own), seat.harness.snapshot(INDEX, key, seat.own)]);
       const texts = textsIn(allEntries);
-      const kept = latestKeptOf(allEntries, texts) ?? { things: [] };
-      const collected = collectHeld(view, kept, options.ratio);
+      const tipStretch = await this.#tipEndedStretch(seat, key, conversation, allEntries, idxSnap);
+      const kept = latestKeptOf(allEntries, texts) ?? (tipStretch !== undefined ? await readEarlierStretchKept(seat, tipStretch.id, this.#log, this.sessionOf(key)) : undefined) ?? { things: [] };
+      const activeView = activeContextView(view, allEntries, lastEarlierViewIndex(allEntries));
+      const collected = collectHeld(activeView, kept, options.ratio);
 
       // Validate every named item is currently in the session's window before mutating anything.
       const targets: { item: CollectedItem; note?: string }[] = [];
@@ -913,6 +930,7 @@ export class StandingRecords implements SessionRecords {
       // Group slice targets by (entryId, msgIndex) so multiple cuts in one user message update sibling offsets cleanly.
       const sliceGroups = new Map<string, { entryId: EntryId; msgIndex: number; contribution: readonly Message[]; message: Message; cuts: { item: CollectedItem; note?: string; line: string }[] }>();
       let totalTokens = 0;
+      let savedDeltaTokens = 0;
       const doneNames: string[] = [];
 
       for (const { item, note } of targets) {
@@ -924,6 +942,7 @@ export class StandingRecords implements SessionRecords {
           ...actor,
         });
         totalTokens += item.tokens;
+        savedDeltaTokens += item.tokens - tokensOf(line, options.ratio);
         doneNames.push(item.name);
 
         if (item.source === "call") {
@@ -1025,7 +1044,6 @@ export class StandingRecords implements SessionRecords {
         ...(options.why !== undefined && options.why !== "" ? { why: options.why } : {}),
       };
 
-      const tipStretchId = await this.#tipEndedStretchId(seat, key, conversation, allEntries, idxSnap);
       await seat.harness.commit(async (tx) => {
         const entry = await tx.appendEntry(conversation, {
           kind: WINDOW_KEPT,
@@ -1035,9 +1053,15 @@ export class StandingRecords implements SessionRecords {
         const idx = await tx.doc(INDEX, key, null);
         const existingHand = Array.isArray(idx.hand) ? [...(idx.hand as HandNotice[])] : [];
         idx.hand = [...existingHand, notice];
-        if (tipStretchId !== undefined) {
-          const stretchDoc = await tx.doc(STRETCH, tipStretchId, {});
-          if (stretchDoc["id"] === tipStretchId) stretchDoc["last"] = entry.id as number;
+        idx.lastHandAt = notice.at;
+        if (tipStretch !== undefined) {
+          const stretchDoc = await tx.doc(STRETCH, tipStretch.id, {});
+          if (stretchDoc["id"] === tipStretch.id) {
+            stretchDoc["last"] = entry.id as number;
+            if (isObject(stretchDoc["window"]) && typeof stretchDoc["window"]["tokens"] === "number") {
+              stretchDoc["window"] = { ...stretchDoc["window"], tokens: Math.max(0, (stretchDoc["window"]["tokens"] as number) - savedDeltaTokens) };
+            }
+          }
         }
       }, seat.own);
 
@@ -1077,8 +1101,10 @@ export class StandingRecords implements SessionRecords {
       }
       const [view, allEntries, idxSnap] = await Promise.all([handle.context(seat.own), entriesOf(handle, seat.own), seat.harness.snapshot(INDEX, key, seat.own)]);
       const texts = textsIn(allEntries);
-      const kept = latestKeptOf(allEntries, texts) ?? { things: [] };
-      const collected = collectHeld(view, kept, options.ratio);
+      const tipStretch = await this.#tipEndedStretch(seat, key, conversation, allEntries, idxSnap);
+      const kept = latestKeptOf(allEntries, texts) ?? (tipStretch !== undefined ? await readEarlierStretchKept(seat, tipStretch.id, this.#log, this.sessionOf(key)) : undefined) ?? { things: [] };
+      const activeView = activeContextView(view, allEntries, lastEarlierViewIndex(allEntries));
+      const collected = collectHeld(activeView, kept, options.ratio);
       const goneByName = new Map(kept.things.filter((t) => t.state === "gone" && t.text !== undefined).map((t) => [t.name, t] as const));
 
       const keptList: { name: string; kind: KeptThing["kind"]; what: JsonObject; since: number; text: string; tokens: number; hash?: string }[] = [];
@@ -1169,7 +1195,7 @@ export class StandingRecords implements SessionRecords {
         ...(options.why !== undefined && options.why !== "" ? { why: options.why } : {}),
       };
 
-      const tipStretchId = await this.#tipEndedStretchId(seat, key, conversation, allEntries, idxSnap);
+      const postTokens = tokensOf(handoffText, options.ratio);
       await seat.harness.commit(async (tx) => {
         await tx.appendEntry(conversation, { kind: ResetEntry.kind, head: "self" });
         await tx.appendEntry(conversation, {
@@ -1184,9 +1210,13 @@ export class StandingRecords implements SessionRecords {
         const idx = await tx.doc(INDEX, key, null);
         const existingHand = Array.isArray(idx.hand) ? [...(idx.hand as HandNotice[])] : [];
         idx.hand = [...existingHand, notice];
-        if (tipStretchId !== undefined) {
-          const stretchDoc = await tx.doc(STRETCH, tipStretchId, {});
-          if (stretchDoc["id"] === tipStretchId) stretchDoc["last"] = entry.id as number;
+        idx.lastHandAt = now;
+        if (tipStretch !== undefined) {
+          const stretchDoc = await tx.doc(STRETCH, tipStretch.id, {});
+          if (stretchDoc["id"] === tipStretch.id) {
+            stretchDoc["last"] = entry.id as number;
+            stretchDoc["window"] = isObject(stretchDoc["window"]) ? { ...stretchDoc["window"], tokens: postTokens } : { tokens: postTokens };
+          }
         }
       }, seat.own);
 
@@ -1197,7 +1227,7 @@ export class StandingRecords implements SessionRecords {
   }
 
   /** Finds the latest ended stretch whose tip is the current end of `conversation`, so another's-hand writes advance its `last` atomically and stay on tip without forking. */
-  async #tipEndedStretchId(seat: Seat, key: SessionKey, conversation: ConversationId, allEntries: readonly EntryRecord[], idxSnap: Readonly<JsonObject> | undefined): Promise<string | undefined> {
+  async #tipEndedStretch(seat: Seat, _key: SessionKey, conversation: ConversationId, allEntries: readonly EntryRecord[], idxSnap: Readonly<JsonObject> | undefined): Promise<{ id: string; snap: Readonly<JsonObject> } | undefined> {
     const stretchIds = Array.isArray(idxSnap?.["stretches"]) ? idxSnap["stretches"].filter((id): id is string => typeof id === "string") : [];
     for (let i = stretchIds.length - 1; i >= 0; i -= 1) {
       const id = stretchIds[i]!;
@@ -1207,7 +1237,7 @@ export class StandingRecords implements SessionRecords {
       const last = typeof snap["last"] === "number" ? snap["last"] : undefined;
       if (conv !== (conversation as number) || last === undefined) continue;
       const hasWorkAfter = allEntries.some((e) => (e.id as number) > last && (e.kind === "pi.assistant" || ownInput(e)));
-      if (!hasWorkAfter) return id;
+      if (!hasWorkAfter) return { id, snap };
       return undefined;
     }
     return undefined;
@@ -1629,7 +1659,10 @@ class StandingRecord implements SessionRecord {
       let isEarlierBuild = false;
       for (let at = base; at?.last !== undefined; at = at.base !== undefined ? byId.get(at.base) : undefined) {
         const range = entriesOfStretch(at).filter((entry) => entry.id > at.from && entry.id <= at.last!);
-        if (range.some((entry) => entry.kind === VIEW)) {
+        const lastReset = range.findLastIndex((entry) => entry.kind === ResetEntry.kind);
+        const lastView = range.findLastIndex((entry) => entry.kind === VIEW);
+        if (lastReset >= 0 && lastReset > lastView) break;
+        if (lastView >= 0 && lastView > lastReset) {
           isEarlierBuild = true;
           break;
         }
@@ -1640,8 +1673,10 @@ class StandingRecord implements SessionRecord {
       for (let at = base; at?.last !== undefined; at = at.base !== undefined ? byId.get(at.base) : undefined) {
         const { from, last } = at;
         const range = entriesOfStretch(at).filter((entry) => entry.id > from && entry.id <= last);
-        if (range.some((entry) => entry.kind === VIEW)) break;
-        if (at.givenBack === true || !range.some((entry) => entry.kind === "pi.assistant")) continue;
+        const lastReset = range.findLastIndex((entry) => entry.kind === ResetEntry.kind);
+        const lastView = range.findLastIndex((entry) => entry.kind === VIEW);
+        if (lastView >= 0 && lastView > lastReset) break;
+        if (at.givenBack === true || !range.some((entry) => entry.kind === "pi.assistant" || entry.kind === ResetEntry.kind)) continue;
         const end = range.at(-1);
         if (end !== undefined) {
           const h = await this.#conversation(seat, (at.conversation ?? (conversation as number)) as ConversationId);
@@ -2156,28 +2191,7 @@ class StandingRecord implements SessionRecord {
       const kept = isObject(entry.data) ? entry.data["kept"] : undefined;
       if (isObject(kept) && isObject(entry.data)) return keptState(entry.data as JsonObject, textsIn(entries));
     }
-    const doc = await seat.harness.snapshot(WINDOW, stretch.id, seat.own);
-    if (doc === undefined || doc["kept"] === undefined) return undefined;
-    const kept = doc["kept"];
-    if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch.id, "is not an object", doc);
-    const read = JSON.parse(JSON.stringify(kept)) as { things?: unknown };
-    // Each text named by its hash, read from its own document; one that cannot be read leaves its thing listed, and unreadable.
-    if (Array.isArray(read.things)) {
-      for (const thing of read.things) {
-        if (!isObject(thing) || typeof thing["textHash"] !== "string") continue;
-        const hash = thing["textHash"];
-        const text = await seat.harness.snapshot(TEXT, hash, seat.own).catch(() => undefined);
-        if (typeof text?.["text"] === "string") {
-          delete thing["textHash"];
-          thing["text"] = text["text"];
-        } else {
-          // It keeps naming its text: the window keeps the hash with it, and the next read of the store tries again.
-          thing["unreadable"] = true;
-          this.#log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session: this.session, stretch: stretch.id, hash });
-        }
-      }
-    }
-    return read as unknown as KeptWindow;
+    return readEarlierStretchKept(seat, stretch.id, this.#log, this.session);
   }
 
   async #lastEntry(seat: Seat, conv?: ConversationId): Promise<number> {
@@ -2198,7 +2212,7 @@ class StandingRecord implements SessionRecord {
 
   #index(value: Readonly<JsonObject> | undefined): IndexDoc {
     if (value === undefined) return { stretches: [], inbox: [], open: [] };
-    const { stretches, inbox, open, shownClosedScenes, hand, lastTidyAt } = value;
+    const { stretches, inbox, open, shownClosedScenes, hand, lastTidyAt, lastHandAt } = value;
     if (!isStrings(stretches) || !isStrings(inbox) || !isStrings(open)) throw new StandingRecordUnreadable(this.session, "index", this.key, "does not list its stretches, its inbox and its open items as ids", value);
     const parsedHand = Array.isArray(hand)
       ? hand.filter((item): item is HandNotice => isObject(item) && typeof item["id"] === "string" && typeof item["at"] === "number" && (item["kind"] === "let_go" || item["kind"] === "handoff"))
@@ -2210,6 +2224,7 @@ class StandingRecord implements SessionRecord {
       ...(isStrings(shownClosedScenes) && shownClosedScenes.length > 0 ? { shownClosedScenes: [...shownClosedScenes] } : {}),
       ...(parsedHand !== undefined && parsedHand.length > 0 ? { hand: parsedHand } : {}),
       ...(typeof lastTidyAt === "number" ? { lastTidyAt } : {}),
+      ...(typeof lastHandAt === "number" ? { lastHandAt } : {}),
     };
   }
 
@@ -2725,6 +2740,131 @@ function latestKeptOf(entries: readonly EntryRecord[], texts?: ReadonlyMap<strin
   return undefined;
 }
 
+/** Reads an earlier build's `rph.stretch-window` document and resolves each `textHash` from `rph.window-text`. */
+async function readEarlierStretchKept(seat: Seat, stretchId: string, log: Log, session: string): Promise<KeptWindow | undefined> {
+  const doc = await seat.harness.snapshot(WINDOW, stretchId, seat.own);
+  if (doc === undefined || doc["kept"] === undefined) return undefined;
+  const kept = doc["kept"];
+  if (!isObject(kept)) throw new StandingRecordUnreadable(session, "window", stretchId, "is not an object", doc);
+  const read = JSON.parse(JSON.stringify(kept)) as { things?: unknown };
+  // Each text named by its hash, read from its own document; one that cannot be read leaves its thing listed, and unreadable.
+  if (Array.isArray(read.things)) {
+    for (const thing of read.things) {
+      if (!isObject(thing) || typeof thing["textHash"] !== "string") continue;
+      const hash = thing["textHash"];
+      const text = await seat.harness.snapshot(TEXT, hash, seat.own).catch(() => undefined);
+      if (typeof text?.["text"] === "string") {
+        delete thing["textHash"];
+        thing["text"] = text["text"];
+      } else {
+        // It keeps naming its text: the window keeps the hash with it, and the next read of the store tries again.
+        thing["unreadable"] = true;
+        log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session, stretch: stretchId, hash });
+      }
+    }
+  }
+  return read as unknown as KeptWindow;
+}
+
+/** Returns the index in `entries` of the latest `rph.view` entry when no later `pi.reset` exists; `-1` otherwise. */
+function lastEarlierViewIndex(entries: readonly EntryRecord[]): number {
+  const lastView = entries.findLastIndex((entry) => entry.kind === VIEW);
+  if (lastView < 0) return -1;
+  const lastReset = entries.findLastIndex((entry) => entry.kind === ResetEntry.kind);
+  return lastView > lastReset ? lastView : -1;
+}
+
+/**
+ * On an un-reset earlier-build conversation (`lastView >= 0`), `handle.context()` includes raw
+ * entries from earlier stretches that Build 4 had already dropped in `rph.view`. Restricts the
+ * active context slice to entries referenced by `itemsOf(allEntries[lastView])`, any inline `{ m }`
+ * messages on that `rph.view` entry, and `natural(allEntries.slice(lastView + 1))`.
+ */
+function activeContextView(view: ContextView, allEntries: readonly EntryRecord[], lastView: number): Pick<ContextView, "entries" | "contributions"> {
+  if (lastView < 0) return view;
+  const viewEntry = allEntries[lastView]!;
+  const viewIndexById = new Map<number, number>();
+  view.entries.forEach((entry, idx) => viewIndexById.set(entry.id as number, idx));
+  const entryById = new Map<number, EntryRecord>();
+  for (const entry of allEntries) entryById.set(entry.id as number, entry);
+
+  const rawItems: Item[] = [...itemsOf(viewEntry), ...natural(allEntries.slice(lastView + 1)).map(({ item }) => item)];
+  const referencedIndices = new Map<number, Set<number>>();
+  const entryOrder: number[] = [];
+  const inlineMessages: Message[] = [];
+
+  for (const item of rawItems) {
+    if ("m" in item) {
+      inlineMessages.push(item.m);
+      continue;
+    }
+    let indices = referencedIndices.get(item.e);
+    if (indices === undefined) {
+      indices = new Set<number>();
+      referencedIndices.set(item.e, indices);
+      entryOrder.push(item.e);
+    }
+    indices.add(item.i);
+  }
+
+  const entries: EntryRecord[] = [];
+  const contributions: (readonly Message[])[] = [];
+  for (const id of entryOrder) {
+    const viewIdx = viewIndexById.get(id);
+    if (viewIdx !== undefined) {
+      const contrib = view.contributions[viewIdx] ?? [];
+      if (contrib.length > 0) {
+        entries.push(view.entries[viewIdx]!);
+        contributions.push(contrib);
+      }
+      continue;
+    }
+    const entry = entryById.get(id);
+    if (entry === undefined) continue;
+    const msgs: Message[] = [];
+    for (const i of [...(referencedIndices.get(id) ?? [])].sort((a, b) => a - b)) {
+      const msg = messageOf(entry, i);
+      if (msg !== undefined) msgs.push(msg);
+    }
+    if (msgs.length > 0) {
+      entries.push(entry);
+      contributions.push(msgs);
+    }
+  }
+
+  if (inlineMessages.length > 0) {
+    const viewIdx = viewIndexById.get(viewEntry.id as number);
+    const edited = viewIdx !== undefined ? (view.contributions[viewIdx] ?? []) : [];
+    entries.push(viewEntry);
+    contributions.push(edited.length > 0 ? edited : inlineMessages);
+  }
+
+  return { entries, contributions };
+}
+
+/** Sums `tokensOf` across all message contents in `activeView.contributions`. */
+function contextTokensOf(activeView: Pick<ContextView, "contributions">, ratio: number): number {
+  let total = 0;
+  for (const contrib of activeView.contributions) {
+    for (const msg of contrib) {
+      if (msg.role === "user") {
+        total += tokensOf(messageBodyText(msg), ratio);
+      } else if (msg.role === "toolResult") {
+        total += tokensOf(toolResultText(msg), ratio);
+      } else if (msg.role === "assistant") {
+        for (const part of msg.content) {
+          if (part.type === "text") total += tokensOf(part.text, ratio);
+          else if (part.type === "thinking") total += tokensOf(part.thinking, ratio);
+          else if (part.type === "toolCall") total += tokensOf(JSON.stringify(part.arguments ?? {}), ratio);
+        }
+      } else if (msg.role === "system") {
+        total += tokensOf(messageBodyText(msg), ratio);
+      }
+    }
+  }
+  return total;
+}
+
 interface CollectedItem {
   source: "call" | "slice";
   name: string;
@@ -2797,24 +2937,48 @@ function collectHeld(view: Pick<ContextView, "entries" | "contributions">, kept:
 
   // 2. Collect every handed / brought-back / work item tracked in `KeptWindow` that stands in Pi's live context.
   for (const saved of kept?.things ?? []) {
-    if (saved.state === "gone" || out.has(saved.name) || saved.at === undefined) continue;
-    let found: { entryId: EntryId; msgIndex: number; message: Message; contribution: readonly Message[]; body: string } | undefined;
-    for (let idx = 0; idx < view.entries.length && found === undefined; idx += 1) {
-      const entry = view.entries[idx]!;
-      const contrib = view.contributions[idx] ?? [];
-      for (let msgIndex = 0; msgIndex < contrib.length; msgIndex += 1) {
-        const msg = contrib[msgIndex]!;
-        if (msg.role !== "user") continue;
-        const body = messageBodyText(msg);
-        if (hashOf(body) !== saved.at.message) continue;
-        const slice = body.slice(saved.at.start, saved.at.end);
-        if (hashOf(slice) !== saved.at.hash) continue;
-        found = { entryId: entry.id, msgIndex, message: msg, contribution: contrib, body };
-        break;
+    if (saved.state === "gone" || out.has(saved.name)) continue;
+    let found: { entryId: EntryId; msgIndex: number; message: Message; contribution: readonly Message[]; body: string; at: NonNullable<KeptThing["at"]> } | undefined;
+    if (saved.at !== undefined) {
+      for (let idx = 0; idx < view.entries.length && found === undefined; idx += 1) {
+        const entry = view.entries[idx]!;
+        const contrib = view.contributions[idx] ?? [];
+        for (let msgIndex = 0; msgIndex < contrib.length; msgIndex += 1) {
+          const msg = contrib[msgIndex]!;
+          if (msg.role !== "user") continue;
+          const body = messageBodyText(msg);
+          if (hashOf(body) !== saved.at.message) continue;
+          const slice = body.slice(saved.at.start, saved.at.end);
+          if (hashOf(slice) !== saved.at.hash) continue;
+          found = { entryId: entry.id, msgIndex, message: msg, contribution: contrib, body, at: saved.at };
+          break;
+        }
+      }
+    } else if (saved.state === "carried" && saved.text !== undefined && saved.text.length > 0) {
+      for (let idx = 0; idx < view.entries.length && found === undefined; idx += 1) {
+        const entry = view.entries[idx]!;
+        const contrib = view.contributions[idx] ?? [];
+        for (let msgIndex = 0; msgIndex < contrib.length; msgIndex += 1) {
+          const msg = contrib[msgIndex]!;
+          if (msg.role !== "user") continue;
+          const body = messageBodyText(msg);
+          const start = body.indexOf(saved.text);
+          if (start < 0) continue;
+          const end = start + saved.text.length;
+          found = {
+            entryId: entry.id,
+            msgIndex,
+            message: msg,
+            contribution: contrib,
+            body,
+            at: { message: hashOf(body), start, end, hash: hashOf(saved.text) },
+          };
+          break;
+        }
       }
     }
     if (found === undefined) continue;
-    const currentSlice = found.body.slice(saved.at.start, saved.at.end);
+    const currentSlice = found.body.slice(found.at.start, found.at.end);
     const isLetGo = saved.state === "let_go";
     out.set(saved.name, {
       source: "slice",
@@ -2831,7 +2995,7 @@ function collectHeld(view: Pick<ContextView, "entries" | "contributions">, kept:
       msgIndex: found.msgIndex,
       message: found.message,
       contribution: found.contribution,
-      saved,
+      saved: saved.at !== undefined ? saved : { ...saved, at: found.at },
     });
   }
 

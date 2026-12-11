@@ -152,7 +152,7 @@ test("the cache lifetime, the sampling and the jobs at once: his over ours, his 
   });
   const read = await readOrder(loadGuidance(b.host.files, scope), "scribe", {}, { efforts: {} });
   const r = runsOn(read!.order, LIST);
-  expect(r.cacheRetention).toEqual({ value: "short", from: { by: "key", ours: true, source: { key: "cacheRetention", path: "@shipped/.agents/scribe/config.yml", level: "shipped", line: 1 } } });
+  expect(r.cacheRetention).toEqual({ value: "short", from: { by: "key", ours: true, source: { key: "cacheRetention", path: "@shipped/.agents/scribe/config.yml", level: "shipped", line: 1, value: "short" } } });
   expect(Object.fromEntries(Object.entries(r.sampling).map(([key, one]) => [key, [one.value, src(one.from)]]))).toEqual({ topP: [0.9, "his @global/.agents/scribe/config.yml:4 sampling.topP"] });
   expect(r.jobsAtOnce).toBeUndefined();
   expect(Object.fromEntries(Object.entries(r.limits).map(([key, one]) => [key, [one.value, src(one.from)]]))).toEqual({ calls: [4, "his @global/.agents/scribe/config.yml:8 limits.calls"], time: [null, "his agents/scribe/config.yml:7 limits.seconds"] });

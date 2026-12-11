@@ -66,17 +66,29 @@ export function storeCases(ctx: KitContext<"store">): void {
 
   test("a value survives a new instance over the same place", async () => {
     const place = await mkdtemp(join(tmpdir(), "rph-kit-store-"));
+    let first: Awaited<ReturnType<typeof ctx.make>> | undefined;
+    let second: Awaited<ReturnType<typeof ctx.make>> | undefined;
     try {
-      const first = await ctx.make(ctx.seed, place);
+      first = await ctx.make(ctx.seed, place);
       await first.store.set(ctx.scope, "kit/survives", { turn: "kit-turn-1", calls: 4 });
       await first.store.update(ctx.scope, "kit/count", () => 1);
       await first.close();
-      const second = await ctx.make(ctx.seed, place);
+      first = undefined;
+      second = await ctx.make(ctx.seed, place);
       expect(await second.store.get(ctx.scope, "kit/survives")).toEqual({ turn: "kit-turn-1", calls: 4 });
       expect(await second.store.get(ctx.scope, "kit/count")).toBe(1);
       await second.close();
+      second = undefined;
     } finally {
-      await rm(place, { recursive: true, force: true });
+      try {
+        await first?.close();
+      } finally {
+        try {
+          await second?.close();
+        } finally {
+          await rm(place, { recursive: true, force: true });
+        }
+      }
     }
   });
 
@@ -142,15 +154,27 @@ export function storeCases(ctx: KitContext<"store">): void {
 
   test("a job record survives a new instance over the same place", async () => {
     const place = await mkdtemp(join(tmpdir(), "rph-kit-jobs-"));
+    let first: Awaited<ReturnType<typeof ctx.make>> | undefined;
+    let second: Awaited<ReturnType<typeof ctx.make>> | undefined;
     try {
-      const first = await ctx.make(ctx.seed, place);
+      first = await ctx.make(ctx.seed, place);
       await first.store.jobs.set(ctx.scope, job("kit-chat-kept", "kit-kept", 5_000, { state: "running", usage: { ...NO_USAGE, calls: 2, input: 300 } }));
       await first.close();
-      const second = await ctx.make(ctx.seed, place);
+      first = undefined;
+      second = await ctx.make(ctx.seed, place);
       expect(await second.store.jobs.get(ctx.scope, "kit-kept")).toMatchObject({ state: "running", usage: { calls: 2, input: 300 } });
       await second.close();
+      second = undefined;
     } finally {
-      await rm(place, { recursive: true, force: true });
+      try {
+        await first?.close();
+      } finally {
+        try {
+          await second?.close();
+        } finally {
+          await rm(place, { recursive: true, force: true });
+        }
+      }
     }
   });
 }

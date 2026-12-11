@@ -69,6 +69,6 @@ test("a brief for an agent that plays nobody carries no such line", async () => 
 
   const [first] = s.models["character-model"]!.requests;
   const brief = textOf(first?.messages[1] ?? { content: "" });
-  expect(brief.startsWith("You are working for the lead on one turn of a roleplay.\n\n## Your task\n\nAnswer the knock.")).toBe(true);
+  expect(brief.startsWith("You are working for the one that started you, on one turn of a roleplay.\n\n## Your task\n\nAnswer the knock.")).toBe(true);
   expect(brief).not.toContain("You play");
 });

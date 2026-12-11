@@ -149,10 +149,10 @@ test("a piece woken by a say that did not wait fails before its input is laid wh
   expect(s.trace.of("stretch_began")).toHaveLength(0);
 });
 
-/** What a waiter is told of a piece whose work failed (`said_ended` in `.prompts/delegation.md`, with `failed` and nothing said). */
-const FAILED = "@keeper ended its work on your words without an answer: its work failed.";
+/** What a waiter is told of a piece whose work failed before its first request (`said_ended` in `.prompts/delegation.md`, with `failed`, `why`, and `back`, as 4.47 (d) specifies). */
+const failedLine = (why: string): string => `@keeper ended its work on your words without an answer: its work failed: ${why}. Your words are back in its inbox, and are taken up when it next works.`;
 
-test("the lead whose say waited on a piece whose run could not be made is told the line for a piece whose work failed, word for word, and nothing of its cause, which the piece's record keeps", async () => {
+test("the lead whose say waited on a piece whose run could not be made is told the line for a piece whose work failed with its cause and that its words are back in its inbox", async () => {
   const broken = { on: false };
   const s = await stage({
     durable: true,
@@ -171,14 +171,14 @@ test("the lead whose say waited on a piece whose run could not be made is told t
 
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
 
-  expect(ended(s, "say").map((one) => one.text)).toEqual([FAILED]);
+  expect(ended(s, "say").map((one) => one.text)).toEqual([failedLine(GONE)]);
   expect(await stretches(s, 2)).toEqual([
     ["failed", GONE],
     ["failed", GONE],
   ]);
 });
 
-test("the lead whose say waited on a piece whose agent could not be made is told the line for a piece whose work failed, word for word; the refusal is the piece's record's cause and its run's", async () => {
+test("the lead whose say waited on a piece whose agent could not be made is told the line for a piece whose work failed with its cause; the refusal is the piece's record's cause and its run's", async () => {
   const failing = { on: false };
   const s = await stage({
     durable: true,
@@ -200,11 +200,10 @@ test("the lead whose say waited on a piece whose agent could not be made is told
 
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
 
-  expect(ended(s, "say").map((one) => one.text)).toEqual([FAILED]);
   const failed = await stretches(s, 2);
   expect(failed.map(([status]) => status)).toEqual(["failed", "failed"]);
   const cause = failed[0]?.[1];
   expect(cause).toBeDefined();
   expect(cause).not.toBe("");
-  expect(ended(s, "say")[0]?.text).not.toContain(cause!);
+  expect(ended(s, "say").map((one) => one.text)).toEqual([failedLine(cause!)]);
 });

@@ -636,7 +636,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The runner of each stretch it caused while it works: the run's time reaches it, and `tool_use` runs as it. */
   const stretchRunners = new Map<string, AgentRunner>();
   // The count of the agents its teams start, the handles the sessions' pieces take in it, and the names its characters are told by: a stretch's own run's are the turn's it is tagged with while that turn's run is open, so the turn's `limits.turn.agents` counts what its pieces start and its lead finds what they took (agents at once stay the run's own).
-  const ownShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
+  const ownShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), playsUsers: new Map<string, boolean>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
   const sharedNow = (): typeof ownShared => turn()?.team ?? ownShared;
   const teamShared = {
     started: {
@@ -653,6 +653,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     },
     get names(): Map<string, string> {
       return sharedNow().names;
+    },
+    get playsUsers(): Map<string, boolean> {
+      return sharedNow().playsUsers;
     },
     stretches: ownShared.stretches,
   };
@@ -907,9 +910,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             },
             letGoWindow: (ctx, targetKey, items, actor, why) => standing.letGoWindow(ctx.scope.user, ctx.scope.chat ?? chat, targetKey, items, actor, why),
             handoffWindow: (ctx, targetKey, handoff, actor, why) => standing.handoffWindow(ctx.scope.user, ctx.scope.chat ?? chat, targetKey, handoff, actor, why),
-            pause: (at, targetKey) => core.hub.pauseSession(at.user, at.chat ?? chat, targetKey),
-            resume: (at, targetKey) => core.hub.letGoSession(at.user, at.chat ?? chat, targetKey),
-            stop: (at, targetKey) => core.hub.stopSession(at.user, at.chat ?? chat, targetKey),
+            pause: (at, targetKey) => core.hub.holdStanding(at.user, at.chat ?? chat, targetKey),
+            resume: (at, targetKey) => core.hub.releaseStanding(at.user, at.chat ?? chat, targetKey),
+            stop: (at, targetKey) => core.hub.stopStanding(at.user, at.chat ?? chat, targetKey),
           }),
         ]
       : []),

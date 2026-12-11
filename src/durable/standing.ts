@@ -1345,40 +1345,48 @@ class StandingRecord implements SessionRecord {
       const conv = await this.#ensureConversation(seat);
       const live = await seat.liveGeneration(conv, seat.own);
       // Inspect existing `notify` metadata before aborting so any `SAID_REPORTER` learns about retries (`retry`) or RPH's exact failure/limit status (`status`).
+      const byItem = new Map(items.map((one) => [one.data.id, one]));
       const retryNotifies = new Map<string, SubmissionNotify>();
+      const notified = new Set<string>();
+      const handleNotify = async (submissionId: SubmissionId, itemId: string): Promise<void> => {
+        if (notified.has(itemId)) return;
+        const sub = await seat.submitted(submissionId);
+        if (sub?.notify === undefined) return;
+        notified.add(itemId);
+        const re = byItem.get(itemId);
+        if (re?.wake === true) {
+          const nextKey = `${sub.notify.key}:r`;
+          retryNotifies.set(itemId, { taskId: sub.notify.taskId, key: nextKey });
+          await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
+        } else if (end !== undefined && (end.status === "failed" || end.status === "limit" || end.status === "stopped")) {
+          await seat.harness.signal(
+            sub.notify.taskId,
+            SAID_UPDATE,
+            sub.notify.key,
+            {
+              action: "status",
+              status: end.status,
+              words: end.words,
+              stretch: end.stretch,
+              ...(end.why !== undefined && end.why !== "" ? { why: end.why } : {}),
+              ...(end.back === true ? { back: true } : {}),
+            },
+            seat.own,
+          );
+        }
+      };
       if (live?.inputs[0] === runKey) {
         const placed = await seat.placedSaidOf(conv, live.inputs, seat.own);
-        const byItem = new Map(items.map((one) => [one.data.id, one]));
-        for (const one of placed) {
-          const sub = await seat.submitted(one.submissionId);
-          if (sub?.notify === undefined) continue;
-          const re = byItem.get(one.data.id);
-          if (re?.wake === true) {
-            const nextKey = `${sub.notify.key}:r`;
-            retryNotifies.set(one.data.id, { taskId: sub.notify.taskId, key: nextKey });
-            await seat.harness.signal(sub.notify.taskId, SAID_UPDATE, sub.notify.key, { action: "retry", nextKey }, seat.own);
-          } else if (end !== undefined && (end.status === "failed" || end.status === "limit" || end.status === "stopped")) {
-            await seat.harness.signal(
-              sub.notify.taskId,
-              SAID_UPDATE,
-              sub.notify.key,
-              {
-                action: "status",
-                status: end.status,
-                words: end.words,
-                stretch: end.stretch,
-                ...(end.why !== undefined && end.why !== "" ? { why: end.why } : {}),
-                ...(end.back === true ? { back: true } : {}),
-              },
-              seat.own,
-            );
-          }
-        }
+        for (const one of placed) await handleNotify(one.submissionId, one.data.id);
         await seat.harness.abortTask(live.taskId, seat.own);
         await seat.harness.waitForTask(live.taskId, seat.own);
       }
-      const existing = await seat.queuedSaid(conv, seat.own);
-      for (const one of existing) await seat.withdraw(one.submissionId);
+      const allQueued = await seat.queuedSaid(conv, seat.own);
+      for (const one of allQueued) {
+        if (byItem.has(one.data.id)) await handleNotify(one.submissionId, one.data.id);
+        await seat.withdraw(one.submissionId);
+      }
+      const existing = allQueued.filter((one) => !byItem.has(one.data.id));
       const toOmit = new Set<EntryId>(entryIds);
       if (end?.back === true && end.stretch !== "") {
         const stretchSnap = await seat.harness.snapshot(STRETCH, end.stretch, seat.own);
@@ -1627,12 +1635,27 @@ class StandingRecord implements SessionRecord {
       const liveNow = await seat.liveGeneration(conversation, seat.own);
 
       // Decide whether to continue on `conversation`, fork `baseConv` at `base.last`, or create a fresh conversation (4.90 Commit 9).
-      // EntryIds are global across the chat DB, so inspect entries strictly before `liveNow.first` rather than subtracting 1.
+      // EntryIds are global across the chat DB, so inspect active model context strictly before `liveNow.first` rather than raw entries (omitted `rph.said` entries and `rph.stretch` metadata from failed pre-input stretches carry no active model context).
       const beforeLive = liveNow?.first !== undefined ? entries.filter((e) => (e.id as number) < (liveNow.first as number)) : entries;
       const latestOnCurrentBeforeLive = (beforeLive.at(-1)?.id as number | undefined) ?? 0;
       const latestOnBase = (baseEntries.at(-1)?.id as number | undefined) ?? 0;
-      const baseIsTip = base !== undefined && base.last !== undefined && baseConv === conversation && replayed.length === 0 && (latestOnCurrentBeforeLive === base.last || latestOnBase === base.last);
-      const freshSessionEmpty = base === undefined && replayed.length === 0 && beforeLive.length === 0;
+      const currentCtx = await (await this.#conversation(seat, conversation)).context(seat.own);
+      const beforeLiveModel = currentCtx.entries.filter(
+        (e, idx) => (liveNow?.first === undefined || (e.id as number) < (liveNow.first as number)) && (currentCtx.contributions[idx]?.length ?? 0) > 0,
+      );
+      const latestModelBeforeLive = (beforeLiveModel.at(-1)?.id as number | undefined) ?? 0;
+      const baseModel =
+        base !== undefined && base.last !== undefined && baseConv === conversation
+          ? currentCtx.entries.filter((e, idx) => (e.id as number) <= base.last! && (currentCtx.contributions[idx]?.length ?? 0) > 0)
+          : [];
+      const latestModelAtBase = (baseModel.at(-1)?.id as number | undefined) ?? 0;
+      const baseIsTip =
+        base !== undefined &&
+        base.last !== undefined &&
+        baseConv === conversation &&
+        replayed.length === 0 &&
+        (latestOnCurrentBeforeLive === base.last || latestOnBase === base.last || (latestModelBeforeLive > 0 && latestModelBeforeLive === latestModelAtBase));
+      const freshSessionEmpty = base === undefined && replayed.length === 0 && beforeLiveModel.length === 0;
       const needsFork = !isEarlierBuild && !baseIsTip && !freshSessionEmpty;
 
       let targetConv: ConversationId = conversation;

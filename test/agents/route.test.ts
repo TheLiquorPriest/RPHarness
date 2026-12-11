@@ -60,7 +60,7 @@ function campfire(): { windows: SharedWindows; lines: string[] } {
     async say(_by: AgentRef | { owner: true }, name: string, text: string) {
       if (name !== "campfire") return { refused: "no_window", window: name };
       lines.push(text);
-      return { hear: ["character:c-12", "gm"] };
+      return { line: `l${lines.length}`, hear: ["character:c-12", "gm"], members: { owner: "@character:c-12", writers: ["@gm"], readers: [] } };
     },
     role: (_agent: AgentRef, name: string) => (name === "campfire" ? "writer" : undefined),
     async text() {
@@ -121,13 +121,13 @@ describe("calls that reach a standing session", () => {
     expect(spoke.map((event) => event.callId).sort()).toEqual(["d-1", "m-1", "s-1", "t-1"]);
   });
 
-  test("a question back is marked, words into a window never wake their speaker, a helper is refused a session and heard in its window, and speaks: narrows", async () => {
-    const fake = sessions((say) => (typeof say.to !== "string" ? { kind: "window", window: say.to.window, answers: [] } : { kind: "asked", by: say.to, words: "Which gate?" }));
+  test("a question back is marked, words into a window never wake their speaker, a helper speaks to sessions its speaks: allows and is heard in its window, and speaks: narrows", async () => {
+    const fake = sessions((say) => (typeof say.to !== "string" ? { kind: "window", window: say.to.window, answers: [] } : say.wait ? { kind: "asked", by: say.to, words: "Which gate?" } : { kind: "given", item: "i-2", became: "woken" }));
     const room = campfire();
     const s = (open = await stage({
       files: {
         ".agents/lead.md": ["---", "name: lead", "description: Fixture lead.", "model: lead-model", "tools: [delegate, say]", "reads: []", "given: []", 'speaks: ["@character:*", campfire]', "---", "Fixture lead.", ""].join("\n"),
-        ".agents/scout.md": definition("scout", { model: "scout-model", tools: ["say"] }, "Fixture scout."),
+        ".agents/scout.md": ["---", "name: scout", "description: Fixture scout.", "model: scout-model", "tools: [say]", "reads: []", "given: []", 'speaks: ["@character:*", campfire]', "---", "Fixture scout.", ""].join("\n"),
         ".agents/character.md": CHARACTER,
         ".agents/gm.md": GM,
       },
@@ -145,7 +145,16 @@ describe("calls that reach a standing session", () => {
           },
           { pieces: [{ text: "Done." }] },
         ],
-        "scout-model": [{ pieces: [{ call: "say", args: { to: "@character:Mara", text: "Psst." }, id: "h-1" }, { call: "say", args: { to: "campfire", text: "I see smoke." }, id: "h-2" }] }, { pieces: [{ text: "Reported." }] }],
+        "scout-model": [
+          {
+            pieces: [
+              { call: "say", args: { to: "@character:Mara", text: "Psst." }, id: "h-1" },
+              { call: "say", args: { to: "@author", text: "Not allowed from scout." }, id: "h-2" },
+              { call: "say", args: { to: "campfire", text: "I see smoke.", wake: false }, id: "h-3" },
+            ],
+          },
+          { pieces: [{ text: "Reported." }] },
+        ],
         "char-model": [],
         "gm-model": [],
       },
@@ -161,11 +170,13 @@ describe("calls that reach a standing session", () => {
     // `speaks:` names no @author.
     expect(textOf(lead[2] ?? { content: "" })).toContain("You do not speak to @author");
     expect(fake.said.some((one) => one.to === "author")).toBe(false);
-    // The scout, a one-off helper, is refused Mara's session and heard in its window, as a payload.
+    // Under 4.47 (f), the scout helper reaches Mara's session (allowed by `speaks:`), is refused @author, and lands its non-waking line in campfire without waking anyone.
     const scout = toolResults(s.models["scout-model"]?.requests[1]?.messages ?? []);
-    expect(scout[0]).toContain("speak only into the shared windows");
+    expect(scout[0]).toContain("@character:c-12 has your words.");
+    expect(scout[1]).toContain("You do not speak to @author");
+    expect(scout[2]).toContain("Your words are in campfire (l2); no member was woken by them.");
+    expect(fake.said.find((one) => one.text === "Psst.")).toMatchObject({ to: "character:c-12", from: { helper: expect.objectContaining({ definition: "scout" }) } });
     expect(room.lines).toEqual(["Speak, each of you.", "I see smoke."]);
-    expect(intoWindow[1]?.from).toEqual({ helper: expect.objectContaining({ definition: "scout" }) });
-    expect(intoWindow[1]?.wake).toBe(false);
+    expect(intoWindow).toHaveLength(1);
   });
 });

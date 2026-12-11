@@ -397,10 +397,10 @@ test("a search that finds a tool of a family whose guide the agent does not hold
   expect({ asks: ASKS.test(said), unfilled: said.includes("{{") }).toEqual({ asks: false, unfilled: false });
 });
 
-test("a sub-agent's question is shown with what it looked up before asking, only when it said something", async () => {
+test("a sub-agent's question is shown with what it says it already knows, only when it said something", async () => {
   const part = await template("question");
-  expect(part.render({ agent: "gm-1", question: "Which quay?", searched: "Two quays." }).text.trim()).toBe("gm-1 stopped to ask before going on:\n\nWhich quay?\n\nWhat it looked up before asking:\n\nTwo quays.");
-  expect(part.render({ agent: "gm-1", question: "Which quay?" }).text).not.toContain("looked up");
+  expect(part.render({ agent: "gm-1", question: "Which quay?", searched: "Two quays." }).text.trim()).toBe("gm-1 stopped to ask before going on:\n\nWhich quay?\n\nWhat it says it already knows:\n\nTwo quays.");
+  expect(part.render({ agent: "gm-1", question: "Which quay?" }).text).not.toContain("already knows");
 });
 
 test("what an agent is given is laid out under its name; given again on a continue, it is only what changed, under a heading that says so", async () => {

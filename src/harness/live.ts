@@ -250,18 +250,33 @@ export class LiveHub implements LiveApi {
     return await live.standing.tellWindow(user, chat, to, life, said.hear, words, { ...options, ...(said.weighty === true ? { weighty: true as const } : {}) });
   }
 
-  async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
+  /** Internal standing-session hold shared by `pauseSession` and the `session` tool. */
+  async holdStanding(user: string, chat: string, key: string): Promise<boolean> {
     const paused = this.#live?.standing.pause(user, chat, key) ?? false;
     if (paused) await this.#keep(user, sessionHoldKey(chat, key), true);
     if (paused) await this.#live?.holdsChanged?.(user, { chat, standing: key });
     return paused;
   }
 
-  async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
+  /** Internal standing-session release shared by `letGoSession` and the `session` tool. */
+  async releaseStanding(user: string, chat: string, key: string): Promise<boolean> {
     const freed = this.#live?.standing.letGo(user, chat, key) ?? false;
     if (freed) await this.#keep(user, sessionHoldKey(chat, key), false);
     if (freed) await this.#live?.holdsChanged?.(user, { chat, standing: key });
     return freed;
+  }
+
+  /** Internal standing-session stop shared by `stopSession` and the `session` tool. */
+  async stopStanding(user: string, chat: string, key: string): Promise<boolean> {
+    return (await this.#live?.standing.stop(user, chat, key)) ?? false;
+  }
+
+  async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
+    return this.holdStanding(user, chat, key);
+  }
+
+  async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
+    return this.releaseStanding(user, chat, key);
   }
 
   /** A run's hold changed: what waits on its database names it so. */
@@ -271,7 +286,7 @@ export class LiveHub implements LiveApi {
   }
 
   async stopSession(user: string, chat: string, key: string): Promise<boolean> {
-    return (await this.#live?.standing.stop(user, chat, key)) ?? false;
+    return this.stopStanding(user, chat, key);
   }
 
   async pauseTurn(user: string, chat: string, turn: string): Promise<boolean> {

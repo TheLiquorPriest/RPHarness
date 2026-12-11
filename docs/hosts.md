@@ -595,7 +595,7 @@ has Pi's optional `listFiles`, which the cases then check too. The folder host r
 
 Tell it what you give of the optional ports (`KitGives`): `standing` (your `durable` port), `line`
 (`chat.line`, with your factory's `plays`), `source`, `played` and `windows` (`Places.windows`). A
-case that needs what you do not declare is skipped, its name ending `(not asked: …)` with what it
+case that needs what you do not declare is skipped, its name ending `(skipped: not asked: …)` with what it
 wants, and counted among the skips. A host that gives one of them without declaring it, or declares
 one it does not give, fails the case "the host gives the optional ports its run of the kit
 declares"; giving `durable` is giving standing sessions, since the harness runs them on any host that

@@ -74,7 +74,7 @@ test("a key under a name that moved is said as he wrote it, in the file of the n
       "config.yml",
       4,
       "agents.scribe",
-      "`agents.scribe` is set here, where it is no longer read. Written as ~ it took back what your farther levels set there. In the agents' own files that is `connection`, `cacheRetention`, `as.job.profile`, `jobs.atOnce`, `limits` and `sampling` in `scribe/config.yml`; `skills` in `scribe/skills.yml`, each set to `~` at this level.",
+      "`agents.scribe` is set here, where it is no longer read. Written as ~ it took back what your farther levels set there. In the agents' own files that is `connection`, `cacheRetention`, `deferred`, `as.job.profile`, `jobs.atOnce`, `limits` and `sampling` in `scribe/config.yml`; `skills` in `scribe/skills.yml`, each set to `~` at this level.",
     ],
     ["config.yml", 6, "agents.keeper.jobs", "`agents.keeper.jobs` is set here, where it is no longer read. Written as ~ it took back what your farther levels set there. In the agents' own files that is `as.job.profile` and `jobs.atOnce` in `keeper/config.yml`, each set to `~` at this level."],
     ["config.yml", 7, "agents.keeper.wick", "`agents.keeper.wick` is set here, where it is no longer read, and it never was a setting."],
@@ -90,6 +90,7 @@ test("a key under a name that moved is said as he wrote it, in the file of the n
     places: [
       { file: "scribe/config.yml", key: "connection", value: null },
       { file: "scribe/config.yml", key: "cacheRetention", value: null },
+      { file: "scribe/config.yml", key: "deferred", value: null },
       { file: "scribe/skills.yml", key: "skills", value: null },
       { file: "scribe/config.yml", key: "as.job.profile", value: null },
       { file: "scribe/config.yml", key: "jobs.atOnce", value: null },
@@ -139,7 +140,7 @@ test("agents written as no mapping says the model line only where a farther leve
   const wholeAgent = level("global", "@global/config.yml", "agents:\n  scribe: ~\n");
   const modelOnly = level("global", "@global/config.yml", 'agents:\n  scribe:\n    model: "own-model"\n');
   expect(report([wholeAgent, chat]).at(-1)?.[3]).toBe(
-    "`agents` is set here, where it is no longer read. Written as ~ it took back everything your farther levels set under it. In the agents' own files that is `connection`, `cacheRetention`, `as.job.profile`, `jobs.atOnce`, `limits` and `sampling` in `scribe/config.yml`; `skills` in `scribe/skills.yml`, each set to `~` at this level.",
+    "`agents` is set here, where it is no longer read. Written as ~ it took back everything your farther levels set under it. In the agents' own files that is `connection`, `cacheRetention`, `deferred`, `as.job.profile`, `jobs.atOnce`, `limits` and `sampling` in `scribe/config.yml`; `skills` in `scribe/skills.yml`, each set to `~` at this level.",
   );
   expect(report([modelOnly, chat]).at(-1)?.[3]).toBe(
     "`agents` is set here, where it is no longer read. Written as ~ it took back everything your farther levels set under it. An agent's model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",

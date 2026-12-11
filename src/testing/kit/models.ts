@@ -86,17 +86,29 @@ export function modelCases(ctx: KitContext<"models">): void {
 
   test("both documents survive a new instance over the same place", async () => {
     const place = await mkdtemp(join(tmpdir(), "rph-kit-models-"));
+    let first: Awaited<ReturnType<typeof ctx.make>> | undefined;
+    let second: Awaited<ReturnType<typeof ctx.make>> | undefined;
     try {
-      const first = await ctx.make(ctx.seed, place);
+      first = await ctx.make(ctx.seed, place);
       await first.models.saveConnections(user, CONNECTIONS);
       await first.models.saveSecrets(user, SECRETS);
       await first.close();
-      const second = await ctx.make(ctx.seed, place);
+      first = undefined;
+      second = await ctx.make(ctx.seed, place);
       expect(await second.models.loadConnections(user)).toEqual(CONNECTIONS);
       expect(await second.models.loadSecrets(user)).toEqual(SECRETS);
       await second.close();
+      second = undefined;
     } finally {
-      await rm(place, { recursive: true, force: true });
+      try {
+        await first?.close();
+      } finally {
+        try {
+          await second?.close();
+        } finally {
+          await rm(place, { recursive: true, force: true });
+        }
+      }
     }
   });
 }

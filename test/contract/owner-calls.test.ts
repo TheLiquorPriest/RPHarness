@@ -20,7 +20,7 @@ const SRC = join(import.meta.dir, "..", "..", "src");
 /** The one place a press may come from inside RPH: the folder host's command line. */
 const COMMAND_LINE = /^src\/hosts\/folder\/(command|cli)/;
 /** The kit's play parts stand in for the owner, as the command line does: they play his own words to a session, which the contract asks a host to carry. */
-const KIT_PLAY: Record<string, true> = { "src/testing/kit/standing.ts": true, "src/testing/kit/say.ts": true, "src/testing/kit/windows.ts": true, "src/testing/kit/approvals.ts": true };
+const KIT_PLAY: Record<string, true> = { "src/testing/kit/standing.ts": true, "src/testing/kit/say.ts": true, "src/testing/kit/windows.ts": true, "src/testing/kit/approvals.ts": true, "src/testing/kit/waits.ts": true };
 /** The names a harness member is held under in RPH's own source: the live view's hub too. */
 const HELD_AS: Record<string, string[]> = { live: ["live", "hub"], jobs: ["jobs"], sessions: ["sessions"], definitions: ["definitions"] };
 

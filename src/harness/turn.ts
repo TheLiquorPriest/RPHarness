@@ -392,7 +392,7 @@ export interface OpenTurn {
   /** Settles once a view of it being written at `path` is. */
   written(path: string): Promise<void>;
   /** The agents its runs start (`limits.turn.agents`, counted with its own), the handles the sessions' pieces take in it, and the name each character is told by. */
-  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string>; stretches: Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }> };
+  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string>; playsUsers: Map<string, boolean>; stretches: Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }> };
   /** Its reply's tools' work. */
   readonly reply: Omit<ReplyWork, "write" | "release"> & {
     write(call: WriteCall, ctx: ToolCtx, callerWindow?: (name: string) => string | undefined): Promise<LoopToolResult>;
@@ -477,7 +477,7 @@ export class Turn {
   /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
   #shared: SharedWindows | undefined;
   /** The count of the agents the turn's runs start, the handles the sessions' pieces take in it, and the names its characters are told by: its own team's and every team of a piece tagged with it while its run is open. */
-  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
+  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>(), playsUsers: new Map<string, boolean>(), stretches: new Map<string, { key: SessionKey; woke?: import("../standing/api").StretchInput["woke"] }>() };
   /** Its run is open: the pieces tagged with it are given what it lends them (`open`). Shut as what its runs spent is written. */
   #open = true;
   /** What it lends the pieces tagged with it while its run is open, made once. */
@@ -720,7 +720,7 @@ export class Turn {
       written: async (path) => {
         await this.#views?.written(path);
       },
-      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names, stretches: this.#teamShared.stretches },
+      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names, playsUsers: this.#teamShared.playsUsers, stretches: this.#teamShared.stretches },
       reply: { write: (call, ctx, callerWindow) => this.#write(call, ctx, callerWindow), edit: (call, ctx) => this.#editPart(call, ctx), release: (call, ctx, trace) => this.#releaseReply(call, ctx, trace), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
@@ -1462,7 +1462,11 @@ export class Turn {
     this.#leadOn = { connection: leadOn.label, model: model.model.id, ...(model.asked !== undefined ? { effort: model.asked } : {}) };
     this.#inPlay = turnBefore !== undefined && model.cacheLong !== undefined && turnAt - turnBefore <= model.cacheLong;
     // The tools as the block declared them when it was made, each as it was declared then: one the host has withdrawn since stays declared and answers that it is gone (§6.8).
-    await this.#unregistered(req.lead, opening.tools.filter((name) => !Object.hasOwn(opening.declared, name)), "Tools the lead's definition lists are registered by nobody; it holds the rest.");
+    await this.#unregistered(
+      req.lead,
+      definition.tools.filter((name) => !Object.hasOwn(opening.declared, name) && !registry.has(name)),
+      "Tools the lead's definition lists are registered by nobody; it holds the rest.",
+    );
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");
     const declared = held.tools;
@@ -2385,9 +2389,9 @@ export class Turn {
         },
         letGoWindow: (ctx, targetKey, items, actor, why) => this.#c.standing.letGoWindow(ctx.scope.user, ctx.scope.chat ?? this.scope.chat, targetKey, items, actor, why),
         handoffWindow: (ctx, targetKey, handoff, actor, why) => this.#c.standing.handoffWindow(ctx.scope.user, ctx.scope.chat ?? this.scope.chat, targetKey, handoff, actor, why),
-        pause: (scope, targetKey) => this.#c.hub.pauseSession(scope.user, scope.chat ?? this.scope.chat, targetKey),
-        resume: (scope, targetKey) => this.#c.hub.letGoSession(scope.user, scope.chat ?? this.scope.chat, targetKey),
-        stop: (scope, targetKey) => this.#c.hub.stopSession(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        pause: (scope, targetKey) => this.#c.hub.holdStanding(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        resume: (scope, targetKey) => this.#c.hub.releaseStanding(scope.user, scope.chat ?? this.scope.chat, targetKey),
+        stop: (scope, targetKey) => this.#c.hub.stopStanding(scope.user, scope.chat ?? this.scope.chat, targetKey),
       },
     });
   }

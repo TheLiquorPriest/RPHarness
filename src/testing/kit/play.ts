@@ -155,129 +155,149 @@ export type KitScripts = Partial<Record<string, Answer[]>>;
 export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<KitPlay> {
   const seed = await kitPlaySeed();
   const place = await mkdtemp(join(tmpdir(), "rph-kit-play-"));
-  const records: TraceRecord[] = [];
-  const waiting: { matches: (record: TraceRecord) => boolean; done: () => void }[] = [];
-  const holding: { holds: () => boolean; done: () => void }[] = [];
-  const check = (): void => {
-    for (const h of holding.splice(0)) {
-      if (h.holds()) h.done();
-      else holding.push(h);
+  let host: KitHost | undefined;
+  let harness: ReturnType<typeof createHarness> | undefined;
+  try {
+    const records: TraceRecord[] = [];
+    const waiting: { matches: (record: TraceRecord) => boolean; done: () => void }[] = [];
+    const holding: { holds: () => boolean; done: () => void }[] = [];
+    const check = (): void => {
+      for (const h of holding.splice(0)) {
+        if (h.holds()) h.done();
+        else holding.push(h);
+      }
+    };
+    const played: KitPlay["played"] = [];
+    const questions: KitPlay["questions"] = { asked: [], settled: [] };
+    const models: Record<string, ScriptedModel> = {};
+    for (const d of KIT_DEFINITIONS) {
+      const name = /^name: (.+)$/m.exec(d.text)?.[1] ?? "";
+      models[name] = scriptedModel(scripts[name] ?? [], { contextWindow: 64_000, maxTokens: 4_000 });
     }
-  };
-  const played: KitPlay["played"] = [];
-  const questions: KitPlay["questions"] = { asked: [], settled: [] };
-  const models: Record<string, ScriptedModel> = {};
-  for (const d of KIT_DEFINITIONS) {
-    const name = /^name: (.+)$/m.exec(d.text)?.[1] ?? "";
-    models[name] = scriptedModel(scripts[name] ?? [], { contextWindow: 64_000, maxTokens: 4_000 });
-  }
-  const source = scriptedSource(models, seed.scope.user);
+    const source = scriptedSource(models, seed.scope.user);
 
-  const over = (host: KitHost): Environment => {
-    const env = host.env;
-    const names: NamesPort | undefined =
-      env.names === undefined
-        ? undefined
-        : {
-            agent: (scope, agent, nth) => env.names!.agent(scope, agent, nth),
-            ...(env.names.played !== undefined
-              ? {
-                  played: (scope, plays, definition) => {
-                    played.push({ plays, ...(definition !== undefined ? { definition } : {}) });
-                    return env.names!.played!(scope, plays, definition);
-                  },
-                }
-              : {}),
-            ...(env.names.near !== undefined ? { near: (scope, definition, name) => env.names!.near!(scope, definition, name) } : {}),
-          };
-    const asks = env.approvals;
-    const approvals: ApprovalsPort | undefined =
-      asks === undefined
-        ? undefined
-        : {
-            permission: (scope, lane) => asks.permission(scope, lane),
-            asked: async (scope, ask) => (questions.asked.push(ask), check(), asks.asked(scope, ask)),
-            settled: async (scope, id, how) => (questions.settled.push([id, how]), check(), asks.settled(scope, id, how)),
-          };
-    return {
-      ...env,
-      ...(names !== undefined ? { names } : {}),
-      ...(approvals !== undefined ? { approvals } : {}),
-      trace: {
-        event(record) {
-          records.push(record);
-          env.trace.event(record);
-          for (const w of waiting.splice(0)) {
-            if (w.matches(record)) w.done();
-            else waiting.push(w);
-          }
-          check();
+    const over = (host: KitHost): Environment => {
+      const env = host.env;
+      const names: NamesPort | undefined =
+        env.names === undefined
+          ? undefined
+          : {
+              agent: (scope, agent, nth) => env.names!.agent(scope, agent, nth),
+              ...(env.names.played !== undefined
+                ? {
+                    played: (scope, plays, definition) => {
+                      played.push({ plays, ...(definition !== undefined ? { definition } : {}) });
+                      return env.names!.played!(scope, plays, definition);
+                    },
+                  }
+                : {}),
+              ...(env.names.near !== undefined ? { near: (scope, definition, name) => env.names!.near!(scope, definition, name) } : {}),
+            };
+      const asks = env.approvals;
+      const approvals: ApprovalsPort | undefined =
+        asks === undefined
+          ? undefined
+          : {
+              permission: (scope, lane) => asks.permission(scope, lane),
+              asked: async (scope, ask) => (questions.asked.push(ask), check(), asks.asked(scope, ask)),
+              settled: async (scope, id, how) => (questions.settled.push([id, how]), check(), asks.settled(scope, id, how)),
+            };
+      return {
+        ...env,
+        ...(names !== undefined ? { names } : {}),
+        ...(approvals !== undefined ? { approvals } : {}),
+        trace: {
+          event(record) {
+            records.push(record);
+            env.trace.event(record);
+            for (const w of waiting.splice(0)) {
+              if (w.matches(record)) w.done();
+              else waiting.push(w);
+            }
+            check();
+          },
+          delta: (delta) => env.trace.delta(delta),
+          flush: () => env.trace.flush(),
         },
-        delta: (delta) => env.trace.delta(delta),
-        flush: () => env.trace.flush(),
+      };
+    };
+
+    host = await make(seed, place);
+    harness = createHarness(over(host), { models: source });
+    let activeHost = host;
+    let activeHarness = harness;
+    let closed: Promise<void> | undefined;
+    const scope = { ...seed.scope, turn: "kit-play-1" };
+    const play: KitPlay = {
+      host: activeHost,
+      place,
+      questions,
+      harness: activeHarness,
+      scope,
+      models,
+      records,
+      played,
+      of: <K extends TraceEvent["kind"]>(kind: K) => records.filter((r): r is Of<K> => r.event.kind === kind),
+      seen(matches) {
+        if (records.some(matches)) return Promise.resolve();
+        const { promise, resolve } = Promise.withResolvers<void>();
+        waiting.push({ matches, done: resolve });
+        return promise;
+      },
+      until(holds) {
+        if (holds()) return Promise.resolve();
+        const { promise, resolve } = Promise.withResolvers<void>();
+        holding.push({ holds, done: resolve });
+        return promise;
+      },
+      async turn(turn, lead, parent, signal) {
+        const at = { ...scope, turn };
+        await activeHost.plays?.turn(at, PROMPT, parent);
+        return activeHarness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [] }, SINK, signal ?? new AbortController().signal);
+      },
+      async resume(turn, lead, parent, signal) {
+        const at = { ...scope, turn };
+        return activeHarness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [], resume: {} }, SINK, signal ?? new AbortController().signal);
+      },
+      async left(turn) {
+        const at = { ...scope, turn };
+        await activeHost.plays?.left(at);
+        await activeHarness.turnLeft(at);
+      },
+      async restart() {
+        await activeHarness.close();
+        await activeHost.close();
+        activeHost = play.host = await make(seed, place);
+        activeHarness = play.harness = createHarness(over(activeHost), { models: source });
+      },
+      close() {
+        closed ??= (async () => {
+          try {
+            await activeHarness.close();
+          } finally {
+            try {
+              await activeHost.close();
+            } finally {
+              await rm(place, { recursive: true, force: true });
+            }
+          }
+        })();
+        return closed;
       },
     };
-  };
-
-  let host = await make(seed, place);
-  let harness = createHarness(over(host), { models: source });
-  let closed: Promise<void> | undefined;
-  const scope = { ...seed.scope, turn: "kit-play-1" };
-  const play: KitPlay = {
-    host,
-    place,
-    questions,
-    harness,
-    scope,
-    models,
-    records,
-    played,
-    of: <K extends TraceEvent["kind"]>(kind: K) => records.filter((r): r is Of<K> => r.event.kind === kind),
-    seen(matches) {
-      if (records.some(matches)) return Promise.resolve();
-      const { promise, resolve } = Promise.withResolvers<void>();
-      waiting.push({ matches, done: resolve });
-      return promise;
-    },
-    until(holds) {
-      if (holds()) return Promise.resolve();
-      const { promise, resolve } = Promise.withResolvers<void>();
-      holding.push({ holds, done: resolve });
-      return promise;
-    },
-    async turn(turn, lead, parent, signal) {
-      const at = { ...scope, turn };
-      await host.plays?.turn(at, PROMPT, parent);
-      return harness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [] }, SINK, signal ?? new AbortController().signal);
-    },
-    async resume(turn, lead, parent, signal) {
-      const at = { ...scope, turn };
-      return harness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [], resume: {} }, SINK, signal ?? new AbortController().signal);
-    },
-    async left(turn) {
-      const at = { ...scope, turn };
-      await host.plays?.left(at);
-      await harness.turnLeft(at);
-    },
-    async restart() {
-      await harness.close();
-      await host.close();
-      host = play.host = await make(seed, place);
-      harness = play.harness = createHarness(over(host), { models: source });
-    },
-    close() {
-      closed ??= (async () => {
-        try {
-          await harness.close();
-          await host.close();
-        } finally {
-          await rm(place, { recursive: true, force: true });
-        }
-      })();
-      return closed;
-    },
-  };
-  return play;
+    return play;
+  } catch (error) {
+    try {
+      await harness?.close();
+    } finally {
+      try {
+        await host?.close();
+      } finally {
+        await rm(place, { recursive: true, force: true });
+      }
+    }
+    throw error;
+  }
 }
 
 /** A case played on its own host, closed whatever becomes of it. */
@@ -309,7 +329,7 @@ const PORT_NAMES: Record<keyof KitGives, string> = {
 export function caseNeeding(gives: KitGives, needs: readonly (keyof KitGives)[], name: string, body: () => Promise<void>, timeout = 30_000): void {
   const lacking = needs.filter((n) => gives[n] === undefined);
   if (lacking.length === 0) test(name, body, timeout);
-  else test.skip(`${name} (not asked: the host's run of the kit does not declare ${lacking.map((n) => PORT_NAMES[n]).join(" or ")})`, body);
+  else test.skip(`${name} (skipped: not asked: the host's run of the kit does not declare ${lacking.map((n) => PORT_NAMES[n]).join(" or ")})`, body);
 }
 
 /**
@@ -323,8 +343,9 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
   test("the host gives the optional ports its run of the kit declares, and none it does not", async () => {
     const seed = await kitPlaySeed();
     const place = await mkdtemp(join(tmpdir(), "rph-kit-gives-"));
-    const host = await make(seed, place);
+    let host: KitHost | undefined;
     try {
+      host = await make(seed, place);
       const env = host.env;
       const places = await env.files.places(seed.scope);
       const given = {
@@ -340,8 +361,11 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
       expect(given).toEqual(declared);
       if (gives.line === true) expect(host.plays).toBeDefined();
     } finally {
-      await host.close();
-      await rm(place, { recursive: true, force: true });
+      try {
+        await host?.close();
+      } finally {
+        await rm(place, { recursive: true, force: true });
+      }
     }
   });
 

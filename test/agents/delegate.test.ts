@@ -56,7 +56,7 @@ describe("delegate", () => {
     const system = first.messages[0];
     expect(system?.role).toBe("system");
     expect(textOf(system ?? { content: "" })).toContain("Fixture GM: rule on what you are asked");
-    expect(textOf(system ?? { content: "" })).toContain("# Do not fill gaps on your own");
+    expect(textOf(system ?? { content: "" })).toContain("# Improvising");
     expect(textOf(system ?? { content: "" })).not.toContain("Fixture lead");
     // The brief in its frame, then both attachments whole, in the order named; none of the lead's conversation.
     expect(first.messages).toHaveLength(2);

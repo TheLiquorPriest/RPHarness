@@ -38,14 +38,14 @@ test("definitions.list gives each definition's resolved connection, model and ef
   const listed = await s.harness.definitions.list(request("t1").scope);
   const runsOn = Object.fromEntries(listed.filter((d) => ["lead", "scribe", "keeper", "drifter", "climber"].includes(d.name)).map((d) => [d.name, d.runsOn]));
   /** A key a whole file's header sets, at its line: ours, as the order reads a whole file. */
-  const header = (name: string, key: string, line: number) => ({ by: "key" as const, ours: true, source: { key, level: "global" as const, line, path: `@global/.agents/${name}.md` } });
+  const header = (name: string, key: string, line: number, value: string) => ({ by: "key" as const, ours: true, source: { key, level: "global" as const, line, path: `@global/.agents/${name}.md`, value } });
   expect(runsOn).toEqual({
-    lead: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "low", sent: "low", from: { connection: header("lead", "connection", 4), model: { by: "connection" }, effort: header("lead", "effort", 5) }, profile: null },
+    lead: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "low", sent: "low", from: { connection: header("lead", "connection", 4, "Floor"), model: { by: "connection" }, effort: header("lead", "effort", 5, "low") }, profile: null },
     scribe: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "high", sent: "high", from: { connection: { by: "default" }, model: { by: "connection" }, effort: { by: "connection" } }, profile: null },
-    keeper: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "medium", sent: "medium", from: { connection: header("keeper", "connection", 4), model: { by: "connection" }, effort: { by: "connection" } }, profile: null },
-    drifter: { connection: null, model: null, effort: "high", sent: null, from: { connection: header("drifter", "connection", 4), model: { by: "connection" }, effort: header("drifter", "effort", 5) }, profile: null },
+    keeper: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "medium", sent: "medium", from: { connection: header("keeper", "connection", 4, "Floor"), model: { by: "connection" }, effort: { by: "connection" } }, profile: null },
+    drifter: { connection: null, model: null, effort: "high", sent: null, from: { connection: header("drifter", "connection", 4, "Gone"), model: { by: "connection" }, effort: header("drifter", "effort", 5, "high") }, profile: null },
     // Set to max, on a model with no level so high: it is sent the nearest it has.
-    climber: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "max", sent: "high", from: { connection: { by: "default" }, model: { by: "connection" }, effort: header("climber", "effort", 4) }, profile: null },
+    climber: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "max", sent: "high", from: { connection: { by: "default" }, model: { by: "connection" }, effort: header("climber", "effort", 4, "max") }, profile: null },
   });
   // Every definition listed says what it runs on.
   for (const d of listed) expect({ name: d.name, runsOn: d.runsOn !== undefined }).toEqual({ name: d.name, runsOn: true });

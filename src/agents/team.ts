@@ -249,7 +249,7 @@ export interface TeamDeps {
    * `plays` carries (`names`), which `stretch` adds to: what the stretch starts that plays the same is
    * told the same name, and the host is asked by the id. None: the team counts and lines up its own.
    */
-  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string>; stretches?: Map<string, { key: SessionKey; woke?: StretchInput["woke"] }> };
+  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string>; playsUsers?: Map<string, boolean>; stretches?: Map<string, { key: SessionKey; woke?: StretchInput["woke"]; loops?: TeamLoops }> };
   /** The standing session whose stretch the team's run works for (a stretch's team): its helpers' calls are that session's, so its own pieces of its own definition stay instances. None for a run's own team. */
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
@@ -782,8 +782,10 @@ export class Team implements TeamWork {
   readonly #numbers: Map<string, number>;
   /** How many agents the run has started: the count the team shares (`TeamDeps.shared`), or its own. */
   readonly #count: { n: number };
-  /** The stretches' agents the team made (`stretch`), by handle: the session each is, and who woke it. */
-  readonly #stretches: Map<string, { key: SessionKey; woke?: StretchInput["woke"] }>;
+  /** The stretches' agents the team made (`stretch`), by handle: the session each is, who woke it, and its seat's loops. */
+  readonly #stretches: Map<string, { key: SessionKey; woke?: StretchInput["woke"]; loops?: TeamLoops }>;
+  /** Cached `NamesPort.played(...).user === true` answers by character id or written name, seeded from standing stretches. */
+  readonly #playsUsers: Map<string, boolean>;
   /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
   readonly #spoken = new Map<string, Set<SessionKey>>();
   /** The session each `say` call's words found, by its agent and call, until the say takes it (`#resolve`). */
@@ -806,6 +808,18 @@ export class Team implements TeamWork {
     this.#numbers = deps.numbers ?? new Map();
     this.#count = deps.shared?.started ?? { n: 0 };
     this.#stretches = deps.shared?.stretches ?? new Map();
+    this.#playsUsers = deps.shared?.playsUsers ?? new Map();
+  }
+
+  /** The seat loops for `agentId` (a stretch's own `input.loops` where one was given, walking up through members, else the team's own). */
+  #loopsOf(agentId?: string): TeamLoops {
+    let cur = agentId;
+    for (let hop = 0; hop < 16 && cur !== undefined; hop += 1) {
+      const stretch = this.#stretches.get(cur);
+      if (stretch?.loops !== undefined) return stretch.loops;
+      cur = this.#members.get(cur)?.parent.agent;
+    }
+    return this.#d.loops;
   }
 
   get #started(): number {
@@ -830,10 +844,16 @@ export class Team implements TeamWork {
   /** Whether `plays` names the user's own character (`NamesPort.played` returning `user: true`). */
   async #playsUser(definition: string, plays: string | undefined): Promise<boolean> {
     if (plays === undefined) return false;
+    const known = this.#playsUsers.get(plays);
+    if (known !== undefined) return known;
     const scope = this.#chat();
     const played = this.#d.env.names?.played;
     if (scope === undefined || played === undefined) return false;
-    return (await played(scope, plays, definition))?.user === true;
+    const resolved = await played(scope, plays, definition);
+    const isUser = resolved?.user === true;
+    this.#playsUsers.set(plays, isUser);
+    if (resolved?.id !== undefined) this.#playsUsers.set(resolved.id, isUser);
+    return isUser;
   }
 
   /**
@@ -955,7 +975,8 @@ export class Team implements TeamWork {
     this.#started += 1;
     let made: Made | LoopToolResult;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
-    const isAsync = call.wait === false && pi !== undefined && d.loops.asyncChild !== undefined;
+    const loops = this.#loopsOf(ctx.agent.id);
+    const isAsync = call.wait === false && pi !== undefined && loops.asyncChild !== undefined;
     const asyncSpec = isAsync ? this.#asyncSpec(ctx, pi, parent, "delegate", "sub", level, call, loaded, 0) : undefined;
     try {
       const hands = await this.#hands(ctx.agent);
@@ -973,7 +994,7 @@ export class Team implements TeamWork {
     if (isAsync && pi !== undefined && conversation !== undefined && made.reporterTaskId !== undefined) {
       if (ctx.signal.aborted) {
         this.#started -= 1;
-        d.loops.abort?.(conversation);
+        loops.abort?.(conversation);
         return said("");
       }
       const member = this.#member(made, level, parent, call.brief, call.keep === true, call.for);
@@ -986,7 +1007,7 @@ export class Team implements TeamWork {
       const launched = this.#beginAsync(member, { messages: [] }, { parent: member.parent, given: made.given, sent: made.sent }, requestId, { taskId: made.reporterTaskId, key: "helper:0" }, ctx, "delegate", wakeStarter, d.trace.scope.turn ?? "", ctx.agent.key ?? ctx.agent.id);
       const early = await launched.admitted;
       if (early !== undefined) {
-        await d.loops.abortHelpers?.({ conversation: pi.api.conversationId }).catch(() => undefined);
+        await loops.abortHelpers?.({ conversation: pi.api.conversationId }).catch(() => undefined);
         return withNotice(await this.#receipted(member.ref, early, this.#result(member.ref, early, made.reports, loaded), { agent: ctx.agent, callId: ctx.callId }, loaded), notice);
       }
       const startedLine = words("started", { one: true, count: 1, names: listOnce([member.ref.id]) }) ?? "";
@@ -1124,7 +1145,8 @@ export class Team implements TeamWork {
     const sessions = await Promise.all(
       resolvedPieces.map(({ piece, person }) => ("refused" in person || piece.fork === true ? undefined : this.#reach(person.agent, person.plays, ctx.agent))),
     );
-    const isAsync = call.wait === false && pi !== undefined && d.loops.asyncChild !== undefined;
+    const loops = this.#loopsOf(ctx.agent.id);
+    const isAsync = call.wait === false && pi !== undefined && loops.asyncChild !== undefined;
     // Why each piece is not started is decided before anything more is awaited, and each that is
     // takes its count at once, so the pieces of one step cannot pass the limit on how many together.
     let nextSlot = 0;
@@ -1231,7 +1253,7 @@ export class Team implements TeamWork {
         }
         if (ctx.signal.aborted) {
           this.#started -= 1;
-          d.loops.abort?.(conversation);
+          loops.abort?.(conversation);
           notStarted.push({ agent: one.askedAgent ?? one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), why: words("piece_stopped", { agent: one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}) }) ?? "" });
           detailPieces.push({ agent: one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: "not_started" });
           continue;
@@ -1642,7 +1664,13 @@ export class Team implements TeamWork {
   async #make(call: Start, origin: Origin, loaded: Loaded): Promise<Made | LoopToolResult> {
     const d = this.#d;
     const on = origin.on;
-    const playsUser = origin.standing?.playsUser === true || (await this.#playsUser(call.agent, call.plays));
+    let playsUser: boolean;
+    if (origin.standing !== undefined) {
+      playsUser = origin.standing.playsUser === true;
+      if (call.plays !== undefined) this.#playsUsers.set(call.plays, playsUser);
+    } else {
+      playsUser = await this.#playsUser(call.agent, call.plays);
+    }
     const ways: RunAs["ways"] =
       origin.standing !== undefined
         ? origin.standing.asJob === true
@@ -1799,8 +1827,9 @@ export class Team implements TeamWork {
     const rescue = rescueOf(gate, ref);
     // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
     // An async (`wait: false`) helper creates its `rph.helper` task and conversation AFTER `#tooLarge` passes so a rejected piece leaves no dangling reporter task.
-    const anchor = origin.loop === undefined && origin.async === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
-    let loop: WorkMaker | undefined = origin.async !== undefined ? undefined : (origin.loop ?? anchor?.loop ?? (await d.loops.child(origin.slot)) ?? (await d.loops.own(ref)));
+    const loops = this.#loopsOf(typeof origin.startedBy === "object" ? origin.startedBy.id : origin.agent);
+    const anchor = origin.loop === undefined && origin.async === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await loops.kept?.() : undefined;
+    let loop: WorkMaker | undefined = origin.async !== undefined ? undefined : (origin.loop ?? anchor?.loop ?? (await loops.child(origin.slot)) ?? (await loops.own(ref)));
     const placeHolder: { gate?: () => { until: Promise<void> } | undefined } = {};
     // One that goes on in its conversation is made again from what its window kept there (`WorkMaker.window`).
     const sizes = means.sizes ?? definition.sizes;
@@ -1930,14 +1959,14 @@ export class Team implements TeamWork {
     const reports = [...unknown.filter((line): line is string => line !== undefined), ...(opened !== undefined ? this.#lost(opened, fields, loaded) : []), ...this.#lost(given, fields, loaded)];
     let reporterTaskId: TaskId | undefined;
     if (loop === undefined) {
-      if (origin.async !== undefined && d.loops.asyncChild !== undefined) {
-        const asyncMade = await d.loops.asyncChild(origin.async.buildInput({ ref, helperSession: session, reports }), origin.async.slot);
+      if (origin.async !== undefined && loops.asyncChild !== undefined) {
+        const asyncMade = await loops.asyncChild(origin.async.buildInput({ ref, helperSession: session, reports }), origin.async.slot);
         if (asyncMade !== undefined) {
           loop = asyncMade.loop;
           reporterTaskId = asyncMade.reporterTaskId;
         }
       }
-      loop ??= (await d.loops.child(origin.slot)) ?? (await d.loops.own(ref));
+      loop ??= (await loops.child(origin.slot)) ?? (await loops.own(ref));
     }
     // Window changes and rescue at the point before each request; Pi Durable handles run compaction (`4.86`).
     const compactor = this.#compactor(ref, model, connection.label, session, options);
@@ -2254,16 +2283,17 @@ export class Team implements TeamWork {
     // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
     let forked: WorkMaker | undefined;
     let reporterTaskId: TaskId | undefined;
-    if (asyncSpec !== undefined && d.loops.asyncFork !== undefined) {
-      const asyncForked = await d.loops.asyncFork(ctx.callId, asyncSpec.buildInput({ ref, helperSession: session, ...(options.cacheSession !== undefined ? { cacheSession: options.cacheSession } : {}), fork: true, reports }), asyncSpec.slot);
+    const loops = this.#loopsOf(ctx.agent.id);
+    if (asyncSpec !== undefined && loops.asyncFork !== undefined) {
+      const asyncForked = await loops.asyncFork(ctx.callId, asyncSpec.buildInput({ ref, helperSession: session, ...(options.cacheSession !== undefined ? { cacheSession: options.cacheSession } : {}), fork: true, reports }), asyncSpec.slot);
       if (asyncForked !== undefined) {
         forked = asyncForked.loop;
         reporterTaskId = asyncForked.reporterTaskId;
       }
     } else {
-      forked = await d.loops.fork(ctx.callId, slot);
+      forked = await loops.fork(ctx.callId, slot);
     }
-    const loop = forked ?? (await d.loops.own(ref));
+    const loop = forked ?? (await loops.own(ref));
     const placeHolder: { gate?: () => { until: Promise<void> } | undefined } = {};
     const conversation = loop.conversation;
     const runner = new AgentRunner({
@@ -2592,7 +2622,7 @@ export class Team implements TeamWork {
     };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
-    this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
+    this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}), loops: input.loops });
     const handles = d.shared?.handles;
     if (handles !== undefined) {
       const taken = handles.get(input.key) ?? [];
@@ -2750,7 +2780,7 @@ export class Team implements TeamWork {
         windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : windowCandidates.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
         seq = 0;
       }
-      const active = (await d.loops.activeHelpers?.(pi.api.conversationId)) ?? [];
+      const active = (await this.#loopsOf(ctx.agent.id).activeHelpers?.(pi.api.conversationId)) ?? [];
       const helpersPending = untilHelpers.some((u) => active.some((h) => h.input.agent.id === u || h.input.name === u));
       const parkListen = (): LoopToolResult => {
         this.#parkAway(pi.api.taskId, ctx, "listen");
@@ -4292,7 +4322,7 @@ export class Team implements TeamWork {
         if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
         if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
         if (member.conversation !== undefined) {
-          await this.#d.loops.saveOutcome?.(member.conversation, requestId, outcome as unknown as JsonObject).catch(() => undefined);
+          await this.#loopsOf(member.parent.agent).saveOutcome?.(member.conversation, requestId, outcome as unknown as JsonObject).catch(() => undefined);
         }
         return outcome;
       })(),
@@ -4331,7 +4361,7 @@ export class Team implements TeamWork {
         this.#outcomes.delete(h.requestId);
         outcomes.set(h.key, await inProcess);
       } else {
-        const stored = await this.#d.loops.readOutcome?.(h.conversation as ConversationId, h.requestId, settled.get(h.key));
+        const stored = await this.#loopsOf(ctx.agent.id).readOutcome?.(h.conversation as ConversationId, h.requestId, settled.get(h.key));
         outcomes.set(h.key, this.#outcomeFrom(h.agent, stored, settled.get(h.key)));
       }
     }
@@ -4554,7 +4584,8 @@ export class Team implements TeamWork {
 
   /** Persists a member's summary on its caller's conversation so later `agent_message` / `agent_drop` calls after a restart find it. */
   async #saveMember(parentConversation: ConversationId, member: Member, operation: "sub" | "task" | "reader", fork: boolean): Promise<void> {
-    if (member.conversation === undefined || this.#d.loops.saveMember === undefined) return;
+    const saveMember = this.#loopsOf(member.parent.agent).saveMember;
+    if (member.conversation === undefined || saveMember === undefined) return;
     const data: StoredMember = {
       ref: member.ref,
       conversation: member.conversation as number,
@@ -4571,7 +4602,7 @@ export class Team implements TeamWork {
       ...(fork ? { fork: true } : {}),
       ...(member.name !== undefined ? { name: member.name } : {}),
     };
-    await this.#d.loops.saveMember(parentConversation, member.ref.id, data as unknown as JsonObject).catch(() => undefined);
+    await saveMember(parentConversation, member.ref.id, data as unknown as JsonObject).catch(() => undefined);
   }
 
   /** Restores a previously created member from its caller's conversation (`rph.members`) after a restart. */

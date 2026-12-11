@@ -66,7 +66,7 @@ test("an agent that plays a character hands a piece of its work only what it hol
   // Neither the chat it never read nor a file it holds no tool to read reaches the piece, and the answer says why.
   expect(sent).not.toContain(SAID);
   expect(sent).not.toContain(NOTES);
-  for (const name of ["chat:history[-1:]", "file:persistent-workspace/plan.md"]) expect(answer).toContain(`was not given ${name}: you play a character, and hand on only what you hold or could read yourself.`);
+  for (const name of ["chat:history[-1:]", "file:persistent-workspace/plan.md"]) expect(answer).toContain(`was not given ${name}: you play a person, and hand on only what you hold or could read yourself.`);
   // The lore is read as the piece reads it, which plays the same character.
   expect(sent).toContain(BELL);
   expect(answer).not.toContain("was not given lore:bell");
@@ -85,7 +85,7 @@ test("a character whose definition gives it the tools that read the chat and fil
   const { sent, answer } = pieceOf(s);
   expect(sent).toContain(SAID);
   expect(sent).toContain(NOTES);
-  expect(answer).not.toContain("you play a character");
+  expect(answer).not.toContain("you play a person");
 });
 
 test("an agent that plays nobody hands a character whatever it names", async () => {

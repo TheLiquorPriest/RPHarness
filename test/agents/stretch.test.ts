@@ -19,6 +19,7 @@ afterEach(async () => {
 });
 
 const CHARACTER = ["---", "name: character", "description: Fixture character.", "model: char-model", "tools: [ask_author, delegate, task]", "reads: []", 'given: ["first:world:background", "world:scene"]', "standing: true", "lane: cast", "tier: cast", "---", "Fixture character: you are {{plays}}.", ""].join("\n");
+const GM = ["---", "name: gm", "description: Fixture GM.", "model: gm-model", "tools: [delegate]", "reads: []", "given: []", "standing: true", "lane: staff", "---", "Fixture GM.", ""].join("\n");
 const SCOUT = ["---", "name: scout", "description: Fixture scout.", "model: scout-model", "tools: []", "reads: []", "given: []", "lane: staff", "tier: none", "---", "Fixture scout.", ""].join("\n");
 
 /** A fake's port, and what it was asked. */
@@ -54,6 +55,9 @@ function windows(): Fake<SharedWindows, string> {
       said.push(`${name}: ${text}`);
       return { hear: ["gm", "character:c-12"] };
     },
+    async owner(name: string) {
+      return name === "campfire" ? "@gm" : undefined;
+    },
     role: () => "writer",
     async text() {
       return undefined;
@@ -68,7 +72,7 @@ async function staged(models: Record<string, Answer[]>): Promise<{ s: Stage; fak
   const fake = sessions();
   const room = windows();
   const s = (open = await stage({
-    files: { ".agents/lead.md": definition("lead", { model: "lead-model", tools: [] }, "Fixture lead."), ".agents/character.md": CHARACTER, ".agents/scout.md": SCOUT, "config.yml": "limits:\n  turn:\n    depth: 1\n" },
+    files: { ".agents/lead.md": definition("lead", { model: "lead-model", tools: [] }, "Fixture lead."), ".agents/character.md": CHARACTER, ".agents/gm.md": GM, ".agents/scout.md": SCOUT, "config.yml": "limits:\n  turn:\n    depth: 1\n" },
     views: VIEWS,
     team: { standing: fake.api, sharedWindows: room.api },
     lead: { key: "author" },
@@ -111,15 +115,24 @@ function run(s: Stage, made: MadeStretch, words: string) {
 describe("a standing session's stretch", () => {
   test("its ref carries its key, its lane and tier; its helper stands at depth one with no key; its body names whom it plays by name", async () => {
     const { s, stretch } = await staged({
-      "char-model": [{ pieces: [{ call: "delegate", args: { agent: "scout", brief: "Look over the wall." }, id: "d-1" }] }, { pieces: [{ text: "Seen to." }] }],
-      "scout-model": [{ pieces: [{ text: "Nobody there." }] }],
+      // Under 4.46 (d), a character playing a person (`c-12`) delegating to another definition (`scout`) starts an instance of its own definition playing that person.
+      "char-model": [{ pieces: [{ call: "delegate", args: { agent: "scout", brief: "Look over the wall." }, id: "d-1" }] }, { pieces: [{ text: "Nobody there." }] }, { pieces: [{ text: "Seen to." }] }],
+      "gm-model": [{ pieces: [{ call: "delegate", args: { agent: "scout", brief: "Check the quay." }, id: "d-2" }] }, { pieces: [{ text: "Checked." }] }],
+      "scout-model": [{ pieces: [{ text: "All quiet." }] }],
     });
     const made = await stretch({});
     expect(made.ref).toEqual({ id: "character_c-12", definition: "character", plays: "c-12", key: "character:c-12", agentLane: "cast", tier: "cast" });
     expect((await run(s, made, "Someone knocks.")).status).toBe("done");
+    // A standing session that plays nobody (`gm`) starts `scout` at depth one with no key, its lane and no tier.
+    const gmMade = await stretch({ definition: "gm", key: "gm", plays: undefined, handle: "gm" });
+    expect((await run(s, gmMade, "Watch the quay.")).status).toBe("done");
     // Depth one is the most: a helper of a stretch stands there, as a lead's does.
     expect(s.models["scout-model"]?.requests).toHaveLength(1);
     const started = s.trace.records.flatMap((record) => ("event" in record && record.event.kind === "agent_started" && record.agent !== undefined ? [record.agent] : []));
+    const charHelper = started.find((agent) => agent.definition === "character" && agent.key === undefined);
+    expect(charHelper?.plays).toBe("c-12");
+    expect(charHelper?.agentLane).toBe("cast");
+    expect(charHelper?.tier).toBe("cast");
     const scout = started.find((agent) => agent.definition === "scout");
     expect(scout?.key).toBeUndefined();
     expect(scout?.agentLane).toBe("staff");
@@ -153,7 +166,7 @@ describe("a standing session's stretch", () => {
     expect(changed.items).toEqual({ "given:world:scene": hash });
   });
 
-  test("its ask_author is said to whoever woke it and waits, or into the window it was woken in; its own pieces stay instances", async () => {
+  test("its ask_author is said to whoever woke it and waits, or directly to the owner of the window it was woken in; its own pieces stay instances", async () => {
     const { s, fake, room, stretch } = await staged({
       "char-model": [
         { pieces: [{ call: "ask_author", args: { question: "Which gate?", searched: "the scene" }, id: "a-1" }] },
@@ -174,9 +187,9 @@ describe("a standing session's stretch", () => {
 
     const inWindow = await stretch({ stretch: { first: false }, woke: { from: { key: "gm", agent: { id: "gm", definition: "gm", key: "gm" } }, window: "campfire" } });
     expect((await run(s, inWindow, "Speak, each of you.")).status).toBe("done");
-    expect(room.said).toEqual(["campfire: " + (fake.said[1]?.text ?? "")]);
-    // Into the window: its other session alone hears it, never the asker.
-    expect(fake.said[1]?.to).toEqual({ window: "campfire", hear: ["gm"] });
+    // Under 4.47 (e), a question from a window-woken piece goes directly to the window's owner alone, never into the shared window.
+    expect(room.said).toEqual([]);
+    expect(fake.said[1]).toMatchObject({ to: "gm", wait: true, askWindow: "campfire", from: { key: "character:c-12" } });
     // Its own piece of its own definition is an instance, not a say to itself.
     expect(fake.said).toHaveLength(2);
     expect(s.models["char-model"]?.requests).toHaveLength(6);

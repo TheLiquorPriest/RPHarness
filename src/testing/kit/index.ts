@@ -92,14 +92,23 @@ export function runContractKit(name: string, make: KitFactory, gives: KitGives =
     const ctx = { seed: KIT_SEED, scope: KIT_SEED.scope, make: reopen, gives } as KitContext<KitArea>;
 
     beforeAll(async () => {
-      ctx.place = await mkdtemp(join(tmpdir(), "rph-kit-"));
-      host = await make(KIT_SEED, ctx.place);
-      ctx.env = host.env;
+      const place = await mkdtemp(join(tmpdir(), "rph-kit-"));
+      try {
+        host = await make(KIT_SEED, place);
+        ctx.place = place;
+        ctx.env = host.env;
+      } catch (error) {
+        await rm(place, { recursive: true, force: true });
+        throw error;
+      }
     });
 
     afterAll(async () => {
-      await host?.close();
-      if (ctx.place !== undefined) await rm(ctx.place, { recursive: true, force: true });
+      try {
+        await host?.close();
+      } finally {
+        if (ctx.place !== undefined) await rm(ctx.place, { recursive: true, force: true });
+      }
     });
 
     for (const area of KIT_AREAS) describe(area, () => AREA_CASES[area](ctx));
@@ -121,14 +130,23 @@ export function runKitPart<A extends KitArea>(name: string, area: A, make: KitPa
     const ctx = { seed: KIT_SEED, scope: KIT_SEED.scope, make, gives } as KitContext<A>;
 
     beforeAll(async () => {
-      ctx.place = await mkdtemp(join(tmpdir(), "rph-kit-"));
-      ports = await make(KIT_SEED, ctx.place);
-      ctx.env = ports;
+      const place = await mkdtemp(join(tmpdir(), "rph-kit-"));
+      try {
+        ports = await make(KIT_SEED, place);
+        ctx.place = place;
+        ctx.env = ports;
+      } catch (error) {
+        await rm(place, { recursive: true, force: true });
+        throw error;
+      }
     });
 
     afterAll(async () => {
-      await ports?.close();
-      if (ctx.place !== undefined) await rm(ctx.place, { recursive: true, force: true });
+      try {
+        await ports?.close();
+      } finally {
+        if (ctx.place !== undefined) await rm(ctx.place, { recursive: true, force: true });
+      }
     });
 
     describe(area, () => AREA_CASES[area](ctx));

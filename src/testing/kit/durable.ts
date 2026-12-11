@@ -154,8 +154,11 @@ export function durableCases(ctx: KitContext<"durable">): void {
         }
       }
     } finally {
-      await seats.close();
-      await rm(folder, { recursive: true, force: true });
+      try {
+        await seats.close();
+      } finally {
+        await rm(folder, { recursive: true, force: true });
+      }
     }
   });
 

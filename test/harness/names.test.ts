@@ -189,7 +189,7 @@ test("words into a window go to each member the host finds and are answered by e
 
   const alone = "Your words reached nobody: there is no session @character:c-7 to take them; the nearest there are: Tamsin Reed, Tamar Reid.";
   expect(resultOf(s, "s-2")).toBe(alone);
-  expect(resultOf(s, "s-1")).toBe(`Your words are in campfire, and each member they woke answered.\n\n@gm answered:\n\nFixture ruling: the GM keeps watch.\n\n${alone}`);
+  expect(resultOf(s, "s-1")).toBe(`Your words are in campfire (l1), and each member they woke answered.\n\n@gm answered:\n\nFixture ruling: the GM keeps watch.\n\n${alone}`);
   expect(resultOf(s, "s-3")).toBe(alone);
   expect(s.trace.of("stretch_began").map((record) => record.event.stretch.key)).toEqual(["gm"]);
   expect((await s.harness.sessions.standing(USER, CHAT)).map((one) => one.key)).toEqual(["gm"]);

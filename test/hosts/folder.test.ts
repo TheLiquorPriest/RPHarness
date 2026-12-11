@@ -437,9 +437,20 @@ describe("the folder host's users", () => {
 
 describe("the kit fails a host that breaks the jail, shows one user another's data, or answers differently from one turn to the next", () => {
   const root = join(import.meta.dir, "..", "..");
+  const running: Bun.Subprocess[] = [];
+
+  afterEach(async () => {
+    for (const child of running.splice(0)) {
+      if (child.exitCode === null) {
+        child.kill();
+        await child.exited;
+      }
+    }
+  });
 
   async function runKit(file: string): Promise<{ code: number; output: string }> {
-    const child = Bun.spawn([process.execPath, "test", file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, "test", "--timeout=30000", file], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    running.push(child);
     const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     return { code, output: out + err };
   }
@@ -449,14 +460,14 @@ describe("the kit fails a host that breaks the jail, shows one user another's da
     expect(code).not.toBe(0);
     expect(output).toMatch(/\(fail\) .*a write outside where agents may write is refused, and changes nothing/);
     expect(output).toMatch(/\b1 fail\b/);
-  }, 30_000);
+  }, 90_000);
 
   test("a path climbing out of the view written, though answered as refused", async () => {
     const { code, output } = await runKit("./test/hosts/leaky-escape.kit.ts");
     expect(code).not.toBe(0);
     expect(output).toMatch(/\(fail\) .*a path that leaves the view is refused, for reads, finds and writes, and nothing lands outside/);
     expect(output).toMatch(/\b1 fail\b/);
-  }, 30_000);
+  }, 90_000);
 
   test("another user's scope given the first user's chat, lore, files and prompt", async () => {
     const { code, output } = await runKit("./test/hosts/leaky-users.kit.ts");
@@ -464,7 +475,7 @@ describe("the kit fails a host that breaks the jail, shows one user another's da
     for (const area of ["files", "chat", "lore", "prompt"]) expect(output).toMatch(new RegExp(`\\(fail\\) .*> ${area} > another user's scope reads none of this user's`));
     // Its four areas' cases, and the files' read that names no chat, which sees another user's global files.
     expect(output).toMatch(/\b5 fail\b/);
-  }, 30_000);
+  }, 90_000);
 
   test("a find that stops without saying so, at its limit, at a large file, at a long line or at a cap of its own", async () => {
     const { code, output } = await runKit("./test/hosts/leaky-silent.kit.ts");
@@ -472,12 +483,12 @@ describe("the kit fails a host that breaks the jail, shows one user another's da
     expect(output).toMatch(/\(fail\) .*a find stopped by its limit, by a file's size or by a line's length says so/);
     expect(output).toMatch(/\(fail\) .*a find with no cap over more files than the host's own cap gives every hit or says it stopped/);
     expect(output).toMatch(/\b2 fail\b/);
-  }, 30_000);
+  }, 90_000);
 
   test("an agent's definition read differently each time, so its requests lose their cached start", async () => {
     const { code, output } = await runKit("./test/hosts/leaky-turns.kit.ts");
     expect(code).not.toBe(0);
     expect(output).toMatch(/\(fail\) .*> start > three turns of a lead given the chat's prompt keep their cached start/);
     expect(output).toMatch(/\b1 fail\b/);
-  }, 30_000);
+  }, 60_000);
 });

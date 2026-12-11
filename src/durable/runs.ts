@@ -150,6 +150,8 @@ export class RunRecords {
         const kept = stopsIn(await this.#store.get({ user: owner.user }, stopsKey(owner)));
         if (!kept.some((one) => one.run === run)) await this.#store.set({ user: owner.user }, stopsKey(owner), [...kept, { conversation, run }]);
       } catch (error) {
+        stopped.delete(run);
+        if (stopped.size === 0 && this.#stops.get(key) === stopped) this.#stops.delete(key);
         this.#log.warn("The owner's stop of a run left at a close could not be written to the host's store; the next start may take that run up.", { session: owner.session, conversation, error: error instanceof Error ? error.message : String(error) });
         return false;
       }

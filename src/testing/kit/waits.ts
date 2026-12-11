@@ -49,7 +49,7 @@ export function waitsCases(make: KitFactory, gives: KitGives): void {
     const hold = gate();
     return played(make, { "kit-chief": [{ pieces: [{ hold }, { text: "never reached" }] }, reply(CARRIED)] }, async (play) => {
       const first = play.turn("kit-play-1", "kit-chief");
-      await play.seen((r) => r.event.kind === "call_started");
+      await play.models["kit-chief"]!.received(1);
       await play.restart();
       expect(await first).toMatchObject({ status: "failed", released: false, error: { code: "closed" } });
 
@@ -103,7 +103,7 @@ export function waitsCases(make: KitFactory, gives: KitGives): void {
       },
       async (play) => {
         const first = play.turn("kit-play-1", "kit-chief");
-        await play.seen((r) => r.agent?.key === "kit-gm" && r.event.kind === "call_started");
+        await play.models["kit-gm"]!.received(1);
         await play.restart();
         expect(await first).toMatchObject({ status: "failed", released: false, error: { code: "closed" } });
 

@@ -653,6 +653,8 @@ export class Seat {
   readonly #turnDead: DeadRun[] = [];
   readonly #storage: Storage;
   #closing = false;
+  /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
+  readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();
   #onAgentConversation: SeatRunOptions["onAgentConversation"];
 
   private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
@@ -2760,16 +2762,20 @@ export class Seat {
         }
         // The run a restart left or a waking `rph.said` started, taken up: what it is given joins its work now, and its gate writes any diff to the record before its next request; it goes on from its gate in this loop, its conversation configured to the model its agent has now.
         await loop.join(written, false);
-        // Catch up any tool results Pi Durable settled between `Seat.loop()` and `Seat.run()` while `this.#loops` was not yet registered (e.g. a non-idempotent tool cut off at open).
-        const lastMsg = loop.state.messages.at(-1);
-        if (lastMsg?.role === "assistant") {
-          const callIds = new Set(lastMsg.content.filter((p): p is ToolCall => p.type === "toolCall").map((p) => p.id));
-          if (callIds.size > 0) {
-            const lateResults = existingView.entries.filter((entry) => {
-              const msg = entry.model?.[0];
-              return entry.kind === "pi.tool-result" && msg?.role === "toolResult" && callIds.has(msg.toolCallId);
-            });
-            if (lateResults.length > 0) await loop.afterTools(lateResults);
+        // Catch up a completed tool round whose `afterTools` hook ran before `loop` started (e.g. a non-idempotent tool cut off at open).
+        const missed = this.#missedAfterTools.get(conversation);
+        if (missed !== undefined) {
+          this.#missedAfterTools.delete(conversation);
+          const lastMsg = loop.state.messages.at(-1);
+          if (lastMsg?.role === "assistant") {
+            const callIds = new Set(lastMsg.content.filter((p): p is ToolCall => p.type === "toolCall").map((p) => p.id));
+            if (callIds.size > 0) {
+              const matching = missed.filter((entry) => {
+                const msg = entry.model?.[0];
+                return entry.kind === "pi.tool-result" && msg?.role === "toolResult" && callIds.has(msg.toolCallId);
+              });
+              if (matching.length > 0 && (await loop.afterTools(matching))) loop.abort();
+            }
           }
         }
         for (const message of written) this.#written.add(message);
@@ -2792,6 +2798,7 @@ export class Seat {
         this.#takenRun.delete(conversation);
         claimedRun = undefined;
       } else {
+        this.#missedAfterTools.delete(conversation);
         if (submit !== undefined) {
           // Idempotent admission: if this helper requestId was already admitted before a crash, attach to it without re-writing its start entries.
           const existing = await this.harness.commit((tx) => tx.submissionByRequest(conversation, submit.requestId), context);
@@ -3735,10 +3742,13 @@ export class Seat {
               }, this.own);
             },
             afterTools: async (_assistant, results, api, hookContext) => {
-              const loop = this.#loops.get(api.conversationId);
-              if (loop === undefined) return undefined;
               // The round's results as Pi keeps them: what of them its work never heard (a call Pi ended at an open, before the work was made) is answered from them.
               const entries = (await Promise.all(results.map((id) => api.entry(id, hookContext)))).flatMap((entry) => (entry !== undefined ? [entry] : []));
+              const loop = this.#loops.get(api.conversationId);
+              if (loop === undefined || !loop.started) {
+                if (entries.length > 0) this.#missedAfterTools.set(api.conversationId, entries);
+                return undefined;
+              }
               return (await loop.afterTools(entries)) ? { tasks: [hookTask(END, null)] } : undefined;
             },
             // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Every other failed try is its runner's to decide (`SeatWork.failed`), with the tries before it in this row as Pi's record of the run keeps them; the wait it answers is Pi's durable sleep. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.

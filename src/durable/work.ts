@@ -126,6 +126,8 @@ export class SeatWork implements AgentWork {
   readonly #scriptBegun = new Set<string>();
   /** Settles once a run of its work has begun in this process: a call a restart left to run again waits for it. */
   readonly #running = Promise.withResolvers<void>();
+  /** Whether a run of this work has begun in this process (after `agent_start`). */
+  #started = false;
   #messages: Message[];
   #model: Model<Api>;
   #thinkingLevel: ModelThinkingLevel;
@@ -440,6 +442,11 @@ export class SeatWork implements AgentWork {
     return this.#running.promise;
   }
 
+  /** Whether a run of this work has begun in this process (`#run` resolved `#running`). */
+  get started(): boolean {
+    return this.#started;
+  }
+
   /** A call's tool (Pi's `execute`), with its arguments as Pi hands them, once a run of its work has begun in this process (one a restart left to run again waits for it). */
   async execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
     await this.#running.promise;
@@ -697,6 +704,7 @@ export class SeatWork implements AgentWork {
     this.#synced = false;
     this.#netArmed = false;
     this.#added = [];
+    this.#started = true;
     this.#running.resolve();
     this.#emit({ type: "agent_start" });
     let thrown: { error: unknown } | undefined;

@@ -80,6 +80,8 @@ import { SeatBehind, SeatCopyFailed, SeatHeld, SeatMigrationRefused } from "../d
 import { failedOpen, stoppedBy } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { RunAbout, Seat } from "../durable/seat";
+import { stampOf } from "../durable/spent";
+import { entriesOf } from "../durable/view";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SessionLog } from "../sessions/file";
 import { type ReplyPicture, type TurnPictures, turnPictures } from "../durable/turns";
@@ -88,7 +90,7 @@ import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
 import { usageSince } from "../loop/budget";
-import type { CauseHandle, SessionKey, Speaker, StretchInput } from "../standing/api";
+import type { CauseHandle, SessionKey, Speaker, StandingApi, StretchInput } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
 import type { EarlierTurnFolder, ReplyWindow, SharedWindows } from "../windows/api";
@@ -581,6 +583,8 @@ export class Turn {
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
   #owed: string | undefined;
   #released: { text: string; form: ReleaseForm; parts?: string[] } | undefined;
+  /** Resolves once `#recordRelease` has snapshotted cursors and queued `rph.said` IDs, so post-reply `say` calls cannot race ahead of it. */
+  #releaseRecorded: Promise<void> | undefined;
   /** The pictures drawn in this turn to go with the reply (`Release.pictures`), in the order they were drawn, each with the agent that drew it; on a seat, as a run that ended unfinished left them where this one goes on with it. */
   #pictures: ReplyPicture[] = [];
   /** Where the list is kept on the turn's seat; none in memory. */
@@ -649,6 +653,8 @@ export class Turn {
   #stopKept: Promise<boolean> | undefined;
   /** Its end was kept as a restart's, the run left parked: a stop of it that wins after says it was stopped. */
   #keptAsLeft = false;
+  /** In-flight `finishTurn` write, awaited by `#stopWins` before inspecting `#keptAsLeft` so a concurrent stop cannot read before `cause: "restart"` lands. */
+  #finishingTurn: Promise<void> | undefined;
   /** The turn's work is over: nothing of it is kept warm after. */
   #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
@@ -788,7 +794,8 @@ export class Turn {
     await this.#told();
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22). Its own agents' is what it reports; what its limits held counts the pieces tagged with it while its runs were open besides.
     const runs = [...new Set([...(this.#earlier?.runs ?? []), ...(!this.#refusedResume ? [this.run] : [])])];
-    const cause = this.#desk.released ? undefined : this.#left && !(await this.#stopWon()) ? "restart" : haltCauseOf(outcome);
+    const stopWon = this.#left && (await this.#stopWon());
+    const cause = this.#desk.released ? undefined : this.#left ? (stopWon ? "stopped" : "restart") : haltCauseOf(outcome);
     if (this.#turnEntryId !== undefined && !this.#refusedResume) {
       const spent = {
         usage: { ...this.#budget.used },
@@ -802,10 +809,14 @@ export class Turn {
       if (cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
         const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
         if (cause === "restart" && this.#left) this.#keptAsLeft = true;
-        halted = { cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true };
+        halted = { cause, ...(!stopWon && outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true };
       }
       const seatForFinish = this.#left ? undefined : this.#seat?.seat;
-      await this.#c.sessionStore.finishTurn(seatForFinish, this.scope, this.#conversation, spent, halted).catch((error: unknown) => env.log.error("The turn's end could not be kept in its session.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
+      const finishing = this.#c.sessionStore
+        .finishTurn(seatForFinish, this.scope, this.#conversation, spent, halted)
+        .catch((error: unknown) => env.log.error("The turn's end could not be kept in its session.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
+      this.#finishingTurn = finishing;
+      await finishing;
     }
     if (this.#unkept !== undefined && this.#seat !== undefined && !this.#seat.seat.kept) {
       await this.#c.sessionStore.holdFromMemory(this.scope, this.#seat.seat, this.#unkept);
@@ -913,6 +924,7 @@ export class Turn {
         this.#c.env.log.warn("The owner's stop of a turn RPH's close left could be neither kept in the host's store nor made in the session's database; the turn's run stays parked, and the next start offers it to be gone on with.", { session: this.scope.session, turn: this.scope.turn, error: errorWords(error) });
       }
     }
+    if (won && this.#finishingTurn !== undefined) await this.#finishingTurn;
     if (won && this.#keptAsLeft) {
       const loaded = await this.#c.sessionStore.read(this.scope);
       const last = loaded.log.lastWorked(this.scope.turn);
@@ -1310,6 +1322,20 @@ export class Turn {
     // One count of the agents the turn's runs start (`limits.turn.agents`), which its own team shares with the team of each piece tagged with it while its run is open, and one line of its own team's places (`limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
     const standing = this.#c.standing;
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
+    const waitRelease = (): Promise<void> | undefined => this.#releaseRecorded;
+    const standingView: StandingApi = new Proxy(standing, {
+      get(target, prop, receiver) {
+        if (prop === "say") {
+          return async (input: Parameters<StandingApi["say"]>[0]) => {
+            const pending = waitRelease();
+            if (pending !== undefined) await pending;
+            return target.say(input);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     const teamDeps: TeamDeps = {
       env: this.#env,
       ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
@@ -1359,7 +1385,7 @@ export class Turn {
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
       loops: this.#held().seat.teamLoops(this.scope.session),
-      standing,
+      standing: standingView,
       sharedWindows,
       chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
       shared,
@@ -2381,6 +2407,7 @@ export class Turn {
         holding: (scope, targetKey) => this.#c.standing.holding(scope.user, scope.chat ?? this.scope.chat, targetKey),
         doing: (scope, targetKey) => this.#c.standing.doing(scope.user, scope.chat ?? this.scope.chat, targetKey),
         tidy: async (ctx, targetKey, text) => {
+          if (this.#releaseRecorded !== undefined) await this.#releaseRecorded;
           const from: Speaker = ctx.agent.key !== undefined ? { key: ctx.agent.key, agent: ctx.agent } : ctx.agent.id === this.#lead.id ? { key: this.#lead.definition, agent: ctx.agent } : { helper: ctx.agent };
           await this.#c.standing.say({
             scope: { ...ctx.scope, chat: ctx.scope.chat ?? this.scope.chat },
@@ -2941,7 +2968,9 @@ export class Turn {
     if (turn !== undefined) this.#tell(env.files.write(this.scope, `${turn}${RELEASED_FILE}`, { op: "write", text }, "harness"));
     // Capture the turn's release mark synchronously for turn windows (before any post-reply tool calls in the same message can run) plus lead/standing entry cursors & queued `rph.said` IDs (RPE 4.75).
     const syncWindows = this.#shared?.turnWatermarks();
-    this.#tell(this.#recordRelease(syncWindows));
+    const recording = this.#recordRelease(syncWindows, form, trace.run, this.#leadCall);
+    this.#releaseRecorded = recording.catch(() => undefined);
+    this.#tell(recording);
     for (const answer of this.#judges?.released(by, text) ?? []) {
       void answer.then(
         (judged) => {
@@ -2989,7 +3018,7 @@ export class Turn {
   }
 
   /** Records the turn's release mark (window watermarks + lead/standing entry cursors + queued `rph.said` IDs) on Pi's `rph.session` document (RPE 4.75). */
-  async #recordRelease(syncWindows?: Record<string, number>): Promise<void> {
+  async #recordRelease(syncWindows?: Record<string, number>, form?: ReleaseForm, releaseRun?: string, releaseCall?: number): Promise<void> {
     const seat = this.#seat?.seat;
     const conv = this.#conversation;
     if (seat === undefined || this.#left) return;
@@ -3001,8 +3030,25 @@ export class Turn {
     if (conv !== undefined) {
       const handle = await seat.harness.conversation(conv, seat.own);
       if (handle !== undefined) {
-        const page = await handle.entries({ order: "descending" }, 1, undefined, seat.own);
-        const latest = page.items[0]?.id as number | undefined;
+        let latest: number | undefined;
+        if (form === "tags" || form === "message") {
+          const all = await entriesOf(handle, seat.own);
+          const cutIdx =
+            releaseRun !== undefined && releaseCall !== undefined && releaseCall > 0
+              ? all.findIndex((entry) => {
+                  if (entry.kind !== "pi.assistant") return false;
+                  const msg = entry.model?.[0];
+                  if (msg?.role !== "assistant") return false;
+                  const stamped = stampOf(msg);
+                  return stamped?.run === releaseRun && stamped?.call === releaseCall;
+                })
+              : -1;
+          if (cutIdx > 0) latest = all[cutIdx - 1]!.id as number;
+          else if (cutIdx === -1) latest = all.at(-1)?.id as number | undefined;
+        } else {
+          const page = await handle.entries({ order: "descending" }, 1, undefined, seat.own);
+          latest = page.items[0]?.id as number | undefined;
+        }
         if (latest !== undefined && latest > 0) lead = { conversation: conv as number, entry: latest };
       }
       const queued = await seat.queuedSaid(conv, seat.own);

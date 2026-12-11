@@ -468,12 +468,18 @@ export class StandingRecords implements SessionRecords {
     if (this.#seats.ended) return;
     const owner = this.#owner(user, chat, key);
     if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return;
+      throw error;
+    }
     try {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
       if (conv !== undefined) await held.seat.abortHelpers({ conversation: conv }, held.seat.own);
     } finally {
-      held.release();
+      await held.letGo();
     }
   }
 
@@ -481,11 +487,17 @@ export class StandingRecords implements SessionRecords {
     if (this.#seats.ended) return;
     const owner = this.#owner(user, chat, "_");
     if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    let held: HeldSeat;
+    try {
+      held = await this.#seats.hold(owner, this.#settings());
+    } catch (error) {
+      if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return;
+      throw error;
+    }
     try {
       await held.seat.abortHelpers({ turn }, held.seat.own);
     } finally {
-      held.release();
+      await held.letGo();
     }
   }
 

@@ -218,6 +218,8 @@ interface Session {
   readonly session: string;
   plays?: { id: string; name: string; user?: true };
   readonly record: Promise<SessionRecord>;
+  /** Resolved `SessionRecord` once settled, so close-time `stopLeft` can invoke `stopAtOpen` synchronously. */
+  recordNow?: SessionRecord;
   stretch?: Stretch;
   /** Number of Pi generations currently queued/running in sequence on this session (`#onGeneration` / `#resumeGeneration`). */
   activeGenerations: number;
@@ -369,6 +371,8 @@ export class Standing implements StandingApi {
   #changed = Promise.withResolvers<void>();
   /** The harness closed: no stretch begins, and a listen gives back what it has. */
   #closed = false;
+  /** Stretches left parked by `close()`, kept past `#rest` so an owner's `stop` during the rest of `harness.close()` still reaches `stopLeft`. */
+  readonly #leftStretches = new Map<string, { stretch: Stretch; record: Promise<SessionRecord>; recordNow?: SessionRecord }>();
   /** What was begun here that no caller waits for, until it ends: `close` waits for each. */
   readonly #going = new Set<Promise<unknown>>();
   /** Waiters for standing-lead stretches (`wakeLead`), keyed by the waking item id. */
@@ -2457,7 +2461,6 @@ export class Standing implements StandingApi {
   forgetTurn(user: string, chatId: string, turn: string): void {
     const chat = this.#chats.get(chatKey(user, chatId));
     if (chat === undefined) return;
-    chat.over.delete(turn);
     chat.turnLead.delete(turn);
     for (const [win, lines] of [...chat.windows]) {
       const kept = lines.filter((line) => line.turn !== turn);
@@ -2899,21 +2902,33 @@ export class Standing implements StandingApi {
   }
 
   async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
-    const chatState = this.#chats.get(chatKey(user, chat));
+    const cKey = chatKey(user, chat);
+    const chatState = this.#chats.get(cKey);
     let stoppedAsync = false;
     for (const helper of chatState?.asyncHelpers ?? []) {
       if (helper.key !== key) continue;
       helper.stop();
       stoppedAsync = true;
     }
-    await this.#d.records?.abortSessionHelpers?.(user, chat, key);
     const session = chatState?.sessions.get(key);
-    const stretch = session?.stretch;
-    if (session !== undefined && stretch !== undefined) {
+    const left = this.#leftStretches.get(`${cKey}\u0000${key}`);
+    const stretch = session?.stretch ?? left?.stretch;
+    if (stretch !== undefined) {
       // One RPH's close is leaving, or left, parked: his stop is kept for the next open, which ends its run before anything can take it up. One the close is done with is stopped in its database, below.
-      const kept = stretch.left !== true || (stretch.about !== undefined && (await (await session.record).stopLeft(stretch.id, stretch.about)));
+      let kept: boolean;
+      if (stretch.left !== true) {
+        kept = true;
+      } else if (stretch.about !== undefined) {
+        const rec = session?.recordNow ?? left?.recordNow ?? (await (session?.record ?? left!.record));
+        kept = await rec.stopLeft(stretch.id, stretch.about);
+      } else {
+        kept = false;
+      }
       this.#stopStretch(stretch);
+      if (!this.#closed) await this.#d.records?.abortSessionHelpers?.(user, chat, key);
       if (kept) return true;
+    } else if (!this.#closed) {
+      await this.#d.records?.abortSessionHelpers?.(user, chat, key);
     }
     // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
     return ((await this.#d.records?.stopParked(user, chat, key)) ?? false) || stoppedAsync;
@@ -3129,6 +3144,12 @@ export class Standing implements StandingApi {
     })();
     const plays = chat.named.get(key);
     const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, activeGenerations: 0, tail: Promise.resolve(), claimed: new Set(), drivingFake: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, answering: 0, giving: 0, again: new Set() };
+    void record.then(
+      (opened) => {
+        session.recordNow = opened;
+      },
+      () => undefined,
+    );
     chat.sessions.set(key, session);
     // Its key is kept for the chat once: a session met again after it was let go is listed already.
     const met = chat.known.has(key);
@@ -3208,7 +3229,7 @@ export class Standing implements StandingApi {
       for (const session of chat.sessions.values()) {
         const stretch = session.stretch;
         if (stretch === undefined) continue;
-        if (stretch.work !== undefined && !stretch.stopped) this.#leave(session, stretch);
+        if (stretch.work !== undefined && !stretch.stopped) this.#leave(chat, session, stretch);
         else this.#stopStretch(stretch);
       }
       for (const helper of chat.asyncHelpers) {
@@ -3224,10 +3245,21 @@ export class Standing implements StandingApi {
   }
 
   /** Leaves a stretch at work for the next start: its seat closed under it (`SessionRecord.leave`), waited for with the rest of the close. */
-  #leave(session: Session, stretch: Stretch): void {
+  #leave(chat: ChatState, session: Session, stretch: Stretch): void {
     if (stretch.left === true) return;
     stretch.left = true;
-    this.#hold(session.record.then((record) => record.leave(stretch.id)));
+    const entry: { stretch: Stretch; record: Promise<SessionRecord>; recordNow?: SessionRecord } = {
+      stretch,
+      record: session.record,
+      ...(session.recordNow !== undefined ? { recordNow: session.recordNow } : {}),
+    };
+    this.#leftStretches.set(`${chatKey(chat.user, chat.chat)}\u0000${session.key}`, entry);
+    this.#hold(
+      session.record.then((record) => {
+        entry.recordNow = record;
+        return record.leave(stretch.id);
+      }),
+    );
   }
 
   /** Work begun here that no caller waits for: `close` waits for it. */

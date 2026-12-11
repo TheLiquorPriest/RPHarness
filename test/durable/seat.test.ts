@@ -16,7 +16,7 @@ import type { ConversationRecord } from "@earendil-works/pi-durable";
 import type { WorkMaker } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
 import { LiveDoc } from "@earendil-works/pi-durable";
-import { Seat } from "../../src/durable/seat";
+import { outsideCall, Seat } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
 import { fired, gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
 import { memorySeat } from "../../src/testing/rig";
@@ -310,6 +310,54 @@ if (process.env.SEAT_CHILD !== undefined) {
       const handle = await rigged.seat.harness.conversation(conversation, rigged.seat.own);
       const placed = (await entriesOf(handle!, rigged.seat.own)).flatMap((entry) => (entry.kind === "pi.tool-result" ? ["result"] : entry.kind === INPUT && (entry.data as { as?: unknown } | undefined)?.as === "steer" ? ["steer"] : []));
       expect(placed).toEqual(["result", "steer"]);
+    } finally {
+      await rigged.close();
+    }
+  });
+
+  test("inCall marks the active call inactive once finished, and outsideCall hides any active call immediately", async () => {
+    const rigged = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+    try {
+      const conversation = await rigged.seat.side("calls-lifetime");
+      const loop = await rigged.seat.loop(conversation, { fresh: true }, rigged.seat.own);
+      let duringCall = false;
+      let insideOutsideCall = true;
+      let escapedRead: (() => boolean) | undefined;
+      const rig = await rigAgent({ id: "lead-1", definition: "lead" }, [{ pieces: [{ call: "note_read", args: {}, id: "n-1" }] }, { pieces: [{ text: "Done." }] }], {
+        tools: [
+          tool("note_read", async () => {
+            duringCall = rigged.seat.current() !== undefined;
+            insideOutsideCall = outsideCall(() => rigged.seat.current() !== undefined);
+            // Simulate a detached closure escaping the tool's AsyncLocalStorage scope.
+            const escaped = Promise.resolve().then(() => rigged.seat.current() !== undefined);
+            escapedRead = () => false;
+            void escaped.then((seen) => {
+              escapedRead = () => seen;
+            });
+            return said("Checked.");
+          }),
+        ],
+        loop,
+      });
+      expect(await rig.runner.start({ messages: [user("Fixture: check call lifetime.")] }).done).toMatchObject({ status: "done" });
+      expect(duringCall).toBe(true);
+      expect(insideOutsideCall).toBe(false);
+      // Even a timer/callback that inherited CALLS sees undefined once inCall has finished or its signal aborted.
+      let afterCall!: Promise<boolean>;
+      await rigged.seat.inCall({} as never, loop as never, rigged.seat.own, async () => {
+        afterCall = new Promise<boolean>((resolve) => {
+          setTimeout(() => resolve(rigged.seat.current() !== undefined), 0);
+        });
+      });
+      expect(await afterCall).toBe(false);
+      expect(escapedRead?.()).toBe(true);
+      const aborted = new AbortController();
+      let whileAborted = true;
+      await rigged.seat.inCall({} as never, loop as never, { ...rigged.seat.own, abortSignal: aborted.signal }, async () => {
+        aborted.abort();
+        whileAborted = rigged.seat.current() !== undefined;
+      });
+      expect(whileAborted).toBe(false);
     } finally {
       await rigged.close();
     }

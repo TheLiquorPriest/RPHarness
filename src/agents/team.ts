@@ -35,6 +35,7 @@ import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
 import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, type ParkedListenCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
 import type { HelperReporterInput } from "../durable/helpers";
+import { outsideCall } from "../durable/seat";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, DefinitionKeySource, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, speakPermission, startPermission } from "../files";
 import { noteGeneralRun, type RecordGeneralRun } from "../harness/general-runs";
@@ -4159,39 +4160,42 @@ export class Team implements TeamWork {
             },
           }
         : undefined;
-    const work = member.runner.start(input, { ...options, ...(submit !== undefined ? { submit } : {}) });
-    for (const text of member.told?.splice(0) ?? []) member.runner.tell(text);
-    const stopHelper = (): void => {
-      stretchStop.abort();
-      work.stop();
-    };
-    const untrack = this.#d.track({
-      runner: member.runner,
-      work: { done: work.done, stop: stopHelper },
-    });
-    const run = (async (): Promise<AgentOutcome> => {
-      let outcome: AgentOutcome;
-      try {
-        outcome = await work.done;
-      } finally {
+    const { stopHelper, run } = outsideCall(() => {
+      const work = member.runner.start(input, { ...options, ...(submit !== undefined ? { submit } : {}) });
+      for (const text of member.told?.splice(0) ?? []) member.runner.tell(text);
+      const stopHelper = (): void => {
         stretchStop.abort();
-        const free = member.free;
-        member.free = undefined;
-        member.owed = false;
-        member.placing = undefined;
-        free?.();
-        untrack();
-      }
-      member.ended?.(outcome, member.parent);
-      if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
-      if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
-      if (member.conversation !== undefined) {
-        await this.#d.loops.saveOutcome?.(member.conversation, requestId, outcome as unknown as JsonObject).catch(() => undefined);
-      }
-      if (!member.kept) this.#finish(member);
-      await this.#d.loops.notifyHeard?.().catch(() => undefined);
-      return outcome;
-    })();
+        work.stop();
+      };
+      const untrack = this.#d.track({
+        runner: member.runner,
+        work: { done: work.done, stop: stopHelper },
+      });
+      const run = (async (): Promise<AgentOutcome> => {
+        let outcome: AgentOutcome;
+        try {
+          outcome = await work.done;
+        } finally {
+          stretchStop.abort();
+          const free = member.free;
+          member.free = undefined;
+          member.owed = false;
+          member.placing = undefined;
+          free?.();
+          untrack();
+        }
+        member.ended?.(outcome, member.parent);
+        if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
+        if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
+        if (member.conversation !== undefined) {
+          await this.#d.loops.saveOutcome?.(member.conversation, requestId, outcome as unknown as JsonObject).catch(() => undefined);
+        }
+        if (!member.kept) this.#finish(member);
+        await this.#d.loops.notifyHeard?.().catch(() => undefined);
+        return outcome;
+      })();
+      return { stopHelper, run };
+    });
     const done = wakeStarter ? this.#holdAsync(run) : this.#hold(run);
     this.#outcomes.set(requestId, done);
     const chatScope = this.#chat();
@@ -4290,43 +4294,45 @@ export class Team implements TeamWork {
             },
           }
         : undefined;
-    const work = member.runner.start(input, { ...options, ...(submit !== undefined ? { submit } : {}) });
-    for (const text of member.told?.splice(0) ?? []) member.runner.tell(text);
-    const untrack = this.#d.track({
-      runner: member.runner,
-      work: {
-        done: work.done,
-        stop: () => {
-          stretchStop.abort();
-          work.stop();
+    const done = outsideCall(() => {
+      const work = member.runner.start(input, { ...options, ...(submit !== undefined ? { submit } : {}) });
+      for (const text of member.told?.splice(0) ?? []) member.runner.tell(text);
+      const untrack = this.#d.track({
+        runner: member.runner,
+        work: {
+          done: work.done,
+          stop: () => {
+            stretchStop.abort();
+            work.stop();
+          },
+          stopAtNextRequest: () => work.stopAtNextRequest?.(),
         },
-        stopAtNextRequest: () => work.stopAtNextRequest?.(),
-      },
+      });
+      return this.#hold(
+        (async (): Promise<AgentOutcome> => {
+          let outcome: AgentOutcome;
+          try {
+            outcome = await work.done;
+          } finally {
+            stretchStop.abort();
+            const free = member.free;
+            member.free = undefined;
+            member.owed = false;
+            member.placing = undefined;
+            free?.();
+            untrack();
+          }
+          member.ended?.(outcome, member.parent);
+          if (member.ending) this.#finish(member);
+          if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
+          if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
+          if (member.conversation !== undefined) {
+            await this.#loopsOf(member.parent.agent).saveOutcome?.(member.conversation, requestId, outcome as unknown as JsonObject).catch(() => undefined);
+          }
+          return outcome;
+        })(),
+      );
     });
-    const done = this.#hold(
-      (async (): Promise<AgentOutcome> => {
-        let outcome: AgentOutcome;
-        try {
-          outcome = await work.done;
-        } finally {
-          stretchStop.abort();
-          const free = member.free;
-          member.free = undefined;
-          member.owed = false;
-          member.placing = undefined;
-          free?.();
-          untrack();
-        }
-        member.ended?.(outcome, member.parent);
-        if (member.ending) this.#finish(member);
-        if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
-        if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
-        if (member.conversation !== undefined) {
-          await this.#loopsOf(member.parent.agent).saveOutcome?.(member.conversation, requestId, outcome as unknown as JsonObject).catch(() => undefined);
-        }
-        return outcome;
-      })(),
-    );
     this.#outcomes.set(requestId, done);
     const admitted = Promise.race([
       admission.promise.then(() => undefined),

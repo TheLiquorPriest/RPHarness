@@ -1,7 +1,7 @@
-// `gap_check` (§10.5): one search for a topic across every place the host can search (the chat, the
+// `gap_check` (§10.5): one look for a topic across every place the host can search (the chat, the
 // lore, and each searcher the host offers: for RPE, the state and the story record) by the names
 // and words given, and by meaning where the host has that set up. What was searched and what came
-// back is saved with the turn, in its `queries/` folder, and the host is told; the answer says
+// back is kept with the turn, in its `queries/` folder, and the host is told; the answer says
 // where. Each place is asked for, and keeps, at most the user's `tools.perCall` hits. Code proves
 // nothing about meaning: it shows what was searched and what came back.
 import type { GapCheck, GapSearch, SearchHit } from "../../contract";
@@ -28,7 +28,7 @@ export function gapCheck(deps: BaseToolsDeps): OwnTool {
       const given = fieldsOf(args);
       const topic = (text(given, "topic") ?? "").trim();
       const words = await wordsOf(deps.guidance);
-      // A check of nothing would come back empty everywhere, which reads as a gap proven.
+      // A look with no topic searches nothing and keeps nothing.
       if (topic === "") return answer(words("gap_no_topic"), true);
       const terms = [...new Set(textsOf(given["terms"]).map((term) => term.trim()))].filter((term) => term !== "" && term !== topic);
       const limit = Math.min(whole(given, "limit") ?? deps.gapHits, deps.perCall);
@@ -44,7 +44,7 @@ export function gapCheck(deps: BaseToolsDeps): OwnTool {
       const failed: { where: string }[] = [];
       for (const [at, outcome] of settled.entries()) {
         const where = searches[at]?.where ?? "";
-        // A place that could not be searched is not evidence of anything, so it is left out of what was searched. Its error's words are for whoever runs the host.
+        // A place that could not be searched did not answer, so it is left out of what was searched. Its error's words are for whoever runs the host.
         if (outcome.status === "rejected") {
           failed.push({ where });
           env.log.warn("A place a gap check looks in could not be searched.", { place: where, error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason) });

@@ -30,7 +30,7 @@
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
-    "body": "{\"contents\":[{\"parts\":[{\"text\":\"You are working for the lead on one turn of a roleplay.\\n\\n## Your task\\n\\nFixture brief: read the log.\\n\\n## What you have been given\\n\\nNothing was attached.\"}],\"role\":\"user\"}],\"systemInstruction\":{\"parts\":[{\"text\":\"Fixture scribe: read what you are handed.\"}],\"role\":\"user\"},\"generationConfig\":{\"maxOutputTokens\":65536}}"
+    "body": "{\"contents\":[{\"parts\":[{\"text\":\"You are working for the one that started you, on one turn of a roleplay.\\n\\n## Your task\\n\\nFixture brief: read the log.\\n\\n## What you have been given\\n\\nNothing was attached.\"}],\"role\":\"user\"}],\"systemInstruction\":{\"parts\":[{\"text\":\"Fixture scribe: read what you are handed.\"}],\"role\":\"user\"},\"generationConfig\":{\"maxOutputTokens\":65536}}"
   },
   {
     "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",

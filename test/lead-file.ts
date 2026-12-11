@@ -1,5 +1,5 @@
 // RPH ships no agent definition (§13.1: its own layer is the reply contract, the brief a sub-agent
-// is sent, the consent rule and the compaction prompt). A stage that plays a turn lays this lead
+// is sent, the improvising rule and the compaction prompt). A stage that plays a turn lays this lead
 // over RPH's shipped files, as a host's own folder would hold its lead. Invented text only.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";

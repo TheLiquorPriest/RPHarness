@@ -2,8 +2,8 @@
 // global `.hooks/`, the chat's `hooks/`), each moment a hook runs at to the hooks it runs, in order:
 //
 //   before-tool:
-//     - name: sourced-writes
-//       command: ./check-source.sh
+//     - name: check-the-call
+//       command: ./check-call.sh
 //       timeout: 10
 //
 // A file that does not parse, a moment that is none, or a hook without its name or its command is a
@@ -31,7 +31,7 @@ export function parseHooks(file: FileText): { hooks: HookEntry[]; problems: Prob
   const parsed = parseYaml(lines, 1, at, HOOKS_FILE);
   if ("problem" in parsed) return { hooks: [], problems: [parsed.problem] };
   if (parsed.value === null || parsed.value === undefined) return { hooks: [], problems };
-  if (!isMapping(parsed.value)) return { hooks: [], problems: [problemAt(at, 1, `${HOOKS_FILE} names each moment and the hooks it runs: \`before-tool: [{ name: sourced-writes, command: ./check-source.sh }]\`.`)] };
+  if (!isMapping(parsed.value)) return { hooks: [], problems: [problemAt(at, 1, `${HOOKS_FILE} names each moment and the hooks it runs: \`before-tool: [{ name: check-the-call, command: ./check-call.sh }]\`.`)] };
   const hooks: HookEntry[] = [];
   const named = new Set<string>();
   for (const [moment, value] of Object.entries(parsed.value)) {
@@ -43,7 +43,7 @@ export function parseHooks(file: FileText): { hooks: HookEntry[]; problems: Prob
     const on = moment as HookEvent;
     if (value === null || value === undefined) continue;
     if (!Array.isArray(value)) {
-      problems.push(problemAt(at, items.field, `\`${moment}:\` is a list of hooks, each with a name and a command: \`- { name: sourced-writes, command: ./check-source.sh }\`.`));
+      problems.push(problemAt(at, items.field, `\`${moment}:\` is a list of hooks, each with a name and a command: \`- { name: check-the-call, command: ./check-call.sh }\`.`));
       continue;
     }
     value.forEach((given: unknown, i) => {

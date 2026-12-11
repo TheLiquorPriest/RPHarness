@@ -37,7 +37,7 @@
       "x-stainless-runtime-version": "<node-version>",
       "x-stainless-timeout": "2147483"
     },
-    "body": "{\"model\":\"gpt-4.1\",\"input\":[{\"role\":\"system\",\"content\":\"Fixture scribe: read what you are handed.\"},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are working for the lead on one turn of a roleplay.\\n\\n## Your task\\n\\nFixture brief: read the log.\\n\\n## What you have been given\\n\\nNothing was attached.\"}]}],\"stream\":true,\"store\":false,\"max_output_tokens\":32768}"
+    "body": "{\"model\":\"gpt-4.1\",\"input\":[{\"role\":\"system\",\"content\":\"Fixture scribe: read what you are handed.\"},{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"You are working for the one that started you, on one turn of a roleplay.\\n\\n## Your task\\n\\nFixture brief: read the log.\\n\\n## What you have been given\\n\\nNothing was attached.\"}]}],\"stream\":true,\"store\":false,\"max_output_tokens\":32768}"
   },
   {
     "url": "https://api.openai.com/v1/responses",

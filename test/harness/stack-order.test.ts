@@ -34,8 +34,8 @@ test("the Author's first request holds ALL-AGENTS, the rules, WORLD, then its de
 
   expect(outcome.status).toBe("released");
   // The rules are RPH's own shipped one first, then the global level's.
-  const consent = await Bun.file(join(SHIPPED_GUIDANCE, ".rules", "consent.md")).text();
-  const shippedRule = consent.slice(consent.indexOf("\n---\n", 3) + "\n---\n".length).trimEnd();
+  const improvising = await Bun.file(join(SHIPPED_GUIDANCE, ".rules", "improvising.md")).text();
+  const shippedRule = improvising.slice(improvising.indexOf("\n---\n", 3) + "\n---\n".length).trimEnd();
   const opening = textOf(s.model.requests[0]!.messages[0]!);
   const stack = [ALL_AGENTS, shippedRule, RULE, WORLD, DEFINITION, TURN].join("\n\n");
   expect(opening.slice(0, stack.length + 2)).toBe(`${stack}\n\n`);

@@ -1711,7 +1711,7 @@ export class Standing implements StandingApi {
     // Tagged with the turn its waking words were said under, whoever woke it and whenever it begins.
     const { turn } = pick;
     const line = this.#lineOf(chat, record.session, turn);
-    const items = piRun !== undefined ? piRun.items : await record.waiting(line);
+    const items = piRun !== undefined ? [...piRun.items] : await record.waiting(line);
     if (piRun === undefined) {
       const onLine = new Set(items.map((item) => item.id));
       for (const id of [...session.waking.keys()]) if (!onLine.has(id)) this.#unwake(session, id);
@@ -1752,6 +1752,11 @@ export class Standing implements StandingApi {
       ...(inboxPart !== undefined ? { inbox: inboxPart } : {}),
       ...(piRun?.resume === true ? { resume: true } : {}),
     });
+    const extra = (begun.migratedItems ?? []).filter((one) => !items.some((existing) => existing.id === one.id));
+    if (extra.length > 0) {
+      items.push(...extra);
+      items.sort((a, b) => a.at - b.at);
+    }
     if (piRun?.resume !== true) {
       await record.take(
         items.map((item) => item.id),

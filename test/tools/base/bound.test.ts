@@ -164,7 +164,7 @@ describe("one call's bound", () => {
     const answer = textOf(await b.call("gap_check", { topic: "drowned bell", limit: 100_000 }, { extra: { perCall: 3, env: { ...b.host, chat, lore, searchers: [state], events } } }));
 
     expect([chatAsked.map((query) => query.limit), loreAsked.map((query) => query.limit), stateAsked.map((query) => query.limit)]).toEqual([[3], [3], [3]]);
-    const path = /saved as (\S+\.json)\./.exec(answer)?.[1];
+    const path = /kept as (\S+\.json)\./.exec(answer)?.[1];
     const read = await b.host.files.read(SCOPE, path ?? "");
     const saved = JSON.parse(read.status === "read" ? read.text : "{}") as GapCheck;
     expect(saved.searched.map((place) => [place.where, place.hits.length])).toEqual([

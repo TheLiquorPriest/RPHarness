@@ -1040,7 +1040,7 @@ export class AgentRunner {
     let failure: string | undefined;
     try {
       await this.#follow();
-      await first();
+      if (stint.halt === undefined) await first();
     } catch (error) {
       if (!(error instanceof ProviderRefused)) failure = error instanceof Error ? error.message : String(error);
     }

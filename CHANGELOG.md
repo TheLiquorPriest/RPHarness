@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.06 (patch of "Michel Delving", alpha), 11 Dec 2026
+
+**Mended**
+
+- Stopping or ending a resumed standing-session job after a restart (including answering `{ go: "end" }` to an `"asking"` job) now propagates its abort signal into `Standing.resumeJobStretch`, stops stretches whose cause aborted during asynchronous setup, aborts any surviving parked `pi.generation` task cleanly without keeping it live, and prevents `Seat.run` / `AgentRunner` from starting a fresh `continue` run or waking a `HOLD` gate after an abort.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.05 (patch of "Michel Delving", alpha), 10 Dec 2026
 
 **Mended**

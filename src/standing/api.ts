@@ -632,7 +632,7 @@ export interface StandingApi {
   /** Wakes a standing lead's session for a turn's message (`4.45 (a)`): resolves `done` when the stretch that took it ends. */
   wakeLead?(ask: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }>;
   /** Takes up a surviving parked standing generation for a resumed job (`4.45 (c)`), resolving when that stretch ends. */
-  resumeJobStretch?(ask: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[] }): Promise<SayAnswer>;
+  resumeJobStretch?(ask: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[]; signal?: AbortSignal }): Promise<SayAnswer>;
   /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */
   leaveStretch?(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Stops every live or parked standing stretch tagged with `turn` (not non-owed jobs' pieces); with `atNextRequest`, lets in-flight calls finish before stopping. */

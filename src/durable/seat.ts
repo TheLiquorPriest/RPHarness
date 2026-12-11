@@ -2707,6 +2707,10 @@ export class Seat {
     const conversation = loop.conversation;
     await this.#ready.get(loop);
     await loop.configured;
+    if (loop.aborted) {
+      if (!this.#closing && this.own.abortSignal?.aborted !== true) await this.stop(conversation, context);
+      return;
+    }
     const about = this.#abouts.get(loop)?.();
     const enrichedAbout: RunAbout | undefined =
       about === undefined
@@ -2753,6 +2757,10 @@ export class Seat {
       );
       // What was followed up before the run starts, held back from its start and queued again once it is under way.
       let held: Parameters<SeatWork["requeue"]>[0] = [];
+      if (loop.aborted) {
+        if (!this.#closing && this.own.abortSignal?.aborted !== true) await this.stop(conversation, context);
+        return;
+      }
       const live = await this.harness.snapshot(LiveDoc, conversation, context);
       if (live?.run !== undefined) {
         if (begin?.from === "carry" || begin?.from === "carry-view") this.#carryAtGate.set(loop, begin);
@@ -2781,6 +2789,11 @@ export class Seat {
         }
         for (const message of written) this.#written.add(message);
         await loop.steerQueued();
+        if (loop.aborted) {
+          if (!this.#closing && this.own.abortSignal?.aborted !== true) await this.stop(conversation, context);
+          await this.#keepWindow(loop);
+          return;
+        }
         // Mark taken only after `markSaidSeen` and `join` so a generation hitting `beforeTurn` cannot run `loop.gate()` before `this.#messages` is initialized.
         take();
         await this.#takeUp(conversation, context);
@@ -2792,7 +2805,7 @@ export class Seat {
         if (runSub === undefined) await handle.waitForIdle(context);
         // The run answered, terminated, or failed (including a next run started immediately at its `final` boundary): done. Only an idle conversation whose work still needs a continue goes on.
         const afterLive = await this.harness.snapshot(LiveDoc, conversation, context);
-        if ((settled !== undefined && settled.status !== "done") || loop.state.messages.at(-1)?.role === "assistant" || loop.ended || afterLive?.run !== undefined) {
+        if ((settled !== undefined && settled.status !== "done") || loop.state.messages.at(-1)?.role === "assistant" || loop.ended || loop.aborted || afterLive?.run !== undefined) {
           await this.#keepWindow(loop);
           return;
         }
@@ -2815,6 +2828,10 @@ export class Seat {
           }
         }
         held = await this.#begin(loop, handle, begin, written, context);
+      }
+      if (loop.aborted) {
+        await this.#keepWindow(loop);
+        return;
       }
       // The run is made in its agent's span where the seat keeps telemetry: Pi's trace of it is linked to that span.
       const go = async (submitIn: Context): Promise<void> => {
@@ -3701,7 +3718,12 @@ export class Seat {
               if (held !== undefined) {
                 const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
                 this.#heldAt(conversation, held.reason);
-                void held.until.then(() => this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own)).catch(() => undefined);
+                void held.until
+                  .then(() => {
+                    if (loop?.aborted !== true) return this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own);
+                    return undefined;
+                  })
+                  .catch(() => undefined);
                 return { sleep: { signals: [HOLD.key(holdKey)] } };
               }
               this.#unheld(conversation);
@@ -3710,7 +3732,12 @@ export class Seat {
               const place = loop?.placeAt?.();
               if (place !== undefined) {
                 const placeKey = `${this.#openId}:${conversation}:place:${(this.#holds += 1)}`;
-                void place.until.then(() => this.harness.signal(api.taskId, PLACE, placeKey, {}, this.own)).catch(() => undefined);
+                void place.until
+                  .then(() => {
+                    if (loop?.aborted !== true) return this.harness.signal(api.taskId, PLACE, placeKey, {}, this.own);
+                    return undefined;
+                  })
+                  .catch(() => undefined);
                 return { sleep: { signals: [PLACE.key(placeKey)] } };
               }
               // The runner's steps before the request, and what they put in place written to the record: the gate waits for Pi to place it, and passes when asked again.

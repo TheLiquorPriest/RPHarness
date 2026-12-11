@@ -1230,7 +1230,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         if (session !== undefined && ask.resumeStanding !== undefined && standing?.resumeJobStretch !== undefined && cause !== undefined && scope.chat !== undefined) {
           trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
           done = standing
-            .resumeJobStretch({ scope: { ...scope, chat: scope.chat }, key: session.key, runKey: ask.resumeStanding.runKey, cause, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) })
+            .resumeJobStretch({ scope: { ...scope, chat: scope.chat }, key: session.key, runKey: ask.resumeStanding.runKey, cause, signal: halt.signal, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) })
             .then((answer) => sessionOutcome(ref, answer, budget.used));
         } else {
           done =

@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import type { JobView } from "../../src/contract";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
+import { runsUnderWay } from "../durable/earlier";
 import { CHAT, type HostToolFixture, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { all, until, whose } from "./support";
 
@@ -574,4 +575,116 @@ test("4.45 (c): a standing lead calling say { for: 'owed', wait: false } succeed
   expect(all(keeperReqsAfterT2[3]!)).toContain("Record the night toll.");
   expect(all(keeperReqsAfterT2[4]!)).toContain("pong");
   expect(s.trace.of("agent_ended").filter((r) => r.agent?.key === "keeper" && r.event.status === "failed")).toHaveLength(0);
+});
+
+// ---------------------------------------------------------------- (e) Resumed standing-job abort & stop propagation across restart
+
+test("4.06: standing job asking across restart ends cleanly on immediate jobs.answer({ go: 'end' }) during resume setup with 0 extra calls and no live task", async () => {
+  const asked: RecordedRequest[] = [];
+  const tools: Record<string, HostToolFixture> = {
+    ping: { tier: "read", description: "Fixture ping.", run: async () => ({ content: [{ type: "text", text: "pong" }] }) },
+  };
+  const s = await stage({
+    durable: true,
+    tools,
+    files: {
+      ".agents/keeper.md": standingDef("keeper", { tools: "ping" }),
+    },
+    answers: byName(
+      ["keeper"] as const,
+      {
+        keeper: [
+          { pieces: [{ call: "ping", args: {} as never, id: "ask-1" }], usage: { input: 80, output: 40 } },
+          words("Keeper never runs call 2."),
+        ],
+      },
+      asked,
+    ),
+  });
+  try {
+    const started = await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Audit the beacon log.", limits: { askAt: 100 } });
+    if ("refused" in started) throw new Error(`Refused: ${started.refused}`);
+
+    // Wait until Call 1 ends, ping runs, askAt triggers state: "asking", and the agent pauses before Call 2.
+    await until(s, async () => (await s.harness.jobs.get(USER, started.id))?.state === "asking");
+    await s.trace.seen((r) => r.event.kind === "paused" && r.agent?.key === "keeper");
+    expect(asked).toHaveLength(1);
+
+    // Clean close and reopen over the same durable store.
+    const after = await s.restart(true);
+    const listed = await after.jobs.list({ user: USER, chat: CHAT });
+    const found = listed.jobs.find((j) => j.id === started.id);
+    expect(found).toBeDefined();
+    expect(found!.state).toBe("asking");
+
+    // Immediately end the job while resumeJobStretch / #stretch is still opening/preparing.
+    const answered = await after.jobs.answer(USER, started.id, { go: "end" });
+    expect("refused" in answered).toBe(false);
+    expect(answered).toMatchObject({ state: "done", stoppedBy: { by: "user" } });
+    expect((answered as JobView).ended).toBeDefined();
+    expect(asked).toHaveLength(1);
+
+    await after.close();
+    const [file] = [...new Bun.Glob("**/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+    expect(file).toBeDefined();
+    expect(runsUnderWay(file!)).toBe(0);
+  } finally {
+    await s.close();
+  }
+});
+
+test("4.06: standing job asking across restart ends cleanly on jobs.answer({ go: 'end' }) once parked at the HOLD gate with 0 extra calls and no live task", async () => {
+  const asked: RecordedRequest[] = [];
+  const tools: Record<string, HostToolFixture> = {
+    ping: { tier: "read", description: "Fixture ping.", run: async () => ({ content: [{ type: "text", text: "pong" }] }) },
+  };
+  const s = await stage({
+    durable: true,
+    tools,
+    files: {
+      ".agents/keeper.md": standingDef("keeper", { tools: "ping" }),
+    },
+    answers: byName(
+      ["keeper"] as const,
+      {
+        keeper: [
+          { pieces: [{ call: "ping", args: {} as never, id: "ask-2" }], usage: { input: 80, output: 40 } },
+          words("Keeper never runs call 2."),
+        ],
+      },
+      asked,
+    ),
+  });
+  try {
+    const started = await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Audit the harbour log.", limits: { askAt: 100 } });
+    if ("refused" in started) throw new Error(`Refused: ${started.refused}`);
+
+    await until(s, async () => (await s.harness.jobs.get(USER, started.id))?.state === "asking");
+    await s.trace.seen((r) => r.event.kind === "paused" && r.agent?.key === "keeper");
+    expect(asked).toHaveLength(1);
+
+    const pausedBefore = s.trace.of("paused").length;
+    const after = await s.restart(true);
+    const listed = await after.jobs.list({ user: USER, chat: CHAT });
+    const found = listed.jobs.find((j) => j.id === started.id);
+    expect(found).toBeDefined();
+    expect(found!.state).toBe("asking");
+
+    // Wait until the resumed standing stretch has taken up the parked generation and parked at the HOLD gate.
+    await s.trace.seen(() => s.trace.of("paused").length > pausedBefore);
+    await s.clock.idle();
+
+    const answered = await after.jobs.answer(USER, started.id, { go: "end" });
+    expect("refused" in answered).toBe(false);
+    expect(answered).toMatchObject({ state: "done", stoppedBy: { by: "user" } });
+    expect((answered as JobView).ended).toBeDefined();
+    expect(asked).toHaveLength(1);
+
+    await after.close();
+    const [file] = [...new Bun.Glob("**/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+    expect(file).toBeDefined();
+    expect(runsUnderWay(file!)).toBe(0);
+  } finally {
+    await s.close();
+  }
 });

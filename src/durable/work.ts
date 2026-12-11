@@ -1104,6 +1104,11 @@ export class SeatWork implements AgentWork {
     return undefined;
   }
 
+  /** Whether the run under way was explicitly aborted (`abort`). */
+  get aborted(): boolean {
+    return this.#aborted;
+  }
+
   /** Whether the run under way was stopped or asked to terminate at a round's end (a question, a limit). */
   get ended(): boolean {
     return this.#aborted || this.#terminated;

@@ -691,3 +691,33 @@ test("how a failed call is made again is read from the files into its terms: how
   expect(DEFAULT_SETTINGS.model.refusalFallback).toBeUndefined();
   expect(DEFAULT_SETTINGS.keepRefused).toBe(true);
 });
+
+test("unknown and deprecated config key warnings are deduplicated per (file, key, contentHash) across repeated reads and re-emit when file content changes", async () => {
+  const { log, said } = recorder();
+  let globalYaml = "limits:\n  turn:\n    cals: 5\ntrace:\n  raw: true\n";
+  const files: FilesPort = {
+    layers: async () => LAYERS,
+    places: async () => ({ notes: "persistent-workspace/", session: "sessions/s1/", writable: [] }),
+    read: async (_scope, path) =>
+      path === GLOBAL_FILE
+        ? { status: "read", path, level: "global", kind: "yours", text: globalYaml, start: 1, end: 4, lines: 4, bytes: globalYaml.length, hash: "", modified: 0 }
+        : { status: "missing", path },
+    readBytes: async (_scope, path) => ({ status: "missing", path }),
+    find: async () => ({ status: "found", hits: [] }),
+    write: async (_scope, path) => ({ status: "unapplied", path, reason: "missing" }),
+  };
+
+  for (let i = 0; i < 5; i++) {
+    await readSettings(loadGuidance(files, SCOPE), { files, log }, SCOPE);
+  }
+  expect(said.map(({ setting, file }) => ({ setting, file }))).toEqual([
+    { setting: "limits.turn.cals", file: GLOBAL_FILE },
+    { setting: "trace.raw", file: GLOBAL_FILE },
+  ]);
+
+  // Changing file content changes contentHash, so each warning emits once for the new content and not on a second read.
+  globalYaml = "limits:\n  turn:\n    cals: 9\ntrace:\n  raw: true\n";
+  await readSettings(loadGuidance(files, SCOPE), { files, log }, SCOPE);
+  await readSettings(loadGuidance(files, SCOPE), { files, log }, SCOPE);
+  expect(said).toHaveLength(4);
+});

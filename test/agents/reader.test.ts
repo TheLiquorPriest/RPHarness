@@ -6,9 +6,11 @@
 // and reads nothing into the asker's window. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import type { JsonValue } from "../../src/contract";
+import type { JsonObject, JsonValue } from "../../src/contract";
+import { keptName } from "../../src/harness/gate";
+import { LEDGER, LEDGER_PATH, PLACE } from "../harness/door-support";
 import { request, said, type Stage, stage, textOf } from "../harness/support";
 
 let open: Stage | undefined;
@@ -170,4 +172,123 @@ test("with no reader's definition in force, or none named, a question is answere
 
   expect(lastResult(none.model.requests[1]!.messages)).toBe("Your question was handed to nobody: no agent is set to answer questions here. Call the tool again without the question and read it yourself.");
   expect(allOf(none.model.requests[1]!.messages)).not.toContain("Fixture chief: you run the turn.\n---");
+});
+
+test("a reader is confined to its handed source paths on file_read and file_find, and sees neither into nor question on file_read", async () => {
+  const CONFINED_READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: [file_read, file_find]\n---\nFixture reader: answer from what you are handed.\n";
+  const SECRET = "Fixture secret vault code: amber-lantern-49.";
+  const FACT = "Fixture ledger shelf 7, line 23: a crate of rope and tar.";
+  const s = (open = await stage({
+    files: {
+      ".agents/chief.md": CHIEF,
+      ".agents/reader.md": CONFINED_READER,
+      [`${PLACE}ledger.md`]: LEDGER,
+      [`${PLACE}secret.md`]: SECRET,
+      "WORLD.md": "Fixture world secret: sunken tower.\n",
+    },
+    answers: [
+      { pieces: [{ call: "file_read", args: { path: LEDGER_PATH, question: "What is on shelf 7, line 23?" }, id: "q-1" }] },
+      (req) => {
+        const kept = /file_read reads a part of it at (\S+?)\.\]/.exec(allOf(req.messages))?.[1] ?? "";
+        const at = LEDGER.split("\n").indexOf(FACT) + 1;
+        return {
+          pieces: [
+            // Attempt to read a sibling file outside handed paths -> must be refused.
+            { call: "file_read", args: { path: "persistent-workspace/secret.md" } as JsonObject, id: "bad-read" },
+            // Attempt to list a directory outside handed paths -> must be refused.
+            { call: "file_find", args: { by: "list", path: "persistent-workspace" } as JsonObject, id: "bad-list" },
+            // Grep with path omitted for secret word -> must stay confined to handed paths (zero secret hits).
+            { call: "file_find", args: { by: "grep", pattern: "amber-lantern-49" } as JsonObject, id: "omit-secret" },
+            // Grep with path omitted for text inside the handed source -> must find it in the handed source.
+            { call: "file_find", args: { by: "grep", pattern: "shelf 7, line 23" } as JsonObject, id: "omit-hit" },
+            // Read the handed cache/given path directly -> allowed.
+            { call: "file_read", args: { path: kept, start: at, end: at } as JsonObject, id: "ok-read" },
+          ],
+        };
+      },
+      { pieces: [{ text: "A crate of rope and tar." }] },
+      { pieces: [{ text: "<reply>Shelf 7 holds rope and tar.</reply>" }] },
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Shelf 7 holds rope and tar." });
+
+  const readerReq = s.model.requests[1]!;
+  // Reader has no `window`, so `into` is omitted from both file tools, and `question` is omitted from `file_read`.
+  const readerFileRead = readerReq.tools.find((t) => t.name === "file_read")!;
+  const readerFileFind = readerReq.tools.find((t) => t.name === "file_find")!;
+  const readProps = Object.keys((readerFileRead.parameters as { properties: Record<string, unknown> }).properties);
+  const findProps = Object.keys((readerFileFind.parameters as { properties: Record<string, unknown> }).properties);
+  expect(readProps).not.toContain("into");
+  expect(readProps).not.toContain("question");
+  expect(findProps).not.toContain("into");
+
+  const readerAfter = s.model.requests[2]!;
+  const answerOf = (id: string): string => {
+    const found = readerAfter.messages.find((m) => m.role === "toolResult" && m.toolCallId === id);
+    return found === undefined ? "" : textOf(found);
+  };
+  const keptPath = /file_read reads a part of it at (\S+?)\.\]/.exec(allOf(readerReq.messages))?.[1] ?? "";
+  expect(keptPath).toContain("cache/given/");
+  // Out-of-scope file_read and file_find refused, naming the handed path(s), never leaking secret text.
+  expect(answerOf("bad-read")).toContain("outside the files you can see");
+  expect(answerOf("bad-read")).toContain(keptPath);
+  expect(answerOf("bad-read")).not.toContain("amber-lantern-49");
+  expect(answerOf("bad-list")).toContain("outside the files you can see");
+  expect(answerOf("bad-list")).toContain(keptPath);
+  // Path-omitted grep never walks chat root and never sees secret.md, yet finds matches inside the handed source.
+  expect(answerOf("omit-secret")).toBe("Nothing found.");
+  expect(answerOf("omit-hit")).toContain("shelf 7, line 23");
+  expect(answerOf("omit-hit")).not.toContain("secret.md");
+  // Handed source read succeeds.
+  expect(answerOf("ok-read")).toContain(FACT);
+});
+
+test("a >400-char raw-JSON reader source name hashes cleanly under 100 bytes without ENAMETOOLONG and doors properly", async () => {
+  const CONFINED_READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: [file_read, file_find]\n---\nFixture reader: answer from what you are handed.\n";
+  const longQuery = `tide_table ${JSON.stringify({ harbour: "Gannet Rock", filter: "x".repeat(420), include: ["soundings", "beacons", "shoals"] })}`;
+  expect(longQuery.length).toBeGreaterThan(450);
+  const FACT = "Fixture ledger shelf 7, line 23: a crate of rope and tar.";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/reader.md": CONFINED_READER },
+    tools: {
+      tide_table: {
+        tier: "read",
+        description: "Fixture: large tide table.",
+        parameters: { type: "object", properties: { question: { type: "string" } } },
+        run: async (args: JsonValue, ctx) => {
+          const q = typeof args === "object" && args !== null && !Array.isArray(args) ? args["question"] : undefined;
+          return typeof q === "string" && ctx.reader !== undefined ? ctx.reader(q, [{ name: longQuery, text: LEDGER }]) : said(LEDGER);
+        },
+      },
+    },
+    answers: [
+      { pieces: [{ call: "tide_table", args: { question: "What is on shelf 7, line 23?" }, id: "t-long" }] },
+      (req) => {
+        const kept = /file_read reads a part of it at (\S+?)\.\]/.exec(allOf(req.messages))?.[1] ?? "";
+        const at = LEDGER.split("\n").indexOf(FACT) + 1;
+        return { pieces: [{ call: "file_read", args: { path: kept, start: at, end: at }, id: "p-long" }] };
+      },
+      { pieces: [{ text: "A crate of rope and tar." }] },
+      { pieces: [{ text: "<reply>Rope and tar on shelf 7.</reply>" }] },
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Rope and tar on shelf 7." });
+
+  const readerReq = s.model.requests[1]!;
+  // Doored properly (never dumped whole into reader prompt due to ENAMETOOLONG).
+  expect(allOf(readerReq.messages)).not.toContain(FACT);
+  const kept = /file_read reads a part of it at (\S+?)\.\]/.exec(allOf(readerReq.messages))?.[1] ?? "";
+  expect(kept).toContain("cache/given/");
+  expect(basename(kept).length).toBeLessThan(100);
+  expect(basename(kept)).toMatch(/-[0-9a-f]{12}\.md$/);
+  // Deterministic & collision-free helper check.
+  const a = keptName("cache/given/", longQuery);
+  const b = keptName("cache/given/", `${longQuery} `);
+  expect(a).toBe(keptName("cache/given/", longQuery));
+  expect(a).not.toBe(b);
+  expect(basename(a).length).toBeLessThan(100);
 });

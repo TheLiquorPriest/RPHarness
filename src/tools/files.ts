@@ -20,7 +20,7 @@ import { posix } from "node:path";
 import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { ToolExecutionApi, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import { createEditTool, createReadTool, createWriteTool, EditMatchError, type ImageProcessor, type ReadToolDetails, withFileMutationQueue } from "@earendil-works/pi-durable/tools";
-import type { FileHit, FileOp, FileQuery, FilesPort, FindStopped, Found, JsonValue, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
+import type { AgentRef, FileHit, FileOp, FileQuery, FilesPort, FindStopped, Found, JsonValue, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { FilesEnv, type OpenedFile } from "../files/env";
 import type { LoopToolCtx, LoopToolResult } from "../loop/types";
 import { charsFor } from "../model/tokens";
@@ -50,6 +50,37 @@ export interface FileToolsDeps {
  * would refuse a picture larger than its limits that the seat's fitting makes fit.
  */
 const AS_IT_IS: ImageProcessor = { prepare: async (bytes, mimeType) => ({ data: Buffer.from(bytes).toString("base64"), mimeType }) };
+
+/** Exact handed path(s) a `reader` run is confined to (`confineReader`), keyed by its `AgentRef`. */
+const READER_ALLOWED = new WeakMap<AgentRef, readonly string[]>();
+/** Source file path `file_read` is handing to a `reader` during `readerAnswer`, keyed by `ToolCtx`. */
+const FILE_READ_SOURCES = new WeakMap<ToolCtx, string>();
+
+/** Confines a `reader` run's `file_read` and `file_find` calls strictly to `allowedPaths`. */
+export function confineReader(agent: AgentRef, allowedPaths: readonly string[]): void {
+  const unique = [...new Set(allowedPaths.map(viewPath).filter((p) => p !== ""))];
+  READER_ALLOWED.set(agent, unique);
+}
+
+/** Returns the file path `file_read` handed to `Team.reader` for `ctx`, if this reader came from `file_read`. */
+export function fileReadSource(ctx: ToolCtx): string | undefined {
+  return FILE_READ_SOURCES.get(ctx);
+}
+
+/** Reader path confinement active on `ctx`, or undefined when the caller is not a confined reader. */
+function readerAllowedPaths(ctx: ToolCtx): readonly string[] | undefined {
+  const direct = (ctx as { allowedPaths?: readonly string[] }).allowedPaths;
+  if (direct !== undefined) return [...new Set(direct.map(viewPath).filter((p) => p !== ""))];
+  return READER_ALLOWED.get(ctx.agent);
+}
+
+/** Factual refusal for a `reader` requesting a path outside its handed source path(s), worded from guidance (`reader_outside`, else `refused_outside`). */
+function readerRefusal(words: Words, path: string, allowed: readonly string[]) {
+  const clean = viewPath(path);
+  const custom = words("reader_outside", { path: clean, allowed: [...allowed], ...(allowed.length > 0 ? { paths: allowed.join(", ") } : {}) });
+  if (custom !== undefined) return answer(custom, true);
+  return refusal(words, { status: "refused", path: clean, reason: "outside", writable: [...allowed] });
+}
 
 export function refusal(words: Words, refused: Refused) {
   return answer(words(`refused_${refused.reason}`, { path: refused.path, writable: refused.writable }), true);
@@ -151,6 +182,11 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       const ranged = !(question === undefined && how === "gist") && (start !== undefined || end !== undefined);
       const from = ranged ? (start ?? 1) : 1;
       const limit = ranged && end !== undefined ? Math.max(0, end - from + 1) : undefined;
+      const allowed = readerAllowedPaths(ctx);
+      if (allowed !== undefined) {
+        const clean = viewPath(path);
+        if (clean === "" || !allowed.includes(clean)) return readerRefusal(deps.words, path, allowed);
+      }
       const reach = await reachOf(deps.files, ctx);
       if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));
       const env = new FilesEnv(deps.files, ctx.scope, ctx.agent, reach);
@@ -187,7 +223,14 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       // Nothing came back: the file is empty, or the lines asked for are past its end.
       if (lines === "") return answer(opened.lines === 0 ? deps.words("empty", { path: opened.path }) : deps.words("past_end", { path: opened.path, lines: opened.lines }));
       // Asked a question, a reader reads what was read, under the file's path, and answers it.
-      if (question !== undefined) return readerAnswer(ctx, deps.words, "file_read", question, [{ name: opened.path, text: lines }]);
+      if (question !== undefined) {
+        FILE_READ_SOURCES.set(ctx, opened.path);
+        try {
+          return await readerAnswer(ctx, deps.words, "file_read", question, [{ name: opened.path, text: lines }]);
+        } finally {
+          FILE_READ_SOURCES.delete(ctx);
+        }
+      }
       // Asked for no way of reading, it answers as it always did: the text, as it is in the file.
       let shown = lines;
       let note: string | undefined;
@@ -331,17 +374,55 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
             ? { by: "glob", pattern: pattern ?? "", ...where }
             : { by: "grep", pattern: pattern ?? "", ...where, ...(given["literal"] === true ? { literal: true } : {}), ...(given["ignore_case"] === true ? { ignoreCase: true } : {}), ...(glob !== undefined ? { glob } : {}) };
       let found: Found | Refused;
+      const allowed = readerAllowedPaths(ctx);
+      const allowedSet = allowed !== undefined ? new Set(allowed) : undefined;
+      if (allowed !== undefined && allowedSet !== undefined) {
+        if (path !== undefined && path.trim() !== "") {
+          const clean = viewPath(path);
+          if (clean === "" || !allowedSet.has(clean)) return readerRefusal(deps.words, path, allowed);
+        }
+      }
       const reach = await reachOf(deps.files, ctx);
       // Where the agent reaches only some folders of the chat's level, a search there is refused, and one above them finds only what it reaches.
       if (reach !== undefined && path !== undefined && !reach.reaches(path) && !reach.reaches(`${viewPath(path)}/`)) return refusal(deps.words, reach.refused(path));
       try {
-        found = await deps.files.find(ctx.scope, query);
+        if (allowed !== undefined && (path === undefined || path.trim() === "")) {
+          // A confined reader omitting `path` searches only its handed source path(s), never the chat root.
+          const mergedHits: FileHit[] = [];
+          let stopped: FindStopped | undefined;
+          const mergeStopped = (next: FindStopped | undefined): void => {
+            if (next === undefined) return;
+            stopped ??= {};
+            if (next.limit !== undefined && stopped.limit === undefined) stopped = { ...stopped, limit: next.limit };
+            if (next.large !== undefined) stopped = { ...stopped, large: { files: (stopped.large?.files ?? 0) + next.large.files, bytes: next.large.bytes } };
+            if (next.cut !== undefined) stopped = { ...stopped, cut: { lines: (stopped.cut?.lines ?? 0) + next.cut.lines, chars: next.cut.chars } };
+            if (next.time !== undefined && stopped.time === undefined) stopped = { ...stopped, time: next.time };
+          };
+          for (const allowedPath of allowed) {
+            if (reach !== undefined && !reach.reaches(allowedPath)) continue;
+            const remaining = limit === undefined ? undefined : limit - mergedHits.length;
+            if (remaining !== undefined && remaining <= 0) {
+              mergeStopped({ limit: { max: limit! } });
+              break;
+            }
+            const one = await deps.files.find(ctx.scope, { ...query, path: allowedPath, ...(remaining !== undefined ? { limit: remaining } : {}) });
+            if (one.status === "refused") continue;
+            for (const hit of one.hits) if (allowedSet!.has(viewPath(hit.path))) mergedHits.push(hit);
+            mergeStopped(one.stopped);
+          }
+          found = { status: "found", hits: mergedHits, ...(stopped !== undefined ? { stopped } : {}) };
+        } else {
+          found = await deps.files.find(ctx.scope, query);
+        }
       } catch (error) {
         // The port rejects a pattern that is not one; the model is told so in the file's words.
         if (error instanceof SyntaxError) return answer(deps.words("bad_pattern", { pattern: pattern ?? "" }), true);
         throw error;
       }
       if (found.status === "refused") return refusal(deps.words, found);
+      if (allowedSet !== undefined) {
+        found = { ...found, hits: found.hits.filter((hit) => allowedSet.has(viewPath(hit.path))) };
+      }
       if (reach !== undefined) {
         const atOf = (hit: FileHit): string => (hit.type === "folder" ? `${hit.path.replace(/\/$/, "")}/` : hit.path);
         // A folder it may not reach is shown as there, with nothing of what it holds.
@@ -434,6 +515,11 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
           else edits = [{ old, new: replacement }];
         }
       } else change = { op: "delete" };
+      const allowed = readerAllowedPaths(ctx);
+      if (allowed !== undefined) {
+        const clean = viewPath(path);
+        if (clean === "" || !allowed.includes(clean)) return readerRefusal(deps.words, path, allowed);
+      }
       const reach = await reachOf(deps.files, ctx);
       if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));
       const env = new FilesEnv(deps.files, ctx.scope, ctx.agent, reach);

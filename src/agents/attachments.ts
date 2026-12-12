@@ -333,7 +333,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: true, text: await deps.slice?.(ref, reader) };
         case "reply": {
           const text = deps.draft?.(ref);
-          if (text === undefined && ref === "reply:part" && deps.moment.reply !== undefined) return { own: false };
+          if (text === undefined && ref === "reply:part") return { own: false };
           return { own: true, text };
         }
         case "shared":

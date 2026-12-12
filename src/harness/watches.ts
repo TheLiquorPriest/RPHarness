@@ -26,6 +26,7 @@
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { FilesPort, FileWatcher, Log, Refused, RunScope, Scope, UserScope, WatchTarget } from "../contract";
+import { registerTreeWatches } from "../files/tree";
 import { FILES } from "./settings/files";
 import { readSettingsOf } from "./settings";
 
@@ -71,6 +72,8 @@ export class Watches {
   readonly #files: FilesPort;
   readonly #log: Log;
   readonly #watches = new Map<string, Watch>();
+  /** Non-guidance file paths read into cached guidance Trees, by user, so writes to them invalidate the watch stamp too. */
+  readonly #tracked = new Map<string, Set<string>>();
   #closed = false;
 
   constructor(files: FilesPort, log: Log) {
@@ -78,27 +81,74 @@ export class Watches {
     this.#log = log;
   }
 
+  /** Starts and awaits any cold watch setup for `scope` so subsequent reads immediately get a valid watcher stamp. */
+  async ensure(scope: Scope | UserScope): Promise<void> {
+    if (this.#files.watch === undefined || this.#closed) return;
+    const shared = JSON.stringify([scope.user]);
+    const own = "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : undefined;
+    this.#open(shared, { user: scope.user });
+    if (own !== undefined && "chat" in scope) this.#open(own, { user: scope.user, chat: scope.chat, session: scope.session });
+    const openings = [shared, ...(own !== undefined ? [own] : [])]
+      .map((key) => this.#watches.get(key)?.opening)
+      .filter((p): p is Promise<void> => p !== undefined);
+    if (openings.length > 0) await Promise.all(openings);
+  }
+
+  /** Bumps the stamp of any watches covering `scope` (e.g. at a new turn's start or Apply now) so files written externally between turns are read afresh. */
+  invalidate(scope: Scope | UserScope): void {
+    const shared = JSON.stringify([scope.user]);
+    const own = "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : undefined;
+    for (const key of [shared, ...(own !== undefined ? [own] : [])]) {
+      const watch = this.#watches.get(key);
+      if (watch !== undefined) watch.count += 1;
+    }
+  }
+
+  /** Synchronous watcher stamp for `scope` when its watches are whole; undefined when unwatched, still opening, or broken. */
+  currentStamp(scope: Scope | UserScope): string | undefined {
+    if (this.#files.watch === undefined) return undefined;
+    const shared = JSON.stringify([scope.user]);
+    const own = "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : undefined;
+    return this.#stamp(own === undefined ? [shared] : [shared, own]);
+  }
+
   /**
    * A reader of `scope`'s guidance kept by the watches: each call reads again only where a watch of
    * the user's or the chat's files is not whole, or reported a change since the last read; else it
-   * gives what the last read gave. Making it sets the scope's watches where they do not stand.
+   * gives what the last read gave. Making it sets the scope's watches where they do not stand, and
+   * concurrent cold calls coalesce behind `#open` and any in-flight read.
    */
-  fresh<T>(scope: Scope, read: () => Promise<T>): () => Promise<T> {
+  fresh<T>(scope: Scope | UserScope, read: () => Promise<T>): () => Promise<T> {
     const shared = JSON.stringify([scope.user]);
-    const own = JSON.stringify([scope.user, scope.chat]);
-    const keys = [shared, own];
+    const own = "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : undefined;
+    const keys = own === undefined ? [shared] : [shared, own];
     if (this.#files.watch !== undefined) {
       this.#open(shared, { user: scope.user });
-      this.#open(own, { user: scope.user, chat: scope.chat, session: scope.session });
+      if (own !== undefined && "chat" in scope) this.#open(own, { user: scope.user, chat: scope.chat, session: scope.session });
     }
     let last: { stamp: string; value: T } | undefined;
+    let inflight: { stamp: string | undefined; promise: Promise<T> } | undefined;
     return async () => {
+      // Wait for any in-flight cold open so the first call gets a valid stamp instead of doing an uncached full-tree read.
+      if (this.#files.watch !== undefined) {
+        const openings = keys.map((key) => this.#watches.get(key)?.opening).filter((p): p is Promise<void> => p !== undefined);
+        if (openings.length > 0) await Promise.all(openings);
+      }
       // The stamp is taken before the read, so that a change made while it reads moves it and the next call reads again.
       const stamp = this.#stamp(keys);
       if (stamp !== undefined && last !== undefined && last.stamp === stamp) return last.value;
-      const value = await read();
-      last = stamp === undefined ? undefined : { stamp, value };
-      return value;
+      if (inflight !== undefined && inflight.stamp === stamp) return inflight.promise;
+      const promise = read().then((value) => {
+        if (stamp !== undefined) last = { stamp, value };
+        return value;
+      });
+      const entry = { stamp, promise };
+      inflight = entry;
+      try {
+        return await promise;
+      } finally {
+        if (inflight === entry) inflight = undefined;
+      }
     };
   }
 
@@ -135,7 +185,7 @@ export class Watches {
 
   /** `files`, its writes told as they answer to each watch of the writer's user that stands over the file written. */
   writes(files: FilesPort): FilesPort {
-    return new Proxy(files, {
+    const proxied = new Proxy(files, {
       get: (target, key) => {
         // The host's own members, on the host's own port, as a port of a class needs them.
         if (key !== "write") {
@@ -149,15 +199,31 @@ export class Watches {
         };
       },
     });
+    registerTreeWatches(proxied, {
+      stamp: (scope) => this.currentStamp(scope),
+      track: (scope, path) => {
+        let paths = this.#tracked.get(scope.user);
+        if (paths === undefined) {
+          paths = new Set();
+          this.#tracked.set(scope.user, paths);
+        }
+        if (paths.size < 2048) paths.add(path);
+      },
+    });
+    return proxied;
   }
 
   /** A file written in this process, at its view `path`, told as a report to each watch of its user that stands over it: a target that is the file, a folder watched whole above it, or the folder it is in. */
   #wrote(scope: RunScope | UserScope, path: string): void {
     const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
     const over = (target: WatchTarget) => target.path === path || target.path === folder || (target.recursive === true && path.startsWith(target.path));
+    const tracked = this.#tracked.get(scope.user)?.has(path) === true;
     for (const [key, watch] of this.#watches) {
-      if ((JSON.parse(key) as string[])[0] !== scope.user || !watch.targets.some(over)) continue;
+      if ((JSON.parse(key) as string[])[0] !== scope.user) continue;
+      const matchesTarget = watch.targets.some(over);
+      if (!matchesTarget && !tracked) continue;
       watch.count += 1;
+      if (!matchesTarget) continue;
       for (const ref of watch.told) {
         const pending = ref.deref();
         if (pending === undefined) watch.told.delete(ref);

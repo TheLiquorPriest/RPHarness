@@ -51,10 +51,11 @@ import { type CompactFacts, type CompactionSettingsTerms, RunCompactor, saveBefo
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { type GateOwn, leavesOf, ownOf, rescueOf } from "../harness/door";
+import { attachedPathFor, gateToolSchemas } from "../harness/gate";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
-import { keptReaches } from "../tools/files";
+import { confineReader, fileReadSource, keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import type { Watches } from "../harness/watches";
 import { layAgain, pinsAgain } from "../harness/pins";
@@ -352,6 +353,7 @@ interface ParkedHelperEntry {
   reports: string[];
   notice?: string;
   sources?: number;
+  allowedPaths?: string[];
   pieceIndex?: number;
   continued?: boolean;
 }
@@ -449,6 +451,8 @@ interface Made {
   compactAtClose?: () => Promise<void>;
   /** Durable `rph.helper` reporter task id for `wait: false` helpers. */
   reporterTaskId?: TaskId;
+  /** Exact file path(s) a `reader` run is confined to. */
+  allowedPaths?: string[];
 }
 
 /** Factory passed via `Origin.async` so `#make` / `#fork` create an async helper conversation owned by `rph.helper`. */
@@ -499,6 +503,8 @@ interface Start extends DelegateCall {
   notes?: string;
   /** Texts handed over as they are, each under its name, after what is handed by name: what a tool read for a reader. */
   sources?: readonly NamedText[];
+  /** Underlying file path(s) a `reader` was spawned from (e.g. `file_read`'s target path). */
+  sourcePaths?: readonly string[];
 }
 
 /** The first agent of a run of its own, made and ready to start (`Team.first`), its brief its runner's fixed context. */
@@ -1443,9 +1449,10 @@ export class Team implements TeamWork {
     // Its place is taken before anything is awaited, as a delegate's is; a call that starts nobody gives it back.
     this.#started += 1;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
+    const sourcePath = fileReadSource(ctx);
     let made: Made | LoopToolResult;
     try {
-      made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
+      made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(sourcePath !== undefined ? { sourcePaths: [sourcePath] } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
     } catch (error) {
       this.#started -= 1;
       throw error;
@@ -1486,6 +1493,7 @@ export class Team implements TeamWork {
         operation: "reader",
         reports: [...made.reports],
         sources: sources.length,
+        ...(made.allowedPaths !== undefined ? { allowedPaths: made.allowedPaths } : {}),
       };
       const checkpoint: ParkedCallCheckpoint = { rphHelper: 1, kind: "reader", tool: "reader", callId: ctx.callId, parent, caller: ctx.agent, helpers: [helper] };
       return { content: [], park: { kind: "sleep", signals: [SubmissionSettled.key(key)], checkpoint: checkpoint as unknown as JsonValue } };
@@ -1735,7 +1743,7 @@ export class Team implements TeamWork {
     // Its tools as its definition words them, filtered by its rights (`4.01-definitions.md`, section 5), its block and its brief's frame as well (`Guidance.as`).
     const held = d.hold(definition.tools);
     const permitted = filterPermittedTools(held.tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
-    const tools = await worded(permitted, d.guidance.as(definition.name));
+    const rawTools = await worded(permitted, d.guidance.as(definition.name));
     const own = await this.#load(definition.name);
     const { limits } = means;
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
@@ -1747,7 +1755,10 @@ export class Team implements TeamWork {
     const opensAt = ratio();
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
     const canUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
-    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
+    const reachable = reachableName(rawTools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
+    const reachesWindow = rawTools.some((tool) => tool.name === "window") || reachable("window");
+    const isReader = origin.operation === "reader" || run.ways?.includes("reader") === true;
+    const tools = gateToolSchemas(rawTools, { reachesWindow, isReader });
     const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
@@ -1796,7 +1807,19 @@ export class Team implements TeamWork {
     const laidAt = (origin.session !== undefined ? await d.laidAt?.(origin.session, stand !== undefined) : undefined) ?? ratio();
     const blocks = await doored(gate, handedTexts, holds, laidAt);
     // After them, the texts a tool hands a reader (series 1.2's plan, its section 7.4): one past the door is laid as its line, its outline and its size, its whole where the reader reads its parts (release 3.2.2's means, section 2.1).
-    const sources = await Promise.all((call.sources ?? []).map(async ({ name, text }) => ({ name, text: (await gate.attached?.(name, text, false, laidAt)) ?? text })));
+    const readerPaths = new Set<string>(call.sourcePaths ?? []);
+    const sources = await Promise.all(
+      (call.sources ?? []).map(async ({ name, text }) => {
+        const laid = await gate.attached?.(name, text, false, laidAt);
+        if (laid !== undefined) {
+          const kept = attachedPathFor(ref, name);
+          if (kept !== undefined) readerPaths.add(kept);
+        }
+        return { name, text: laid ?? text };
+      }),
+    );
+    const allowedPaths = isReader ? [...readerPaths] : undefined;
+    if (allowedPaths !== undefined) confineReader(ref, allowedPaths);
     const attachments: HandedText[] = [...blocks, ...sources];
     // A laying that holds a size (an item at hand, one laid as its door's line) names its ratio in its session's opening.
     const sized = blocks.some((block, at) => block.atHand !== undefined || block !== handedTexts[at]) || sources.some((source, at) => source.text !== call.sources?.[at]?.text);
@@ -2085,7 +2108,7 @@ export class Team implements TeamWork {
       agentWindow.place(homes, givenThings(message, allWindowItems, homes, "brief"));
       return { message: await agentWindow.lay(message), ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
     };
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}), ...(compactAtClose !== undefined ? { compactAtClose } : {}) };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), ...(allowedPaths !== undefined ? { allowedPaths } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}), ...(compactAtClose !== undefined ? { compactAtClose } : {}) };
   }
 
   /**
@@ -4504,16 +4527,20 @@ export class Team implements TeamWork {
       return undefined;
     }
     const ref = h.agent;
+    if (h.operation === "reader") confineReader(ref, h.allowedPaths ?? []);
     this.#recordHandle(ref);
     this.#runs.set(ref.id, run);
     const held = d.hold(definition.tools);
     const permitted = filterPermittedTools(held.tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
-    const tools = await worded(permitted, d.guidance.as(definition.name));
+    const rawTools = await worded(permitted, d.guidance.as(definition.name));
     const terms = d.terms(means.sampling);
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const opensAt = ratio();
     const canUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
-    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
+    const reachable = reachableName(rawTools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
+    const reachesWindow = rawTools.some((tool) => tool.name === "window") || reachable("window");
+    const isReader = h.operation === "reader" || run.ways?.includes("reader") === true;
+    const tools = gateToolSchemas(rawTools, { reachesWindow, isReader });
     const gate = d.gate(ref, cp.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     const fields = this.#fields(ref);
     const own = await this.#load(definition.name);

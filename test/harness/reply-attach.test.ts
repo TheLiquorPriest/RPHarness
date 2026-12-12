@@ -101,3 +101,44 @@ test("delegate and task hand on a part of the draft (reply:<part>) and the whole
   expect(answerTo(s, "d1")).toContain("was not given reply:landing: it could not be found.");
   expect(texts(s.model.requests[8]!.messages)).toContain("Wren reaches the pier.\n\nThe boat is gone.");
 });
+
+test("a delegated editor with given: [reply:part] resolves reply:part and reply:part(<part>) through the host context port even when moment.reply is absent", async () => {
+  const EDITOR = "---\nname: editor\ndescription: Fixture editor.\nmodel: default\ntools: []\ngiven: [reply:part]\n---\nFixture editor: polish the reply part.\n";
+  const seen: { ref: string; own: boolean; hasReplyMoment: boolean }[] = [];
+  const s = (open = await stage({
+    files: { ...FILES, ".agents/editor.md": EDITOR },
+    answers: [
+      call("delegate", "d1", { agent: "editor", brief: "Fixture: polish the current part.", attach: ["reply:part(opening)"] }),
+      says("Polished."),
+      call("write_reply", "w1", { part: "opening", brief: "Fixture brief: Wren lights the beacon." }),
+      says("Wren lights the beacon."),
+      call("reply_release", "r1"),
+      says("Done."),
+    ],
+  }));
+  const origAttachments = s.env.events.attachments.bind(s.env.events);
+  s.env.events.attachments = async (scope, agent, refs, moment) => {
+    const blocks = await origAttachments(scope, agent, refs, moment);
+    for (const item of refs) {
+      if (item.ref === "reply:part" || item.ref === "reply:part(opening)") {
+        seen.push({ ref: item.ref, own: item.own, hasReplyMoment: moment.reply !== undefined });
+        if (!item.own) {
+          blocks.push({ name: item.ref, text: item.ref === "reply:part" ? "Host view for reply:part: beacon scene draft." : "Host view for reply:part(opening): lantern beats." });
+        }
+      }
+    }
+    return blocks;
+  };
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Wren lights the beacon." });
+
+  expect(seen).toEqual([
+    { ref: "reply:part", own: false, hasReplyMoment: false },
+    { ref: "reply:part(opening)", own: false, hasReplyMoment: false },
+  ]);
+  const editorPrompt = texts(s.model.requests[1]!.messages);
+  expect(editorPrompt).toContain("Host view for reply:part: beacon scene draft.");
+  expect(editorPrompt).toContain("Host view for reply:part(opening): lantern beats.");
+  expect(answerTo(s, "d1")).not.toContain("was not given reply:part");
+});

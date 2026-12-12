@@ -35,6 +35,8 @@ import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import { ratioOn, type Ratios } from "../model/ratio";
 import { leavesOf, ownOf, pullSizes, rescueOf } from "./door";
+import { gateToolSchemas } from "./gate";
+import { shareTreeWatches } from "../files/tree";
 import type { AgentModel, ModelSource } from "../model/source";
 import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagReply, ThinkingFeed } from "../reply";
 import { SILENCE_MOST_MS } from "../reply/progress";
@@ -703,6 +705,19 @@ export class Turn {
         },
       },
     };
+    shareTreeWatches(files, this.#env.files);
+  }
+
+  /** Notifies this turn before a standing lead writes a file (emits `intent_began` on two-step intent writes). */
+  standingWriting(path: string, by: Writer): void {
+    if (this.#standingLead === undefined || typeof by === "string") return;
+    this.#writing(path, by);
+  }
+
+  /** Notifies this turn after a standing lead writes a file (emits `intent` and tells the host on two-step intent writes). */
+  async standingWritten(by: Writer, path: string): Promise<void> {
+    if (this.#standingLead === undefined || typeof by === "string") return;
+    await this.#written(by, path);
   }
 
   /** What the turn lends each piece of a session's work tagged with it while its run is open; none once what its run spent is written. */
@@ -1020,6 +1035,7 @@ export class Turn {
         this.#c.hub.waits(this.run, undefined);
       };
     }
+    await this.#c.watches?.ensure(scope);
     const guidance = loadGuidance(env.files, scope, { rendered: this.#c.fields.keeper(env.store, scope, env.log) });
     this.#guidance = guidance;
     // A lead its request names by a name that moved is the new one, from its ref on: its rules, its trace and its opening go by it.
@@ -1509,7 +1525,10 @@ export class Turn {
     );
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");
-    const declared = held.tools;
+    const leadCanUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { registry, played: this.#lead.plays !== undefined });
+    const leadReachable = reachableName(held.tools, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states, leadCanUse);
+    const leadReachesWindow = held.tools.some((tool) => tool.name === "window") || leadReachable("window");
+    const declared = gateToolSchemas(held.tools, { reachesWindow: leadReachesWindow, isReader: false });
     // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`: its tool list's size the first.
     const leadTerms = callTerms(settings, leadMeans.sampling, { ratios: this.#c.ratios, user: this.scope.user });
     // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
@@ -1548,8 +1567,6 @@ export class Turn {
     const at = env.clock.now();
     // Its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
     const ratio = leadRatio();
-    const leadCanUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { registry, played: this.#lead.plays !== undefined });
-    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states, leadCanUse);
     const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0], (name) => leavesOf(guidance.as(this.#lead.definition), name)));
     const messages: Message[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
@@ -1803,6 +1820,13 @@ export class Turn {
           });
     const initialLeadBlock = currentLeadBlock;
     let firstOpeningCheck = true;
+    const checkLeadOpening = async () => {
+      const fresh = loadGuidance(env.files, scope);
+      const [curDef, curContract, curNotices] = await Promise.all([fresh.definition(req.lead), fresh.as(req.lead).part("reply-contract"), fresh.as(req.lead).part("notices")]);
+      const curBlock = await this.#leadBlock(fresh, curDef ?? definition, template(curContract), opening);
+      return { sections: desiredSections(opening, curBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
+    };
+    const keptLeadOpening = watching === undefined ? checkLeadOpening : watching.fresh(scope, checkLeadOpening);
     const leadOpeningConfig = {
       first: true,
       baseline: openingSectionsOf(opening),
@@ -1814,10 +1838,7 @@ export class Turn {
           return { sections: desiredSections(opening, initialLeadBlock), ...(notices !== undefined ? { notices } : {}) };
         }
         firstOpeningCheck = false;
-        const fresh = loadGuidance(env.files, scope);
-        const [curDef, curContract, curNotices] = await Promise.all([fresh.definition(req.lead), fresh.as(req.lead).part("reply-contract"), fresh.as(req.lead).part("notices")]);
-        const curBlock = await this.#leadBlock(fresh, curDef ?? definition, template(curContract), opening);
-        return { sections: desiredSections(opening, curBlock), ...(curNotices !== undefined ? { notices: curNotices } : {}) };
+        return keptLeadOpening();
       },
     };
     const leadOptions: Omit<RunnerOptions, "loop"> = {
@@ -2934,20 +2955,22 @@ export class Turn {
 
   /** A write begins: where the lead writes its intent record into the turn's folder itself (§10.7), the record begins with it, as it does at its opening tag. */
   #writing(path: string, by: Writer): void {
-    const file = this.#opening?.intentFile;
+    const file = this.#opening?.intentFile ?? this.#standingLead?.intentFile;
+    const lead = this.#standingLead?.ref ?? this.#lead;
     const turn = this.#places?.turn;
-    if (by === "harness" || by.id !== this.#lead.id || file === undefined || turn === undefined || plainPath(path) !== plainPath(`${turn}${file}`)) return;
-    this.#trace.event(this.#lead, undefined, { kind: "intent_began" });
+    if (typeof by === "string" || by.id !== lead.id || file === undefined || turn === undefined || plainPath(path) !== plainPath(`${turn}${file}`)) return;
+    (this.#standingLead?.trace ?? this.#trace).event(lead, undefined, { kind: "intent_began" });
   }
 
   /** A write went through: on a connection without tags, the lead writes its intent record into the turn's folder itself (§10.7), and the host is told it as it would be from the tag. */
   async #written(by: { id: string }, path: string): Promise<void> {
-    const file = this.#opening?.intentFile;
+    const file = this.#opening?.intentFile ?? this.#standingLead?.intentFile;
+    const lead = this.#standingLead?.ref ?? this.#lead;
     const turn = this.#places?.turn;
-    if (by.id !== this.#lead.id || file === undefined || turn === undefined || path !== `${turn}${file}`) return;
+    if (by.id !== lead.id || file === undefined || turn === undefined || plainPath(path) !== plainPath(`${turn}${file}`)) return;
     const read = await this.#c.env.files.read(this.scope, path);
     if (read.status !== "read" || read.text === "") return;
-    this.#trace.event(this.#lead, undefined, { kind: "intent", text: read.text });
+    (this.#standingLead?.trace ?? this.#trace).event(lead, undefined, { kind: "intent", text: read.text });
     this.#tell(this.#c.env.events.intent(this.scope, read.text));
   }
 
@@ -3870,9 +3893,10 @@ export class Turn {
       case "call_ended": {
         // A call cut by a rule, broken off, or stopped did nothing a rule's firing waits to hear of: no tool runs from it.
         if (event.stop === "cut" || event.stop === "error" || event.stop === "aborted") return;
-        if (agent === this.#lead.id && event.error === undefined) {
+        const leadId = this.#standingLead?.ref?.id ?? this.#lead.id;
+        if (agent === leadId && event.error === undefined) {
           // In the tag form, its marked parts (the intent record, a reply) taken out: never the record into the chat.
-          const tags = this.#opening?.form === "tags" ? this.#opening.tags : undefined;
+          const tags = this.#opening?.form === "tags" ? this.#opening.tags : this.#standingLead?.form === "tags" ? this.#standingLead.tags : undefined;
           const plain = (tags !== undefined ? outsideTags(event.text, tags) : event.text).trim();
           if (plain !== "") this.#lastText = plain;
         }
@@ -3924,6 +3948,11 @@ export class Turn {
         return;
       case "call_ended":
         this.#thinking?.ended(record.agent, event.call);
+        if (this.#standingLead !== undefined && agent === this.#standingLead.ref?.id && event.error === undefined && event.stop !== "cut" && event.stop !== "error" && event.stop !== "aborted") {
+          const tags = this.#standingLead.form === "tags" ? this.#standingLead.tags : undefined;
+          const plain = (tags !== undefined ? outsideTags(event.text, tags) : event.text).trim();
+          if (plain !== "") this.#lastText = plain;
+        }
         return;
       case "agent_ended":
         this.#thinking?.agentEnded(record.agent);
@@ -3967,12 +3996,14 @@ export class Turn {
    * no way in front of it, and the log says so. Either is traced and told, its agent having ended.
    */
   #late(agent: AgentRef, judged: Judged): void {
-    if (judged.deliver === "now" && agent.id !== this.#lead.id) {
+    const leadId = this.#standingLead?.ref?.id ?? this.#lead.id;
+    if (judged.deliver === "now" && agent.id !== leadId) {
       this.#c.env.log.info("A rule's question was answered yes after its agent's work had ended; its text went to no agent.", { agent: agent.id, rule: judged.fired.firing.rule });
       return;
     }
     if (judged.deliver === "now") this.#rulesRun().hold(agent, judged.fired);
-    this.#trace.event(agent, this.#parents.get(agent.id), { kind: "rule_fired", firing: { ...judged.fired.firing, agent, action: "briefing" } });
+    const trace = agent.id === this.#standingLead?.ref?.id ? (this.#standingLead?.trace ?? this.#trace) : this.#trace;
+    trace.event(agent, this.#parents.get(agent.id), { kind: "rule_fired", firing: { ...judged.fired.firing, agent, action: "briefing" } });
     this.#then(agent.id, () => true, { did: "ended" });
   }
 

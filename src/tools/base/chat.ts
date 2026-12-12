@@ -96,7 +96,9 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       // A message named by its id: its place asked of the host once, then one stretch read.
       const given = fieldsOf(args);
       const pull = pullOf(given);
-      const asked = await askedOf(given, length, most, (id) => chat.position(scope, id));
+      const question = questionOf(given);
+      const limit = question !== undefined ? Math.max(most, 50) : most;
+      const asked = await askedOf(given, length, limit, (id) => chat.position(scope, id));
       if ("unknown" in asked) return answer(words("no_message", { id: asked.unknown }), true);
       const messages = await chat.read(scope, { from: asked.from, to: asked.stop + 1 });
       const first = messages[0];
@@ -105,9 +107,8 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       // The story alone: the stretch as read, less what the host's story choice leaves out.
       const shown = given["story"] === true ? messages.filter((message) => message.story !== false) : messages;
       const leftOut = messages.length - shown.length;
-      const range = words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) });
+      const range = words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most: limit } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) });
       // Asked a question, a reader reads the stretch whole and answers it; the line that says which stretch it was ends the answer.
-      const question = questionOf(given);
       if (question !== undefined) return readerAnswer(ctx, notices, "chat_read", question, [{ name: `chat:${first.index}-${end.index}`, text: kept(shown.map((message) => laid(words, notices, message, {}, deps.sizes(ctx.agent, "chat_read")))).join("\n\n") }], [range]);
       return linesAnswer([range, ...shown.map((message) => laid(words, notices, message, pull, deps.sizes(ctx.agent, "chat_read")))], "\n\n");
     },

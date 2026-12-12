@@ -236,6 +236,8 @@ export interface LoopOptions {
   laidOpening?(opening: SystemMessage | undefined): void;
   /** What its window kept whole since this was last asked, taken out (`RequestPoint.kept`): what a seat keeps in its conversation's record, with the gate's next write or alone. */
   kept?(): KeptHeld | undefined;
+  /** Restores previously loaded tools (`AgentDoc.modelTools`) into the runner when continuing an existing conversation, returning the tools that remain allowed and hydrated. */
+  restoreLoadedTools?(names: readonly string[]): Promise<readonly LoopHeldTool[]>;
   finishTurn?(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined>;
   estimate?(): EstimateOptions;
   failedAttempt?(earlier: readonly AssistantMessage[], compactable: boolean): Promise<RetryDecision>;

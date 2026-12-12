@@ -9,7 +9,8 @@ import { mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { JsonObject, JsonValue } from "../../src/contract";
-import { keptName } from "../../src/harness/gate";
+import { gateToolSchemas, keptName } from "../../src/harness/gate";
+import type { HeldTool } from "../../src/tools/registry";
 import { LEDGER, LEDGER_PATH, PLACE } from "../harness/door-support";
 import { request, said, type Stage, stage, textOf } from "../harness/support";
 
@@ -291,4 +292,119 @@ test("a >400-char raw-JSON reader source name hashes cleanly under 100 bytes wit
   expect(a).toBe(keptName("cache/given/", longQuery));
   expect(a).not.toBe(b);
   expect(basename(a).length).toBeLessThan(100);
+});
+
+test("a confined reader can read its own spilled file_find output in queries/ while still refusing other files and path traversals", async () => {
+  const CONFINED_READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: [file_read, file_find]\n---\nFixture reader: answer from what you are handed.\n";
+  // Many matching lines so file_find's own answer crosses the door and spills to queries/reader-<id>...file_find.md.
+  const BIG_LOG = Array.from({ length: 120 }, (_, i) => `marker-line-${i + 1}: Fixture harbor bearing entry number ${i + 1} with sounding notes along the breakwater.`).join("\n");
+  const s = (open = await stage({
+    files: {
+      ".agents/chief.md": CHIEF,
+      ".agents/reader.md": CONFINED_READER,
+      [`${PLACE}big.md`]: BIG_LOG,
+      [`${PLACE}secret.md`]: "Fixture secret code: crimson-compass-88.",
+    },
+    config: "results:\n  doorTokens: 300\n",
+    answers: [
+      { pieces: [{ call: "file_read", args: { path: "persistent-workspace/big.md", question: "What is on marker-line-95?" }, id: "q-big" }] },
+      () => ({
+        pieces: [{ call: "file_find", args: { by: "grep", pattern: "marker-line-" } as JsonObject, id: "r-find" }],
+      }),
+      (req) => {
+        const findOut = req.messages.find((m) => m.role === "toolResult" && m.toolCallId === "r-find");
+        const findText = findOut === undefined ? "" : textOf(findOut);
+        const spilled = /(\S*queries\/\S+\.md)/.exec(findText)?.[1] ?? "";
+        return {
+          pieces: [
+            // Reading its own spilled queries/ file succeeds.
+            { call: "file_read", args: { path: spilled, start: 95, end: 95 } as JsonObject, id: "r-read-spill" },
+            // Path traversal and sibling secret remain refused.
+            { call: "file_read", args: { path: `${spilled}/../../../../../persistent-workspace/secret.md` } as JsonObject, id: "r-traversal" },
+            { call: "file_read", args: { path: "sessions/s1/turns/t1/queries/lead-chief.other.file_find.md" } as JsonObject, id: "r-other-query" },
+          ],
+        };
+      },
+      { pieces: [{ text: "Line 95 is marker-line-95." }] },
+      { pieces: [{ text: "<reply>Marker line 95 recorded.</reply>" }] },
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Marker line 95 recorded." });
+
+  const readerAfter = s.model.requests[3]!;
+  const answerOf = (id: string): string => {
+    const found = readerAfter.messages.find((m) => m.role === "toolResult" && m.toolCallId === id);
+    return found === undefined ? "" : textOf(found);
+  };
+  const findResult = s.model.requests[2]!.messages.find((m) => m.role === "toolResult" && m.toolCallId === "r-find");
+  const findSpilled = /(\S*queries\/\S+\.md)/.exec(findResult === undefined ? "" : textOf(findResult))?.[1] ?? "";
+  expect(findSpilled).toContain("queries/reader-");
+  expect(answerOf("r-read-spill")).toContain("marker-line-95:");
+  expect(answerOf("r-traversal")).toContain("outside the files you can see");
+  expect(answerOf("r-other-query")).toContain("outside the files you can see");
+});
+
+test("gateToolSchemas strips question from every tool's properties and required when isReader is true", () => {
+  const sample = (name: string, required: string[]): HeldTool => ({
+    name,
+    family: "fixture",
+    tier: "read",
+    from: "rph",
+    reading: true,
+    added: ["into"],
+    description: "Fixture tool.",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" }, question: { type: "string" }, into: { type: "object" } },
+      required,
+    },
+    run: async () => ({ content: [] }),
+  });
+  const gated = gateToolSchemas([sample("file_read", ["path"]), sample("chat_read", ["question"]), sample("custom_read", ["path", "question", "into"])], { reachesWindow: false, isReader: true });
+  for (const tool of gated) {
+    const props = Object.keys((tool.parameters["properties"] ?? {}) as Record<string, unknown>);
+    const req = (tool.parameters["required"] ?? []) as string[];
+    expect(props).not.toContain("question");
+    expect(props).not.toContain("into");
+    expect(req).not.toContain("question");
+    expect(req).not.toContain("into");
+  }
+  expect(gated[1]!.parameters["required"]).toBeUndefined();
+  expect(gated[2]!.parameters["required"]).toEqual(["path"]);
+});
+
+test("chat_read with question reads up to 50 messages in one reader call while non-question chat_read keeps perCall cap", async () => {
+  const CONFINED_READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: [file_read, file_find]\n---\nFixture reader: answer from what you are handed.\n";
+  const CHAT_25 = Array.from({ length: 25 }, (_, i) => ({ id: `m-${i}`, role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant", name: i % 2 === 0 ? "Traveler" : "Wren", text: `Fixture chat line number ${i}: tide mark ${i}.` }));
+  const s = (open = await stage({
+    chat: CHAT_25,
+    files: { ".agents/chief.md": CHIEF, ".agents/reader.md": CONFINED_READER },
+    config: "tools:\n  perCall: 10\n",
+    answers: [
+      {
+        pieces: [
+          { call: "chat_read", args: { from: 0, to: 21 }, id: "plain-read" },
+          { call: "chat_read", args: { from: 0, to: 21, question: "What is tide mark 21?" }, id: "q-read" },
+        ],
+      },
+      { pieces: [{ text: "Tide mark 21 is present." }] },
+      { pieces: [{ text: "<reply>Tide mark 21 confirmed.</reply>" }] },
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Tide mark 21 confirmed." });
+
+  // Reader received all 22 messages (#0 to #21) in one call, not truncated at 10.
+  const readerReq = s.model.requests[1]!;
+  expect(allOf(readerReq.messages)).toContain("tide mark 21");
+  // Final chief request sees plain chat_read capped at 10 (#0 to #9) while reader-backed chat_read covers #0 to #21.
+  const chiefAfter = s.model.requests[2]!;
+  const plainRes = chiefAfter.messages.find((m) => m.role === "toolResult" && m.toolCallId === "plain-read");
+  const qRes = chiefAfter.messages.find((m) => m.role === "toolResult" && m.toolCallId === "q-read");
+  expect(plainRes === undefined ? "" : textOf(plainRes)).toContain("Messages #0 to #9 of 25. One read gives at most 10.");
+  expect(qRes === undefined ? "" : textOf(qRes)).toContain("Messages #0 to #21 of 25.");
+  expect(qRes === undefined ? "" : textOf(qRes)).not.toContain("at most 10");
 });

@@ -39,6 +39,7 @@ import { addUsage, emptyUsage, usageOf } from "../loop/budget";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
 import { type CallDeps, sleepOn, throttleOf } from "./call";
+import { cooldownKeyOf } from "./cooldown";
 import { askedWait, type CallFailure, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { kindOf, type ProviderKind } from "./kinds";
 import { charsTokens } from "./tokens";
@@ -153,6 +154,13 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     const signal = options?.signal;
     const { unmade, env } = unmadeIn(options?.env);
     if (unmade !== undefined) return fail({ code: unmade.code, connection: connection.name });
+    const cooldownKey = cooldownKeyOf(deps.user, connection.id, { ...(options?.apiKey !== undefined ? { apiKey: options.apiKey } : {}), ...(options?.headers !== undefined ? { headers: options.headers } : {}) });
+    const cooled = deps.cooldowns?.active(cooldownKey, deps.now());
+    if (cooled !== undefined) {
+      const remaining = Math.max(1, cooled.until - deps.now());
+      record.told({ kind: "try_failed", connection: connection.name, model: model.id, failure: "credit", status: 429, ...(cooled.words !== "" ? { said: cooled.words } : {}), tries: 0, retries: 0, retried: false, asked: remaining });
+      return fail({ code: "failed", connection: connection.name, model: model.id, kind: "credit", status: 429, ...(cooled.words !== "" ? { said: cooled.words } : {}), tries: 0 });
+    }
     const own = deps.pi.getProvider(kind.id);
     const generateImages = own?.generateImages;
     if (own === undefined || generateImages === undefined) return fail({ code: "draws_none", connection: connection.name, provider: kind.id });
@@ -269,6 +277,9 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
       if (!failed.told) tell(failed, failed.failure === undefined ? 0 : retriesOf(terms, failed.failure, connection.retries));
       const { failure, said } = failed;
       if (failure === undefined) return fail({ code: "redirected", connection: connection.name });
+      if (failure.status === 429 && failure.kind === "credit" && failure.asked !== undefined && failure.asked > terms.most) {
+        deps.cooldowns?.note(cooldownKey, deps.now(), failure.asked, said ?? "");
+      }
       return fail({ code: "failed", connection: connection.name, model: model.id, kind: failure.kind, tries: record.tries, ...(failure.status !== undefined ? { status: failure.status } : {}), ...(said !== undefined ? { said } : {}) });
     } finally {
       taken.hold.settle(spentTokens);

@@ -182,6 +182,7 @@
     "test/sessions/unwritten.test.ts": 1030,
     "test/durable/standing.test.ts": 1015,
     "test/agents/delegate.test.ts": 1004,
+    "test/standing/patch-4-13.test.ts": 1000,
     "test/harness/session-line.test.ts": 998,
     "test/sessions/material.test.ts": 992,
     "test/durable/forget-unwritten.test.ts": 988,

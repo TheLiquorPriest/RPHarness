@@ -83,6 +83,7 @@ import type { ProviderKind, Sampling, SamplingName } from "./kinds";
 import { SAMPLING_NAMES, addressFor, kindOf, samplingTaken, speaksResponses, unlistedModel } from "./kinds";
 import { carriedModel } from "./carried";
 import { limitsOf } from "./limits";
+import { cooldownKeyOf, type QuotaCooldowns } from "./cooldown";
 import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
@@ -128,6 +129,8 @@ export interface CallDeps {
   texts(scope: Scope | UserScope): Promise<ModelTexts>;
   /** Which of the user's connections' models refused native tools, and when. */
   refusals: Refusals;
+  /** Shared per-connection long-429 quota cooldown circuit breaker, keyed by `(user, connection.id, credentialFingerprint)`. */
+  cooldowns?: QuotaCooldowns;
   /** The user's connections' throttles: their last minute and their calls at once. */
   throttles: Throttles;
   /** The user's warm reads (warm.ts), set as each request of an agent goes out; absent: none is made. */
@@ -845,6 +848,17 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
     if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
     const { apiKey, headers } = signed;
+    // Shared per-connection long-429 quota cooldown circuit breaker: fail fast without hitting the network while the active credential's cooldown stands.
+    const cooldownKey = cooldownKeyOf(deps.user, connection.id, signed);
+    const cooled = deps.cooldowns?.active(cooldownKey, deps.now());
+    if (cooled !== undefined) {
+      const now = deps.now();
+      const remaining = Math.max(1, cooled.until - now);
+      const words = cooled.words !== "" ? cooled.words : "429: Rate limit exceeded.";
+      ask.tried?.({ connection: connection.name, model: model.id, failure: "credit", status: 429, tries: 0, retries: 0, retried: false, asked: remaining });
+      const answer = withFacts(emptyAnswer(model, "error", words, now), { status: 429, asked: remaining, unmade: true, ...(connection.retries !== undefined ? { retries: connection.retries } : {}) }, now);
+      return endWith(out, answer);
+    }
     // Every count of the call is made at the ratio its run counts it at, else its connection's own reports', else `tokens.charsPerToken`.
     const ratio = ask.ratio ?? deps.ratioOf(connection.name) ?? settings.charsPerToken;
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
@@ -1025,6 +1039,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         size: () => (reported !== undefined ? { tokens: reported, counted: "reported" as const } : { tokens: promptTokens(messages, ratio, settings.pictureTokens), counted: "estimated" as const }),
         heard,
         read: async (reading) => {
+          if (deps.cooldowns?.active(cooldownKey, deps.now()) !== undefined) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" is cooling down after a quota limit.`, deps.now());
           const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
           if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
           let used: number | undefined;
@@ -1229,11 +1244,13 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A stop during the wait before a try.
     if (settled.stopReason === "aborted" || last === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
     // The last try, where pi-ai's engine had no try left to ask about it.
-    if (!told && !ended.aborted) {
-      const { broke, retries } = brokeOf(last);
-      tell(broke, retries, undefined);
+    const { broke, retries } = brokeOf(last);
+    if (!told && !ended.aborted) tell(broke, retries, undefined);
+    const endedAnswer = await failure(last);
+    if (!ended.aborted && broke.status === 429 && broke.kind === "credit" && broke.asked !== undefined && broke.asked > again.most) {
+      deps.cooldowns?.note(cooldownKey, deps.now(), broke.asked, endedAnswer.errorMessage ?? "");
     }
-    return endWith(out, withItsFacts(await failure(last)));
+    return endWith(out, withItsFacts(endedAnswer));
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.

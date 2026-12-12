@@ -3589,7 +3589,8 @@ export class Standing implements StandingApi {
       const end = rendered.indexOf(marker);
       return start >= 0 && end > start + prefix.length ? rendered.slice(start + prefix.length, end) : kind;
     };
-    const view = await this.#d.records.holding(user, chat, key, { ratio, whatOf });
+    const line = this.#lineOf(this.#chat(user, chat), scope.session, scope.turn);
+    const view = await this.#d.records.holding(user, chat, key, { ratio, whatOf, line });
     return { ...view, ...live };
   }
 
@@ -3614,10 +3615,12 @@ export class Standing implements StandingApi {
     const guidance = this.#d.guidance(scope);
     const [keptPart, ratio] = await Promise.all([guidance.part("window-kept"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
     const keptTemplate = template(keptPart);
+    const line = this.#lineOf(this.#chat(user, chat), scope.session, scope.turn);
     return await this.#d.records.handoffWindow(user, chat, key, handoff, actor, {
       ratio,
       renderKept: (fields) => keptTemplate?.render(fields).text.trim() ?? fields.note,
       ...(why !== undefined && why !== "" ? { why } : {}),
+      line,
     });
   }
 

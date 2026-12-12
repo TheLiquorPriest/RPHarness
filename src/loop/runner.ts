@@ -719,6 +719,7 @@ export class AgentRunner {
         if (this.#loopOpening.first) this.#opening = opening;
       },
       kept: () => this.#o.point?.kept?.(),
+      restoreLoadedTools: (names) => this.#restoreLoadedTools(names),
       restarted: (partial) => this.#restarted(partial),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
       // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
@@ -1257,6 +1258,47 @@ export class AgentRunner {
     const back = tools.filter((tool) => this.#letGo.delete(tool.name));
     if (fresh.length > 0) for (const declared of await this.#pi.load(this.#holdLoaded(fresh))) this.#loaded.set(declared.name, { declared, since: this.#calls });
     if (fresh.length > 0 || back.length > 0) await this.#pi.offer(this.#offered());
+  }
+
+  /**
+   * Hydrates tools persisted on `AgentDoc.modelTools` from an earlier stretch into `#own`, `#tools`,
+   * and `#loaded` so `Seat` and `AgentRunner` agree before the first request runs. Returns only the
+   * tools that remain allowed/reachable for this agent so `Seat.#prepare` filters out any others.
+   */
+  async #restoreLoadedTools(names: readonly string[]): Promise<readonly LoopHeldTool[]> {
+    if (!this.#loads || names.length === 0) return [];
+    const finds = [...this.#own.values()].find((tool) => tool.finds !== undefined)?.finds;
+    if (finds === undefined) return [];
+    const declaredInWork = this.#declaredInWork();
+    const declarationFor = (held: LoopHeldTool): Tool => {
+      const existing = declaredInWork.get(held.name);
+      if (existing !== undefined && existing.description === held.description && JSON.stringify(existing.parameters) === JSON.stringify(held.parameters)) return existing;
+      return { name: held.name, description: held.description, parameters: held.parameters as Tool["parameters"] };
+    };
+    const out: LoopHeldTool[] = [];
+    const missing: string[] = [];
+    for (const name of new Set(names)) {
+      if (this.#letGo.has(name)) continue;
+      const existing = this.#tools.get(name);
+      if (existing !== undefined && this.#own.has(name)) {
+        if (!this.#loaded.has(name)) this.#loaded.set(name, { declared: declarationFor(existing), since: this.#calls });
+        out.push(existing);
+      } else {
+        missing.push(name);
+      }
+    }
+    if (missing.length > 0) {
+      const found = await Promise.all(missing.map((name) => finds(name, this.agent, this.#o.trace.scope)));
+      const tools = found.flatMap((tool) => (tool === undefined ? [] : [tool]));
+      if (tools.length > 0) {
+        const held = this.#holdLoaded(tools);
+        for (const one of held) {
+          if (!this.#loaded.has(one.name)) this.#loaded.set(one.name, { declared: declarationFor(one), since: this.#calls });
+          out.push(one);
+        }
+      }
+    }
+    return out;
   }
 
   /**
@@ -3263,7 +3305,7 @@ export class AgentRunner {
     const own = found === undefined || found.tool.name !== name;
     const tool = own ? this.#own.get(name) : found.tool;
     // Only a call of the work in flight runs; the engine makes no other.
-    if (stint === undefined || tool === undefined) return { content: [] };
+    if (stint === undefined || tool === undefined) return { content: [], error: true };
     let answered = false;
     const telemetry = this.#pi.callTelemetry?.();
     const pi = this.#pi.piCall?.();
@@ -3318,15 +3360,15 @@ export class AgentRunner {
     }
     // Calls of its answer that name what it names take effect in the answer's order: it waits for the earlier ones to end. A carrier waits in its found tool's place, which names what the carrier does.
     if (!this.#carriers.has(tool.name)) await this.#inTurn(stint, callId, signal);
-    if (stint.halt !== undefined) return { content: [] };
+    if (stint.halt !== undefined) return { content: [], error: true };
     // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place; a tool whose call only waits on the calls it makes (code mode) takes none, and each call it makes takes one.
     const free = own && tool.takesNoPlace !== true ? await this.#place(stint, callId, tool.name, signal) : () => {};
-    if (free === undefined) return { content: [] };
+    if (free === undefined) return { content: [], error: true };
     try {
       // The engine waits on a tool until it settles; a stop does not.
       const done = await untilAborted(this.#run(tool, args, ctx), signal);
       answered = true;
-      if (done === undefined) return { content: [] };
+      if (done === undefined) return { content: [], error: true };
       // A call that parked on a nested task or on Pi Durable signals has no answer yet: it runs again once woken.
       if (done.parked !== undefined || done.park !== undefined) return done;
       if (readerPark !== undefined) return { content: [], park: readerPark };

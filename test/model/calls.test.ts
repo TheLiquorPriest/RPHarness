@@ -322,7 +322,8 @@ describe("a call that failed before any piece of its answer came", () => {
   });
 
   test("a provider's asked wait (Retry-After) is waited for, up to the longest wait, where the settings keep to it; a run that makes its calls again itself has the call made once, and is told what broke it", async () => {
-    const asked = (): Response => new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "Rate limited" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "7" } });
+    let status = 429;
+    const asked = (): Response => new Response(JSON.stringify({ type: "error", error: { type: status === 429 ? "rate_limit_error" : "overloaded_error", message: status === 429 ? "Rate limited" : "Service unavailable" } }), { status, headers: { "content-type": "application/json", "retry-after": "7" } });
     const at: number[] = [];
     let failing = 0;
     const made: Rig = rig({
@@ -344,8 +345,11 @@ describe("a call that failed before any piece of its answer came", () => {
       return at.map((t) => t - at[0]!);
     };
     expect(await sent()).toEqual([0, 7_000]);
+    // On a 503/overloaded response, Retry-After longer than maxRetryWaitSeconds is clamped to maxRetryWaitSeconds.
+    status = 503;
     made.configs.global = "calls:\n  maxRetryWaitSeconds: 3\n";
     expect(await sent()).toEqual([0, 3_000]);
+    status = 429;
     made.configs.global = "calls:\n  retryWaitAsAsked: false\n";
     expect(await sent()).toEqual([0, 1_000]);
     // Its kind switched off, it is never made again.
@@ -357,6 +361,67 @@ describe("a call that failed before any piece of its answer came", () => {
     expect(await sent(once)).toEqual([0]);
     expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "priced")).toEqual([]);
     expect(last === undefined ? undefined : factsOn(last)).toEqual({ status: 429, asked: 7_000 });
+  });
+
+  test("long-Retry-After 429 triggers shared per-connection cooldown circuit breaker, fast-failing sibling calls with 0 network spam, bypassing on credential change, and evicting on expiry", async () => {
+    const LONG_WAIT_SECONDS = 2209;
+    let mode: "quota" | "ok" = "quota";
+    let requests = 0;
+    const made: Rig = rig({
+      script: () => {
+        requests += 1;
+        if (mode === "quota") {
+          return new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit. Please try again later." } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": String(LONG_WAIT_SECONDS) },
+          });
+        }
+        return eventStream(anthropicStream(anthropicTurn({ text: "Harbour clear." })));
+      },
+    });
+    r = made;
+    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+
+    // First call hits network once, classifies as credit (no retries), and arms the shared cooldown.
+    const first = await made.clock.settle(call(agent, ASK));
+    expect(first.stopReason).toBe("error");
+    expect(first.errorMessage).toContain("exceed your account's rate limit");
+    expect(requests).toBe(1);
+    expect(factsOn(first)).toMatchObject({ status: 429, asked: LONG_WAIT_SECONDS * 1_000 });
+
+    // 5 sibling calls on the same (user, connection, credential) fail fast with 0 network requests and call_unmade.
+    made.clock.advance(5_000);
+    for (let i = 0; i < 5; i += 1) {
+      const sibling = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+      const heard: LayerEvent[] = [];
+      const fast = await made.clock.settle(call(sibling, ASK, { heard: (event) => heard.push(event) } as SimpleStreamOptions & LayerOptions));
+      expect(fast.stopReason).toBe("error");
+      expect(fast.errorMessage).toContain("exceed your account's rate limit");
+      expect(factsOn(fast)).toMatchObject({ status: 429, unmade: true, asked: LONG_WAIT_SECONDS * 1_000 - 5_000 });
+      expect(heard).toContainEqual({ kind: "call_unmade" });
+    }
+    expect(requests).toBe(1);
+
+    // Switching API key on the same connection immediately bypasses the old credential's cooldown.
+    mode = "ok";
+    await made.layer.api.save(USER, { ...claude("claude-sonnet-4-5"), id: saved.id }, "sk-ant-fixture-rotated-key-2");
+    const rotated = await made.clock.settle(call(agent, ASK));
+    expect(rotated.stopReason).toBe("stop");
+    expect(requests).toBe(2);
+
+    // Switching back to the original key while still inside its cooldown still short-circuits (0 extra requests).
+    await made.layer.api.save(USER, { ...claude("claude-sonnet-4-5"), id: saved.id }, ANTHROPIC_KEY);
+    const stillCooled = await made.clock.settle(call(agent, ASK));
+    expect(stillCooled.stopReason).toBe("error");
+    expect(factsOn(stillCooled)).toMatchObject({ status: 429, unmade: true });
+    expect(requests).toBe(2);
+
+    // Advancing past the cooldown expiry evicts the entry so the original credential hits the network again.
+    made.clock.advance(LONG_WAIT_SECONDS * 1_000);
+    const afterExpiry = await made.clock.settle(call(agent, ASK));
+    expect(afterExpiry.stopReason).toBe("stop");
+    expect(requests).toBe(3);
   });
 
   test("a call stopped before its request went out tells its run it was no call; one whose request went out does not", async () => {

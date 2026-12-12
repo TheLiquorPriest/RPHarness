@@ -391,6 +391,16 @@ export class SeatWork implements AgentWork {
     return this.#tools;
   }
 
+  /** Whether this work's runner provides `restoreLoadedTools` to hydrate persisted `AgentDoc.modelTools` on resume. */
+  get hasRestoreLoadedTools(): boolean {
+    return this.#o.restoreLoadedTools !== undefined;
+  }
+
+  /** Hydrates previously loaded tools (`AgentDoc.modelTools`) into the runner when continuing an existing conversation. */
+  restoreLoadedTools(names: readonly string[]): Promise<readonly LoopHeldTool[]> {
+    return this.#o.restoreLoadedTools?.(names) ?? Promise.resolve([]);
+  }
+
   /** The tools its conversation offers, as Pi resolves them, each as a request declares it: what its requests open with. */
   declared(): Promise<Tool[]> {
     return this.#seat.declared(this);

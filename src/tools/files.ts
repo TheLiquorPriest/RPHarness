@@ -51,8 +51,10 @@ export interface FileToolsDeps {
  */
 const AS_IT_IS: ImageProcessor = { prepare: async (bytes, mimeType) => ({ data: Buffer.from(bytes).toString("base64"), mimeType }) };
 
-/** Exact handed path(s) a `reader` run is confined to (`confineReader`), keyed by its `AgentRef`. */
+/** Exact handed path(s) (plus spilled `queries/` & `cache/` paths) a `reader` run is confined to (`confineReader`), keyed by its `AgentRef`. */
 const READER_ALLOWED = new WeakMap<AgentRef, readonly string[]>();
+/** Spilled output paths appended after `confineReader` (`allowReaderPath`), excluded from path-omitted `file_find` so grep does not recurse into its own earlier spill. */
+const READER_SPILLED = new WeakMap<AgentRef, Set<string>>();
 /** Source file path `file_read` is handing to a `reader` during `readerAnswer`, keyed by `ToolCtx`. */
 const FILE_READ_SOURCES = new WeakMap<ToolCtx, string>();
 
@@ -60,6 +62,46 @@ const FILE_READ_SOURCES = new WeakMap<ToolCtx, string>();
 export function confineReader(agent: AgentRef, allowedPaths: readonly string[]): void {
   const unique = [...new Set(allowedPaths.map(viewPath).filter((p) => p !== ""))];
   READER_ALLOWED.set(agent, unique);
+  READER_SPILLED.delete(agent);
+}
+
+/** Appends a normalized spilled output path (`queries/` or `cache/`) to an active confined reader's allowed paths. No-op when `agent` is not confined. */
+export function allowReaderPath(agent: AgentRef, path: string): void {
+  const existing = READER_ALLOWED.get(agent);
+  if (existing === undefined) return;
+  const clean = viewPath(path);
+  if (clean === "") return;
+  if (!existing.includes(clean)) READER_ALLOWED.set(agent, [...existing, clean]);
+  let spilled = READER_SPILLED.get(agent);
+  if (spilled === undefined) {
+    spilled = new Set();
+    READER_SPILLED.set(agent, spilled);
+  }
+  spilled.add(clean);
+}
+
+/** Returns true when `rawPath` is a chat-level `queries/` or `cache/` file whose basename belongs to the confined reader's own agent prefix (without `..`). */
+function isReaderOwnSpill(agent: AgentRef, rawPath: string, clean: string): boolean {
+  if (agent.id === "" || clean === "" || clean.startsWith("@") || clean === ".." || clean.startsWith("../")) return false;
+  if (rawPath.split(/[\\/]/).includes("..")) return false;
+  const parts = clean.split("/");
+  if (parts.length < 2) return false;
+  const dirs = parts.slice(0, -1);
+  const base = parts.at(-1) ?? "";
+  if (base === "" || !(dirs.includes("queries") || dirs.includes("cache"))) return false;
+  const safeIdFile = agent.id.replace(/[^A-Za-z0-9._-]/g, "_");
+  const safeIdDash = agent.id.replace(/[^A-Za-z0-9_-]/g, "-");
+  const safeDefDash = agent.definition.replace(/[^A-Za-z0-9_-]/g, "-");
+  const prefixes = new Set([`${safeDefDash}-${safeIdDash}.`, `reader-${safeIdFile}.`, `reader-${safeIdDash}.`, `${safeIdFile}.`, `${safeIdDash}.`]);
+  for (const prefix of prefixes) if (base.startsWith(prefix)) return true;
+  return false;
+}
+
+/** Whether a confined reader may read or search `rawPath`: either explicitly allowed or one of its own spilled `queries/` / `cache/` files. */
+function readerMayRead(ctx: ToolCtx, rawPath: string, allowed: readonly string[]): boolean {
+  const clean = viewPath(rawPath);
+  if (clean === "") return false;
+  return allowed.includes(clean) || isReaderOwnSpill(ctx.agent, rawPath, clean);
 }
 
 /** Returns the file path `file_read` handed to `Team.reader` for `ctx`, if this reader came from `file_read`. */
@@ -184,8 +226,7 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       const limit = ranged && end !== undefined ? Math.max(0, end - from + 1) : undefined;
       const allowed = readerAllowedPaths(ctx);
       if (allowed !== undefined) {
-        const clean = viewPath(path);
-        if (clean === "" || !allowed.includes(clean)) return readerRefusal(deps.words, path, allowed);
+        if (!readerMayRead(ctx, path, allowed)) return readerRefusal(deps.words, path, allowed);
       }
       const reach = await reachOf(deps.files, ctx);
       if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));
@@ -378,8 +419,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
       const allowedSet = allowed !== undefined ? new Set(allowed) : undefined;
       if (allowed !== undefined && allowedSet !== undefined) {
         if (path !== undefined && path.trim() !== "") {
-          const clean = viewPath(path);
-          if (clean === "" || !allowedSet.has(clean)) return readerRefusal(deps.words, path, allowed);
+          if (!readerMayRead(ctx, path, allowed)) return readerRefusal(deps.words, path, allowed);
         }
       }
       const reach = await reachOf(deps.files, ctx);
@@ -398,7 +438,9 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
             if (next.cut !== undefined) stopped = { ...stopped, cut: { lines: (stopped.cut?.lines ?? 0) + next.cut.lines, chars: next.cut.chars } };
             if (next.time !== undefined && stopped.time === undefined) stopped = { ...stopped, time: next.time };
           };
-          for (const allowedPath of allowed) {
+          const spilled = READER_SPILLED.get(ctx.agent);
+          const searchRoots = spilled !== undefined ? allowed.filter((p) => !spilled.has(p)) : allowed;
+          for (const allowedPath of searchRoots) {
             if (reach !== undefined && !reach.reaches(allowedPath)) continue;
             const remaining = limit === undefined ? undefined : limit - mergedHits.length;
             if (remaining !== undefined && remaining <= 0) {
@@ -407,7 +449,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
             }
             const one = await deps.files.find(ctx.scope, { ...query, path: allowedPath, ...(remaining !== undefined ? { limit: remaining } : {}) });
             if (one.status === "refused") continue;
-            for (const hit of one.hits) if (allowedSet!.has(viewPath(hit.path))) mergedHits.push(hit);
+            for (const hit of one.hits) if (allowedSet!.has(viewPath(hit.path)) || isReaderOwnSpill(ctx.agent, hit.path, viewPath(hit.path))) mergedHits.push(hit);
             mergeStopped(one.stopped);
           }
           found = { status: "found", hits: mergedHits, ...(stopped !== undefined ? { stopped } : {}) };
@@ -421,7 +463,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
       }
       if (found.status === "refused") return refusal(deps.words, found);
       if (allowedSet !== undefined) {
-        found = { ...found, hits: found.hits.filter((hit) => allowedSet.has(viewPath(hit.path))) };
+        found = { ...found, hits: found.hits.filter((hit) => allowedSet.has(viewPath(hit.path)) || isReaderOwnSpill(ctx.agent, hit.path, viewPath(hit.path))) };
       }
       if (reach !== undefined) {
         const atOf = (hit: FileHit): string => (hit.type === "folder" ? `${hit.path.replace(/\/$/, "")}/` : hit.path);
@@ -517,8 +559,7 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
       } else change = { op: "delete" };
       const allowed = readerAllowedPaths(ctx);
       if (allowed !== undefined) {
-        const clean = viewPath(path);
-        if (clean === "" || !allowed.includes(clean)) return readerRefusal(deps.words, path, allowed);
+        if (!readerMayRead(ctx, path, allowed)) return readerRefusal(deps.words, path, allowed);
       }
       const reach = await reachOf(deps.files, ctx);
       if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));

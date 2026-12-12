@@ -32,7 +32,7 @@ import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
-import { keptReaches, pictureEnding } from "../tools/files";
+import { allowReaderPath, keptReaches, pictureEnding } from "../tools/files";
 import type { SharedWindows, WindowAnswer, WindowLife } from "../windows/api";
 import { isWindowName } from "../windows/kept";
 import { heldTo, lineChars, outlineLines } from "./door";
@@ -59,22 +59,31 @@ export function attachedPathFor(agent: AgentRef, name: string): string | undefin
 /**
  * Strips harness-added `into` from reading tools' declared schemas when the agent cannot reach
  * `window` (leaving `added` intact so stray `into` arguments are still stripped before tool runs
- * without emitting `left_out`), and strips `question` from `file_read`'s declared schema when
- * running as a `reader`.
+ * without emitting `left_out`), and strips `question` (and `into` when unreachable) from every
+ * tool's `parameters.properties` and `parameters.required` when running as a `reader`.
  */
 export function gateToolSchemas(tools: readonly HeldTool[], options: { reachesWindow: boolean; isReader: boolean }): HeldTool[] {
   if (options.reachesWindow && !options.isReader) return [...tools];
   return tools.map((tool) => {
     const strip: string[] = [];
     if (!options.reachesWindow && (tool.added ?? []).includes("into")) strip.push("into");
-    if (options.isReader && tool.name === "file_read") strip.push("question");
+    if (options.isReader) strip.push("question");
     if (strip.length === 0) return tool;
     const properties = tool.parameters["properties"];
     if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return tool;
-    if (!strip.some((name) => Object.hasOwn(properties, name))) return tool;
+    const rawRequired = tool.parameters["required"];
+    const hasProp = strip.some((name) => Object.hasOwn(properties, name));
+    const hasReq = Array.isArray(rawRequired) && rawRequired.some((name) => typeof name === "string" && strip.includes(name));
+    if (!hasProp && !hasReq) return tool;
     const kept: JsonObject = {};
     for (const [name, schema] of Object.entries(properties)) if (!strip.includes(name)) kept[name] = schema;
-    return { ...tool, parameters: { ...tool.parameters, properties: kept } };
+    const nextParams: JsonObject = { ...tool.parameters, properties: kept };
+    if (Array.isArray(rawRequired)) {
+      const keptReq = rawRequired.filter((name) => typeof name !== "string" || !strip.includes(name));
+      if (keptReq.length > 0) nextParams["required"] = keptReq;
+      else delete nextParams["required"];
+    }
+    return { ...tool, parameters: nextParams };
   });
 }
 
@@ -568,6 +577,7 @@ export class TurnGate implements ToolGate {
       const written = await d.files.write(d.scope, at, { op: "write", text }, "harness");
       if (written.status === "written") {
         this.#failing.landed(folder, "Reads' results are saved in queries/ again; those that failed before are not there.", { agent: d.agent.id, folder });
+        allowReaderPath(d.agent, written.path);
         await this.#keepPictures(call, written.path, result.content.flatMap((part) => (part.type === "image" ? [part] : [])));
         return written.path;
       }
@@ -602,6 +612,7 @@ export class TurnGate implements ToolGate {
           this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
           return undefined;
         }
+        allowReaderPath(d.agent, written.path);
         paths.push(written.path);
       } catch (error) {
         this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, error: errorText(error) });
@@ -722,6 +733,7 @@ export class TurnGate implements ToolGate {
       const written = await d.files.write(d.scope, at, { op: "write", text }, by);
       if (written.status === "written") {
         this.#failing.landed(folder, "Clipped tool answers' wholes are kept again; those that failed before are not.", { agent: d.agent.id, folder });
+        allowReaderPath(d.agent, written.path);
         return written.path;
       }
       this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });

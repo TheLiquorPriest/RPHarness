@@ -7,7 +7,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import type { JsonObject, JsonValue, SearchHit, StoresPort, ToolResult, WebSearchPort } from "../../src/contract";
 import { SeatWork } from "../../src/durable/work";
 import { LEAD_FILE } from "../lead-file";
-import { type ChatFixture, type HostToolFixture, request, type Stage, stage, textOf } from "./support";
+import { CHAT, type ChatFixture, type HostToolFixture, request, type Stage, stage, textOf, USER } from "./support";
 
 let open: Stage | undefined;
 let watching: { mockRestore(): void } | undefined;
@@ -209,4 +209,35 @@ test("RPH's own tools that find or list things give data that fits their own sch
     expect([name, answerTo(s, id) !== "", handed.get(id) !== undefined]).toEqual([name, true, true]);
   }
   expect(s.logged.filter((line) => line.level === "warn")).toEqual([]);
+});
+
+test("aborting an in-flight dataSchema tool emits zero schema misfit warnings", async () => {
+  const started = Promise.withResolvers<void>();
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, tide_table]") },
+    tools: {
+      tide_table: {
+        tier: "read",
+        family: "tides",
+        description: "Fixture: waits until aborted.",
+        dataSchema: TIDES,
+        run: async (_args, ctx) => {
+          started.resolve();
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) return resolve();
+            ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { content: [] };
+        },
+      },
+    },
+    answers: [{ pieces: [{ call: "tide_table", args: {}, id: "t-abort" }] }],
+  }));
+  const running = s.turn(request("t1", { lead: "lead" }));
+  await started.promise;
+  await s.harness.live.stopTurn(USER, CHAT, "t1");
+  const { outcome } = await running;
+  expect(outcome.status).toBe("stopped");
+  expect(s.logged.filter((line) => line.level === "warn" && line.message.includes("did not fit the schema"))).toEqual([]);
 });

@@ -253,13 +253,13 @@ export function askedWait(headers: Headers, now: number): number | undefined {
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 }
 
-/** What a status says broke the call, given its words; a limit asked to be waited out within the longest wait kept (`within`) is a busy provider. */
-function byStatus(status: number, words: string, within: boolean): CallFailureKind {
+/** What a status says broke the call, given its words; a limit asked to be waited out within the longest wait kept (`within`) is a busy provider, while a 429 asking longer than the longest wait kept (`longAsked`) or short-circuited by an active quota cooldown (`unmade`) is credit. */
+function byStatus(status: number, words: string, within: boolean, longAsked = false, unmade = false): CallFailureKind {
   if (status === 401 || status === 403) return "key";
   if (status === 402) return "credit";
   if (status === 408 || status === 504) return "timeout";
   if (status === 413) return "too-long";
-  if (status === 429) return CREDIT.test(words) && !within ? "credit" : "overloaded";
+  if (status === 429) return (CREDIT.test(words) && !within) || longAsked || unmade ? "credit" : "overloaded";
   if (status === 503 || status === 529) return "overloaded";
   if (status >= 500) return "server";
   return "invalid";
@@ -283,6 +283,7 @@ export function failureOf(words: string, facts: FailureFacts = {}, terms?: Pick<
   const asked = facts.asked ?? askedIn(words);
   const refused = (facts.stop !== undefined && Object.hasOwn(REFUSING_STOPS, facts.stop)) || ((status === undefined || status === 400) && REFUSED.test(words));
   const within = asked !== undefined && terms?.asked === true && asked <= terms.most;
+  const longAsked = status === 429 && asked !== undefined && terms?.asked === true && asked > terms.most;
   const named = (status === undefined || status < 500) && isProviderLimitError(words.replace(GENERIC_LIMIT_WORDS, ""));
   const kind: CallFailureKind = refused
     ? "refused"
@@ -293,7 +294,7 @@ export function failureOf(words: string, facts: FailureFacts = {}, terms?: Pick<
           ? "overloaded"
           : "credit"
         : status !== undefined
-          ? byStatus(status, words, within)
+          ? byStatus(status, words, within, longAsked, facts.unmade === true)
           : facts.unmade === true
             ? "unmade"
             : facts.silent === true

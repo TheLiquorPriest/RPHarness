@@ -53,6 +53,7 @@ import { builtInProviders, kindOf, kinds, offerOf } from "./kinds";
 import { reportedOf } from "./limits";
 import { Warmer } from "./warm";
 import { passRequest } from "./pass";
+import { QuotaCooldowns } from "./cooldown";
 import { Refusals } from "./refusals";
 import { Throttles } from "./throttle";
 import { createSignIn } from "./signin";
@@ -266,6 +267,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
 
   /** Each user's desk, by the user, made the first time the layer acts for him. */
   const desks = new Map<string, Desk>();
+  /** Shared per-connection long-429 quota cooldown circuit breaker, keyed by `(user, connection.id, credentialFingerprint)`. */
+  const cooldowns = new QuotaCooldowns();
 
   /** The user's desk: his documents are first read when it is made (book.ts). */
   const deskOf = (user: string): Desk => {
@@ -310,7 +313,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       unsteer();
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, warn: deps.warn }), ratioOf: (connection) => deps.ratios?.of(user, connection), ...(deps.embedded !== undefined ? { embedded: (usage: Usage) => deps.embedded?.(user, usage) } : {}), ...(telemetry !== undefined ? { telemetry } : {}) };
+    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), cooldowns, throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, warn: deps.warn }), ratioOf: (connection) => deps.ratios?.of(user, connection), ...(deps.embedded !== undefined ? { embedded: (usage: Usage) => deps.embedded?.(user, usage) } : {}), ...(telemetry !== undefined ? { telemetry } : {}) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };

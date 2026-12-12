@@ -2,6 +2,19 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.13 (patch of "Michel Delving", alpha), 12 Dec 2026
+
+**Mended**
+
+- HTTP `429` responses asking for a wait (`Retry-After`) longer than `calls.maxRetryWaitSeconds` now classify as `credit` instead of `overloaded` (while short or un-asked `429` bursts keep retrying), and a shared per-connection cooldown circuit breaker keyed by `(user, connection.id, credentialFingerprint)` short-circuits queued calls in milliseconds with zero network spam until the reset window elapses (capped at one hour) or credentials change.
+- Confined `reader` agents can now read and search their own spilled `queries/` and `cache/` output files while still refusing every other path or traversal in the tree, `gateToolSchemas` strips `question` (and unreachable `into`) from every tool's `properties` and `required` when running as a `reader`, and reader-backed `chat_read` calls with `question` read up to `Math.max(tools.perCall, 50)` messages per call while non-question `chat_read` keeps `tools.perCall`.
+- Resumed standing conversations now hydrate still-allowed `AgentDoc.modelTools` tools into `AgentRunner` (and filter out tools cleared by a handoff/reset or no longer allowed) so Pi Durable and the runner agree on callable tools and `call_started.tools`, while unheld or aborted early returns from `AgentRunner.#execute` are marked errors so `Seat.#misfitOf` never logs false-positive `dataSchema` warnings.
+- `window()` and standing handoff/holding views now exclude `call:*`, `piece:*`, `thinking:*`, and `work:*` items belonging to discarded off-path turns so standing sessions are not offered bring-back candidates from stopped swipes.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.12 (patch of "Michel Delving", alpha), 12 Dec 2026
 
 **Mended**

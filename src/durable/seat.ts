@@ -3459,24 +3459,61 @@ export class Seat {
     }
     if (added) this.#install();
     await this.#keepOffered(loop.conversation, loop.tools);
-    const wraps = this.#wrapsOf(loop.tools);
     const handle = await this.#conversation(loop.conversation, context);
     const own = loop.tools.flatMap((tool) => {
       const registered = this.#tools.get(tool.name);
       return registered !== undefined ? [registered] : [];
     });
-    // A fresh conversation (including a child conversation, which Pi's `createAgent` seeds with its owner's `AgentDoc`) starts with its own agent's tools alone; a continuing conversation preserves tools found or loaded earlier on it.
+    // A fresh conversation (including a child conversation, which Pi's `createAgent` seeds with its owner's `AgentDoc`) starts with its own agent's tools alone; a continuing conversation preserves tools found or loaded earlier on it, keeping `AgentDoc.modelTools` and the runner's `#own` in lockstep.
     const fresh = this.#begins.get(loop)?.from === "fresh";
     if (!fresh) {
       const savedKeys = await this.harness.snapshot(SECTION_KEYS, loop.conversation, context);
       if (savedKeys !== undefined) loop.seedOpeningKeys(savedKeys.keys);
     }
     const agent = fresh ? undefined : await this.harness.snapshot(AgentDoc, loop.conversation, context);
-    const enabled = agent?.tools;
-    const found = (Array.isArray(enabled) ? enabled : []).filter((name) => !loop.tools.some((tool) => tool.name === name) && this.#tools.has(name));
+    const enabled = Array.isArray(agent?.tools) ? agent.tools : [];
+    const offered = Array.isArray(agent?.modelTools) ? agent.modelTools : [];
+    const ownNames = new Set(loop.tools.map((tool) => tool.name));
+    const candidateLoaded = offered.filter((name) => !ownNames.has(name) && enabled.includes(name));
+    let clearedByReset = false;
+    if (!fresh && candidateLoaded.length > 0) {
+      const ctxNow = await handle.context(context);
+      const activeLoaded = new Set(
+        ctxNow.entries.flatMap((entry) =>
+          entry.kind === "pi.system" && entry.model !== undefined
+            ? entry.model.flatMap((m) => (m.role === "system" ? (m.toolsAdded ?? []).map((t) => t.name) : []))
+            : [],
+        ),
+      );
+      if (ctxNow.head?.kind === ResetEntry.kind && activeLoaded.size === 0) clearedByReset = true;
+    }
+    let restored: readonly LoopHeldTool[] = [];
+    if (!fresh && !clearedByReset && candidateLoaded.length > 0 && loop.hasRestoreLoadedTools) {
+      restored = await loop.restoreLoadedTools(candidateLoaded);
+      let restoredAdded = false;
+      for (const tool of restored) {
+        const registered = this.#tools.get(tool.name);
+        if (registered !== undefined && registered.description === tool.general.description && JSON.stringify(registered.parameters) === JSON.stringify(tool.general.parameters)) continue;
+        this.#tools.set(tool.name, this.#tool(tool));
+        restoredAdded = true;
+      }
+      if (restoredAdded) this.#install();
+      if (restored.length > 0) await this.#keepOffered(loop.conversation, restored);
+    }
+    const restoredNames = new Set(restored.map((tool) => tool.name));
+    const loaded = clearedByReset
+      ? []
+      : loop.hasRestoreLoadedTools
+        ? candidateLoaded.filter((name) => restoredNames.has(name) && this.#tools.has(name))
+        : candidateLoaded.filter((name) => this.#tools.has(name));
+    const found = enabled.filter((name) => {
+      if (ownNames.has(name) || !this.#tools.has(name)) return false;
+      if (offered.includes(name)) return loaded.includes(name);
+      return !clearedByReset;
+    });
     if (found.length > 0) this.#enabled.set(loop, found);
-    const offered = agent?.modelTools;
-    const loaded = (Array.isArray(offered) ? offered : []).filter((name) => found.includes(name));
+    else this.#enabled.delete(loop);
+    const wraps = this.#wrapsOf([...loop.tools, ...restored]);
     const tools = [...own, ...found.flatMap((name) => this.#tools.get(name) ?? [])];
     const sectionsExt = this.#sectionsOf(loop.openingKeys());
     this.#wrapExt.set(loop, wraps);

@@ -80,6 +80,25 @@ describe("what broke a call", () => {
       expect(failureOf(named, { status: 429 }, { ...TERMS, most: 600_000 })).toMatchObject({ kind: "overloaded", asked: 360_000 });
       expect(failureOf(named, { status: 429 }, { ...TERMS, most: 60_000 })).toMatchObject({ kind: "credit", asked: 360_000 });
     });
+
+    test("a 429 with Retry-After longer than maxRetryWaitSeconds classifies as credit even with generic rate-limit words, while short or un-asked 429 stays overloaded", () => {
+      const accountLimit = "429: This request would exceed your account's rate limit. Please try again later. (rate_limit_error)";
+      const long429 = failureOf(accountLimit, { status: 429, asked: 2_209_000 }, TERMS);
+      expect(long429).toEqual({ kind: "credit", status: 429, asked: 2_209_000 });
+      expect(retried(TERMS, long429, 0)).toBe(false);
+      // Short Retry-After within terms.most stays overloaded and retried.
+      const short429 = failureOf(accountLimit, { status: 429, asked: 15_000 }, TERMS);
+      expect(short429).toEqual({ kind: "overloaded", status: 429, asked: 15_000 });
+      expect(retried(TERMS, short429, 0)).toBe(true);
+      // Un-asked 429 stays overloaded and retried.
+      const unasked429 = failureOf(accountLimit, { status: 429 }, TERMS);
+      expect(unasked429).toEqual({ kind: "overloaded", status: 429 });
+      expect(retried(TERMS, unasked429, 0)).toBe(true);
+      // Cooldown short-circuit (unmade: true with status 429) stays credit even once remaining asked <= terms.most.
+      const cooled = failureOf(accountLimit, { status: 429, asked: 10_000, unmade: true }, TERMS);
+      expect(cooled).toEqual({ kind: "credit", status: 429, asked: 10_000 });
+      expect(retried(TERMS, cooled, 0)).toBe(false);
+    });
   });
 
   test("a wait asked in a sentence: one number and unit, a run of them in Go's form or in words, summed; one not read for certain is none", () => {

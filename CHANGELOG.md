@@ -2,6 +2,20 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.12 (patch of "Michel Delving", alpha), 12 Dec 2026
+
+**Mended**
+
+- Cross-conversation `StandingRecord.begin`, `seat.byReference`, and `giveBackSaid` resolution now locate pre-fork entries across conversations and preserve `needsFork` and `carry-view` on `isEarlierBuild` sessions, automatically healing standing sessions left forked across conversations on swipe without manual database edits.
+- `handoffWindow` now records its own decoupled housekeeping stretch (`handoff: true`, stopping both `requiredCoverOf` and `buildPastPieces` walks at the reset checkpoint) so swiping the preceding turn preserves manual housekeeping, while post-turn off-turn stretches (`turn === ""`) stay ordered at the tip after their base turn and `Scope` normalization omits empty `turn: ""` before reaching host ports.
+- Standing setup and piece failures now emit `SAID_UPDATE` (`failed`) with the real failure reason before aborting the task and log visible trace fault events instead of reporting `"it was stopped"`; `SharedWindows.write` now honors `writeGranted`, turn-scoped scene/campfire window `carry` uses release-point watermarks, `closed-scenes` markers are scoped to their closing turn and reverted on `turnLeft`, and `@<CharacterName>` / `@character:<Name>` route via `NamesPort.played` to active ensemble and understudy sessions.
+- Code-enforced `reader` path confinement now guards `file_read`, `file_find`, and `file_write` against out-of-scope access, the gate now exposes `into` only when `window` reach is granted and omits `question` inside `reader`, `keptName` hashes long names with bounded SHA-256 filenames (`< 100` bytes, preventing `ENAMETOOLONG`), and delegated `reply:part` references resolve through the host `ContextPort`.
+- Standing-lead turns now match two-step `#writing`/`#written`/`#watch`/`#late` intent parity, watcher-backed guidance and settings caching with cold-open coalescing eliminates redundant startup reads, per-contentHash config warnings are deduplicated, and `window.guide.md` and `gap_check.md` clarify store boundaries.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.11 (patch of "Michel Delving", alpha), 11 Dec 2026
 
 **Mended**

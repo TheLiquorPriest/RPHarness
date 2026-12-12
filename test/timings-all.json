@@ -344,6 +344,7 @@
     "test/harness/definition-skills.test.ts": 176,
     "test/model/tokens.test.ts": 174,
     "test/contract/models-user.test.ts": 171,
+    "test/durable/trace-chunks.test.ts": 171,
     "test/loop/warm.test.ts": 170,
     "test/loop/cut.test.ts": 169,
     "test/model/deferred.test.ts": 169,

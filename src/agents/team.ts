@@ -1522,9 +1522,7 @@ export class Team implements TeamWork {
     // Per-stretch reader ceiling (`tools.readersPerStretch`): once reached, return the source text directly.
     const stretchKey = `${ctx.run}:${ctx.agent.id}`;
     const spawnedSoFar = this.#readersSpawned.get(stretchKey) ?? 0;
-    if (rs.perStretch !== undefined && spawnedSoFar >= rs.perStretch) {
-      return said(`[Reader limit for this piece reached; returning the result directly.]\n\n${inlineSourcesText(sources)}`);
-    }
+    if (rs.perStretch !== undefined && spawnedSoFar >= rs.perStretch) return said(inlineSourcesText(sources));
     // Its place is taken before anything is awaited, as a delegate's is; a call that starts nobody gives it back.
     this.#started += 1;
     this.#readersSpawned.set(stretchKey, spawnedSoFar + 1);

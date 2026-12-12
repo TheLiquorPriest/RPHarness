@@ -597,6 +597,7 @@ test("tools.readersPerStretch falls back to direct source text once a piece reac
   expect(outcome).toMatchObject({ status: "released", reply: "Got two readers and one direct read." });
   expect(s.trace.of("agent_started").filter((record) => record.event.operation === "reader")).toHaveLength(2);
   const thirdResult = lastResult(s.model.requests[5]!.messages);
-  expect(thirdResult).toStartWith("[Reader limit for this piece reached; returning the result directly.]\n\n");
+  expect(thirdResult).not.toContain("read what you asked about");
+  expect(thirdResult).not.toContain("Reader limit");
   expect(thirdResult).toContain("Osric Vane owes the reeve forty marks for the lost barge.");
 });

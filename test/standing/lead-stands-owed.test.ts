@@ -7,6 +7,7 @@ import type { ConversationId, EntryId, TaskId } from "@earendil-works/pi-durable
 import type { JobView } from "../../src/contract";
 import { editsOf, type LaidRequest } from "../../src/durable/edits";
 import { JOBS } from "../../src/durable/jobs";
+import { isParkedListenCheckpoint } from "../../src/durable/said";
 import { Seat } from "../../src/durable/seat";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { type Answer, gate, type RecordedRequest, rigModels } from "../../src/testing/rig";
@@ -1449,4 +1450,190 @@ test("4.11 (c): standing-lead open turn closes cleanly with 0 'Session is closed
   expect(authorReqs).toHaveLength(2);
   expect(all(authorReqs[1]!)).toContain("High tide at 19:00.");
   expect(await s.harness.resumable(t1Req.scope)).toBeUndefined();
+});
+
+test("4.15 (a): concurrent parked listen() across author (from) and co-writer (until helper) while a third peer and helper work produces zero HEARD_SIGNAL ping-pong", async () => {
+  const gmGate = gate();
+  const scoutGate = gate();
+  const asked: RecordedRequest[] = [];
+  let notifyCalls = 0;
+  let liveSeat: Seat | undefined;
+  const origNotifyHeard = Seat.prototype.notifyHeard;
+  Seat.prototype.notifyHeard = function (options) {
+    liveSeat = this;
+    notifyCalls += 1;
+    return origNotifyHeard.call(this, options);
+  };
+
+  try {
+    const s = await stage({
+      durable: true,
+      files: {
+        ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say, listen" }),
+        ".agents/co-writer.md": standingDef("co-writer", { tools: "delegate, listen" }),
+        ".agents/gm.md": standingDef("gm", { tools: "" }),
+        ".agents/scout.md": plainDef("scout", { tools: "" }),
+      },
+      answers: byName(
+        ["author", "co-writer", "gm", "scout"] as const,
+        {
+          author: [
+            {
+              pieces: [
+                { call: "say", args: { to: "@co-writer", text: "Draft beat with scout.", wait: false } as never, id: "say-co" },
+                { call: "say", args: { to: "@gm", text: "Rule on the storm.", wait: false } as never, id: "say-gm" },
+              ],
+            },
+            call("listen", { from: ["@co-writer", "@gm"] }, "author-listen-1"),
+            call("listen", { from: ["@co-writer", "@gm"] }, "author-listen-2"),
+            reply("Both co-writer and gm notes incorporated."),
+          ],
+          "co-writer": [
+            call("delegate", { agent: "scout", brief: "Survey the harbor.", wait: false }, "del-scout"),
+            call("listen", { until: ["scout-1"] }, "co-listen-helper"),
+            words("Co-writer beat ready."),
+          ],
+          gm: [{ pieces: [{ hold: gmGate }, { text: "Storm clears at dusk." }] }],
+          scout: [{ pieces: [{ hold: scoutGate }, { text: "Harbor channel is clear." }] }],
+        },
+        asked,
+      ),
+    });
+
+    const t1Promise = s.turn(request("t1", { lead: "author" }));
+    // Wait until @gm and scout are both in flight AND both @author and @co-writer are parked in listen().
+    await calling(s, "gm", 1);
+    await s.trace.seen((r) => r.event.kind === "call_started" && r.agent?.definition === "scout");
+    await until(s, async () => {
+      const views = await s.harness.sessions.standing(USER, CHAT);
+      return views.find((v) => v.key === "author")?.state === "listening" && views.find((v) => v.key === "co-writer")?.state === "listening";
+    });
+    await Bun.sleep(20);
+    const notifyBeforeHold = notifyCalls;
+
+    // Hold for 80ms while both @author and @co-writer are concurrently parked and @gm + scout are still working.
+    await Bun.sleep(80);
+    const notifyDuringHold = notifyCalls - notifyBeforeHold;
+    expect(notifyDuringHold).toBe(0);
+    expect(liveSeat).toBeDefined();
+
+    // Inspect sleeping parked listen checkpoints directly on the seat: zero seq runaway (seq <= 2).
+    const inspection = await liveSeat!.harness.inspect(BACKGROUND_CONTEXT);
+    const sleepingListens = inspection.tasks
+      .filter((t) => t.record.kind === "pi.tool" && t.record.state.status === "sleeping")
+      .map((t) => (t.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined)?.checkpoint)
+      .filter(isParkedListenCheckpoint);
+    expect(sleepingListens).toHaveLength(2);
+    for (const cp of sleepingListens) {
+      expect(cp.seq).toBeLessThanOrEqual(2);
+    }
+
+    // Release scout first -> wakes @co-writer -> @co-writer finishes and speaks back to @author.
+    scoutGate.open();
+    await until(s, async () => (await s.harness.sessions.standing(USER, CHAT)).find((v) => v.key === "co-writer")?.state === "idle");
+
+    // Release @gm -> finishes and speaks back to @author -> turn releases cleanly.
+    gmGate.open();
+    const t1 = await t1Promise;
+    expect(t1.outcome).toMatchObject({ status: "released", reply: "Both co-writer and gm notes incorporated." });
+    await until(s, async () => {
+      const views = await s.harness.sessions.standing(USER, CHAT);
+      return views.every((v) => v.state === "idle");
+    });
+
+    const coReqs = asked.filter((r) => whose(r).includes("Fixture co-writer:"));
+    expect(coReqs).toHaveLength(3);
+    expect(all(coReqs[2]!)).toContain("Harbor channel is clear.");
+    const authorReqs = asked.filter((r) => whose(r).includes("Fixture author:"));
+    expect(authorReqs).toHaveLength(4);
+    expect(all(authorReqs[3]!)).toContain("Co-writer beat ready.");
+    expect(all(authorReqs[3]!)).toContain("Storm clears at dusk.");
+  } finally {
+    Seat.prototype.notifyHeard = origNotifyHeard;
+  }
+});
+
+test("4.15 (b): concurrent open listen() across two peers while a third peer works produces zero ping-pong, and two-peer mutual open listen() still breaks cleanly", async () => {
+  const gmGate = gate();
+  const asked: RecordedRequest[] = [];
+  let notifyCalls = 0;
+  let liveSeat: Seat | undefined;
+  const origNotifyHeard = Seat.prototype.notifyHeard;
+  Seat.prototype.notifyHeard = function (options) {
+    liveSeat = this;
+    notifyCalls += 1;
+    return origNotifyHeard.call(this, options);
+  };
+
+  try {
+    const s = await stage({
+      durable: true,
+      files: {
+        ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say, listen" }),
+        ".agents/co-writer.md": standingDef("co-writer", { tools: "listen" }),
+        ".agents/gm.md": standingDef("gm", { tools: "" }),
+      },
+      answers: byName(
+        ["author", "co-writer", "gm"] as const,
+        {
+          author: [
+            {
+              pieces: [
+                { call: "say", args: { to: "@co-writer", text: "Stand by for notes.", wait: false } as never, id: "say-co" },
+                { call: "say", args: { to: "@gm", text: "Check the harbor clock.", wait: false } as never, id: "say-gm" },
+              ],
+            },
+            call("listen", { from: ["@co-writer", "@gm"] }, "author-open-listen"),
+            reply("Clock checked without ping-pong."),
+          ],
+          "co-writer": [
+            call("listen", {}, "co-open-listen"),
+            words("Co-writer settled cleanly."),
+          ],
+          gm: [{ pieces: [{ hold: gmGate }, { text: "Harbor clock reads six." }] }],
+        },
+        asked,
+      ),
+    });
+
+    const t1Promise = s.turn(request("t1", { lead: "author" }));
+    await calling(s, "gm", 1);
+    await until(s, async () => {
+      const views = await s.harness.sessions.standing(USER, CHAT);
+      return views.find((v) => v.key === "author")?.state === "listening" && views.find((v) => v.key === "co-writer")?.state === "listening";
+    });
+    await Bun.sleep(20);
+    const notifyBeforeHold = notifyCalls;
+
+    // Hold for 80ms while BOTH @author and @co-writer are in open listen() and @gm is mid-call.
+    await Bun.sleep(80);
+    expect(notifyCalls - notifyBeforeHold).toBe(0);
+    expect(liveSeat).toBeDefined();
+
+    const inspection = await liveSeat!.harness.inspect(BACKGROUND_CONTEXT);
+    const sleepingListens = inspection.tasks
+      .filter((t) => t.record.kind === "pi.tool" && t.record.state.status === "sleeping")
+      .map((t) => (t.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined)?.checkpoint)
+      .filter(isParkedListenCheckpoint);
+    expect(sleepingListens).toHaveLength(2);
+    for (const cp of sleepingListens) {
+      expect(cp.seq).toBeLessThanOrEqual(2);
+    }
+
+    // Release @gm: @gm finishes, waking @author (who hears @gm and replies) and @co-writer (who sees no active peers and returns listen_none).
+    gmGate.open();
+    const t1 = await t1Promise;
+    expect(t1.outcome).toMatchObject({ status: "released", reply: "Clock checked without ping-pong." });
+    await until(s, async () => {
+      const views = await s.harness.sessions.standing(USER, CHAT);
+      return views.every((v) => v.state === "idle");
+    });
+
+    const authorReqs = asked.filter((r) => whose(r).includes("Fixture author:"));
+    expect(authorReqs).toHaveLength(3);
+    expect(all(authorReqs[2]!)).toContain("Harbor clock reads six.");
+    expect(asked.filter((r) => whose(r).includes("Fixture co-writer:"))).toHaveLength(2);
+  } finally {
+    Seat.prototype.notifyHeard = origNotifyHeard;
+  }
 });

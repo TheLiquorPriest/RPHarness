@@ -430,7 +430,7 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async notifyHeard(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): Promise<void> {
+  async notifyHeard(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): Promise<void> {
     const owner = this.#owner(user, chat, "_");
     if (!(await this.#seats.stored(owner))) return;
     const held = await this.#seats.hold(owner, this.#settings());

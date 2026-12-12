@@ -2939,9 +2939,11 @@ export class Team implements TeamWork {
         this.#parkAway(pi.api.taskId, ctx, "listen");
         if (standing.enterParkedListen !== undefined) {
           const tid = pi.api.taskId as number;
-          const who = this.#speaker(ctx.agent);
-          standing.enterParkedListen(scope, who, tid);
-          this.#parkedListens.set(tid, () => standing.leaveParkedListen?.(scope, who, tid));
+          if (!this.#parkedListens.has(tid)) {
+            const who = this.#speaker(ctx.agent);
+            this.#parkedListens.set(tid, () => standing.leaveParkedListen?.(scope, who, tid));
+            standing.enterParkedListen(scope, who, tid);
+          }
         }
         const checkpoint: ParkedListenCheckpoint = {
           rphListen: 1,
@@ -4596,9 +4598,11 @@ export class Team implements TeamWork {
         const standing = this.#d.standing;
         if (scope !== undefined && standing?.enterParkedListen !== undefined) {
           const tid = task.taskId as number;
-          const who = this.#speaker(cp.caller);
-          standing.enterParkedListen(scope, who, tid);
-          this.#parkedListens.set(tid, () => standing.leaveParkedListen?.(scope, who, tid));
+          if (!this.#parkedListens.has(tid)) {
+            const who = this.#speaker(cp.caller);
+            this.#parkedListens.set(tid, () => standing.leaveParkedListen?.(scope, who, tid));
+            standing.enterParkedListen(scope, who, tid, { notify: false });
+          }
         }
         continue;
       }

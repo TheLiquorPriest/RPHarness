@@ -263,8 +263,8 @@ export interface SessionRecords {
   parkedWaitersOf?(user: string, chat: string, by: SessionKey): Promise<SessionKey[]>;
   /** Waits for any running `rph.said` reporter tasks on `key`'s conversation to finish delivering late answers before opening a new stretch. */
   waitForReadyReporters?(user: string, chat: string, key: SessionKey): Promise<void>;
-  /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on the chat's seat. */
-  notifyHeard?(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): Promise<void>;
+  /** Signals `HEARD_SIGNAL` (`rph.heard`) on live sleeping `listen` tool tasks on the chat's seat. */
+  notifyHeard?(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): Promise<void>;
   /** Returns caller keys currently sleeping in parked `listen` or `say` tool tasks on the chat's seat. */
   parkedStates?(user: string, chat: string): Promise<{ listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> }>;
   /** Whether `standing:<key>` currently has a live Pi generation on the chat's seat (including one surviving a restart). */
@@ -614,7 +614,7 @@ export interface StandingApi {
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard, steered? }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
   pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }>;
   /** Registers a Pi Durable parked `listen` tool task on `who`'s standing session and notifies sleeping peers once parked. */
-  enterParkedListen?(scope: Scope, who: Speaker, taskId: number): void;
+  enterParkedListen?(scope: Scope, who: Speaker, taskId: number, options?: { notify?: boolean }): void;
   /** Clears a Pi Durable parked `listen` tool task from `who`'s standing session when resumed, cancelled, or finished. */
   leaveParkedListen?(scope: Scope, who: Speaker, taskId: number): void;
   cause(run: CauseRun): CauseHandle;

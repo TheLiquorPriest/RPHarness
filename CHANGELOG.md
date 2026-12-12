@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.15 (patch of "Michel Delving", alpha), 12 Dec 2026
+
+**Mended**
+
+- Concurrent parked `listen()` calls across multiple agents in the same chat no longer enter an infinite `HEARD_SIGNAL` ping-pong wake loop while another peer or helper is still working: `Team.parkListen` and `Standing.enterParkedListen` now register and notify only on a task's first park (tracking all parked `listen` task IDs per chat across both standing sessions and helpers), `Seat.notifyHeard` with `onlyOpenBusy: true` skips tasks waiting on explicit `until` / `untilHelpers` targets, and restart hydration (`resumeParked`) registers already-sleeping `listen` tasks with `notify: false`.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.14 (patch of "Michel Delving", alpha), 12 Dec 2026
 
 **Added**

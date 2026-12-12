@@ -322,6 +322,8 @@ interface ChatState {
   readonly asyncHelpers: Set<TrackedAsyncHelper>;
   /** Surviving helper conversation ids already scheduled for recovery in this process. */
   readonly resumedHelpers: Set<ConversationId>;
+  /** Pi Durable parked `listen` tool task ids currently sleeping in this chat (standing sessions and helpers). */
+  readonly parkedListens: Set<number>;
   readonly waiters: Set<Waiter>;
   readonly windows: Map<string, WindowLine[]>;
   /** What `plays` each routed key names. */
@@ -1081,30 +1083,35 @@ export class Standing implements StandingApi {
   }
 
   /** Signals sleeping parked `listen` tool tasks on `chat`'s seat whenever new words arrive or a session finishes work. */
-  #notifyHeard(chat: ChatState, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): void {
+  #notifyHeard(chat: ChatState, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): void {
     if (this.#closed || this.#d.records?.notifyHeard === undefined) return;
     this.#hold(this.#d.records.notifyHeard(chat.user, chat.chat, options).catch(() => undefined));
   }
 
   /** Registers a Pi Durable parked `listen` tool task on `who`'s standing session and notifies sleeping peers once parked. */
-  enterParkedListen(scope: Scope, who: Speaker, taskId: number): void {
+  enterParkedListen(scope: Scope, who: Speaker, taskId: number, options?: { notify?: boolean }): void {
     const chat = this.#chat(scope.user, scope.chat);
+    if (chat.parkedListens.has(taskId)) return;
+    chat.parkedListens.add(taskId);
     if ("key" in who) {
       const session = chat.sessions.get(who.key);
       if (session !== undefined) session.parkedListens.add(taskId);
     }
     this.#pulse();
-    NO_RUN(() => this.#notifyHeard(chat, { waitForTask: taskId as TaskId, excludeTaskId: taskId as TaskId }));
+    if (options?.notify !== false) {
+      NO_RUN(() => this.#notifyHeard(chat, { waitForTask: taskId as TaskId, excludeTaskId: taskId as TaskId, onlyOpenBusy: true }));
+    }
   }
 
   /** Clears a Pi Durable parked `listen` tool task from `who`'s standing session when resumed, cancelled, or finished. */
   leaveParkedListen(scope: Scope, who: Speaker, taskId: number): void {
     const chat = this.#chats.get(chatKey(scope.user, scope.chat));
     if (chat === undefined) return;
+    let removed = chat.parkedListens.delete(taskId);
     if ("key" in who) {
-      chat.sessions.get(who.key)?.parkedListens.delete(taskId);
+      if (chat.sessions.get(who.key)?.parkedListens.delete(taskId) === true) removed = true;
     }
-    this.#pulse();
+    if (removed) this.#pulse();
   }
 
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
@@ -2368,6 +2375,7 @@ export class Standing implements StandingApi {
       // Its stop's signal ends any wait for a place it was in line for again.
       stretch.halt.abort();
       session.stretch = undefined;
+      for (const id of session.parkedListens) chat.parkedListens.delete(id);
       session.parkedListens.clear();
       for (const one of stretch.causes) {
         one.stretches.delete(stretch);
@@ -3800,6 +3808,7 @@ export class Standing implements StandingApi {
     if (state === undefined) return;
     for (const [key, one] of state.sessions) {
       if (!sessions.has(one.session)) continue;
+      for (const id of one.parkedListens) state.parkedListens.delete(id);
       state.sessions.delete(key);
       state.leads.delete(key);
       state.named.delete(key);
@@ -3813,7 +3822,7 @@ export class Standing implements StandingApi {
     const key = chatKey(user, chat);
     let state = this.#chats.get(key);
     if (state === undefined) {
-      state = { user, chat, sessions: new Map(), leads: new Map(), turnLead: new Map(), helperConversations: new Map(), asyncHelpers: new Set(), resumedHelpers: new Set(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), knownOnLineTurns: new Set(), known: new Set(), over: new Map() };
+      state = { user, chat, sessions: new Map(), leads: new Map(), turnLead: new Map(), helperConversations: new Map(), asyncHelpers: new Set(), resumedHelpers: new Set(), parkedListens: new Set(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), knownOnLineTurns: new Set(), known: new Set(), over: new Map() };
       this.#chats.set(key, state);
     }
     return state;

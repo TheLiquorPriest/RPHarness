@@ -1625,8 +1625,8 @@ export class Seat {
     }
   }
 
-  /** Signals `HEARD_SIGNAL` (`rph.heard`) on every live sleeping `listen` tool task on this seat. */
-  async notifyHeard(options?: { waitForTask?: TaskId; excludeTaskId?: TaskId }): Promise<void> {
+  /** Signals `HEARD_SIGNAL` (`rph.heard`) on live sleeping `listen` tool tasks on this seat. */
+  async notifyHeard(options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): Promise<void> {
     if (options?.waitForTask !== undefined) {
       for (let step = 0; step < 50; step += 1) {
         if (this.#closing) return;
@@ -1642,6 +1642,7 @@ export class Seat {
       if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
       const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
+      if (options?.onlyOpenBusy === true && (toolState.checkpoint.until.length > 0 || (toolState.checkpoint.untilHelpers?.length ?? 0) > 0)) continue;
       await this.harness.signal(task.record.id, HEARD_SIGNAL, `heard:${toolState.checkpoint.seq}`, {}, this.own);
     }
   }

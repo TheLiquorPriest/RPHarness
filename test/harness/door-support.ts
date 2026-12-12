@@ -11,7 +11,7 @@ export const shelf = (n: number): string => [`## Shelf ${n}`, ...Array.from({ le
 export const LEDGER = ["# Fixture harbor ledger", ...Array.from({ length: 12 }, (_, n) => shelf(n + 1))].join("\n\n");
 /** A lead that holds `tools`. */
 export const lead = (tools: readonly string[]): string => `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools.join(", ")}]\n---\nFixture chief: you run the turn.\n`;
-export const CHIEF = lead(["file_read", "skill_load"]);
+export const CHIEF = lead(["file_read", "skill_load", "window"]);
 export const REPLY = { pieces: [{ text: "<reply>The crates are counted.</reply>" }] };
 /** A provider's refusal of a request as too long, with its count of it and its model's most. */
 export const TOO_LONG = (tokens: number) => ({ pieces: [], end: { error: `prompt is too long: ${tokens} tokens > 64000 maximum` } });

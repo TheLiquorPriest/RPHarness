@@ -22,6 +22,7 @@
 // What has no chat in view (a connection's test, a sign-in, a request passed through) reads its
 // settings at the levels every chat shares, through a read that names only the user (`UserScope`).
 
+import { createHash } from "node:crypto";
 import type { Effort, Environment, FilesPort, JsonObject, JsonValue, LayerLevel, Log, MergeLevels, Sampling, Scope, SettingTakes, UserScope } from "../../contract";
 import type { Guidance } from "../../files/api";
 import { normalized } from "../../files/header";
@@ -147,12 +148,32 @@ type LevelSource = Pick<Guidance, "layers">;
 
 // ---------------------------------------------------------------- the levels
 
-/** One level's config file, as read: its level, its path in the agents' view, what it holds, and its lines as written, where a key's line is found. */
+/** One level's config file, as read: its level, its path in the agents' view, what it holds, its lines as written, and its content hash for warning deduplication. */
 export interface LevelConfig {
   readonly level: LayerLevel;
   readonly path: string;
   readonly config: JsonObject;
   readonly lines: readonly string[];
+  readonly hash?: string;
+}
+
+/** Config warnings already emitted to each `Log`, keyed by `(file, key, contentHash)` so repeated reads of unchanged config files log each warning once. */
+const warnedConfigs = new WeakMap<Log, Set<string>>();
+
+function configHash(text: string, given?: string): string {
+  return given !== undefined && given !== "" ? given : createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+function warnOnce(log: Log | undefined, key: string, message: string, fields: JsonObject): void {
+  if (log === undefined) return;
+  let seen = warnedConfigs.get(log);
+  if (seen === undefined) {
+    seen = new Set();
+    warnedConfigs.set(log, seen);
+  }
+  if (seen.has(key)) return;
+  seen.add(key);
+  log.warn(message, fields);
 }
 
 function isMapping(value: unknown): value is JsonObject {
@@ -177,19 +198,20 @@ async function levelConfigs(source: LevelSource, files: FilesPort, scope: Scope 
     const path = `${layer.mount}${layer.config}`;
     const read = await files.read(scope, path);
     if (read.status !== "read" || read.text.trim() === "") continue;
+    const hash = configHash(read.text, read.hash);
     let parsed: unknown;
     try {
       parsed = Bun.YAML.parse(read.text);
     } catch (error) {
-      log.warn("A config file does not parse; the harness's settings in it are passed over.", { path, error: error instanceof Error ? error.message : String(error) });
+      warnOnce(log, `parse\n${path}\n${hash}`, "A config file does not parse; the harness's settings in it are passed over.", { path, error: error instanceof Error ? error.message : String(error) });
       continue;
     }
     if (parsed === null || parsed === undefined) continue;
     if (!isMapping(parsed)) {
-      log.warn("A config file is not a mapping of keys; the harness's settings in it are passed over.", { path });
+      warnOnce(log, `mapping\n${path}\n${hash}`, "A config file is not a mapping of keys; the harness's settings in it are passed over.", { path });
       continue;
     }
-    levels.push({ level: layer.level, path, config: parsed, lines: normalized(read.text).split("\n") });
+    levels.push({ level: layer.level, path, config: parsed, lines: normalized(read.text).split("\n"), hash });
   }
   return levels;
 }
@@ -406,7 +428,9 @@ export class SettingsRead {
   #pass(once: string, message: string, fields: { setting: string; value: JsonValue; file: string | null; why: string }): void {
     if (this.#passed.has(once)) return;
     this.#passed.add(once);
-    this.#log?.warn(message, fields);
+    const level = fields.file !== null ? this.#levels.findLast((l) => l.path === fields.file) : undefined;
+    const hash = level?.hash ?? (level !== undefined ? configHash(level.lines.join("\n")) : this.#levels.map((l) => l.hash ?? "").join(":"));
+    warnOnce(this.#log, `${fields.file ?? ""}\n${once}\n${hash}`, message, fields);
   }
 }
 

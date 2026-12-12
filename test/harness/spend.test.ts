@@ -432,7 +432,7 @@ test("a call a stand-in carried for a connection that went is filed under the st
     async () => {
       n += 1;
       // The lead's connection is removed while its first call answers.
-      if (n === 1) removed = s!.harness.models.remove(USER, gone);
+      if (n === 1) await (removed = s!.harness.models.remove(USER, gone));
       return streamed(anthropicStream(anthropicTurn(n === 1 ? { tool: TODO, usage: { input: 1_000, output: 200 } } : { text: "<reply>Seven.</reply>", usage: { input: 1_200, output: 20 } })));
     },
     { preconnect: (): void => undefined },

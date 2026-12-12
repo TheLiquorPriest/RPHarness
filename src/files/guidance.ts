@@ -25,8 +25,8 @@ import type { ReadRule, Rule } from "./rules";
 import { parseRule } from "./rules";
 import { parseSkill, skillsText, withSkills } from "./skills";
 import { holdsNothing } from "./stack";
-import type { FileRef, InstructionsList, Listing } from "./tree";
-import { itemKey, LEVEL_ORDER, stoppedWhy, Tree, writtenKey } from "./tree";
+import type { FileRef, InstructionsList, Listing, TreeWatchProbe } from "./tree";
+import { itemKey, LEVEL_ORDER, stoppedWhy, Tree, treeScopeKey, treeWatchProbe, writtenKey } from "./tree";
 import { parseWorkflow, workflowText } from "./workflows";
 
 /** The general run of an agent: its files' general keys alone. */
@@ -111,7 +111,40 @@ interface RuleState {
   why?: "off" | "needs" | "broken";
 }
 
-export const loadGuidance: LoadGuidance = (files, scope, options) => new TreeGuidance(files, scope, options);
+/** Bounded watcher-stamped guidance cache per `TreeWatchProbe`: `tree` is shared across every caller in a scope (including turns passing `options.rendered`), while full parsed `Shared` is shared whenever `options.rendered` is absent. */
+const GUIDANCE_CACHE = new WeakMap<TreeWatchProbe, Map<string, { stamp: string; tree: Tree; shared?: Shared }>>();
+const MAX_CACHED_SCOPES = 64;
+
+export const loadGuidance: LoadGuidance = (files, scope, options) => {
+  const probe = treeWatchProbe(files);
+  const stamp = probe?.stamp(scope);
+  if (probe !== undefined && stamp !== undefined) {
+    let byScope = GUIDANCE_CACHE.get(probe);
+    if (byScope === undefined) {
+      byScope = new Map();
+      GUIDANCE_CACHE.set(probe, byScope);
+    }
+    const key = treeScopeKey(scope);
+    let entry = byScope.get(key);
+    if (entry === undefined || entry.stamp !== stamp) {
+      entry = { stamp, tree: new Tree(files, scope) };
+      byScope.delete(key);
+      byScope.set(key, entry);
+      while (byScope.size > MAX_CACHED_SCOPES) {
+        const oldest = byScope.keys().next().value;
+        if (oldest === undefined) break;
+        byScope.delete(oldest);
+      }
+    }
+    if (options?.rendered === undefined) {
+      entry.shared ??= { tree: entry.tree, problems: [], memo: new Map() };
+      return new TreeGuidance(files, scope, options, entry.shared);
+    }
+    // `options.rendered` wraps prompt/tool parts per render, so keep its own memo while sharing the watcher-validated `Tree` (zero duplicate disk reads/finds).
+    return new TreeGuidance(files, scope, options, { tree: entry.tree, problems: [], memo: new Map() });
+  }
+  return new TreeGuidance(files, scope, options);
+};
 
 /** What every read of one guidance shares, whichever definition it reads as: the tree, the problems found and each file read once. */
 interface Shared {

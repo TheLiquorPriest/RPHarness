@@ -19,7 +19,7 @@ const VIEW = { name: "notes", life: "turn", lock: null, members: { owner: "chief
 const quiet: Log = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
 /** A gate over windows that answer as `answers` says, its words each line's name and fields. */
-function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: WindowAnswer }): TurnGate {
+function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: WindowAnswer }, reachesWindow = true): TurnGate {
   const shared = { read: async () => answers.read, make: async () => answers.make, write: async () => answers.write, role: () => "owner" } as unknown as SharedWindows;
   return new TurnGate({
     scope: SCOPE,
@@ -34,7 +34,7 @@ function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: Window
     words: (name, fields) => `${name} ${JSON.stringify(fields)}`,
     tools: new Map([["survey", SURVEY]]),
     ratio: () => 4,
-    reaches: () => false,
+    reaches: (tool) => reachesWindow && tool === "window",
     takes: async (_tool, argument) => argument === "into",
     reader: false,
     shared,
@@ -56,4 +56,43 @@ test("a window gone between the read and the write: it is gone, and the answer f
 
 test("a window that could not be made, its places not read: it failed, and the answer follows", async () => {
   expect(await laid(gate({ read: { refused: "no_window", window: "notes" }, make: { refused: "no_window", window: "notes" } }))).toEqual([`into_not ${JSON.stringify({ tool: "survey", window: "notes", failed: true })}`, "Fixture: twelve shelves."]);
+});
+
+test("an agent that cannot reach window does not execute into, and the answer is laid as normal", async () => {
+  let touched = false;
+  const shared = {
+    read: async () => {
+      touched = true;
+      return { refused: "no_window", window: "notes" };
+    },
+    make: async () => {
+      touched = true;
+      return { ok: VIEW };
+    },
+    write: async () => {
+      touched = true;
+      return { ok: VIEW };
+    },
+    role: () => "owner",
+  } as unknown as SharedWindows;
+  const g = new TurnGate({
+    scope: SCOPE,
+    agent: CHIEF,
+    pictureTokens: DEFAULT_SETTINGS.tokens.pictureTokens,
+    trace: {} as RunTrace,
+    clock: new FakeClock(),
+    files: {} as FilesPort,
+    log: quiet,
+    places: { notes: "notes/", session: "sessions/s1/", turn: "sessions/s1/turns/t1/", writable: [] },
+    rules: { toolResult: async () => [] } as unknown as RuleRun,
+    words: (name, fields) => `${name} ${JSON.stringify(fields)}`,
+    tools: new Map([["survey", SURVEY]]),
+    ratio: () => 4,
+    reaches: () => false,
+    takes: async (_tool, argument) => argument === "into",
+    reader: false,
+    shared,
+  });
+  expect(await laid(g)).toEqual(["Fixture: twelve shelves."]);
+  expect(touched).toBe(false);
 });

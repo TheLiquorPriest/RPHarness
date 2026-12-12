@@ -167,6 +167,55 @@ interface LevelRef {
   written: string;
 }
 
+/** Watcher stamp provider attached to a `FilesPort` by `Watches.writes`: returns a stable stamp while the scope's watches are whole, or undefined when unwatched / broken. */
+export interface TreeWatchProbe {
+  stamp(scope: Scope | UserScope): string | undefined;
+  /** Notes a file path read into a cached Tree so writes to that path invalidate the stamp. */
+  track?(scope: Scope | UserScope, path: string): void;
+}
+
+/** Watcher probes by `FilesPort`, registered by `Watches.writes` and shared onto turn/job file wrappers. */
+const WATCH_PROBES = new WeakMap<FilesPort, TreeWatchProbe>();
+
+/** Registers a watcher probe on `files` so `Tree` and `loadGuidance` can share watcher-invalidated caches. */
+export function registerTreeWatches(files: FilesPort, probe: TreeWatchProbe): void {
+  WATCH_PROBES.set(files, probe);
+}
+
+/** Shares `source`'s watcher probe onto a wrapper `FilesPort` (`target`) so both share the same cache. */
+export function shareTreeWatches(source: FilesPort, target: FilesPort): void {
+  const probe = WATCH_PROBES.get(source);
+  if (probe !== undefined) WATCH_PROBES.set(target, probe);
+}
+
+/** Returns the watcher probe registered for `files`, if any. */
+export function treeWatchProbe(files: FilesPort): TreeWatchProbe | undefined {
+  return WATCH_PROBES.get(files);
+}
+
+/** Canonical scope key for guidance/tree caching: user-level vs chat-level (guidance never varies by session/turn). */
+export function treeScopeKey(scope: Scope | UserScope): string {
+  return "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : JSON.stringify([scope.user]);
+}
+
+/** Per-port in-flight promise coalescing map so simultaneous cold reads/finds/layers never duplicate port I/O, cleared as soon as each call settles (safe for unwatched in-memory test mocks). */
+const INFLIGHT = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function coalesce<T>(owner: object, key: string, work: () => Promise<T>): Promise<T> {
+  let map = INFLIGHT.get(owner);
+  if (map === undefined) {
+    map = new Map();
+    INFLIGHT.set(owner, map);
+  }
+  const existing = map.get(key) as Promise<T> | undefined;
+  if (existing !== undefined) return existing;
+  const promise = work().finally(() => {
+    if (map.get(key) === promise) map.delete(key);
+  });
+  map.set(key, promise);
+  return promise;
+}
+
 export class Tree {
   readonly files: FilesPort;
   readonly scope: Scope | UserScope;
@@ -184,13 +233,13 @@ export class Tree {
   }
 
   layers(): Promise<Layer[]> {
-    this.#layers ??= this.files.layers(this.scope);
+    this.#layers ??= coalesce(treeWatchProbe(this.files) ?? this.files, `layers\0${treeScopeKey(this.scope)}`, () => this.files.layers(this.scope));
     return this.#layers;
   }
 
   /** The names that moved and what was added, as the host gives them (`FilesPort.moved`); without it, none. A circle of its entries is said among the tree's problems, once a read. */
   moves(): Promise<Moves> {
-    this.#moves ??= readMoves(this.files, this.scope).then((moves) => {
+    this.#moves ??= coalesce(treeWatchProbe(this.files) ?? this.files, `moves\0${treeScopeKey(this.scope)}`, () => readMoves(this.files, this.scope)).then((moves) => {
       for (const circle of moves.circles) this.problems.push({ path: "", message: circleWords(circle) });
       return moves;
     });
@@ -301,7 +350,9 @@ export class Tree {
     try {
       // Every file in the folder (§5.2 "everything loaded", R-183): a find that names no limit stops
       // at the host's own cap, which is for an agent's search, not for loading the owner's guidance.
-      found = await this.files.find(this.scope, { by: "list", path, depth, limit: Number.POSITIVE_INFINITY });
+      found = await coalesce(treeWatchProbe(this.files) ?? this.files, `find\0${treeScopeKey(this.scope)}\0${path}\0${depth}`, () =>
+        this.files.find(this.scope, { by: "list", path, depth, limit: Number.POSITIVE_INFINITY }),
+      );
     } catch (error) {
       this.problems.push({ path, level: layer.level, message: `The folder could not be listed: ${error instanceof Error ? error.message : String(error)}` });
       return undefined;
@@ -348,7 +399,9 @@ export class Tree {
 
   async #read(path: string): Promise<FileText | undefined> {
     try {
-      const read = await this.files.read(this.scope, path);
+      const probe = treeWatchProbe(this.files);
+      probe?.track?.(this.scope, path);
+      const read = await coalesce(probe ?? this.files, `read\0${treeScopeKey(this.scope)}\0${path}`, () => this.files.read(this.scope, path));
       if (read.status === "read") return read;
       if (read.status === "refused") this.problems.push({ path, message: `The host refused to read this file (${read.reason}).` });
       return undefined;

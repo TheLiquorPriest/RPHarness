@@ -15,6 +15,7 @@ import { jobSpentKey, type JobSpent, readJobSpent } from "../jobs/run";
 import { addUsage, costless, emptyUsage } from "../loop/budget";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } from "../files";
+import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
@@ -155,8 +156,26 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
   if (given.durable !== undefined) requireBunFloor();
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
+  const turns = new Map<string, Turn>();
   const watches = new Watches(given.files, given.log);
-  const files = watches.writes(given.files);
+  const watchedFiles = watches.writes(given.files);
+  const files = new Proxy(watchedFiles, {
+    get: (target, key) => {
+      if (key !== "write") {
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+      return async (...args: Parameters<typeof target.write>) => {
+        const [scope, path, _op, by] = args;
+        const openTurn = "chat" in scope && scope.chat !== undefined && scope.turn !== undefined ? turns.get(turnKey({ user: scope.user, chat: scope.chat, session: scope.session, turn: scope.turn })) : undefined;
+        if (openTurn !== undefined && by !== "owner") openTurn.standingWriting(path, by);
+        const written = await target.write(...args);
+        if (openTurn !== undefined && by !== "owner" && written.status === "written") await openTurn.standingWritten(by, written.path);
+        return written;
+      };
+    },
+  });
+  shareTreeWatches(watchedFiles, files);
   const env: Environment = new Proxy(given, {
     get: (target, key) => {
       if (key === "files") return files;
@@ -165,6 +184,27 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  const perScope = <T>(read: (scope: Scope | UserScope) => Promise<T>): ((scope: Scope | UserScope) => Promise<T>) => {
+    const readers = new Map<string, () => Promise<T>>();
+    return (scope) => {
+      const key = treeScopeKey(scope);
+      let kept = readers.get(key);
+      if (kept === undefined) {
+        kept = watches.fresh(scope, () => read(scope));
+        readers.set(key, kept);
+        while (readers.size > 64) {
+          const oldest = readers.keys().next().value;
+          if (oldest === undefined) break;
+          readers.delete(oldest);
+        }
+      }
+      return kept();
+    };
+  };
+  const cachedModelTexts = perScope((scope) => modelTexts(env.files, scope));
+  const cachedModelSettings = perScope((scope) => readModelSettings(env.files, scope, env.log));
+  const cachedSettings = perScope((scope) => readSettings(loadGuidance(env.files, scope), env, scope));
+  const cachedDurableSettings = perScope((scope) => readSettingsOf([DURABLE] as const, { layers: () => env.files.layers(scope) }, env.files, scope, env.log));
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();
@@ -186,8 +226,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     embedded: (user, spent) => usage.embedded(user, spent),
     ...(telemetry !== undefined ? { telemetry } : {}),
     appName: options.appName ?? env.id,
-    texts: (scope) => modelTexts(env.files, scope),
-    settings: (scope) => readModelSettings(env.files, scope, env.log),
+    texts: (scope) => cachedModelTexts(scope),
+    settings: (scope) => cachedModelSettings(scope),
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
   // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
@@ -207,7 +247,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
     ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
-    pictures: (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit),
+    pictures: (user) => images.fitting(env.clock, async () => (await cachedModelSettings({ user })).pictureFit),
     onAgentConversation: (info) => traceRecorder?.attachConversation(info),
     // Once the close has begun no seat is held for new work, and once it is done no database is opened: what asked is told the harness has closed.
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
@@ -223,9 +263,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   seats.now = () => env.clock.now();
   seats.clock = env.clock;
   // Pi's retries on a user's seats are given his terms for making a failed call again, read as each opens.
-  seats.retryOf = async (user) => retryTermsOf(await readModelSettings(env.files, { user }, env.log));
+  seats.retryOf = async (user) => retryTermsOf(await cachedModelSettings({ user }));
   seats.compactionOf = async (user) => {
-    const s = await readSettings(loadGuidance(env.files, { user }), env, { user });
+    const s = await cachedSettings({ user });
     return {
       reserveTokens: s.compaction.reserveTokens,
       keepRecentTokens: s.compaction.keepRecentTokens,
@@ -236,9 +276,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   };
   seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
-  seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;
+  seats.settingsOf = async (user) => (await cachedDurableSettings({ user })).durable as unknown as SeatSettings;
   seats.tokensOf = async (user) => {
-    const s = await readSettings(loadGuidance(env.files, { user }), env, { user });
+    const s = await cachedSettings({ user });
     return { charsPerToken: s.tokens.charsPerToken, pictureTokens: s.tokens.pictureTokens };
   };
   // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.
@@ -488,7 +528,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
     onStretchEnded: (scope) => checkTurnSettled(scope, true),
-    windowRatio: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).tokens.charsPerToken,
+    windowRatio: async (scope) => (await cachedSettings(scope)).tokens.charsPerToken,
   });
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
@@ -500,7 +540,6 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
-  const turns = new Map<string, Turn>();
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
   let closing = false;
   /** The error a closed harness answers with, in the words of the user's file (`.prompts/harness-closed.md`, `line` of it, filled with `fields`): its code and what it refused alone where that file says nothing or cannot be read. */
@@ -717,7 +756,16 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     parts: partsApi(env),
     approvals: approvalsApi(seats, env.durable, () => closing),
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
-    ...(talks !== undefined ? { talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }) => (closing ? sink.error({ code: "closed", agent }) : talks.talk(scope, agent, message, sink, signal, options)), talks: talks.api } : {}),
+    ...(talks !== undefined
+      ? {
+          talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }) => {
+            if (closing) return sink.error({ code: "closed", agent });
+            watches.invalidate(scope);
+            return talks.talk(scope, agent, message, sink, signal, options);
+          },
+          talks: talks.api,
+        }
+      : {}),
 
     async answer(req, sink, signal) {
       // A turn asked once the close has begun starts nothing: its caller is told the application stopped, as a turn the close left is.
@@ -743,7 +791,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // The connections are read again first, so a hand edit made since holds from this turn's first
       // call. What the read has to say goes to the log, never to an agent: the layer writes each line
       // there once, through the `log` it was given. The turn is already registered, so it can be left.
-      const answered = Promise.all([layer.turnStarting(req.scope.user), hub.holds.ready(req.scope.user), before]).then(() => turn.answer(signal));
+      const answered = Promise.all([layer.turnStarting(req.scope.user), hub.holds.ready(req.scope.user), before]).then(() => {
+        watches.invalidate(req.scope);
+        return turn.answer(signal);
+      });
       const ended = answered.then(
         () => undefined,
         () => undefined,
@@ -923,7 +974,21 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     // A message to a standing session starts its work: none once the close has begun.
-    live: shut(hub, "live", ["tell"]),
+    live: (() => {
+      const gated = shut(hub, "live", ["tell"]);
+      return new Proxy(gated, {
+        get: (target, key) => {
+          if (key === "tell") {
+            return (user: string, chat: string, ...rest: Parameters<typeof hub.tell> extends [string, string, ...infer R] ? R : never) => {
+              watches.invalidate({ user, chat, session: "" });
+              return target.tell(user, chat, ...rest);
+            };
+          }
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    })(),
     watches: hostWatches,
     windows: {
       read: readWindow,
@@ -941,7 +1006,21 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
     usage,
     // A job's start, and each press that sets a job to work again, starts none once the close has begun.
-    jobs: shut(jobs, "jobs", ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck"]),
+    jobs: (() => {
+      const gated = shut(jobs, "jobs", ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck"]);
+      return new Proxy(gated, {
+        get: (target, key) => {
+          if (key === "start") {
+            return (scope: Parameters<typeof jobs.start>[0], ...rest: Parameters<typeof jobs.start> extends [unknown, ...infer R] ? R : never) => {
+              watches.invalidate(scope);
+              return target.start(scope, ...rest);
+            };
+          }
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    })(),
 
     definitions: {
       // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
@@ -969,6 +1048,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // next run makes one and says why it cannot. A sub-agent's and a job's agent's blocks are made at
       // each start already.
       apply: async (scope) => {
+        watches.invalidate(scope);
         const leads = (await sessionStore.read(scope)).log.openings().map((entry) => entry.lead);
         if (leads.length === 0) return;
         const { guidance, settings, registry } = await registryOf(scope);
@@ -1058,6 +1138,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     async problems(scope) {
+      watches.invalidate(scope);
       const guidance = loadGuidance(env.files, scope);
       // A per-agent key a config file sets where it is no longer read, which the host did not carry, is a problem of that file.
       const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(new Set([CODEMODE])), unreadProblems(guidance, env, scope)]);

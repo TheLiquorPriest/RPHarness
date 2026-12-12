@@ -195,6 +195,25 @@ describe("a reader kept by the watches", () => {
     expect(reads()).toBe(1);
     await watches.close();
   });
+
+  test("cold concurrent calls to fresh() await watch open and coalesce onto one read", async () => {
+    const d = driven();
+    const watches = new Watches(d.files, d.log);
+    let calls = 0;
+    const kept = watches.fresh(SCOPE, async () => {
+      calls += 1;
+      await ticks(1);
+      return calls;
+    });
+    // Fire 5 parallel calls immediately before watches finish opening.
+    const results = await Promise.all([kept(), kept(), kept(), kept(), kept()]);
+    expect(results).toEqual([1, 1, 1, 1, 1]);
+    expect(calls).toBe(1);
+    // Subsequent call reuses the cached value under the now-open watch stamp.
+    expect(await kept()).toBe(1);
+    expect(calls).toBe(1);
+    await watches.close();
+  });
 });
 
 describe("a run's pinned files", () => {
@@ -367,5 +386,50 @@ describe("through real turns, the watch standing", () => {
     const third = s.model.requests[4]!;
     const after = third.messages.slice(second.messages.length).map((message) => textOf(message)).join("\n");
     expect(after).toContain("Fixture plan: sail at the second tide.");
+  });
+
+  test("a multi-call turn with delegates reuses watcher-cached guidance and settings instead of re-reading config and model texts on every call", async () => {
+    const runWith = async (watchOn: boolean) => {
+      const readsByPath = new Map<string, number>();
+      let totalReads = 0;
+      const wrap = (inner: FilesPort): FilesPort => ({
+        ...inner,
+        // Use a silent native watch so initial temp-dir creation events cannot race on macOS FSEvents.
+        ...(inner.watch !== undefined ? { watch: (scope, targets) => inner.watch!.call(inner, scope, targets, () => undefined) } : {}),
+        read: (scope, path, range) => {
+          totalReads += 1;
+          readsByPath.set(path, (readsByPath.get(path) ?? 0) + 1);
+          return inner.read(scope, path, range);
+        },
+      });
+      const lead = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [todo, delegate]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n";
+      const scout = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: [todo]\n---\nFixture scout: report quickly.\n";
+      const s = (open = await stage({
+        filesPort: wrap,
+        ...(watchOn ? {} : { config: "files:\n  watch: false\n" }),
+        files: { ".agents/lead.md": lead, ".agents/scout.md": scout },
+        answers: [
+          { pieces: [{ call: "todo", args: { items: [{ text: "step 1", done: false }] } }] },
+          { pieces: [{ call: "delegate", args: { agent: "scout", brief: "Check the pier." } }] },
+          { pieces: [{ call: "todo", args: { items: [{ text: "pier checked", done: true }] } }] },
+          { pieces: [{ text: "Pier is clear." }] },
+          { pieces: [{ call: "delegate", args: { agent: "scout", brief: "Check the buoy." } }] },
+          { pieces: [{ text: "Buoy is lit." }] },
+          REPLY,
+        ],
+      }));
+      expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
+      await s.close();
+      open = undefined;
+      const countOf = (suffix: string) => [...readsByPath.entries()].filter(([path]) => path.endsWith(suffix)).reduce((sum, [, n]) => sum + n, 0);
+      return { totalReads, leadReads: countOf(".agents/lead.md"), scoutReads: countOf(".agents/scout.md") };
+    };
+
+    const watched = await runWith(true);
+    const unwatched = await runWith(false);
+    // Across 7 model calls (lead + 2 delegates), each definition file is read once under the standing watch.
+    expect(watched.leadReads).toBe(1);
+    expect(watched.scoutReads).toBe(1);
+    expect(watched.totalReads).toBeLessThan(unwatched.totalReads);
   });
 });

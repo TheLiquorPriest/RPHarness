@@ -20,6 +20,7 @@
 // one line and its outline (`door.ts`), the whole kept as a cut answer's is, unless the call asked
 // for the whole (`whole: true`); a reading tool's answer may go into a window of the caller's own in
 // place of its context (`into`), the context given a line that says where it is and how large.
+import { createHash } from "node:crypto";
 import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, JsonObject, JsonValue, LanePermission, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
@@ -46,6 +47,36 @@ const KEPT_GIVEN = "cache/given/";
 const RESCUED = ".rescued";
 /** Where every read and search is saved, beside the gap checks (§5.3). */
 const QUERIES = "queries/";
+
+/** Exact kept `cache/given/` path recorded for each `(agent, name)` attachment written by `TurnGate.attached`. */
+const ATTACHED_PATHS = new WeakMap<AgentRef, Map<string, string>>();
+
+/** Returns the exact `cache/given/` path written for `(agent, name)` by `TurnGate.attached`, if any. */
+export function attachedPathFor(agent: AgentRef, name: string): string | undefined {
+  return ATTACHED_PATHS.get(agent)?.get(name);
+}
+
+/**
+ * Strips harness-added `into` from reading tools' declared schemas when the agent cannot reach
+ * `window` (leaving `added` intact so stray `into` arguments are still stripped before tool runs
+ * without emitting `left_out`), and strips `question` from `file_read`'s declared schema when
+ * running as a `reader`.
+ */
+export function gateToolSchemas(tools: readonly HeldTool[], options: { reachesWindow: boolean; isReader: boolean }): HeldTool[] {
+  if (options.reachesWindow && !options.isReader) return [...tools];
+  return tools.map((tool) => {
+    const strip: string[] = [];
+    if (!options.reachesWindow && (tool.added ?? []).includes("into")) strip.push("into");
+    if (options.isReader && tool.name === "file_read") strip.push("question");
+    if (strip.length === 0) return tool;
+    const properties = tool.parameters["properties"];
+    if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return tool;
+    if (!strip.some((name) => Object.hasOwn(properties, name))) return tool;
+    const kept: JsonObject = {};
+    for (const [name, schema] of Object.entries(properties)) if (!strip.includes(name)) kept[name] = schema;
+    return { ...tool, parameters: { ...tool.parameters, properties: kept } };
+  });
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -347,8 +378,9 @@ export class TurnGate implements ToolGate {
     return { result: { ...final.result, content: [...ahead, ...final.result.content] }, read: [...ahead, ...(final.read ?? final.result.content)], remind };
   }
 
-  /** Whether the harness added `argument` to the tool (`whole`, `into`) and the caller's own schema of it has it: only then does the gate act on it. */
+  /** Whether the harness added `argument` to the tool (`whole`, `into`) and the caller's own schema of it has it: only then does the gate act on it. `into` also requires reaching `window`. */
   async #acts(tool: string, argument: string): Promise<boolean> {
+    if (argument === "into" && !this.#d.reaches("window")) return false;
     return (this.#d.tools.get(tool)?.added ?? []).includes(argument) && (await this.#d.takes(tool, argument));
   }
 
@@ -428,8 +460,9 @@ export class TurnGate implements ToolGate {
     const reading = d.tools.get(call.tool)?.reading === true;
     const fileRead = d.reaches("file_read") && keptReaches(await d.files.places(d.scope, d.agent), path);
     const readWhole = fileRead && (await d.takes("file_read", "whole"));
-    const ways = fileRead ? { file_read: true, ...(d.reader && (await d.takes("file_read", "question")) ? { read_question: true } : {}), ...((await d.takes("file_read", "into")) ? { read_into: true } : {}), ...(readWhole ? { read_whole: true } : {}) } : {};
-    const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...((await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
+    const intoWindow = d.reaches("window");
+    const ways = fileRead ? { file_read: true, ...(d.reader && (await d.takes("file_read", "question")) ? { read_question: true } : {}), ...(intoWindow && (await d.takes("file_read", "into")) ? { read_into: true } : {}), ...(readWhole ? { read_whole: true } : {}) } : {};
+    const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...(intoWindow && (await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
     const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
     // Its size as the door weighed it: with pictures, the whole count and how many there are; else its text's, as it always read.
     const pictured = size !== undefined && size.pictures.length > 0 ? { tokens: scaledTokens(size.tokens, scale), pictures: size.pictures.length } : { tokens: scaledTokens(tokensOf(text, ratio), scale) };
@@ -513,15 +546,22 @@ export class TurnGate implements ToolGate {
     if (line === undefined || line === "") return undefined;
     const laid = [line, ...outlineLines(d.words, text, terms)].join("\n");
     if (laid.length >= text.length) return undefined;
-    return (await this.#keepAt(folder, file, text, { tool: "attached", callId: name }, ownFolder ? d.agent : "harness")) === undefined ? undefined : laid;
+    const keptPath = await this.#keepAt(folder, file, text, { tool: "attached", callId: name }, ownFolder ? d.agent : "harness");
+    if (keptPath === undefined) return undefined;
+    let byAgent = ATTACHED_PATHS.get(d.agent);
+    if (byAgent === undefined) {
+      byAgent = new Map();
+      ATTACHED_PATHS.set(d.agent, byAgent);
+    }
+    byAgent.set(name, keptPath);
+    return laid;
   }
 
   /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool, each of its pictures beside it in a file of its own (`#keepPictures`): where it was saved, or undefined, logged, when it could not be. */
   async #saveRead(call: GateCall, result: LoopToolResult): Promise<string | undefined> {
     const d = this.#d;
-    const name = `${agentFileName(d.agent)}.${call.callId}.${call.tool}`.replace(/[^A-Za-z0-9._-]/g, "_");
     const folder = `${d.places.turn ?? d.places.session}${QUERIES}`;
-    const at = `${folder}${name}.md`;
+    const at = keptName(folder, `${agentFileName(d.agent)}.${call.callId}.${call.tool}`);
     const text = [...result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])), ...(result.reports ?? [])].join("\n");
     const failed = "A read's result could not be saved in queries/.";
     try {
@@ -699,9 +739,25 @@ function ownAnswer(result: LoopToolResult): LoopToolResult {
   return own;
 }
 
+const MAX_STEM = 80;
+const PREFIX_STEM = 64;
+
+/**
+ * A filesystem-safe ASCII stem bounded well below OS filename limits (leaving headroom for `.md`
+ * and `.picture-<n>.<ext>`): stems up to 80 bytes stay readable as-is; longer stems keep a 64-byte
+ * prefix plus `-<12-hex-sha256>` of the full original string so raw JSON / long call ids stay
+ * deterministic, collision-free, and immune to ENAMETOOLONG.
+ */
+function boundedStem(raw: string): string {
+  const safe = raw.replace(/[^A-Za-z0-9._-]/g, "_");
+  if (safe.length <= MAX_STEM) return safe;
+  const hash = createHash("sha256").update(raw).digest("hex").slice(0, 12);
+  return `${safe.slice(0, PREFIX_STEM)}-${hash}`;
+}
+
 /** The path a whole is kept at in `folder`, as `file` made a file's name. */
-function keptName(folder: string, file: string): string {
-  return `${folder}${file.replace(/[^A-Za-z0-9._-]/g, "_")}.md`;
+export function keptName(folder: string, file: string): string {
+  return `${folder}${boundedStem(file)}.md`;
 }
 
 /** The file the `n`th (from 0) picture of a whole kept at `whole` is kept in beside it: its name, `.picture-<n>` from 1, and the ending of the picture's kind; undefined for a kind no picture's file has. */

@@ -660,7 +660,7 @@ export interface StandingApi {
   /** Answers a live parked `ask_author` / `say(wait: true)` task directly (e.g. `agent_message` answering an async helper's parked `ask_author`). */
   answerParked?(scope: Scope, match: { target: SessionKey; from: SessionKey; onBehalfOf?: SessionKey; words: string }): Promise<boolean>;
   /** Records that `scene` has closed in `(user, chat)` (4.51 (d) / 4.55 (c)): sessions with `sizes.tellAtSceneEnd` that lived work in `scene` receive `scene_closed` once at their next piece. */
-  sceneClosed?(user: string, chat: string, scene: string): Promise<void>;
+  sceneClosed?(user: string, chat: string, scene: string, turn?: string): Promise<void>;
   /** What a standing session currently holds in its Pi conversation window (`4.48 (d)`). */
   holding?(user: string, chat: string, key: SessionKey): Promise<StandingWindowView>;
   /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model (`4.48 (d)`). */

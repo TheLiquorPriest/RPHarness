@@ -66,7 +66,7 @@ export interface SessionsDeps {
     views(user: string, chat: string): Promise<StandingView[]>;
     stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
     beginStandingAt?(scope: Scope & { turn: string }, key: string, point: SessionBeginPoint, release?: TurnReleasePoint): Promise<BeginAtResult>;
-    sceneClosed?(user: string, chat: string, scene: string): Promise<void>;
+    sceneClosed?(user: string, chat: string, scene: string, turn?: string): Promise<void>;
     holding?(user: string, chat: string, key: string): Promise<StandingWindowView>;
     letGoWindow?(user: string, chat: string, key: string, items: readonly { name: string; note?: string }[], actor: { owner: true } | { by: string }, why?: string): Promise<StandingLetGoResult>;
     handoffWindow?(user: string, chat: string, key: string, handoff: { note: string; keep?: readonly string[] }, actor: { owner: true } | { by: string }, why?: string): Promise<StandingHandoffResult>;
@@ -120,7 +120,8 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
       d.told(scope, { session: scope.session, change: "closed", ...turnOf(scope), ...by });
       if (scope.chat !== undefined && d.standing?.sceneClosed !== undefined) {
         const scene = d.sceneOf !== undefined ? await d.sceneOf(scope) : scope.session;
-        if (scene !== "") await d.standing.sceneClosed(scope.user, scope.chat, scene);
+        const turn = scope.turn !== undefined && scope.turn !== "" ? scope.turn : undefined;
+        if (scene !== "") await d.standing.sceneClosed(scope.user, scope.chat, scene, turn);
       }
       return { ...view, ...(hooked !== undefined && hooked.added.length > 0 ? { hooked: joined(hooked.added) } : {}) };
     },
@@ -237,7 +238,8 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
     async sceneClosed(scope, scene) {
       if (scope.chat === undefined || d.standing?.sceneClosed === undefined) return;
       const resolved = scene ?? (d.sceneOf !== undefined ? await d.sceneOf(scope) : scope.session);
-      if (resolved !== "") await d.standing.sceneClosed(scope.user, scope.chat, resolved);
+      const turn = scope.turn !== undefined && scope.turn !== "" ? scope.turn : undefined;
+      if (resolved !== "") await d.standing.sceneClosed(scope.user, scope.chat, resolved, turn);
     },
 
     holding: async (user, chat, key) => (await d.standing?.holding?.(user, chat, key)) ?? { key, tokens: 0, count: 0, atWork: false, items: [] },

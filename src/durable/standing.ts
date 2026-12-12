@@ -2554,6 +2554,7 @@ async function buildPastPieces(input: {
   const walk = (stretch: StoredStretch | undefined): void => {
     if (stretch === undefined || seen.has(stretch.id)) return;
     seen.add(stretch.id);
+    if (stretch.handoff === true) return;
     if (stretch.base !== undefined) walk(byId.get(stretch.base));
     for (const rid of stretch.replayed) walk(byId.get(rid));
     chain.push(stretch);

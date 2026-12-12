@@ -1115,7 +1115,7 @@ export class Standing implements StandingApi {
   }
 
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
-  async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
+  async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
     const whoId = speakerId(listen.who);
     if ("helper" in listen.who) {
@@ -1128,6 +1128,9 @@ export class Standing implements StandingApi {
     // If a waiting `say(wait: true)` / `ask_author` submission is already queued to steer into `whoId`'s next request,
     // never park in `listen` (and never withdraw that submission — Pi will lay it immediately at the next request).
     if (steered) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation), steered: true };
+    if (listen.onlyUnheard === true) {
+      return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation) };
+    }
     if (listen.until !== undefined && listen.until.length > 0) {
       let allIdle = true;
       for (const key of listen.until) {
@@ -1145,11 +1148,11 @@ export class Standing implements StandingApi {
     }
     if (found.length > 0) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation) };
     const parked = await this.#d.records?.parkedStates?.(chat.user, chat.chat);
-    if (!this.#busyFor(chat, whoId, cause, parked)) return { ready: true, heard: [] };
+    if (!this.#busyFor(chat, whoId, cause, parked, listen.ignoreBusy)) return { ready: true, heard: [] };
     return { ready: false };
   }
 
-  async listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]> {
+  async listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
     const whoId = speakerId(listen.who);
     if ("helper" in listen.who) {
@@ -1169,11 +1172,13 @@ export class Standing implements StandingApi {
         if (listen.signal.aborted || this.#closed) return [];
         const changed = this.#changed.promise;
         const { items: found } = await this.#unheard(chat, listen.who, whoId, listen.from, listen.windows ?? [], listen.conversation);
-        if (listen.until !== undefined && listen.until.length > 0) {
+        if (listen.onlyUnheard === true) {
+          return await this.#hear(chat, listen.who, whoId, found, cause);
+        } else if (listen.until !== undefined && listen.until.length > 0) {
           if (listen.until.every((key) => this.#idle(chat, key))) return await this.#hear(chat, listen.who, whoId, found, cause);
         } else if (found.length > 0) {
           return await this.#hear(chat, listen.who, whoId, found, cause);
-        } else if (!this.#busyFor(chat, whoId, cause)) {
+        } else if (!this.#busyFor(chat, whoId, cause, undefined, listen.ignoreBusy)) {
           return [];
         }
         await this.#until(changed, listen.signal);
@@ -1316,6 +1321,7 @@ export class Standing implements StandingApi {
     whoId: string,
     cause: CauseState | undefined,
     parked?: { listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> },
+    ignoreBusy?: SessionKey,
   ): boolean {
     const found = new Set([whoId]);
     const marked = new Set<Session>();
@@ -1331,7 +1337,7 @@ export class Standing implements StandingApi {
         grew = true;
       }
     }
-    return [...marked].some((session) => !this.#resting(chat, session, new Set(), parked, whoId));
+    return [...marked].some((session) => !this.#resting(chat, session, new Set(), parked, whoId, ignoreBusy));
   }
 
   /** Whether a session at work is not at work for `listen`: it listens, or waits in a say on sessions that all are not. */
@@ -1341,8 +1347,15 @@ export class Standing implements StandingApi {
     seen: Set<Session>,
     parked?: { listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> },
     listener?: string,
+    ignoreBusy?: SessionKey,
   ): boolean {
-    if (session.key === listener || session.listening > 0 || session.parkedListens.size > 0 || parked?.listening.has(session.key) === true) return true;
+    if (
+      session.key === listener ||
+      (ignoreBusy !== undefined && session.key === ignoreBusy) ||
+      session.listening > 0 ||
+      session.parkedListens.size > 0 ||
+      parked?.listening.has(session.key) === true
+    ) return true;
     const parkedOn = parked?.waitingOn.get(session.key);
     const hasWaits = session.waits > 0 || (parkedOn !== undefined && parkedOn.size > 0);
     if (!hasWaits || seen.has(session)) return false;
@@ -1352,9 +1365,9 @@ export class Standing implements StandingApi {
     return (
       on.size > 0 &&
       [...on].every((key) => {
-        if (key === listener) return true;
+        if (key === listener || (ignoreBusy !== undefined && key === ignoreBusy)) return true;
         const other = chat.sessions.get(key);
-        if (other !== undefined && other.stretch !== undefined) return this.#resting(chat, other, seen, parked, listener);
+        if (other !== undefined && other.stretch !== undefined) return this.#resting(chat, other, seen, parked, listener, ignoreBusy);
         if (parked?.listening.has(key) === true) return true;
         return false;
       })

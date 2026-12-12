@@ -677,7 +677,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         if (unknown.length > 0) env.log.warn("Tools an agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: unknown });
         if (absent.length > 0) env.log.debug(ABSENT_TOOLS, { agent: name, tools: absent });
       }),
-    gate: (agent, parent, _tools, own) => runs.gate(agent, parent, own),
+    gate: (agent, parent, _tools, own, options) => runs.gate(agent, parent, own, options),
     texts: (definition) => {
       if (definition === undefined) return texts;
       let own = textsBy.get(definition);

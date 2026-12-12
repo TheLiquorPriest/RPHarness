@@ -601,3 +601,60 @@ test("tools.readersPerStretch falls back to direct source text once a piece reac
   expect(thirdResult).not.toContain("Reader limit");
   expect(thirdResult).toContain("Osric Vane owes the reeve forty marks for the lost barge.");
 });
+
+test("tools.readerInTasks: false with tools.readerInlineTokens: 32000 strips task/delegate from unkept task pieces and raises their door floor while keeping lead doored at 6000", async () => {
+  const CHIEF_TEAM = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [task, delegate, big_read]\ngiven: [prompt:*]\n---\nFixture chief: you run the turn.\n";
+  const HELPER_TEAM = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [task, delegate, big_read]\n---\nFixture helper: read what is asked.\n";
+  // ~10,000 tokens at 4 chars/token (~40,000 chars): above results.doorTokens (6000) and below tools.readerInlineTokens (32000).
+  const LAST_LINE = "FINAL-SOUNDING-LINE-500: Breakwater depth fourteen fathoms at low spring tide.";
+  const BIG_PAYLOAD = [
+    ...Array.from({ length: 499 }, (_, i) => `Sounding line ${String(i + 1).padStart(3, "0")}: Fixture harbour channel depth survey record along the outer jetty.`),
+    LAST_LINE,
+  ].join("\n");
+  expect(BIG_PAYLOAD.length).toBeGreaterThan(36_000);
+
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF_TEAM, ".agents/helper.md": HELPER_TEAM, ".agents/reader.md": READER },
+    config: "results:\n  doorTokens: 6000\ntools:\n  readerInTasks: false\n  readerInlineTokens: 32000\n",
+    tools: {
+      big_read: {
+        tier: "read",
+        description: "Fixture: large harbour soundings payload.",
+        parameters: { type: "object", properties: {} },
+        run: async () => said(BIG_PAYLOAD),
+      },
+    },
+    answers: [
+      // Lead Call 1: reads big_read directly -> must door at 6000 tokens.
+      { pieces: [{ call: "big_read", args: {}, id: "lead-big" }] },
+      // Lead Call 2: spawns unkept task piece -> helper gets task/delegate stripped & 32k door floor.
+      { pieces: [{ call: "task", args: { agent: "helper", pieces: [{ brief: "Read the soundings whole." }] }, id: "lead-task" }] },
+      // Helper Call 1: calls big_read -> must receive whole ~10,000-token payload inline (not doored!).
+      { pieces: [{ call: "big_read", args: {}, id: "helper-big" }] },
+      // Helper Call 2: returns the last line it saw inline.
+      { pieces: [{ text: "Saw fourteen fathoms on line 500." }] },
+      // Lead Call 3: replies.
+      { pieces: [{ text: "<reply>Fourteen fathoms at low spring tide.</reply>" }] },
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Fourteen fathoms at low spring tide." });
+
+  // Lead still holds task and delegate and doors its ~10,000-token big_read result at 6,000 tokens.
+  const leadTools = s.model.requests[0]!.tools.map((t) => t.name);
+  expect(leadTools).toContain("task");
+  expect(leadTools).toContain("delegate");
+  const leadBigResult = lastResult(s.model.requests[1]!.messages);
+  expect(leadBigResult).not.toContain(LAST_LINE);
+  expect(leadBigResult).toContain("queries/");
+
+  // Unkept task piece has task and delegate stripped and receives the ~10,000-token big_read whole inline.
+  const helperTools = s.model.requests[2]!.tools.map((t) => t.name);
+  expect(helperTools).not.toContain("task");
+  expect(helperTools).not.toContain("delegate");
+  expect(helperTools).toContain("big_read");
+  const helperBigResult = lastResult(s.model.requests[3]!.messages);
+  expect(helperBigResult).toContain(LAST_LINE);
+  expect(helperBigResult).not.toContain("queries/");
+});

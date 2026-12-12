@@ -610,9 +610,9 @@ export interface StandingApi {
   /** Prepares a parked `say` / `ask_author` (`wait: true`) inside a Pi tool call: resolves targets, handles early `asked` interruptions, registers waking metadata, and returns target conversations/drafts to admit inside the caller's tool commit. */
   prepareParkedSay?(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan>;
   /** Words said to `who`, or into the windows given it is the owner or a writer of, not yet heard. */
-  listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]>;
+  listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]>;
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard, steered? }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
-  pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }>;
+  pollListen?(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }>;
   /** Registers a Pi Durable parked `listen` tool task on `who`'s standing session and notifies sleeping peers once parked. */
   enterParkedListen?(scope: Scope, who: Speaker, taskId: number, options?: { notify?: boolean }): void;
   /** Clears a Pi Durable parked `listen` tool task from `who`'s standing session when resumed, cancelled, or finished. */

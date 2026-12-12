@@ -1637,3 +1637,95 @@ test("4.15 (b): concurrent open listen() across two peers while a third peer wor
     Seat.prototype.notifyHeard = origNotifyHeard;
   }
 });
+
+test("4.16: standing-session task helper routes @self locally via #reach, auto-downgrades say(@parent, wait: true), and exits helper-only / ancestor listen(until) without hanging", async () => {
+  const sub1Gate = gate();
+  const asked: RecordedRequest[] = [];
+  const counts = { author: 0, coWriter: 0, helper1: 0, helper2: 0, helper3: 0 };
+
+  const pickAnswer = (r: RecordedRequest): Answer => {
+    asked.push(r);
+    const system = whose(r);
+    const firstUser = r.messages.find((m) => m.role === "user");
+    const brief = firstUser === undefined ? "" : all({ ...r, messages: [firstUser] });
+    if (system.includes("Fixture author:")) {
+      const idx = counts.author++;
+      if (idx === 0) return call("say", { to: "@co-writer", text: "Draft with helpers.", wait: true }, "say-co");
+      if (idx === 1) return reply("Co-writer finished with helpers.");
+      throw new Error(`Unexpected author call ${idx + 1}`);
+    }
+    if (brief.includes("Async sub")) {
+      const idx = counts.helper3++;
+      if (idx === 0) return { pieces: [{ hold: sub1Gate }, { text: "Async sub1 answer." }] };
+      throw new Error(`Unexpected helper3 call ${idx + 1}`);
+    }
+    if (brief.includes("Sub-piece")) {
+      const idx = counts.helper2++;
+      if (idx === 0) return words("Sub-piece local answer.");
+      throw new Error(`Unexpected helper2 call ${idx + 1}`);
+    }
+    if (brief.includes("Helper-1 task")) {
+      const idx = counts.helper1++;
+      if (idx === 0) return call("task", { pieces: [{ agent: "@co-writer", brief: "Sub-piece" }] }, "sub-sync");
+      if (idx === 1) return call("say", { to: "@co-writer", text: "Side note from helper-1.", wait: true }, "say-parent");
+      if (idx === 2) return call("task", { wait: false, pieces: [{ brief: "Async sub", name: "sub1" }] }, "sub-async");
+      if (idx === 3) return call("listen", { until: ["sub1"] }, "listen-sub1");
+      if (idx === 4) return call("listen", { until: ["sub1"] }, "listen-sub1-done");
+      if (idx === 5) return call("listen", { until: ["@co-writer"] }, "listen-ancestor");
+      if (idx === 6) return call("listen", {}, "listen-open");
+      if (idx === 7) return words("Helper-1 all done.");
+      throw new Error(`Unexpected helper1 call ${idx + 1}`);
+    }
+    const idx = counts.coWriter++;
+    if (idx === 0) return call("task", { pieces: [{ brief: "Helper-1 task" }] }, "co-task-1");
+    if (idx === 1) return words("Co-writer done.");
+    throw new Error(`Unexpected co-writer call ${idx + 1}`);
+  };
+  const routeAnswer: Answer = (r) => {
+    const picked = pickAnswer(r);
+    return typeof picked === "function" ? picked(r) : picked;
+  };
+
+  const s = await stage({
+    durable: true,
+    files: {
+      ".agents/author.md": standingDef("author", { given: "prompt:*, briefing", tools: "say, listen" }),
+      ".agents/co-writer.md": standingDef("co-writer", { tools: "task, delegate, say, listen" }),
+    },
+    answers: Array(32).fill(routeAnswer),
+  });
+
+  const t1Promise = s.turn(request("t1", { lead: "author" }));
+  // Wait until sub1 (co-writer-3) is in flight AND helper-1 has called listen({ until: ["sub1"] }).
+  await s.trace.seen((r) => r.event.kind === "call_started" && r.agent?.id === "co-writer-3");
+  await s.trace.seen((r) => r.event.kind === "tool_started" && r.agent?.id === "co-writer-1" && r.event.tool === "listen");
+  await Bun.sleep(25);
+  // Release sub1 -> helper-1's listen({ until: ["sub1"] }) wakes immediately even though @author and @co-writer are still open!
+  sub1Gate.open();
+
+  const t1 = await t1Promise;
+  expect(t1.outcome).toMatchObject({ status: "released", reply: "Co-writer finished with helpers." });
+  await until(s, async () => {
+    const views = await s.harness.sessions.standing(USER, CHAT);
+    return views.every((v) => v.state === "idle");
+  });
+
+  // co-writer-2 was spawned as a local task helper (NEVER routed to @co-writer's inbox).
+  const startedHelpers = s.trace.of("agent_started").filter((r) => r.event.operation === "task");
+  expect(startedHelpers.map((r) => r.agent?.id)).toEqual(["co-writer-1", "co-writer-2", "co-writer-3"]);
+  // say(to: "@co-writer", wait: true) from helper-1 downgraded wait & wake to false without deadlocking or spawning a second @co-writer stretch.
+  const helperSpoke = s.trace.of("spoke").find((r) => r.agent?.id === "co-writer-1" && r.event.to === "co-writer");
+  expect(helperSpoke?.event).toMatchObject({ to: "co-writer", wait: false, wake: false });
+  expect(counts.coWriter).toBe(2);
+  expect(counts.helper1).toBe(8);
+  expect(counts.helper2).toBe(1);
+  expect(counts.helper3).toBe(1);
+
+  // Verify helper-1 received sub-piece's local answer and sub1's async answer via listen({ until: ["sub1"] }).
+  const helper1Reqs = asked.filter((r) => {
+    const firstUser = r.messages.find((m) => m.role === "user");
+    return firstUser !== undefined && all({ ...r, messages: [firstUser] }).includes("Helper-1 task");
+  });
+  expect(all(helper1Reqs[1]!)).toContain("Sub-piece local answer.");
+  expect(all(helper1Reqs[4]!)).toContain("Async sub1 answer.");
+});

@@ -2,6 +2,18 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.16 (patch of "Michel Delving", alpha), 12 Dec 2026
+
+**Mended**
+
+- `Team.#reach` now resolves a helper's owning standing session via `#starterKey(caller)` (not `d.key` alone) and `task`/`delegate` strip leading `@` from bare definition names, so standing-session `task` helpers naming their own standing definition spawn local sub-agent instances instead of routing back into their parked parent standing session and deadlocking.
+- `Team.listen` with helper-only `until` targets now parks directly while named helpers remain active and polls with `onlyUnheard: true` once they have ended (never falling through into `#busyFor` on open ancestor standing sessions), filters a helper's ancestor standing session out of `until` and `ignoreBusy`, and `Team.say` / `Team.#toSession` auto-downgrade `wait: true` calls targeting a helper's own ancestor standing session to passive inbox delivery (`wait: false, wake: false`) while leaving `ask_author` intact.
+- Disposable unkept `task` pieces under `tools.readerInTasks: false` now strip `task` and `delegate` (refusing direct calls via `not_allowed`) and raise their default result door floor to `tools.readerInlineTokens` when configured, letting leaf `task` workers read large query results inline in one call while standing leads retain their configured `results.doorTokens`.
+
+**For a host**
+
+- Nothing to do: the contract did not change, and all bare RPH defaults (`tools.readerInTasks: true`) preserve existing behavior.
+
 ## 1.2.2.4.15 (patch of "Michel Delving", alpha), 12 Dec 2026
 
 **Mended**

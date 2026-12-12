@@ -1365,7 +1365,7 @@ export class Turn {
       fallback: (definition) => this.#fallbackOf(guidance, definition).fallback,
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
-      gate: (agent, parent, _tools, own) => this.#agentRuns().gate(agent, parent, own),
+      gate: (agent, parent, _tools, own, options) => this.#agentRuns().gate(agent, parent, own, options),
       texts: (definition) => (definition === undefined ? this.#texts : this.#textsOf(definition)),
       rules: () => this.#rulesRun(),
       questions: () => this.#judges,

@@ -129,13 +129,14 @@ export class AgentRuns {
    * characters to a token the agent's connection is counted at, the tools it holds or reaches, and
    * the arguments its own schema of each takes, which the door and its lines go by (`ownOf`).
    */
-  gate(agent: AgentRef, parent: ParentCall | undefined, own: GateOwn): ToolGate {
+  gate(agent: AgentRef, parent: ParentCall | undefined, own: GateOwn, options?: { doorFloor?: number }): ToolGate {
     const d = this.#d;
     const { env } = d;
     const tools = new Map(d.tools().map((tool) => [tool.name, tool]));
     const settings = d.settings();
     const clip = settings.clipChars;
     const shared = d.shared?.();
+    const floor = options?.doorFloor !== undefined && options.doorFloor > 0 ? options.doorFloor : undefined;
     const gate = new TurnGate({
       scope: d.scope,
       agent,
@@ -153,10 +154,16 @@ export class AgentRuns {
       tools,
       ...(clip !== undefined ? { clipChars: clip } : {}),
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
-      // A tool's own door where one is set or shipped (none: laid whole), else the door for every tool.
+      // A tool's own door where one is set or shipped (none: laid whole), else the door for every tool (raised to `doorFloor` when set).
       door: {
-        tokens: (tool) => doorOf(settings, tool),
-        every: settings.doorTokens,
+        tokens: (tool) => {
+          const base = doorOf(settings, tool);
+          if (floor === undefined || base === undefined) return base;
+          const explicit = Object.hasOwn(settings.doors, tool) ? settings.doors[tool] : undefined;
+          if (explicit !== undefined && Object.hasOwn(explicit, "tokens")) return base;
+          return Math.max(base, floor);
+        },
+        every: floor !== undefined && settings.doorTokens !== null && settings.doorTokens !== undefined ? Math.max(settings.doorTokens, floor) : settings.doorTokens,
         outlineLines: settings.doorOutlineLines ?? null,
         outlineLineChars: settings.doorOutlineLineChars ?? null,
       },

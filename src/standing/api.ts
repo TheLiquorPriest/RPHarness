@@ -296,7 +296,7 @@ export interface SessionRecords {
   /** Snapshots latest entry cursors and queued `rph.said` IDs for all standing sessions of a chat on the already-held seat (called at reply release). */
   snapshotCursors?(user: string, chat: string, seat: import("../durable/seat").Seat): Promise<{ standing: NonNullable<TurnReleasePoint["standing"]>; queuedSaid: Record<string, string[]> }>;
   /** Reads what a standing session currently holds in its Pi conversation window, largest item first (`4.48 (d)`). */
-  holding?(user: string, chat: string, key: SessionKey, options: { ratio: number; whatOf(kind: string, what: JsonObject): string; line?: LineOf }): Promise<StandingWindowView>;
+  holding?(user: string, chat: string, key: SessionKey, options: { ratio: number; whatOf(kind: string, what: JsonObject): string; line?: LineOf; activeTurns?: readonly string[] }): Promise<StandingWindowView>;
   /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model — and records a durable `{{#hand}}` notice (`4.48 (d)`). */
   letGoWindow?(
     user: string,
@@ -313,7 +313,7 @@ export interface SessionRecords {
     key: SessionKey,
     handoff: { note: string; keep?: readonly string[] },
     actor: WindowActor,
-    options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string; line?: LineOf },
+    options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string; line?: LineOf; activeTurns?: readonly string[] },
   ): Promise<StandingHandoffResult>;
 }
 

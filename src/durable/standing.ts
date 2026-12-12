@@ -897,7 +897,7 @@ export class StandingRecords implements SessionRecords {
     user: string,
     chat: string,
     key: SessionKey,
-    options: { ratio: number; whatOf(kind: string, what: JsonObject): string; line?: LineOf },
+    options: { ratio: number; whatOf(kind: string, what: JsonObject): string; line?: LineOf; activeTurns?: readonly string[] },
   ): Promise<StandingWindowView> {
     const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
     try {
@@ -922,7 +922,7 @@ export class StandingRecords implements SessionRecords {
       const activeView = activeContextView(view, allEntries, lastView);
       const collected = collectHeld(activeView, kept, options.ratio);
       if (options.line !== undefined) {
-        const offFilter = await this.#offPathFilter(seat, idxSnap, conversation, allEntries, options.line, kept, [...collected.keys()]);
+        const offFilter = await this.#offPathFilter(seat, idxSnap, conversation, allEntries, options.line, kept, [...collected.keys()], options.activeTurns);
         for (const name of [...collected.keys()]) if (offFilter.isOffPath(name)) collected.delete(name);
       }
       const items: HeldWindowItem[] = [...collected.values()]
@@ -1164,7 +1164,7 @@ export class StandingRecords implements SessionRecords {
     key: SessionKey,
     handoff: { note: string; keep?: readonly string[] },
     actor: WindowActor,
-    options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string; line?: LineOf },
+    options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string; line?: LineOf; activeTurns?: readonly string[] },
   ): Promise<StandingHandoffResult> {
     const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
     try {
@@ -1186,7 +1186,7 @@ export class StandingRecords implements SessionRecords {
       const kept = latestKeptOf(allEntries, texts) ?? (tipStretch !== undefined ? await readEarlierStretchKept(seat, tipStretch.id, this.#log, this.sessionOf(key)) : undefined) ?? { things: [] };
       const activeView = activeContextView(view, allEntries, lastEarlierViewIndex(allEntries));
       const collected = collectHeld(activeView, kept, options.ratio);
-      const offFilter = options.line !== undefined ? await this.#offPathFilter(seat, idxSnap, conversation, allEntries, options.line, kept, [...collected.keys()]) : undefined;
+      const offFilter = options.line !== undefined ? await this.#offPathFilter(seat, idxSnap, conversation, allEntries, options.line, kept, [...collected.keys()], options.activeTurns) : undefined;
       if (offFilter !== undefined) {
         for (const name of [...collected.keys()]) if (offFilter.isOffPath(name)) collected.delete(name);
       }
@@ -1344,6 +1344,7 @@ export class StandingRecords implements SessionRecords {
     line: LineOf,
     kept: KeptWindow | undefined,
     extraNames: readonly string[],
+    activeTurns?: readonly string[],
   ): Promise<OffPathWindowFilter> {
     const stretchIds = Array.isArray(idxSnap?.["stretches"]) ? idxSnap["stretches"].filter((id): id is string => typeof id === "string") : [];
     const indexConvs = Array.isArray(idxSnap?.["conversations"]) ? idxSnap["conversations"].filter((cid): cid is number => typeof cid === "number") : [];
@@ -1366,14 +1367,20 @@ export class StandingRecords implements SessionRecords {
       if (s.conversation !== undefined) return s.conversation as ConversationId;
       return (indexConvs[0] ?? (conversation as number)) as ConversationId;
     };
-    const turns = [...new Set(stretches.map((s) => s.turn))];
+    const pinnedTurns = new Set<string>((activeTurns ?? []).filter((t) => t !== ""));
+    for (const s of stretches) {
+      if (s.status === "working" && s.turn !== "") pinnedTurns.add(s.turn);
+    }
+    const ended = stretches.filter((s) => s.status !== "working");
+    const turns = [...new Set(ended.map((s) => s.turn).filter((t) => t !== ""))];
     const placed = turns.length > 0 ? await line(turns) : [];
     const places = new Map<string, number>();
     turns.forEach((turn, at) => {
       const place = placed[at];
       if (place !== null && place !== undefined) places.set(turn, place);
     });
-    return buildOffPathWindowFilter({ all: stretches, places, queriedTurns: new Set(turns), line, kept, extraNames, loadEntries, convOfStretch: convOf });
+    for (const turn of pinnedTurns) pinTurnPlace(places, turn);
+    return buildOffPathWindowFilter({ all: stretches, places, queriedTurns: new Set(turns), activeTurns: pinnedTurns, line, kept, extraNames, loadEntries, convOfStretch: convOf });
   }
 
   /** Finds the latest ended stretch whose tip is the current end of `conversation`, so another's-hand writes advance its `last` atomically and stay on tip without forking. */
@@ -1694,13 +1701,21 @@ class StandingRecord implements SessionRecord {
         const workingHandle = await this.#conversation(seat, workingConv);
         const workingEntries = await entriesOf(workingHandle, seat.own);
         const workingCtx = await workingHandle.context(seat.own);
-        const resumeTurns = [...new Set(all.map((one) => one.turn))];
+        const resumeEnded = all.filter((one) => one.status !== "working");
+        const resumeTurns = [...new Set(resumeEnded.map((one) => one.turn))];
         const resumePlaced = resumeTurns.length > 0 ? await start.line(resumeTurns) : [];
         const resumePlaces = new Map<string, number>();
         resumeTurns.forEach((turn, at) => {
           const place = resumePlaced[at];
           if (place !== null && place !== undefined) resumePlaces.set(turn, place);
         });
+        const resumeActiveTurns = new Set<string>();
+        if (start.turn !== "") resumeActiveTurns.add(start.turn);
+        if (existingWorking.turn !== "") resumeActiveTurns.add(existingWorking.turn);
+        for (const one of all) {
+          if (one.status === "working" && one.turn !== "") resumeActiveTurns.add(one.turn);
+        }
+        for (const turn of resumeActiveTurns) pinTurnPlace(resumePlaces, turn);
         const resumeConvs = Array.isArray(indexSnapResume?.["conversations"]) ? indexSnapResume["conversations"].filter((cid): cid is number => typeof cid === "number") : [];
         const resumeEntriesByConv = new Map<number, EntryRecord[]>([[workingConv as number, workingEntries]]);
         const loadResumeEntries = async (convId: ConversationId): Promise<readonly EntryRecord[]> => {
@@ -1716,6 +1731,7 @@ class StandingRecord implements SessionRecord {
           all,
           places: resumePlaces,
           queriedTurns: new Set(resumeTurns),
+          activeTurns: resumeActiveTurns,
           line: start.line,
           kept: loop.window,
           loadEntries: loadResumeEntries,
@@ -1760,6 +1776,12 @@ class StandingRecord implements SessionRecord {
         const place = placed[at];
         if (place !== null && place !== undefined) places.set(turn, place);
       });
+      const activeTurns = new Set<string>();
+      if (start.turn !== "") activeTurns.add(start.turn);
+      for (const one of all) {
+        if (one.status === "working" && one.turn !== "") activeTurns.add(one.turn);
+      }
+      for (const turn of activeTurns) pinTurnPlace(places, turn);
       const byId = new Map(all.map((one) => [one.id, one]));
 
       // Helper: load entries once per referenced conversation id.
@@ -1816,6 +1838,7 @@ class StandingRecord implements SessionRecord {
           all,
           places,
           queriedTurns: new Set(turns),
+          activeTurns,
           line: start.line,
           kept: rawBeginAtWindow,
           loadEntries,
@@ -1972,6 +1995,7 @@ class StandingRecord implements SessionRecord {
         all,
         places,
         queriedTurns: new Set(turns),
+        activeTurns,
         line: start.line,
         kept: rawWindow,
         loadEntries,
@@ -3047,6 +3071,14 @@ function callIdsInRange(entries: readonly EntryRecord[], from: number, upper: nu
   return ids;
 }
 
+/** Pins a non-empty in-flight turn at the tip of `places` when `ChatPort.line` has not yet placed it. */
+function pinTurnPlace(places: Map<string, number>, turn: string): void {
+  if (turn === "" || places.has(turn)) return;
+  let tip = -1;
+  for (const place of places.values()) if (place > tip) tip = place;
+  places.set(turn, tip + 1);
+}
+
 /**
  * Builds a filter identifying `call:*`, `piece:*`, `thinking:*`, and `work:*` window items that
  * belong to turns displaced off the chat's active path (`places`), so standing heads are not shown
@@ -3056,24 +3088,38 @@ async function buildOffPathWindowFilter(input: {
   all: readonly StoredStretch[];
   places: ReadonlyMap<string, number>;
   queriedTurns: ReadonlySet<string>;
+  activeTurns?: ReadonlySet<string>;
   line?: LineOf;
   kept?: KeptWindow;
   extraNames?: readonly string[];
   loadEntries(convId: ConversationId): Promise<readonly EntryRecord[]>;
   convOfStretch(s: StoredStretch): ConversationId;
 }): Promise<OffPathWindowFilter> {
+  const pinnedTurns = new Set<string>();
+  for (const turn of input.activeTurns ?? []) {
+    if (turn !== "") pinnedTurns.add(turn);
+  }
+  for (const s of input.all) {
+    if (s.status === "working" && s.turn !== "") pinnedTurns.add(s.turn);
+  }
   const resolvedPlaces = new Map(input.places);
   const queried = new Set(input.queriedTurns);
+  for (const turn of pinnedTurns) {
+    queried.add(turn);
+    pinTurnPlace(resolvedPlaces, turn);
+  }
+  const endedStretches = input.all.filter((s) => s.status !== "working");
   const candidateNames = [...(input.kept?.things.map((t) => t.name) ?? []), ...(input.extraNames ?? [])];
   if (input.line !== undefined) {
-    const extraTurns = [
-      ...new Set(
-        candidateNames.flatMap((name) => {
-          const turn = turnNamedInThing(name);
-          return turn !== undefined && !queried.has(turn) ? [turn] : [];
-        }),
-      ),
-    ];
+    const extraTurnsSet = new Set<string>();
+    for (const s of endedStretches) {
+      if (s.turn !== "" && !queried.has(s.turn)) extraTurnsSet.add(s.turn);
+    }
+    for (const name of candidateNames) {
+      const turn = turnNamedInThing(name);
+      if (turn !== undefined && !queried.has(turn)) extraTurnsSet.add(turn);
+    }
+    const extraTurns = [...extraTurnsSet];
     if (extraTurns.length > 0) {
       const placed = await input.line(extraTurns);
       extraTurns.forEach((turn, at) => {
@@ -3084,10 +3130,12 @@ async function buildOffPathWindowFilter(input: {
     }
   }
 
-  const offStretches = input.all.filter((s) => s.turn !== "" && !resolvedPlaces.has(s.turn));
+  const offStretches = endedStretches.filter((s) => s.turn !== "" && !pinnedTurns.has(s.turn) && !resolvedPlaces.has(s.turn));
   const offPathCallIds = new Set<string>();
   if (offStretches.length > 0) {
-    const onStretches = input.all.filter((s) => s.turn !== "" && resolvedPlaces.has(s.turn));
+    const onStretches = input.all.filter(
+      (s) => s.status === "working" || s.turn === "" || pinnedTurns.has(s.turn) || resolvedPlaces.has(s.turn),
+    );
     // Bound stretches whose `last` was not recorded by the next stretch's `from` in the same conversation.
     const byConv = new Map<number, StoredStretch[]>();
     for (const s of input.all) {
@@ -3120,7 +3168,7 @@ async function buildOffPathWindowFilter(input: {
   const isOffPath = (name: string): boolean => {
     if (name.startsWith("call:")) return offPathCallIds.has(name.slice("call:".length));
     const namedTurn = turnNamedInThing(name);
-    if (namedTurn !== undefined) return queried.has(namedTurn) && !resolvedPlaces.has(namedTurn);
+    if (namedTurn !== undefined) return !pinnedTurns.has(namedTurn) && queried.has(namedTurn) && !resolvedPlaces.has(namedTurn);
     const workIds = workCallIdsInThing(name);
     if (workIds !== undefined) return offPathCallIds.has(workIds[0]) || offPathCallIds.has(workIds[1]);
     return false;

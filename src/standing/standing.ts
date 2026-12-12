@@ -330,6 +330,8 @@ interface ChatState {
   readonly untold: Map<string, TraceEvent[]>;
   /** Without the host's line: each turn in the order first met. */
   readonly met: Map<string, number>;
+  /** Turns for which the host's `chat.line` has returned a non-null place (used to distinguish unreleased in-flight turns from genuinely discarded turns). */
+  readonly knownOnLineTurns: Set<string>;
   /** Every session key this process has met in the chat (spoken to, or listed), held or not: what the owner may pause. */
   readonly known: Set<SessionKey>;
   /** Each turn of the chat whose latest run ended stopped or at its time's limit, as it ended: what a piece of that turn's own work that begins after is held to, until a later run of the turn is open (`turnEnded`). */
@@ -1852,6 +1854,14 @@ export class Standing implements StandingApi {
       const turns = [...new Set(placed.map((one) => one.data.turn))];
       const places = await line(turns);
       const on = new Set(turns.filter((_, at) => places[at] !== null && places[at] !== undefined));
+      if (turn !== BEFORE_ANY && !on.has(turn) && chat.knownOnLineTurns.size === 0 && this.#d.chat.line !== undefined) {
+        const past = await record.stretches();
+        const priorTurns = [...new Set(past.map((s) => s.turn).filter((t) => t !== BEFORE_ANY && t !== turn))];
+        if (priorTurns.length > 0) {
+          const priorPlaces = await line(priorTurns);
+          if (priorPlaces.some((p) => p !== null && p !== undefined)) on.add(turn);
+        }
+      }
       const kept = placed.filter((one) => on.has(one.data.turn));
       const off = placed.filter((one) => !on.has(one.data.turn));
       if (off.length > 0) {
@@ -2025,7 +2035,7 @@ export class Standing implements StandingApi {
     const record = await session.record;
     // Tagged with the turn its waking words were said under, whoever woke it and whenever it begins.
     const { turn } = pick;
-    const line = this.#lineOf(chat, record.session, turn);
+    const line = this.#lineOf(chat, record.session, turn, { pinTurn: true });
     const items = piRun !== undefined ? [...piRun.items] : await record.waiting(line);
     if (piRun === undefined) {
       const onLine = new Set(items.map((item) => item.id));
@@ -3573,13 +3583,48 @@ export class Standing implements StandingApi {
     return { key, scope };
   }
 
+  /** Collects live in-flight turn(s) for `chat`, preferring `key`'s own active stretch turn over the chat's active lead/cause turns. */
+  #activeWindowTurns(chat: ChatState, key: SessionKey): { activeTurn?: string; activeTurns: string[] } {
+    const turns = new Set<string>();
+    const add = (turn: string | undefined): void => {
+      if (turn !== undefined && turn !== BEFORE_ANY) turns.add(turn);
+    };
+    const ownTurn = chat.sessions.get(key)?.stretch?.turn;
+    const preferredOwn = ownTurn !== undefined && ownTurn !== BEFORE_ANY ? ownTurn : undefined;
+    add(preferredOwn);
+    let leadTurn: string | undefined;
+    for (const lead of chat.leads.values()) {
+      add(lead.scope.turn);
+      if (lead.scope.turn !== BEFORE_ANY) leadTurn = lead.scope.turn;
+    }
+    let otherStretchTurn: string | undefined;
+    for (const session of chat.sessions.values()) {
+      const t = session.stretch?.turn;
+      add(t);
+      if (t !== undefined && t !== BEFORE_ANY) otherStretchTurn = t;
+    }
+    let causeTurn: string | undefined;
+    for (const cause of this.#causes.values()) {
+      if (cause.stopped || cause.ended) continue;
+      if (cause.run.scope.user !== chat.user || cause.run.scope.chat !== chat.chat) continue;
+      const t = cause.run.ids.turn;
+      add(t);
+      if (t !== undefined && t !== BEFORE_ANY) causeTurn = t;
+    }
+    const activeTurn = preferredOwn ?? leadTurn ?? otherStretchTurn ?? causeTurn;
+    return { ...(activeTurn !== undefined ? { activeTurn } : {}), activeTurns: [...turns] };
+  }
+
   /** Reads what a standing session currently holds in its Pi conversation window, largest first (`4.48 (d)`). */
   async holding(user: string, chat: string, named: SessionKey): Promise<StandingWindowView> {
     const { key, scope } = await this.#windowKey(user, chat, named);
+    const chatState = this.#chat(user, chat);
+    const { activeTurn, activeTurns } = this.#activeWindowTurns(chatState, key);
+    const effectiveScope = activeTurn !== undefined ? scopeOf(user, chat, scope.session, activeTurn) : scope;
     const live = this.doing(user, chat, key);
     if (this.#d.records?.holding === undefined) return { key, tokens: 0, count: 0, ...live, items: [] };
-    const guidance = this.#d.guidance(scope);
-    const [windowPart, ratio] = await Promise.all([guidance.part("window"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
+    const guidance = this.#d.guidance(effectiveScope);
+    const [windowPart, ratio] = await Promise.all([guidance.part("window"), this.#d.windowRatio?.(effectiveScope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
     const windowLines = lines(windowPart);
     const whatOf = (kind: string, what: JsonObject): string => {
       const rendered = windowLines?.line("item", { name: "", [kind]: true, ...what, tokens: 0, age: 0, carried: true }) ?? "";
@@ -3589,8 +3634,8 @@ export class Standing implements StandingApi {
       const end = rendered.indexOf(marker);
       return start >= 0 && end > start + prefix.length ? rendered.slice(start + prefix.length, end) : kind;
     };
-    const line = this.#lineOf(this.#chat(user, chat), scope.session, scope.turn);
-    const view = await this.#d.records.holding(user, chat, key, { ratio, whatOf, line });
+    const line = this.#lineOf(chatState, effectiveScope.session, effectiveScope.turn, activeTurn !== undefined ? { pinTurn: true } : undefined);
+    const view = await this.#d.records.holding(user, chat, key, { ratio, whatOf, line, ...(activeTurns.length > 0 ? { activeTurns } : {}) });
     return { ...view, ...live };
   }
 
@@ -3611,16 +3656,20 @@ export class Standing implements StandingApi {
   /** Hands off a standing session's Pi conversation via `pi.reset` by another's hand — calling no model (`4.48 (d)`). */
   async handoffWindow(user: string, chat: string, named: SessionKey, handoff: { note: string; keep?: readonly string[] }, actor: WindowActor, why?: string): Promise<StandingHandoffResult> {
     const { key, scope } = await this.#windowKey(user, chat, named);
+    const chatState = this.#chat(user, chat);
+    const { activeTurn, activeTurns } = this.#activeWindowTurns(chatState, key);
+    const effectiveScope = activeTurn !== undefined ? scopeOf(user, chat, scope.session, activeTurn) : scope;
     if (this.#d.records?.handoffWindow === undefined) return { ok: false, why: "not_held", name: handoff.keep?.[0] ?? "" };
-    const guidance = this.#d.guidance(scope);
-    const [keptPart, ratio] = await Promise.all([guidance.part("window-kept"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
+    const guidance = this.#d.guidance(effectiveScope);
+    const [keptPart, ratio] = await Promise.all([guidance.part("window-kept"), this.#d.windowRatio?.(effectiveScope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
     const keptTemplate = template(keptPart);
-    const line = this.#lineOf(this.#chat(user, chat), scope.session, scope.turn);
+    const line = this.#lineOf(chatState, effectiveScope.session, effectiveScope.turn, activeTurn !== undefined ? { pinTurn: true } : undefined);
     return await this.#d.records.handoffWindow(user, chat, key, handoff, actor, {
       ratio,
       renderKept: (fields) => keptTemplate?.render(fields).text.trim() ?? fields.note,
       ...(why !== undefined && why !== "" ? { why } : {}),
       line,
+      ...(activeTurns.length > 0 ? { activeTurns } : {}),
     });
   }
 
@@ -3693,6 +3742,7 @@ export class Standing implements StandingApi {
       if (at.user === scope.user && at.chat === scope.chat && cause.run.ids.turn === turn) this.#stopCause(cause);
     }
     const chat = this.#chats.get(chatKey(scope.user, scope.chat));
+    chat?.knownOnLineTurns.delete(turn);
     for (const helper of chat?.asyncHelpers ?? []) if (helper.turn === turn) helper.stop();
     await this.#d.records?.abortTurnHelpers?.(scope.user, scope.chat, turn);
     for (const session of [...(chat?.sessions.values() ?? [])]) {
@@ -3755,7 +3805,7 @@ export class Standing implements StandingApi {
     const key = chatKey(user, chat);
     let state = this.#chats.get(key);
     if (state === undefined) {
-      state = { user, chat, sessions: new Map(), leads: new Map(), turnLead: new Map(), helperConversations: new Map(), asyncHelpers: new Set(), resumedHelpers: new Set(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set(), over: new Map() };
+      state = { user, chat, sessions: new Map(), leads: new Map(), turnLead: new Map(), helperConversations: new Map(), asyncHelpers: new Set(), resumedHelpers: new Set(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), knownOnLineTurns: new Set(), known: new Set(), over: new Map() };
       this.#chats.set(key, state);
     }
     return state;
@@ -3818,13 +3868,57 @@ export class Standing implements StandingApi {
   }
 
   /** Each turn's place on the line of `turn` (the chat's head where none), from the host where it says; else every turn stands, in the order first met. Words said before any turn stand on every line, before all. */
-  #lineOf(chat: ChatState, session: string, turn: string | undefined): LineOf {
+  #lineOf(chat: ChatState, session: string, turn: string | undefined, options?: { pinTurn?: boolean }): LineOf {
     const port = this.#d.chat.line;
+    const recordKnown = (t: string): void => {
+      if (t === BEFORE_ANY) return;
+      chat.knownOnLineTurns.delete(t);
+      chat.knownOnLineTurns.add(t);
+      while (chat.knownOnLineTurns.size > 16) {
+        const oldest = chat.knownOnLineTurns.values().next().value;
+        if (oldest === undefined) break;
+        chat.knownOnLineTurns.delete(oldest);
+      }
+    };
     return async (turns) => {
       const asked = turns.filter((one) => one !== BEFORE_ANY);
       let places: (number | null)[];
-      if (port !== undefined) places = asked.length > 0 ? await port.call(this.#d.chat, scopeOf(chat.user, chat.chat, session, turn), asked) : [];
-      else {
+      if (port !== undefined) {
+        places = asked.length > 0 ? await port.call(this.#d.chat, scopeOf(chat.user, chat.chat, session, turn), asked) : [];
+        let maxPlace = -1;
+        let missingSelf = false;
+        for (let i = 0; i < asked.length; i += 1) {
+          const p = places[i];
+          if (typeof p === "number") {
+            recordKnown(asked[i]!);
+            if (p > maxPlace) maxPlace = p;
+          } else if (turn !== undefined && turn !== BEFORE_ANY && asked[i] === turn) {
+            missingSelf = true;
+          }
+        }
+        // When a host returns `null` for an unreleased in-flight `scope.turn`, pin `turn` at the tip
+        // if `options.pinTurn` is set, another turn on the same query resolved on-line, or a known
+        // prior on-line turn resolves on `scope.turn`'s line (leaving genuinely discarded turns null).
+        if (missingSelf && turn !== undefined && turn !== BEFORE_ANY) {
+          let tip = maxPlace;
+          let alive = options?.pinTurn === true || maxPlace >= 0;
+          if (!alive && chat.knownOnLineTurns.size > 0) {
+            const probes = [...chat.knownOnLineTurns].filter((t) => t !== turn);
+            if (probes.length > 0) {
+              const probed = await port.call(this.#d.chat, scopeOf(chat.user, chat.chat, session, turn), probes);
+              for (const p of probed) {
+                if (typeof p === "number") {
+                  alive = true;
+                  if (p > tip) tip = p;
+                }
+              }
+            }
+          }
+          if (alive) {
+            places = places.map((p, i) => (asked[i] === turn && (p === null || p === undefined) ? tip + 1 : p));
+          }
+        }
+      } else {
         if (turn !== undefined && turn !== BEFORE_ANY && !chat.met.has(turn)) chat.met.set(turn, chat.met.size);
         places = asked.map((one) => {
           if (!chat.met.has(one)) chat.met.set(one, chat.met.size);

@@ -222,3 +222,169 @@ test("4: off-path stopped-turn tool calls and pieces are excluded from window() 
   expect(tryText).not.toContain("Harbor note (bad-1)");
   expect(all(afterTry)).not.toContain("Harbor note (bad-1)");
 });
+
+test("4b: unreleased in-flight turn (ChatPort.line returns null until release) keeps Stretch 1 call:* and piece:* visible in holding() and Stretch 2 window(), while filtering earlier stopped off-path turn calls", async () => {
+  const asked: Partial<Record<"chief" | "keeper", RecordedRequest[]>> = {};
+  const stoppedProbeStarted = Promise.withResolvers<void>();
+  const midStretchEntered = Promise.withResolvers<void>();
+  const midStretchRelease = Promise.withResolvers<void>();
+  const betweenStretchesEntered = Promise.withResolvers<void>();
+  const betweenStretchesRelease = Promise.withResolvers<void>();
+
+  // Simulates a host whose ChatPort.line only knows committed/released turns (and returns null
+  // for unreleased in-flight turns until release, as well as for displaced stopped turns).
+  const committedPath: string[] = ["t-prev", "t-stopped"];
+  const s = (open = await stage({
+    durable: true,
+    around: (env) => ({
+      ...env,
+      chat: {
+        ...env.chat,
+        line: async (_scope, turns) =>
+          turns.map((t) => {
+            const idx = committedPath.indexOf(t);
+            return idx >= 0 ? idx : null;
+          }),
+      },
+    }),
+    files: {
+      ".agents/chief.md": plainDef("chief", { tools: "say, pause_gate" }),
+      ".agents/keeper.md": standingDef("keeper", { tools: "window, harbor_read, slow_probe, stretch_gate" }),
+    },
+    tools: {
+      harbor_read: {
+        tier: "read",
+        family: "harbor",
+        description: "Fixture: reads a harbor note.",
+        parameters: { type: "object", properties: { label: { type: "string" } }, required: ["label"] },
+        run: async (args: JsonValue) => {
+          const label = typeof args === "object" && args !== null && !Array.isArray(args) ? String(args["label"] ?? "") : "";
+          return { content: [{ type: "text", text: `Harbor note (${label}): foghorn clear.` }] };
+        },
+      },
+      slow_probe: {
+        tier: "read",
+        family: "harbor",
+        description: "Fixture: blocks until stopped.",
+        parameters: { type: "object", properties: {} },
+        run: async (_args, ctx) => {
+          stoppedProbeStarted.resolve();
+          await new Promise<void>((resolve) => {
+            if (ctx.signal.aborted) return resolve();
+            ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { content: [{ type: "text", text: "Stopped probe." }] };
+        },
+      },
+      stretch_gate: {
+        tier: "read",
+        family: "harbor",
+        description: "Fixture: holds mid-stretch so holding() can inspect an active working stretch.",
+        parameters: { type: "object", properties: {} },
+        run: async () => {
+          midStretchEntered.resolve();
+          await midStretchRelease.promise;
+          return { content: [{ type: "text", text: "Stretch gate released." }] };
+        },
+      },
+      pause_gate: {
+        tier: "read",
+        family: "harbor",
+        description: "Fixture: holds chief between Stretch 1 and Stretch 2 of the unreleased turn.",
+        parameters: { type: "object", properties: {} },
+        run: async () => {
+          betweenStretchesEntered.resolve();
+          await betweenStretchesRelease.promise;
+          return { content: [{ type: "text", text: "Chief pause released." }] };
+        },
+      },
+    },
+    answers: byTag(
+      (r) => (whose(r).includes("Fixture keeper:") ? "keeper" : "chief"),
+      {
+        chief: [
+          // Turn t-prev (released)
+          call("say", { to: "@keeper", text: "Read prev-1.", wait: true }, "say-prev"),
+          words("<reply>Prev turn done.</reply>"),
+          // Turn t-stopped (will be stopped mid-turn and displaced off-path)
+          call("say", { to: "@keeper", text: "Read stopped-1 then probe.", wait: true }, "say-stopped"),
+          // Turn t-inflight (unreleased; ChatPort.line returns null for t-inflight throughout!)
+          call("say", { to: "@keeper", text: "Stretch 1: read inflight-1 and pause.", wait: true }, "say-inflight-1"),
+          call("pause_gate", {}, "chief-pause"),
+          call("say", { to: "@keeper", text: "Stretch 2: check window() and try bringing back stopped-1.", wait: true }, "say-inflight-2"),
+          words("<reply>Inflight turn done.</reply>"),
+        ],
+        keeper: [
+          // Turn t-prev
+          call("harbor_read", { label: "prev-1" }, "prev-1"),
+          words("Read prev-1."),
+          // Turn t-stopped
+          call("harbor_read", { label: "stopped-1" }, "stopped-1"),
+          call("slow_probe", {}, "stopped-slow"),
+          // Turn t-inflight Stretch 1: call harbor_read, then hold in stretch_gate while working
+          call("harbor_read", { label: "inflight-1" }, "inflight-1"),
+          call("stretch_gate", {}, "inflight-gate"),
+          words("Finished inflight Stretch 1."),
+          // Turn t-inflight Stretch 2 (still unreleased!): inspect window()
+          call("window", {}, "win-inflight"),
+          call("window", { bring_back: ["call:stopped-1"] }, "try-stopped"),
+          words("Finished inflight Stretch 2."),
+        ],
+      },
+      asked,
+    ),
+  }));
+
+  // 1. Run released turn t-prev cleanly.
+  expect((await s.turn(request("t-prev", { lead: "chief" }))).outcome.status).toBe("released");
+
+  // 2. Run t-stopped, stop it after call:stopped-1 completes, handoff while t-stopped is tip, then displace t-stopped off-path.
+  const stoppedTurn = s.turn(request("t-stopped", { lead: "chief", parent: "t-prev" }));
+  await stoppedProbeStarted.promise;
+  await s.harness.live.stopTurn(USER, CHAT, "t-stopped");
+  expect((await stoppedTurn).outcome.status).toBe("stopped");
+  expect(await s.harness.sessions.handoff(USER, CHAT, "keeper", { note: "Fixture pre-swipe handoff." })).toMatchObject({ ok: true });
+
+  // Displace t-stopped off the committed path; only t-prev is committed now (t-inflight is unreleased -> null!).
+  committedPath.splice(committedPath.indexOf("t-stopped"), 1);
+  await s.harness.turnLeft({ user: USER, chat: CHAT, session: "s1", turn: "t-stopped" });
+  await s.host.turnLeft({ user: USER, chat: CHAT, session: "s1", turn: "t-stopped" });
+
+  // 3. Start unreleased in-flight turn t-inflight (ChatPort.line returns null for t-inflight!).
+  const inflightTurn = s.turn(request("t-inflight", { lead: "chief", parent: "t-prev" }));
+
+  // 3a. Mid-Stretch-1 while keeper's stretch is `working` on t-inflight: holding() MUST include call:inflight-1 and exclude call:stopped-1.
+  await midStretchEntered.promise;
+  const holdingDuringWorking = await s.harness.sessions.holding(USER, CHAT, "keeper");
+  expect(holdingDuringWorking).toBeDefined();
+  expect(holdingDuringWorking!.atWork).toBe(true);
+  expect(holdingDuringWorking!.items.map((item) => item.name)).toContain("call:inflight-1");
+  expect(holdingDuringWorking!.items.map((item) => item.name)).not.toContain("call:stopped-1");
+  midStretchRelease.resolve();
+
+  // 3b. Between Stretch 1 and Stretch 2 (keeper idle, chief still running unreleased t-inflight): holding() MUST still include call:inflight-1 and exclude call:stopped-1.
+  await betweenStretchesEntered.promise;
+  const holdingBetweenStretches = await s.harness.sessions.holding(USER, CHAT, "keeper");
+  expect(holdingBetweenStretches).toBeDefined();
+  expect(holdingBetweenStretches!.items.map((item) => item.name)).toContain("call:inflight-1");
+  expect(holdingBetweenStretches!.items.map((item) => item.name)).not.toContain("call:stopped-1");
+  betweenStretchesRelease.resolve();
+
+  // 3c. Stretch 2 runs on the same unreleased t-inflight and the turn releases.
+  expect((await inflightTurn).outcome.status).toBe("released");
+
+  // Inspect Stretch 2's window() output: Stretch 1's call:inflight-1 and piece:t-inflight MUST remain visible, while t-stopped's call:stopped-1 and piece:t-stopped are filtered out!
+  const keeperReqs = asked.keeper!;
+  const afterWin = keeperReqs.find((r) => r.messages.some((m) => m.role === "toolResult" && m.toolCallId === "win-inflight"))!;
+  const winText = textOf(afterWin.messages.find((m) => m.role === "toolResult" && m.toolCallId === "win-inflight")!);
+  expect(winText).toContain("call:inflight-1");
+  expect(winText).toContain("piece:t-inflight");
+  expect(winText).toContain("call:prev-1");
+  expect(winText).not.toContain("call:stopped-1");
+  expect(winText).not.toContain("piece:t-stopped");
+
+  const afterTry = keeperReqs.find((r) => r.messages.some((m) => m.role === "toolResult" && m.toolCallId === "try-stopped"))!;
+  const tryText = textOf(afterTry.messages.find((m) => m.role === "toolResult" && m.toolCallId === "try-stopped")!);
+  expect(tryText).not.toContain("Harbor note (stopped-1)");
+  expect(all(afterTry)).not.toContain("Harbor note (stopped-1)");
+});

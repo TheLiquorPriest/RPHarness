@@ -360,4 +360,36 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick."]);
     expect(await record.waiting(line("t1", "t2"))).toEqual([]);
   });
+
+  test("1.2.2.4.12: post-turn off-turn stretches (turn === '') stay ordered after their base turn at the tip without spurious replays or forks", async () => {
+    const { records } = await made();
+    const record = await records.open(scopeOf("c-1"), KEY);
+    const withOffTurn = (...turns: string[]): LineOf =>
+      async (asked) => asked.map((turn) => (turn === "" ? -1 : turns.includes(turn) ? turns.indexOf(turn) : null));
+
+    const t1 = await stretch(record, "t1", withOffTurn("t1"), "Turn one lamp.", "Turn one lit.");
+    const off1 = await stretch(record, "", withOffTurn("t1"), "Off-turn check one.", "Off-turn one done.");
+    expect(off1.begun.record).toMatchObject({ base: t1.begun.record.id, replayed: [] });
+    expect(off1.begun.since).toBe("t1");
+    expect(off1.sent).toEqual(["user:Turn one lamp.", "assistant:Turn one lit.", "user:Off-turn check one."]);
+
+    const off2 = await stretch(record, "", withOffTurn("t1"), "Off-turn check two.", "Off-turn two done.");
+    expect(off2.begun.record).toMatchObject({ base: off1.begun.record.id, replayed: [] });
+    expect(off2.begun.since).toBe("t1");
+    expect(off2.sent).toEqual([
+      "user:Turn one lamp.",
+      "assistant:Turn one lit.",
+      "user:Off-turn check one.",
+      "assistant:Off-turn one done.",
+      "user:Off-turn check two.",
+    ]);
+    // Same conversation throughout — zero spurious forks!
+    expect(off2.begun.loop.conversation).toBe(t1.begun.loop.conversation);
+
+    // Next real turn t2 builds directly on off2 cleanly!
+    const t2 = await stretch(record, "t2", withOffTurn("t1", "t2"), "Turn two lamp.", "Turn two lit.");
+    expect(t2.begun.record).toMatchObject({ base: off2.begun.record.id, replayed: [] });
+    expect(t2.begun.since).toBe("t1");
+    expect(t2.begun.loop.conversation).toBe(t1.begun.loop.conversation);
+  });
 }

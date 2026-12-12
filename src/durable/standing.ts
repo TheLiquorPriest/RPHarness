@@ -60,6 +60,7 @@ import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, messageOf, natural, ownInput, QUEUED, VIEW } from "./view";
 import { WINDOW as WINDOW_KEPT } from "./edits";
+import { emptyUsage } from "../loop/budget";
 import { tokensOf } from "../model/tokens";
 
 /** Entry marking a standing session's stretch boundary on its Pi conversation (data-only). */
@@ -157,7 +158,7 @@ export const TEXT = defineDocFamily<JsonObject, null>({
  * back what it took, its input never laid or taken out of its work before any request went (absent:
  * it did not, or a build before this one wrote it).
  */
-type StoredStretch = StretchRecord & { from: number; last?: number; conversation?: number; opening?: number; handed?: HandedItems; fired?: string[]; givenBack?: true };
+type StoredStretch = StretchRecord & { from: number; last?: number; conversation?: number; opening?: number; handed?: HandedItems; fired?: string[]; givenBack?: true; handoff?: true };
 
 /** An inbox item as its document keeps it, with the stretch that took it. */
 type StoredItem = InboxItem & { taken?: { stretch: string; at: number } };
@@ -1271,6 +1272,14 @@ export class StandingRecords implements SessionRecords {
         ...(options.why !== undefined && options.why !== "" ? { why: options.why } : {}),
       };
 
+      const prevLast = (allEntries.at(-1)?.id as number | undefined) ?? 0;
+      const prevWindowOf =
+        tipStretch !== undefined && isObject(tipStretch.snap["window"]) && (typeof tipStretch.snap["window"]["of"] === "number" || tipStretch.snap["window"]["of"] === null)
+          ? (tipStretch.snap["window"]["of"] as number | null)
+          : null;
+      const prevBegan = tipStretch !== undefined && typeof tipStretch.snap["began"] === "number" ? (tipStretch.snap["began"] as number) : 0;
+      const handoffBegan = Math.max(now, prevBegan);
+      const handoffId = crypto.randomUUID();
       const postTokens = tokensOf(handoffText, options.ratio);
       await seat.harness.commit(async (tx) => {
         await tx.appendEntry(conversation, { kind: ResetEntry.kind, head: "self" });
@@ -1283,17 +1292,33 @@ export class StandingRecords implements SessionRecords {
           kind: WINDOW_KEPT,
           ...(data !== undefined ? { data } : {}),
         });
+        const handoffStretch: StoredStretch = {
+          id: handoffId,
+          turn: "",
+          cause: "owner" in actor ? { owner: true } : { run: `hand:${notice.id}` },
+          ...(tipStretch !== undefined ? { base: tipStretch.id } : {}),
+          replayed: [],
+          took: [],
+          status: "done",
+          began: handoffBegan,
+          ended: handoffBegan,
+          from: prevLast,
+          last: entry.id as number,
+          conversation: conversation as number,
+          window: { tokens: postTokens, of: prevWindowOf },
+          fired: [],
+          handoff: true,
+        };
+        await tx.doc(STRETCH, handoffId, plain(handoffStretch));
         const idx = await tx.doc(INDEX, key, null);
         const existingHand = Array.isArray(idx.hand) ? [...(idx.hand as HandNotice[])] : [];
         idx.hand = [...existingHand, notice];
         idx.lastHandAt = now;
-        if (tipStretch !== undefined) {
-          const stretchDoc = await tx.doc(STRETCH, tipStretch.id, {});
-          if (stretchDoc["id"] === tipStretch.id) {
-            stretchDoc["last"] = entry.id as number;
-            stretchDoc["window"] = isObject(stretchDoc["window"]) ? { ...stretchDoc["window"], tokens: postTokens } : { tokens: postTokens };
-          }
-        }
+        const existingStretches = Array.isArray(idx.stretches) ? [...(idx.stretches as string[])] : [];
+        idx.stretches = [...existingStretches, handoffId];
+        const existingConvs = Array.isArray(idx.conversations) ? [...(idx.conversations as number[])] : [];
+        if (!existingConvs.includes(conversation as number)) existingConvs.push(conversation as number);
+        idx.conversations = existingConvs;
       }, seat.own);
 
       return { ok: true, key, kept: keptList.map((k) => k.name) };
@@ -1512,19 +1537,58 @@ class StandingRecord implements SessionRecord {
         await seat.withdraw(one.submissionId);
       }
       const existing = allQueued.filter((one) => !byItem.has(one.data.id));
-      const toOmit = new Set<EntryId>(entryIds);
-      if (end?.back === true && end.stretch !== "") {
-        const stretchSnap = await seat.harness.snapshot(STRETCH, end.stretch, seat.own);
-        const fromId = typeof stretchSnap?.["from"] === "number" ? stretchSnap["from"] : undefined;
-        if (fromId !== undefined) {
-          const handle = await this.#conversation(seat, conv);
-          const afterFrom = await entriesOf(handle, seat.own, fromId);
-          for (const entry of afterFrom) {
-            if ((entry.model?.length ?? 0) > 0 && entry.kind !== "pi.system") toOmit.add(entry.id);
+      // Resolve every entryId to the conversation that actually holds it (pre-fork C1 vs post-fork C2) so omitting pre-fork entries never throws on C2.
+      const toOmitByConv = new Map<ConversationId, Set<EntryId>>();
+      const addOmit = (targetConv: ConversationId, eid: EntryId): void => {
+        let bucket = toOmitByConv.get(targetConv);
+        if (bucket === undefined) {
+          bucket = new Set<EntryId>();
+          toOmitByConv.set(targetConv, bucket);
+        }
+        bucket.add(eid);
+      };
+      if (entryIds.length > 0) {
+        const convHandle = await this.#conversation(seat, conv);
+        const convEntryIds = new Set((await entriesOf(convHandle, seat.own)).map((e) => e.id as number));
+        const missing: EntryId[] = [];
+        for (const eid of entryIds) {
+          if (convEntryIds.has(eid as number)) addOmit(conv, eid);
+          else missing.push(eid);
+        }
+        if (missing.length > 0) {
+          const idxSnap = await seat.harness.snapshot(INDEX, this.key, seat.own);
+          const otherConvs = (Array.isArray(idxSnap?.["conversations"]) ? idxSnap["conversations"] : [])
+            .filter((cid): cid is number => typeof cid === "number" && cid !== (conv as number))
+            .reverse();
+          const remaining = new Set<number>(missing.map((e) => e as number));
+          for (const cid of otherConvs) {
+            if (remaining.size === 0) break;
+            const handle = await seat.harness.conversation(cid as ConversationId, seat.own);
+            if (handle === undefined) continue;
+            const list = await entriesOf(handle, seat.own);
+            for (const entry of list) {
+              if (!remaining.has(entry.id as number)) continue;
+              addOmit(cid as ConversationId, entry.id);
+              remaining.delete(entry.id as number);
+            }
           }
         }
       }
-      if (toOmit.size > 0) await seat.omitEntries(conv, [...toOmit], seat.own);
+      if (end?.back === true && end.stretch !== "") {
+        const stretchSnap = await seat.harness.snapshot(STRETCH, end.stretch, seat.own);
+        const fromId = typeof stretchSnap?.["from"] === "number" ? stretchSnap["from"] : undefined;
+        const stretchConv = (typeof stretchSnap?.["conversation"] === "number" ? stretchSnap["conversation"] : (conv as number)) as ConversationId;
+        if (fromId !== undefined) {
+          const handle = await this.#conversation(seat, stretchConv);
+          const afterFrom = await entriesOf(handle, seat.own, fromId);
+          for (const entry of afterFrom) {
+            if ((entry.model?.length ?? 0) > 0 && entry.kind !== "pi.system") addOmit(stretchConv, entry.id);
+          }
+        }
+      }
+      for (const [targetConv, ids] of toOmitByConv) {
+        if (ids.size > 0) await seat.omitEntries(targetConv, [...ids], seat.own);
+      }
       for (const { data, wake } of items) {
         const notify = retryNotifies.get(data.id);
         await seat.admitSaid(conv, data, { passive: !wake, requestId: `retry:${crypto.randomUUID()}`, ...(notify !== undefined ? { notify } : {}), standalone: true });
@@ -1546,9 +1610,13 @@ class StandingRecord implements SessionRecord {
     const state = stateOf(held.seat);
     let id: string = crypto.randomUUID();
     let recorded = false;
+    let activeConv: ConversationId | undefined;
+    let migratedSubIds: SubmissionId[] = [];
+    let migratedPlaced: { data: SaidData }[] = [];
     try {
       const seat = held.seat;
       const conversation = await this.#ensureConversation(seat);
+      activeConv = conversation;
       const all = await this.#stretches(seat);
       const existingWorking = start.resume === true ? all.findLast((one) => (one.status === "working" || one.status === "cut") && !state.live.has(one.id)) : undefined;
       if (existingWorking !== undefined) {
@@ -1705,12 +1773,48 @@ class StandingRecord implements SessionRecord {
       }
 
       const { base, replayed } = lineRule(ended, places, byId);
-      // Pre-load conversations for `base` and `replayed` (may span multiple conversations after forks).
+      const indexConvs = Array.isArray(indexSnap?.["conversations"])
+        ? indexSnap["conversations"].filter((cid): cid is number => typeof cid === "number")
+        : [];
+      // Pre-load conversations for `base`, its entire ancestor cover, and `replayed` (may span multiple conversations after forks or legacy pre-patch carries without `conversation`).
       const neededConvs = new Set<number>([conversation as number]);
-      if (base?.conversation !== undefined) neededConvs.add(base.conversation);
-      for (const one of replayed) if (one.conversation !== undefined) neededConvs.add(one.conversation);
+      let needsAllConvs = false;
+      const collectConv = (s: StoredStretch | undefined): void => {
+        if (s === undefined) return;
+        if (s.conversation !== undefined) neededConvs.add(s.conversation);
+        else needsAllConvs = true;
+      };
+      if (base !== undefined) {
+        const covered = coverOf(base, byId);
+        if (covered !== undefined) {
+          for (const cid of covered) collectConv(byId.get(cid));
+        } else {
+          collectConv(base);
+        }
+      }
+      for (const one of replayed) collectConv(one);
+      if (needsAllConvs) {
+        for (const cid of indexConvs) neededConvs.add(cid);
+      }
       for (const cid of neededConvs) await loadEntries(cid as ConversationId);
-      const entriesOfStretch = (s: StoredStretch): readonly EntryRecord[] => entriesByConv.get(s.conversation ?? (conversation as number)) ?? entries;
+
+      // Resolve the conversation holding a stretch: explicit `s.conversation`, else (for legacy carried stretches with `conversation === undefined`) the loaded conversation actually holding `s.last`, preferring `conversation` then `indexConvs` (with `C_orig` first).
+      const convOfStretch = (s: StoredStretch): ConversationId => {
+        if (s.conversation !== undefined) return s.conversation as ConversationId;
+        if (s.last !== undefined) {
+          if (entries.some((e) => (e.id as number) === s.last)) return conversation;
+          for (const cid of indexConvs) {
+            const list = entriesByConv.get(cid);
+            if (list !== undefined && list.some((e) => (e.id as number) === s.last)) return cid as ConversationId;
+          }
+          for (const cid of indexConvs) {
+            const list = entriesByConv.get(cid);
+            if (list !== undefined && list.some((e) => (e.id as number) > s.from && (e.id as number) <= s.last!)) return cid as ConversationId;
+          }
+        }
+        return (indexConvs[0] ?? (conversation as number)) as ConversationId;
+      };
+      const entriesOfStretch = (s: StoredStretch): readonly EntryRecord[] => entriesByConv.get(convOfStretch(s) as number) ?? entries;
 
       // Items stretches took at work: pre-patch `rph.inbox` records where present, else `rph.said` entries carry them.
       const takenAtWork = new Map<string, StoredItem>();
@@ -1728,7 +1832,7 @@ class StandingRecord implements SessionRecord {
         }
       }
       // Check whether `base` is an earlier-build (`rph.view`) stretch.
-      const baseConv = (base?.conversation ?? (conversation as number)) as ConversationId;
+      const baseConv = base !== undefined ? convOfStretch(base) : conversation;
       const queuedNow = await seat.queuedSaid(conversation, seat.own);
       for (const one of queuedNow) {
         if (!takenAtWork.has(one.data.id)) takenAtWork.set(one.data.id, inboxItemOf(one.data));
@@ -1750,6 +1854,10 @@ class StandingRecord implements SessionRecord {
           break;
         }
       }
+      if (isEarlierBuild) {
+        // Ensure every recorded conversation of this session is loaded so `seat.byReference` resolves cross-conversation references cleanly (auto-heals 1.2.2.4.11 forked sessions).
+        for (const cid of indexConvs) await loadEntries(cid as ConversationId);
+      }
 
       // Build `Work` helper (for `replayed` messages and legacy `rph.view` carry).
       const laidAt = new Map<string, Item[]>();
@@ -1762,8 +1870,9 @@ class StandingRecord implements SessionRecord {
         if (at.givenBack === true || !range.some((entry) => entry.kind === "pi.assistant" || entry.kind === ResetEntry.kind)) continue;
         const end = range.at(-1);
         if (end !== undefined) {
-          const h = await this.#conversation(seat, (at.conversation ?? (conversation as number)) as ConversationId);
-          laidAt.set(at.id, workItems(await h.context(seat.own, { at: end.id }), await seat.callsUnderWay((at.conversation ?? (conversation as number)) as ConversationId, seat.own), start.inbox));
+          const atConv = convOfStretch(at);
+          const h = await this.#conversation(seat, atConv);
+          laidAt.set(at.id, workItems(await h.context(seat.own, { at: end.id }), await seat.callsUnderWay(atConv, seat.own), start.inbox));
         }
         break;
       }
@@ -1793,15 +1902,18 @@ class StandingRecord implements SessionRecord {
         replayed.length === 0 &&
         (latestOnCurrentBeforeLive === base.last || latestOnBase === base.last || (latestModelBeforeLive > 0 && latestModelBeforeLive === latestModelAtBase));
       const freshSessionEmpty = base === undefined && replayed.length === 0 && beforeLiveModel.length === 0;
-      const needsFork = !isEarlierBuild && !baseIsTip && !freshSessionEmpty;
+      // Never suppress forking on `isEarlierBuild`: if `conversation` holds entries past `base`'s end (or `baseConv !== conversation` or `replayed.length > 0`), fork cleanly so earlier stretches and other branches are never clobbered in place.
+      const needsFork = !baseIsTip && !freshSessionEmpty;
 
       let targetConv: ConversationId = conversation;
       let migratedLive = false;
       const replayedDrafts: { stretch: string; turn: string; scene?: string; messages: Message[] }[] = [];
-      for (const one of replayed) {
-        const ownItems = work.own(one);
-        if (ownItems.length > 0) {
-          replayedDrafts.push({ stretch: one.id, turn: one.turn, ...(one.scene !== undefined ? { scene: one.scene } : {}), messages: seat.byReference(entriesOfStretch(one), ownItems) });
+      if (!isEarlierBuild) {
+        for (const one of replayed) {
+          const ownItems = work.own(one);
+          if (ownItems.length > 0) {
+            replayedDrafts.push({ stretch: one.id, turn: one.turn, ...(one.scene !== undefined ? { scene: one.scene } : {}), messages: seat.byReference(entriesByConv, ownItems) });
+          }
         }
       }
 
@@ -1830,6 +1942,7 @@ class StandingRecord implements SessionRecord {
           return created.id;
         }, seat.own);
 
+        activeConv = targetConv;
         stateOf(seat).keys.set(targetConv, this.key);
 
         // Migrate any live waking `rph.said` generation + queued `rph.said` off `conversation` onto the forked/fresh conversation cleanly.
@@ -1879,7 +1992,9 @@ class StandingRecord implements SessionRecord {
 
         for (const one of placedToMove) {
           if (one.notify !== undefined) {
-            await seat.admitSaid(targetConv, one.data, { passive: true, requestId: `fork:${crypto.randomUUID()}`, notify: one.notify, standalone: true });
+            const admitted = await seat.admitSaid(targetConv, one.data, { passive: true, requestId: `fork:${crypto.randomUUID()}`, notify: one.notify, standalone: true });
+            migratedSubIds.push(admitted.id);
+            migratedPlaced.push({ data: one.data });
           }
         }
         for (const one of queuedToMove) {
@@ -1931,8 +2046,8 @@ class StandingRecord implements SessionRecord {
       if (isEarlierBuild) {
         const items = [...(base !== undefined ? work.of(base) : []), ...replayed.flatMap((one) => work.own(one))];
         holding = new Set(items.flatMap((item) => ("e" in item ? [item.e] : [])));
-        const view = seat.byReference(entries, items);
-        loop = await seat.loop(targetConv, start.resume === true ? { fresh: false } : { fresh: true, view }, seat.own, start.about, start.inbox);
+        const view = seat.byReference(entriesByConv, items);
+        loop = await seat.loop(targetConv, start.resume === true ? { fresh: false } : { fresh: true, view, carry: true }, seat.own, start.about, start.inbox);
       } else if (!migratedLive && liveNow !== undefined) {
         // Staying on tip with a waking `liveNow` already placed at `liveNow.first`: read context strictly up to `fromEntry` (`liveNow.first - 1`, falling back to `base.last` if `fromEntry` is 0) so recovery entries committed after `base.last` (such as a cut stretch's late `pi.tool-result`) are included while `liveNow`'s raw `rph.said` is not duplicated before the formatted inbox input.
         const targetHandle = await this.#conversation(seat, targetConv);
@@ -1976,12 +2091,20 @@ class StandingRecord implements SessionRecord {
       this.#conversations.set(id, targetConv);
       const replayedIds = new Set(replayed.map((one) => one.id));
       const pendingHand = this.#index(await seat.harness.snapshot(INDEX, this.key, seat.own)).hand;
+      const sinceBase = ((): StoredStretch | undefined => {
+        const seen = new Set<string>();
+        for (let at = base; at !== undefined && !seen.has(at.id); at = at.base !== undefined ? byId.get(at.base) : undefined) {
+          seen.add(at.id);
+          if (at.turn !== "" && places.has(at.turn)) return at;
+        }
+        return base !== undefined && base.turn !== "" ? base : undefined;
+      })();
       return {
         record: stretchRecord(record),
         loop,
         loops: seat.teamLoops(this.session),
         ...(window !== undefined ? { window } : {}),
-        ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
+        ...(sinceBase !== undefined ? { since: sinceBase.turn, sinceAt: sinceBase.began } : base !== undefined ? { sinceAt: base.began } : {}),
         first: base === undefined && replayed.length === 0,
         held: heldOf(base, replayed, byId, (one) => {
           if (replayedIds.has(one.id)) return true;
@@ -1995,8 +2118,33 @@ class StandingRecord implements SessionRecord {
         ...(migratedFromBase.length > 0 ? { migratedItems: migratedFromBase } : {}),
       };
     } catch (error) {
-      // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
-      if (recorded) await this.#ended(held.seat, id, "failed", undefined).catch((failure: unknown) => this.#log.warn("A standing session's stretch that could not begin could not be ended; its seat's next open ends it.", { session: this.session, stretch: id, error: failure instanceof Error ? failure.message : String(failure) }));
+      // A stretch recorded that cannot begin ends failed, signaling `SAID_UPDATE(failed, why)` before aborting any parked generation so callers receive the real failure reason rather than `"it was stopped"`.
+      const why = error instanceof Error ? error.message : String(error);
+      if (migratedSubIds.length > 0 && activeConv !== undefined) {
+        await held.seat.settleSaidSubmissions(migratedSubIds, "failed", { words: "", ...(recorded ? { stretch: id } : {}), why, back: true }).catch(() => undefined);
+        for (const subId of migratedSubIds) await held.seat.withdraw(subId).catch(() => undefined);
+        for (const one of migratedPlaced) {
+          await held.seat.admitSaid(activeConv, one.data, { passive: true, requestId: `back:${crypto.randomUUID()}`, standalone: true }).catch(() => undefined);
+        }
+      }
+      if (recorded) {
+        await this.#ended(held.seat, id, "failed", { usage: emptyUsage(), words: "", error: why }).catch((failure: unknown) => this.#log.warn("A standing session's stretch that could not begin could not be ended; its seat's next open ends it.", { session: this.session, stretch: id, error: failure instanceof Error ? failure.message : String(failure) }));
+      } else if (activeConv !== undefined) {
+        const live = await held.seat.liveGeneration(activeConv, held.seat.own).catch(() => undefined);
+        if (live !== undefined) {
+          const placed = await held.seat.placedSaidOf(activeConv, live.inputs, held.seat.own).catch(() => []);
+          await held.seat.settleSaidSubmissions(live.inputs, "failed", { words: "", why, back: true }).catch(() => undefined);
+          await held.seat.harness.abortTask(live.taskId, held.seat.own).catch(() => undefined);
+          await held.seat.harness.waitForTask(live.taskId, held.seat.own).catch(() => undefined);
+          if (placed.length > 0) {
+            const existing = await held.seat.queuedSaid(activeConv, held.seat.own).catch(() => []);
+            for (const one of existing) await held.seat.withdraw(one.submissionId).catch(() => undefined);
+            await held.seat.omitEntries(activeConv, placed.map((one) => one.entryId), held.seat.own).catch(() => undefined);
+            for (const one of placed) await held.seat.admitSaid(activeConv, one.data, { passive: true, requestId: `back:${crypto.randomUUID()}`, standalone: true }).catch(() => undefined);
+            for (const one of existing) await held.seat.admitSaid(activeConv, one.data, { passive: !one.data.wake, requestId: `requeue:${crypto.randomUUID()}`, standalone: true }).catch(() => undefined);
+          }
+        }
+      }
       state.live.delete(id);
       held.release();
       throw error;
@@ -2221,9 +2369,17 @@ class StandingRecord implements SessionRecord {
       }
       if (!laid || end?.givenBack === true) await this.#givingBack(tx, stretch, existing, stored);
     }, seat.own);
-    // When a stretch ended before any input was laid (and the caller did not opt to handle retry itself), abort any unrun live generation and return its placed `rph.said` entries passively to Pi's inbox.
+    // When a stretch ended before any input was laid (and the caller did not opt to handle retry itself), signal `SAID_UPDATE` with its real status/error BEFORE aborting any unrun live generation, then return its placed `rph.said` entries passively to Pi's inbox.
     if ((!laid || end?.givenBack === true) && end?.keepLive !== true && live !== undefined) {
       const placed = await seat.placedSaidOf(conversation, live.inputs, seat.own);
+      if (status === "failed" || status === "limit" || status === "stopped") {
+        await seat.settleSaidSubmissions(live.inputs, status, {
+          words: end?.words ?? "",
+          stretch,
+          ...(end?.error !== undefined && end.error !== "" ? { why: end.error } : {}),
+          back: true,
+        });
+      }
       await seat.harness.abortTask(live.taskId, seat.own);
       await seat.harness.waitForTask(live.taskId, seat.own);
       if (placed.length > 0) {
@@ -2372,7 +2528,7 @@ function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | 
 }
 
 function stretchRecord(stored: StoredStretch): StretchRecord {
-  const { from: _from, last: _last, conversation: _conversation, opening: _opening, handed: _handed, fired: _fired, givenBack: _givenBack, ...record } = stored;
+  const { from: _from, last: _last, conversation: _conversation, opening: _opening, handed: _handed, fired: _fired, givenBack: _givenBack, handoff: _handoff, ...record } = stored;
   return record;
 }
 
@@ -2448,6 +2604,7 @@ async function buildPastPieces(input: {
   const segments: RawSegment[] = [];
 
   for (const stretch of ended) {
+    if (stretch.handoff === true) continue;
     const relaidEntry = relaidByStretch.get(stretch.id);
     let ownEntryIds: Set<number>;
     let original: Message[] = [];
@@ -2617,28 +2774,73 @@ function wordsOf(message: Message): string {
 }
 
 /**
+ * Effective line position of a stretch: its turn's place on `places` when `stretch.turn !== ""`,
+ * else (for an off-turn or housekeeping stretch with `turn === ""`) the place of its nearest
+ * on-line turn ancestor along `base` so post-turn off-turn stretches stay ordered at the tip
+ * where they ran instead of sorting before Turn 1 (`-1`); `-1` only when no on-line turn ancestor
+ * exists (truly before any turn).
+ */
+export function effectivePlace(
+  stretch: Pick<StoredStretch, "id" | "turn" | "base">,
+  places: ReadonlyMap<string, number>,
+  byId: ReadonlyMap<string, Pick<StoredStretch, "id" | "turn" | "base">>,
+): number | undefined {
+  if (stretch.turn !== "") return places.get(stretch.turn);
+  if (!places.has("")) return undefined;
+  const seen = new Set<string>([stretch.id]);
+  let at = stretch.base !== undefined ? byId.get(stretch.base) : undefined;
+  while (at !== undefined && !seen.has(at.id)) {
+    seen.add(at.id);
+    if (at.turn !== "") {
+      const p = places.get(at.turn);
+      if (p !== undefined) return p;
+    }
+    at = at.base !== undefined ? byId.get(at.base) : undefined;
+  }
+  return places.get("");
+}
+
+/**
  * The line rule: of the ended stretches whose turn stands on the line (`places`), in the line's order
- * and then as they began, the start is the last whose work stands whole on the line (`coverOf`); every
- * other one on the line is laid after it by its own work, in that order. None where none stands.
+ * and then as they began, the start is the last whose live context stands whole on the line
+ * (`requiredCoverOf`, stopping at any `handoff` reset checkpoint); every other one on the line not
+ * superseded by its full cover (`coverOf`) is laid after it by its own work, in that order. None
+ * where none stands.
  */
 export function lineRule(ended: readonly StoredStretch[], places: ReadonlyMap<string, number>, byId: ReadonlyMap<string, StoredStretch>): { base?: StoredStretch; replayed: StoredStretch[] } {
   const on = ended
     .filter((stretch) => stretch.givenBack !== true)
-    .map((stretch, at) => ({ stretch, at, place: places.get(stretch.turn) }))
+    .map((stretch, at) => ({ stretch, at, place: effectivePlace(stretch, places, byId) }))
     .filter((one): one is { stretch: StoredStretch; at: number; place: number } => one.place !== undefined)
     .sort((a, b) => a.place - b.place || a.stretch.began - b.stretch.began || a.at - b.at)
     .map(({ stretch }) => stretch);
   const onLine = new Set(on.map((stretch) => stretch.id));
   for (let at = on.length - 1; at >= 0; at -= 1) {
     const candidate = on[at]!;
+    const required = requiredCoverOf(candidate, byId);
     const cover = coverOf(candidate, byId);
-    if (cover === undefined || ![...cover].every((id) => onLine.has(id))) continue;
+    if (required === undefined || cover === undefined || ![...required].every((id) => onLine.has(id))) continue;
     return { base: candidate, replayed: on.filter((stretch) => !cover.has(stretch.id)) };
   }
   return { replayed: on };
 }
 
-/** The stretches a stretch's work holds: itself, those it laid after its start, and its base's, back to the first; none where one of them is not recorded. */
+/** The stretches whose live context `stretch` actually depends on: walks `base` and `replayed`, stopping at any `handoff: true` reset checkpoint (which starts a fresh `pi.reset` head independent of earlier turns). */
+function requiredCoverOf(stretch: StoredStretch, byId: ReadonlyMap<string, StoredStretch>): Set<string> | undefined {
+  const required = new Set<string>();
+  let at: StoredStretch | undefined = stretch;
+  while (at !== undefined) {
+    if (required.has(at.id)) return undefined;
+    required.add(at.id);
+    if (at.handoff === true) return required;
+    for (const id of at.replayed) required.add(id);
+    if (at.base === undefined) return required;
+    at = byId.get(at.base);
+  }
+  return undefined;
+}
+
+/** The stretches a stretch's work holds or supersedes: itself, those it laid after its start, and its base's, back to the first; none where one of them is not recorded. */
 function coverOf(stretch: StoredStretch, byId: ReadonlyMap<string, StoredStretch>): Set<string> | undefined {
   const cover = new Set<string>();
   let at: StoredStretch | undefined = stretch;

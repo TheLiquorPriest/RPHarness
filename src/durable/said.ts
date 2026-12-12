@@ -410,11 +410,31 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
         const sig = await runtime.readSignal(SubmissionSettled, keys[i]!, phaseContext);
         if (sig?.kind !== "value") continue;
         // Re-check `SAID_UPDATE` after `SubmissionSettled` arrived (in case a retry/status update committed right before abort).
-        const upd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
-        if (upd?.kind === "value" && upd.value.action === "retry") {
-          keys[i] = upd.value.nextKey;
-          if (upd.value.nextConversation !== undefined) conversations[i] = upd.value.nextConversation as ConversationId;
-          // Check whether the retried submission already settled too.
+        const startKey = keys[i]!;
+        let handled = false;
+        for (let hops = 0; hops < 8; hops += 1) {
+          const upd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
+          if (upd?.kind === "value" && upd.value.action === "retry") {
+            keys[i] = upd.value.nextKey;
+            if (upd.value.nextConversation !== undefined) conversations[i] = upd.value.nextConversation as ConversationId;
+            continue;
+          }
+          if (upd?.kind === "value" && upd.value.action === "status") {
+            answers[String(i)] = {
+              by: target.key,
+              stretch: upd.value.stretch ?? "",
+              status: upd.value.status,
+              words: upd.value.words,
+              ...(upd.value.why !== undefined && upd.value.why !== "" ? { why: upd.value.why } : {}),
+              ...(upd.value.back === true ? { back: true as const } : {}),
+            };
+            handled = true;
+          }
+          break;
+        }
+        if (handled) continue;
+        if (keys[i] !== startKey) {
+          // Followed a retry hop; check whether the retried submission already settled too.
           const retrySig = await runtime.readSignal(SubmissionSettled, keys[i]!, phaseContext);
           if (retrySig?.kind !== "value") continue;
           const retryUpd = await runtime.readSignal(SAID_UPDATE, keys[i]!, phaseContext);
@@ -430,17 +450,6 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
             continue;
           }
           answers[String(i)] = await settledAnswerOf(runtime, target, conversations[i]!, retrySig.value, phaseContext);
-          continue;
-        }
-        if (upd?.kind === "value" && upd.value.action === "status") {
-          answers[String(i)] = {
-            by: target.key,
-            stretch: upd.value.stretch ?? "",
-            status: upd.value.status,
-            words: upd.value.words,
-            ...(upd.value.why !== undefined && upd.value.why !== "" ? { why: upd.value.why } : {}),
-            ...(upd.value.back === true ? { back: true as const } : {}),
-          };
           continue;
         }
         answers[String(i)] = await settledAnswerOf(runtime, target, conversations[i]!, sig.value, phaseContext);

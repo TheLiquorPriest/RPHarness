@@ -9,7 +9,9 @@ import { expect, test } from "bun:test";
 import type { AgentRef, SharedWindowView } from "../../src/contract";
 import { movesOf } from "../../src/files/moved";
 import { ReplyDraft } from "../../src/reply/draft";
-import { windowReader } from "../../src/windows";
+import { carryTurnWindows, openWindows, windowReader } from "../../src/windows";
+import { RunTrace } from "../../src/loop";
+import { FakeClock, TraceRecorder } from "../loop/support";
 import type { WindowAnswer } from "../../src/windows/api";
 import { AUTHOR, folder, GM, lineOf, MARA, PLACES, ROOK, SCOUT, SESSION, windows } from "./support";
 
@@ -323,4 +325,117 @@ test("a window made weighty keeps that in its record, for a piece woken through 
   const made = (window: string) => JSON.parse(f.held.get(`${TURN}windows/${window}/record.jsonl`)!.trim().split("\n")[0]!) as Record<string, unknown>;
   expect([made("duel").op, made("duel").weighty]).toEqual(["made", true]);
   expect(Object.hasOwn(made("camp"), "weighty")).toBe(false);
+});
+
+test("1.2.2.4.12: SharedWindows.write honors writeGranted from windowRight on non-reply windows (outline, plot, sandbox)", async () => {
+  const f = folder();
+  const scope = { user: "u1", chat: "c1", session: "s1", turn: "t1" };
+  const trace = new RunTrace(new TraceRecorder(), scope, "run-t1", new FakeClock());
+  const rights = new Map<string, "read" | "write" | "open">([
+    ["outline", "write"],
+    ["sandbox", "write"],
+    ["plot", "read"],
+  ]);
+  const shared = openWindows({
+    files: f.files,
+    scope,
+    turn: PLACES("t1").turn,
+    places: async () => PLACES("t1"),
+    line: lineOf(() => ["t1"]),
+    trace,
+    track: f.track,
+    log: { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined },
+    windowRight: async (_agent, name) => rights.get(name),
+  });
+
+  // ROOK is listed only as a reader on `outline`, `sandbox`, and `plot`.
+  rights.set("outline", "open");
+  rights.set("sandbox", "open");
+  rights.set("plot", "open");
+  ok(await shared.make(GM, "outline", { life: "turn", members: [{ who: "@character:c-2", as: "reader" }], parts: [{ name: "beats", text: "Opening beats." }] }));
+  ok(await shared.make(GM, "sandbox", { life: "turn", members: [{ who: "@character:c-2", as: "reader" }], parts: [{ name: "scratch", text: "Draft notes." }] }));
+  ok(await shared.make(GM, "plot", { life: "scene", members: [{ who: "@character:c-2", as: "reader" }], parts: [{ name: "arc", text: "Act one." }] }));
+
+  // Grant `write` on `outline` and `sandbox`, keep `read` on `plot`.
+  rights.set("outline", "write");
+  rights.set("sandbox", "write");
+  rights.set("plot", "read");
+
+  const editedOutline = ok(await shared.write(ROOK, "outline", "beats", { old: "Opening", new: "Revised", all: false }));
+  expect(editedOutline.parts[0]?.versions.at(-1)?.text).toBe("Revised beats.");
+  const editedSandbox = ok(await shared.write(ROOK, "sandbox", "scratch", { text: "Updated scratch." }));
+  expect(editedSandbox.parts[0]?.versions.at(-1)?.text).toBe("Updated scratch.");
+  // `read` right still refuses writes on `plot`.
+  expect(await shared.write(ROOK, "plot", "arc", { text: "Blocked." })).toMatchObject({ refused: "not_writer" });
+});
+
+test("1.2.2.4.12: carryTurnWindows carries scene-life campfire windows alongside turn windows and excludes post-reply versions and conversation lines", async () => {
+  const f = folder();
+  const clock = new FakeClock(1_000);
+  const scope1 = { user: "u1", chat: "c1", session: "s1", turn: "t1" };
+  const scope2 = { user: "u1", chat: "c1", session: "s1", turn: "t2" };
+  const filesWithPlaces = {
+    ...f.files,
+    places: async (s: { turn?: string }) => PLACES(s.turn ?? "t1"),
+  };
+  let activeLine = ["t1"];
+  const trace1 = new RunTrace(new TraceRecorder(), scope1, "run-t1", clock);
+  const shared1 = openWindows({
+    files: filesWithPlaces,
+    scope: scope1,
+    turn: PLACES("t1").turn,
+    places: async () => PLACES("t1"),
+    line: lineOf(() => activeLine),
+    trace: trace1,
+    track: f.track,
+    log: { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined },
+  });
+
+  // Pre-reply writes at t=1000..1020 on both `outline` (turn) and `campfire` (scene).
+  ok(await shared1.make(GM, "outline", { life: "turn", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "beats", text: "Pre-reply beats." }] }));
+  clock.advance(10);
+  await shared1.say(MARA, "outline", "Pre-reply outline note.");
+  clock.advance(10);
+  ok(await shared1.make(GM, "campfire", { life: "scene", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "fire", text: "Pre-reply embers." }] }));
+  clock.advance(10);
+  await shared1.say(MARA, "campfire", "Pre-reply campfire line.");
+  await f.settled();
+
+  const releaseAt = clock.now();
+  const watermarks = shared1.turnWatermarks?.() ?? {};
+  expect(watermarks["outline"]).toBeGreaterThanOrEqual(1);
+  expect(watermarks["campfire"]).toBeGreaterThanOrEqual(1);
+
+  // Post-reply writes at t=releaseAt+50 on both windows (must be excluded by carry).
+  clock.advance(50);
+  ok(await shared1.write(GM, "outline", "beats", { text: "Post-reply outline mutation." }));
+  await shared1.say(GM, "outline", "Post-reply outline chatter.");
+  ok(await shared1.write(GM, "campfire", "fire", { text: "Post-reply campfire mutation." }));
+  await shared1.say(GM, "campfire", "Post-reply campfire chatter.");
+  await f.settled();
+
+  // Carry as of release onto `t2`, then swipe `t1` off line (`activeLine = ["t2"]`).
+  const res = await carryTurnWindows(filesWithPlaces, scope1, scope2, { asOf: "release" }, { at: releaseAt, windows: watermarks });
+  expect(res.carried.sort()).toEqual(["campfire", "outline"]);
+  expect(res.skipped).toEqual([]);
+
+  activeLine = ["t2"];
+  const read = windowReader({ files: filesWithPlaces, places: async (s) => PLACES(s.turn ?? "t2"), line: () => lineOf(() => activeLine) });
+
+  const carriedOutline = await read(scope2, "outline");
+  expect(carriedOutline?.parts[0]?.versions.map((v) => v.text)).toEqual(["Pre-reply beats."]);
+  expect(carriedOutline?.conversation.map((c) => c.text)).toEqual(["Pre-reply outline note."]);
+
+  const carriedCampfire = await read(scope2, "campfire");
+  expect(carriedCampfire?.parts[0]?.versions.map((v) => v.text)).toEqual(["Pre-reply embers."]);
+  expect(carriedCampfire?.conversation.map((c) => c.text)).toEqual(["Pre-reply campfire line."]);
+
+  // Also test explicit `{ at: releaseAt }` timestamp cutoff onto `t2b` without watermarks.
+  const scope2b = { user: "u1", chat: "c1", session: "s1", turn: "t2b" };
+  const resAt = await carryTurnWindows(filesWithPlaces, scope1, scope2b, { asOf: { at: releaseAt } });
+  expect(resAt.carried.sort()).toEqual(["campfire", "outline"]);
+  activeLine = ["t2b"];
+  const carriedCampfireAt = await read(scope2b, "campfire");
+  expect(carriedCampfireAt?.parts[0]?.versions.map((v) => v.text)).toEqual(["Pre-reply embers."]);
+  expect(carriedCampfireAt?.conversation.map((c) => c.text)).toEqual(["Pre-reply campfire line."]);
 });

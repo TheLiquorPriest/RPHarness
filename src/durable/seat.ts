@@ -1042,7 +1042,7 @@ export class Seat {
    * leave it to be taken up (a turn's, a piece's, a talk's, a job's first agent's); kept, so a host
    * is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
     let view: Message[];
     let left: Message[] = [];
     let begin: Begin;
@@ -1051,7 +1051,7 @@ export class Seat {
     if (start.fresh) {
       const raw = [...(start.view ?? [])];
       const now = start.view !== undefined ? await (await this.#conversation(conversation, context)).context(context) : undefined;
-      if (now !== undefined && earlier(now)) {
+      if (now !== undefined && (start.carry === true || earlier(now))) {
         view = everyResult(raw);
         begin = { from: "carry-view", work: raw };
       } else {
@@ -1118,12 +1118,20 @@ export class Seat {
   }
 
   /**
-   * The messages of `items`, read from `entries` of one conversation (`entriesOf`), each an entry's
-   * message by its place (an earlier build's record of a standing session's stretch). An item whose
-   * entry is not among `entries` fails with its place, since entries are never removed.
+   * The messages of `items`, read from `entries` of one or more conversations (`entriesOf` or a
+   * conversation-keyed map of entries), each an entry's message by its place (an earlier build's
+   * record of a standing session's stretch, or stretches spanning forked conversations). An item
+   * whose entry is not among `entries` fails with its place, since entries are never removed.
    */
-  byReference(entries: readonly EntryRecord[], items: readonly Item[]): Message[] {
-    const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
+  byReference(entries: readonly EntryRecord[] | ReadonlyMap<number, readonly EntryRecord[]>, items: readonly Item[]): Message[] {
+    const byId = new Map<number, EntryRecord>();
+    if (entries instanceof Map) {
+      for (const list of entries.values()) {
+        for (const entry of list) byId.set(entry.id as number, entry);
+      }
+    } else {
+      for (const entry of entries as readonly EntryRecord[]) byId.set(entry.id as number, entry);
+    }
     // An answer stopped before anything of it came, which a record written before the runner settled its work may name, is no part of the work.
     return items.flatMap((item) => {
       if ("m" in item) return isEmptyAnswer(item.m) ? [] : [item.m];

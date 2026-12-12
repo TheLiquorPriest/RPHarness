@@ -33,12 +33,13 @@ export function isWindowName(name: string): boolean {
 }
 
 /**
- * Whether `name` is a turn-owned shared window eligible for cross-turn reading (4.51) and
+ * Whether `name` is a carryable shared window eligible for cross-turn reading (4.51) and
  * cross-turn carry (`WindowsApi.carry`, RPE 4.75): `outline`, `play` and anything nested under
- * `play/`, `sandbox`, and `told`. Explicitly NEVER `reply` (nor anything under `reply/`).
+ * `play/`, `sandbox`, `told`, and `campfire` (and anything nested under `campfire/`).
+ * Explicitly NEVER `reply` (nor anything under `reply/`).
  */
 export function isCarryableTurnWindow(name: string): boolean {
-  return name === "outline" || name === "sandbox" || name === "told" || name === "play" || name.startsWith("play/");
+  return name === "outline" || name === "sandbox" || name === "told" || name === "play" || name.startsWith("play/") || name === "campfire" || name.startsWith("campfire/");
 }
 
 /** Who did a thing, as a window's lines and views name them: a session's or a lead's key, else a helper's handle. */
@@ -390,11 +391,12 @@ function matchesCarryFilter(name: string, filter: readonly string[] | undefined)
 }
 
 /**
- * Carries turn-owned shared windows (`outline`, `play/<name>` with everything inside it,
- * `sandbox`, `told`; never `reply`) from `from.turn` onto `to.turn` as they stood at
- * `options.asOf` (default `"release"` using `releaseWindows` watermarks captured when
- * `from.turn`'s reply went out), rewriting `turn` on copied lines to `to.turn` so they remain
- * on-line even if `from.turn` is later swiped, while leaving `from.turn`'s own copies intact.
+ * Carries eligible turn-owned (`outline`, `play/<name>` with everything inside it, `sandbox`, `told`,
+ * `campfire/*`) and scene-owned (`campfire`, or scene-life windows requested in `options.names`; never
+ * `reply`) shared windows from `from.turn` onto `to.turn` as they stood at `options.asOf` (default
+ * `"release"` using `release` watermarks/timestamps captured when `from.turn`'s reply went out),
+ * rewriting `turn` on copied lines to `to.turn` so they remain on-line even if `from.turn` is later
+ * swiped, while leaving `from.turn`'s own copies intact.
  */
 export async function carryTurnWindows(
   files: Pick<FilesPort, "find" | "read" | "write" | "places">,
@@ -410,29 +412,63 @@ export async function carryTurnWindows(
   if (fromPlaces.turn === undefined || toPlaces.turn === undefined) return { carried, skipped };
 
   const filter = options.names;
+  const isReplyName = (name: string): boolean => name === REPLY || name.startsWith(`${REPLY}/`);
+  const scanWindowNames = async (base: string): Promise<string[]> => {
+    const found = await files.find(from, { by: "glob", pattern: `**/${RECORD}`, path: base, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
+    if (found?.status !== "found") return [];
+    return found.hits
+      .flatMap((hit) => {
+        if (!hit.path.startsWith(base)) return [];
+        const name = hit.path.slice(base.length, -`/${RECORD}`.length);
+        return isWindowName(name) ? [name] : [];
+      })
+      .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+  };
+
+  const fromTurnBase = `${fromPlaces.turn}windows/`;
+  const toTurnBase = `${toPlaces.turn}windows/`;
+  const fromSceneBase = fromPlaces.session !== "" ? `${fromPlaces.session}windows/` : undefined;
+  const toSceneBase = toPlaces.session !== "" ? `${toPlaces.session}windows/` : undefined;
+
+  const [turnNames, sceneNames] = await Promise.all([
+    scanWindowNames(fromTurnBase),
+    fromSceneBase !== undefined && toSceneBase !== undefined ? scanWindowNames(fromSceneBase) : Promise.resolve([]),
+  ]);
+  const sceneNameSet = new Set(sceneNames);
+
   if (filter !== undefined) {
     for (const wanted of filter) {
-      if (!isCarryableTurnWindow(wanted) && !skipped.includes(wanted)) skipped.push(wanted);
+      const inScene = !isReplyName(wanted) && sceneNames.some((s) => s === wanted || s.startsWith(`${wanted}/`));
+      if (isReplyName(wanted) || (!isCarryableTurnWindow(wanted) && !inScene)) {
+        if (!skipped.includes(wanted)) skipped.push(wanted);
+      }
     }
   }
 
-  const fromBase = `${fromPlaces.turn}windows/`;
-  const toBase = `${toPlaces.turn}windows/`;
-  const found = await files.find(from, { by: "glob", pattern: `**/${RECORD}`, path: fromBase, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
-  if (found?.status !== "found") return { carried, skipped };
-
-  const names = found.hits
-    .flatMap((hit) => {
-      if (!hit.path.startsWith(fromBase)) return [];
-      const name = hit.path.slice(fromBase.length, -`/${RECORD}`.length);
-      return isWindowName(name) ? [name] : [];
-    })
-    .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
-
   const asOf = options.asOf ?? "release";
   const rewrite = <T extends Line>(line: T): T => ({ ...line, turn: to.turn });
+  const keepLineFor = (name: string, life: "turn" | "scene"): ((line: Line) => boolean) => {
+    if (asOf === "latest") return () => true;
+    if (typeof asOf === "object") {
+      const cutoff = asOf.at;
+      return (line) => line.at <= cutoff;
+    }
+    if (release?.windows !== undefined && Object.prototype.hasOwnProperty.call(release.windows, name)) {
+      const watermark = release.windows[name]!;
+      return (line) => line.n <= watermark;
+    }
+    if (life === "turn" && release?.windows !== undefined) {
+      return () => false;
+    }
+    if (release !== undefined) {
+      const cutoff = release.at;
+      return (line) => line.at <= cutoff;
+    }
+    return () => true;
+  };
+  const serialize = (lines: readonly object[]): string => `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
 
-  for (const name of names) {
+  for (const name of turnNames) {
     if (!isCarryableTurnWindow(name)) {
       if (filter === undefined && name === REPLY) continue;
       if (!skipped.includes(name)) skipped.push(name);
@@ -440,30 +476,16 @@ export async function carryTurnWindows(
     }
     if (!matchesCarryFilter(name, filter)) continue;
 
-    const toFolder = `${toBase}${name}/`;
+    const toFolder = `${toTurnBase}${name}/`;
     const existing = await load(files, to, toFolder);
     if (existing.records.some((record) => record.op === "made")) {
       if (!skipped.includes(name)) skipped.push(name);
       continue;
     }
 
-    const fromFolder = `${fromBase}${name}/`;
+    const fromFolder = `${fromTurnBase}${name}/`;
     const raw = await load(files, from, fromFolder);
-    let keepLine: (line: Line) => boolean;
-    if (asOf === "latest") {
-      keepLine = () => true;
-    } else if (typeof asOf === "object") {
-      const cutoff = asOf.at;
-      keepLine = (line) => line.at <= cutoff;
-    } else if (release?.windows !== undefined) {
-      const watermark = release.windows[name] ?? 0;
-      keepLine = (line) => line.n <= watermark;
-    } else if (release !== undefined) {
-      const cutoff = release.at;
-      keepLine = (line) => line.at <= cutoff;
-    } else {
-      keepLine = () => true;
-    }
+    const keepLine = keepLineFor(name, "turn");
 
     const filtered: Raw = {
       records: raw.records.filter(keepLine).map(rewrite),
@@ -475,7 +497,6 @@ export async function carryTurnWindows(
       continue;
     }
 
-    const serialize = (lines: readonly object[]): string => `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`;
     await files.write(to, `${toFolder}${RECORD}`, { op: "write", text: serialize(filtered.records) }, "harness");
     if (filtered.versions.length > 0) await files.write(to, `${toFolder}${VERSIONS}`, { op: "write", text: serialize(filtered.versions) }, "harness");
     if (filtered.said.length > 0) await files.write(to, `${toFolder}${SAID}`, { op: "write", text: serialize(filtered.said) }, "harness");
@@ -489,6 +510,80 @@ export async function carryTurnWindows(
       }
     }
     carried.push(name);
+  }
+
+  // Carry scene-life windows (`campfire`, `campfire/*`, or any non-`reply` scene window explicitly requested via `options.names`).
+  if (fromSceneBase !== undefined && toSceneBase !== undefined) {
+    const sameScene = fromSceneBase === toSceneBase;
+    for (const name of sceneNames) {
+      if (isReplyName(name) || carried.includes(name)) continue;
+      const eligible = isCarryableTurnWindow(name) || (filter !== undefined && matchesCarryFilter(name, filter));
+      if (!eligible || !matchesCarryFilter(name, filter)) continue;
+      if (!sceneNameSet.has(name)) continue;
+
+      const fromFolder = `${fromSceneBase}${name}/`;
+      const raw = await load(files, from, fromFolder);
+      const madeRecord = raw.records.find((record) => record.op === "made");
+      if (madeRecord?.op !== "made" || madeRecord.life !== "scene") continue;
+
+      const keepLine = keepLineFor(name, "scene");
+      if (sameScene) {
+        // Same scene folder: append pre-cutoff lines recorded under `from.turn` re-tagged to `to.turn` with fresh monotonic `n`, leaving `from.turn`'s lines intact.
+        const alreadyCarried =
+          raw.records.some((line) => line.turn === to.turn) ||
+          raw.versions.some((line) => line.turn === to.turn) ||
+          raw.said.some((line) => line.turn === to.turn);
+        if (alreadyCarried) {
+          if (!skipped.includes(name)) skipped.push(name);
+          continue;
+        }
+        const fromKeep = (line: Line): boolean => line.turn === from.turn && keepLine(line);
+        const combined: ({ kind: "record"; line: RecordLine } | { kind: "version"; line: VersionLine } | { kind: "said"; line: SaidEntry })[] = [
+          ...raw.records.filter(fromKeep).map((line) => ({ kind: "record" as const, line })),
+          ...raw.versions.filter(fromKeep).map((line) => ({ kind: "version" as const, line })),
+          ...raw.said.filter(fromKeep).map((line) => ({ kind: "said" as const, line })),
+        ].sort((a, b) => a.line.n - b.line.n);
+        if (combined.length === 0) continue;
+
+        let nextN = newest(raw);
+        const addRecords: RecordLine[] = [];
+        const addVersions: VersionLine[] = [];
+        const addSaid: SaidEntry[] = [];
+        for (const item of combined) {
+          nextN += 1;
+          if (item.kind === "record") addRecords.push({ ...item.line, n: nextN, turn: to.turn });
+          else if (item.kind === "version") addVersions.push({ ...item.line, n: nextN, turn: to.turn });
+          else addSaid.push({ ...item.line, n: nextN, turn: to.turn });
+        }
+        const toFolder = `${toSceneBase}${name}/`;
+        if (addRecords.length > 0) await files.write(to, `${toFolder}${RECORD}`, { op: "append", text: serialize(addRecords) }, "harness");
+        if (addVersions.length > 0) await files.write(to, `${toFolder}${VERSIONS}`, { op: "append", text: serialize(addVersions) }, "harness");
+        if (addSaid.length > 0) await files.write(to, `${toFolder}${SAID}`, { op: "append", text: serialize(addSaid) }, "harness");
+        carried.push(name);
+      } else {
+        const toFolder = `${toSceneBase}${name}/`;
+        const existing = await load(files, to, toFolder);
+        if (existing.records.some((record) => record.op === "made")) {
+          if (!skipped.includes(name)) skipped.push(name);
+          continue;
+        }
+        const rewriteScene = <T extends Line>(line: T): T => (line.turn === from.turn ? { ...line, turn: to.turn } : line);
+        const keepSceneLine = (line: Line): boolean => (line.turn === from.turn ? keepLine(line) : keepLine(line));
+        const filtered: Raw = {
+          records: raw.records.filter(keepSceneLine).map(rewriteScene),
+          versions: raw.versions.filter(keepSceneLine).map(rewriteScene),
+          said: raw.said.filter(keepSceneLine).map(rewriteScene),
+        };
+        if (!filtered.records.some((record) => record.op === "made")) {
+          if (!skipped.includes(name)) skipped.push(name);
+          continue;
+        }
+        await files.write(to, `${toFolder}${RECORD}`, { op: "write", text: serialize(filtered.records) }, "harness");
+        if (filtered.versions.length > 0) await files.write(to, `${toFolder}${VERSIONS}`, { op: "write", text: serialize(filtered.versions) }, "harness");
+        if (filtered.said.length > 0) await files.write(to, `${toFolder}${SAID}`, { op: "write", text: serialize(filtered.said) }, "harness");
+        carried.push(name);
+      }
+    }
   }
 
   if (carried.length > 0 && onCarried !== undefined) await onCarried(toPlaces.turn);

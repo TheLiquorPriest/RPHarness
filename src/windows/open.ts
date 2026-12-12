@@ -180,7 +180,7 @@ class WindowsState {
   }
 
   noteTurnN(name: string, life: WindowLife, n: number): void {
-    if (life === "turn" && isCarryableTurnWindow(name)) this.turnN.set(name, n);
+    if ((life === "turn" || life === "scene") && isCarryableTurnWindow(name)) this.turnN.set(name, n);
   }
 
   /**
@@ -465,17 +465,19 @@ class Opened implements SharedWindows {
   async write(by: AgentRef, name: string, part: string, change: PartEdit, reason?: string): Promise<WindowAnswer> {
     if (!isPartName(part)) return { refused: "no_part", window: name, part };
     if (name === REPLY) return this.#writeReply(by, part, change, reason);
+    let writeGranted = false;
     if (this.#d.windowRight !== undefined) {
       const right = await this.#d.windowRight(by, name);
       if (right === undefined) return { refused: "not_member", window: name, part };
       if (right === "read") return { refused: "not_writer", window: name, part };
+      if (right === "write") writeGranted = true;
     }
     const where = await this.#locate(name);
     if (where === undefined) return { refused: "no_window", window: name };
     return this.#serial(where.folder, async () => {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
-      const may = this.#may(fresh.view, by, part, reason);
+      const may = this.#may(fresh.view, by, part, reason, writeGranted);
       if ("refused" in may) return { refused: may.refused, window: name, part, ...(may.owner !== undefined ? { owner: may.owner } : {}) };
       const had = fresh.view.parts.find((one) => one.name === part);
       if (had === undefined && !("text" in change)) return { refused: "no_part", window: name, part };

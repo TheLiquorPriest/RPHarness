@@ -117,8 +117,8 @@ test("the turn's stop reaches a piece that the user's words woke under it, and t
   const turn = s.turn(request("t1", { lead: "chief" }), undefined, stop.signal);
   await calling(s, "chief");
   expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture words: watch the shore.")).toBe("woken");
-  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the lamp.")).toBe("woken");
   await calling(s, "watch");
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the lamp.")).toBe("woken");
   await calling(s, "keeper");
 
   expect(await s.harness.live.stopSession(USER, CHAT, "keeper")).toBe(true);

@@ -137,7 +137,7 @@ export class Watches {
       // The stamp is taken before the read, so that a change made while it reads moves it and the next call reads again.
       const stamp = this.#stamp(keys);
       if (stamp !== undefined && last !== undefined && last.stamp === stamp) return last.value;
-      if (inflight !== undefined && inflight.stamp === stamp) return inflight.promise;
+      if (stamp !== undefined && inflight !== undefined && inflight.stamp === stamp) return inflight.promise;
       const promise = read().then((value) => {
         if (stamp !== undefined) last = { stamp, value };
         return value;

@@ -198,6 +198,12 @@ export function treeScopeKey(scope: Scope | UserScope): string {
   return "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : JSON.stringify([scope.user]);
 }
 
+/** Scope key for in-flight port-I/O coalescing: shares across sessions only when backed by a whole watcher, isolating per session when unwatched so session-gated hosts/tests never cross-block. */
+function inflightScopeKey(files: FilesPort, scope: Scope | UserScope): string {
+  if (treeWatchProbe(files)?.stamp(scope) !== undefined) return treeScopeKey(scope);
+  return "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat, scope.session]) : JSON.stringify([scope.user]);
+}
+
 /** Per-port in-flight promise coalescing map so simultaneous cold reads/finds/layers never duplicate port I/O, cleared as soon as each call settles (safe for unwatched in-memory test mocks). */
 const INFLIGHT = new WeakMap<object, Map<string, Promise<unknown>>>();
 
@@ -233,13 +239,13 @@ export class Tree {
   }
 
   layers(): Promise<Layer[]> {
-    this.#layers ??= coalesce(treeWatchProbe(this.files) ?? this.files, `layers\0${treeScopeKey(this.scope)}`, () => this.files.layers(this.scope));
+    this.#layers ??= coalesce(treeWatchProbe(this.files) ?? this.files, `layers\0${inflightScopeKey(this.files, this.scope)}`, () => this.files.layers(this.scope));
     return this.#layers;
   }
 
   /** The names that moved and what was added, as the host gives them (`FilesPort.moved`); without it, none. A circle of its entries is said among the tree's problems, once a read. */
   moves(): Promise<Moves> {
-    this.#moves ??= coalesce(treeWatchProbe(this.files) ?? this.files, `moves\0${treeScopeKey(this.scope)}`, () => readMoves(this.files, this.scope)).then((moves) => {
+    this.#moves ??= coalesce(treeWatchProbe(this.files) ?? this.files, `moves\0${inflightScopeKey(this.files, this.scope)}`, () => readMoves(this.files, this.scope)).then((moves) => {
       for (const circle of moves.circles) this.problems.push({ path: "", message: circleWords(circle) });
       return moves;
     });
@@ -350,7 +356,7 @@ export class Tree {
     try {
       // Every file in the folder (§5.2 "everything loaded", R-183): a find that names no limit stops
       // at the host's own cap, which is for an agent's search, not for loading the owner's guidance.
-      found = await coalesce(treeWatchProbe(this.files) ?? this.files, `find\0${treeScopeKey(this.scope)}\0${path}\0${depth}`, () =>
+      found = await coalesce(treeWatchProbe(this.files) ?? this.files, `find\0${inflightScopeKey(this.files, this.scope)}\0${path}\0${depth}`, () =>
         this.files.find(this.scope, { by: "list", path, depth, limit: Number.POSITIVE_INFINITY }),
       );
     } catch (error) {
@@ -401,7 +407,7 @@ export class Tree {
     try {
       const probe = treeWatchProbe(this.files);
       probe?.track?.(this.scope, path);
-      const read = await coalesce(probe ?? this.files, `read\0${treeScopeKey(this.scope)}\0${path}`, () => this.files.read(this.scope, path));
+      const read = await coalesce(probe ?? this.files, `read\0${inflightScopeKey(this.files, this.scope)}\0${path}`, () => this.files.read(this.scope, path));
       if (read.status === "read") return read;
       if (read.status === "refused") this.problems.push({ path, message: `The host refused to read this file (${read.reason}).` });
       return undefined;

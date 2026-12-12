@@ -185,12 +185,18 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
   });
   const perScope = <T>(read: (scope: Scope | UserScope) => Promise<T>): ((scope: Scope | UserScope) => Promise<T>) => {
-    const readers = new Map<string, () => Promise<T>>();
+    const readers = new Map<string, (current: Scope | UserScope) => Promise<T>>();
     return (scope) => {
+      if (env.files.watch === undefined) return read(scope);
       const key = treeScopeKey(scope);
       let kept = readers.get(key);
       if (kept === undefined) {
-        kept = watches.fresh(scope, () => read(scope));
+        let latest = scope;
+        const run = watches.fresh(scope, () => read(latest));
+        kept = (current) => {
+          latest = current;
+          return run();
+        };
         readers.set(key, kept);
         while (readers.size > 64) {
           const oldest = readers.keys().next().value;
@@ -198,7 +204,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
           readers.delete(oldest);
         }
       }
-      return kept();
+      return kept(scope);
     };
   };
   const cachedModelTexts = perScope((scope) => modelTexts(env.files, scope));

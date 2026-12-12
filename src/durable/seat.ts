@@ -2543,9 +2543,35 @@ export class Seat {
     return call?.seat === this && call.active && call.context.abortSignal?.aborted !== true ? call : undefined;
   }
 
-  /** Lets go of every agent's loop: nothing holds the seat, so no agent's work on it goes on. */
+  /** Evicts a finished ephemeral sub-agent's in-memory loop and per-conversation caches so completed readers and unkept tasks do not pin memory until turn end. */
+  evictLoop(conversation: ConversationId): void {
+    if (this.#taken.has(conversation)) return;
+    this.#loops.delete(conversation);
+    this.#texts.delete(conversation);
+    this.#takenRun.delete(conversation);
+    this.#epochs.delete(conversation);
+    const entry = this.#entries.get(conversation);
+    if (entry === undefined || entry.wait?.on !== "taken-up") {
+      this.#entries.delete(conversation);
+      this.#missedAfterTools.delete(conversation);
+    }
+  }
+
+  /** Lets go of every agent's loop and per-work caches: nothing holds the seat, so no agent's work on it goes on. */
   forget(): void {
     this.#loops.clear();
+    this.#texts.clear();
+    this.#wraps.clear();
+    this.#sections.clear();
+    this.#told.clear();
+    this.#takenDown.clear();
+    this.#settledRuns.clear();
+    for (const [conv, entry] of this.#entries) {
+      if (entry.wait?.on !== "taken-up") this.#entries.delete(conv);
+    }
+    for (const conv of [...this.#missedAfterTools.keys()]) {
+      if (this.#entries.get(conv)?.wait?.on !== "taken-up") this.#missedAfterTools.delete(conv);
+    }
   }
 
   /** Stops the work of a conversation and of everything owned beneath it, under the seat's own context: a stop is owed whole. */
@@ -2840,6 +2866,8 @@ export class Seat {
   async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
+    // Re-register loop in case a previously evicted unkept conversation is explicitly continued.
+    this.#loops.set(conversation, loop);
     await this.#ready.get(loop);
     await loop.configured;
     if (loop.aborted) {
@@ -2937,6 +2965,7 @@ export class Seat {
         submit?.onAdmitted?.();
         const runSub = claimedRun !== undefined ? await this.harness.submission(claimedRun, context) : undefined;
         const settled = runSub !== undefined ? await runSub.wait(context) : undefined;
+        if (settled?.status === "unanswered" && settled.reason === "aborted") loop.markAborted();
         if (runSub === undefined) await handle.waitForIdle(context);
         // The run answered, terminated, or failed (including a next run started immediately at its `final` boundary): done. Only an idle conversation whose work still needs a continue goes on.
         const afterLive = await this.harness.snapshot(LiveDoc, conversation, context);
@@ -2955,8 +2984,13 @@ export class Seat {
             submit.onAdmitted?.();
             if (existing.status === "queued" || existing.status === "placed") {
               const found = await this.harness.submission(existing.id, context);
-              if (found !== undefined) await found.wait(context);
+              if (found !== undefined) {
+                const settled = await found.wait(context);
+                if (settled.status === "unanswered" && settled.reason === "aborted") loop.markAborted();
+              }
               await handle.waitForIdle(context);
+            } else if (existing.status === "unanswered" && existing.reason === "aborted") {
+              loop.markAborted();
             }
             await this.#keepWindow(loop);
             return;
@@ -2993,7 +3027,8 @@ export class Seat {
         await this.#takeUp(conversation, context);
         loop.requeue(held);
         submit?.onAdmitted?.();
-        await submitted.wait(context);
+        const settled = await submitted.wait(context);
+        if (settled.status === "unanswered" && settled.reason === "aborted") loop.markAborted();
       };
       const telemetry = this.telemetry?.context;
       if (telemetry !== undefined && loop.span !== undefined) await loop.span(telemetry, loop.conversation, (span) => go(withTelemetry(span, context)));
@@ -3008,7 +3043,11 @@ export class Seat {
           this.#taken.delete(conversation);
           this.#takenRun.delete(conversation);
           // Ended, unless a close cut it (the seat closing or its own context cancelled), which leaves it at work for the next open to find.
-          if (!this.#closing && this.own.abortSignal?.aborted !== true) this.#ended(conversation);
+          if (!this.#closing && this.own.abortSignal?.aborted !== true) {
+            this.#ended(conversation);
+            // One-shot reader conversations never receive follow-up messages: evict immediately so they do not pin SeatWork closures until turn end.
+            if (loop.stamp?.operation === "reader") this.evictLoop(conversation);
+          }
         }
       }
     }
@@ -3433,6 +3472,7 @@ export class Seat {
       saveMember: (parentConversation, id, data) => this.saveMember(parentConversation, id, data),
       readMembers: (parentConversation) => this.readMembers(parentConversation),
       abort: (conversation) => this.abort(conversation),
+      evict: (conversation) => this.evictLoop(conversation),
     };
   }
 

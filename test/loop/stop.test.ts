@@ -167,6 +167,145 @@ describe("stop", () => {
 
     expect(around.afters).toBe(0);
   });
+
+  test("pre-Call-1 external abort ends as status stopped rather than failure model with empty error", async () => {
+    const { runner, clock } = await rigAgent(author, [{ pieces: [{ text: "Never reached." }] }]);
+    const work = runner.start({ messages: [user("Begin.")] });
+    // Stop synchronously before Call 1 returns.
+    work.stop();
+    const outcome = await clock.settle(work.done);
+    expect(outcome.status).toBe("stopped");
+    expect(outcome.failure).toBeUndefined();
+    expect(outcome.error).toBeUndefined();
+  });
+
+  test("external conversation abort before Call 1 without runner.stop() classifies as stopped and never as failure model", async () => {
+    const { AgentRunner, RunTrace } = await import("../../src/loop");
+    const { scope, scriptedModel, terms, texts } = await import("./support");
+    const clock = new FakeClock();
+    const recorder = new TraceRecorder();
+    const trace = new RunTrace(recorder, scope, "r-abort", clock);
+    const scripted = scriptedModel([]);
+    let workAborted = false;
+    const runner = new AgentRunner({
+      agent: author,
+      trace,
+      model: scripted.model,
+      streamFn: scripted.streamFn,
+      connection: "rig",
+      session: "s",
+      terms,
+      texts,
+      turn: new Budget("turn", {}),
+      loop: () => ({
+        state: { messages: [], model: scripted.model, thinkingLevel: "off", isStreaming: false, pendingToolCalls: new Set() },
+        get aborted() {
+          return workAborted;
+        },
+        subscribe: () => () => undefined,
+        run: async () => {
+          // Simulate Pi Durable settling the submission as `unanswered/aborted` before Call 1 ever starts.
+          workAborted = true;
+        },
+        steer: () => undefined,
+        followUp: () => undefined,
+        abort: () => {
+          workAborted = true;
+        },
+        cut: () => undefined,
+        configure: async () => undefined,
+      }) as unknown as import("../../src/loop/types").AgentWork,
+    });
+
+    const outcome = await runner.start({ messages: [user("Begin.")] }).done;
+    expect(outcome.status).toBe("stopped");
+    expect(outcome.failure).toBeUndefined();
+    expect(outcome.error).toBeUndefined();
+    expect(recorder.of("agent_ended")[0]?.event).toMatchObject({ kind: "agent_ended", status: "stopped" });
+  });
+
+  test("aborted tool call with CUT_OFF followed by late tool_execution_end does not emit a second invalid-arguments tool_ended", async () => {
+    const { AgentRunner, RunTrace } = await import("../../src/loop");
+    const { CUT_OFF } = await import("../../src/loop/types");
+    const { scope, scriptedModel, terms, texts } = await import("./support");
+    const clock = new FakeClock();
+    const recorder = new TraceRecorder();
+    const trace = new RunTrace(recorder, scope, "r-tool-abort", clock);
+    const scripted = scriptedModel([]);
+    const listeners = new Set<(event: import("../../src/loop/types").AgentEvent) => void>();
+    let workAborted = false;
+    const sampleTool = tool("file_read", async () => said("ok"));
+    const runner = new AgentRunner({
+      agent: author,
+      trace,
+      model: scripted.model,
+      streamFn: scripted.streamFn,
+      connection: "rig",
+      session: "s",
+      tools: [sampleTool],
+      terms,
+      texts: {
+        ...texts,
+        invalid: ({ tool: name }) => `${name} was not run: the arguments you sent do not fit what it takes.`,
+      },
+      gate: {
+        before: async () => ({ remind: [] }),
+        after: async (_call, result) => ({ result, remind: [] }),
+        bound: async (_call, result) => ({ result, read: result.content }),
+      },
+      turn: new Budget("turn", {}),
+      loop: () => ({
+        state: { messages: [], model: scripted.model, thinkingLevel: "off", isStreaming: false, pendingToolCalls: new Set() },
+        get aborted() {
+          return workAborted;
+        },
+        subscribe: (fn: (event: import("../../src/loop/types").AgentEvent) => void) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        run: async () => {
+          const emit = (e: import("../../src/loop/types").AgentEvent) => {
+            for (const fn of listeners) fn(e);
+          };
+          emit({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "file_read", args: { path: "a.md" } });
+          // First end: Pi Durable's CUT_OFF on abort.
+          emit({
+            type: "tool_execution_end",
+            toolCallId: "tc-1",
+            toolName: "file_read",
+            result: { content: [{ type: "text", text: "file_read was stopped before it finished." }], details: { [CUT_OFF]: true } },
+            isError: true,
+            durationMs: 0,
+          });
+          // Second late end without CUT_OFF after abort settles.
+          workAborted = true;
+          emit({
+            type: "tool_execution_end",
+            toolCallId: "tc-1",
+            toolName: "file_read",
+            result: { content: [], details: undefined },
+            isError: true,
+            durationMs: 500,
+          });
+        },
+        steer: () => undefined,
+        followUp: () => undefined,
+        abort: () => {
+          workAborted = true;
+        },
+        cut: () => undefined,
+        configure: async () => undefined,
+      }) as unknown as import("../../src/loop/types").AgentWork,
+    });
+
+    const outcome = await runner.start({ messages: [user("Read.")] }).done;
+    expect(outcome.status).toBe("stopped");
+    const toolEnds = recorder.of("tool_ended");
+    expect(toolEnds).toHaveLength(1);
+    const endedText = toolEnds[0]!.event.result.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+    expect(endedText).toContain("stopped before it finished");
+    expect(endedText).not.toContain("arguments you sent do not fit");
+  });
 });
 
 describe("limits", () => {

@@ -408,3 +408,195 @@ test("chat_read with question reads up to 50 messages in one reader call while n
   expect(qRes === undefined ? "" : textOf(qRes)).toContain("Messages #0 to #21 of 25.");
   expect(qRes === undefined ? "" : textOf(qRes)).not.toContain("at most 10");
 });
+
+test("tools.readerMinTokens short-circuits small sources inline with zero reader calls and preserves missing lines", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    config: "tools:\n  readerMinTokens: 500\n",
+    answers: [
+      { pieces: [{ call: "lore_read", args: { ids: ["e-1", "e-2", "e-9"], question: "Who owes the reeve?" }, id: "r-small" }] },
+      { pieces: [{ text: "<reply>Vane owes forty marks at midwinter.</reply>" }] },
+    ],
+  }));
+  await lore(s);
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Vane owes forty marks at midwinter." });
+  // Zero reader calls spawned: only 2 model requests total (lead Call 1 + lead Call 2).
+  expect(s.model.requests).toHaveLength(2);
+  expect(s.trace.of("agent_started").filter((record) => record.event.operation === "reader")).toHaveLength(0);
+  const res = lastResult(s.model.requests[1]!.messages);
+  expect(res).toContain("### e-1\n\n");
+  expect(res).toContain("Osric Vane owes the reeve forty marks for the lost barge.");
+  expect(res).toContain("### e-2\n\n");
+  expect(res).toContain("Vane's debt falls due at midwinter.");
+  expect(res).toContain("There is no lore entry e-9.");
+});
+
+test("tools.readerInTasks: false strips question in unkept task pieces and returns sources inline, while lead and delegate still use reader", async () => {
+  const CHIEF_WITH_TEAM = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [task, delegate, lore_read]\ngiven: [prompt:*]\n---\nFixture chief: you run the turn.\n";
+  const HELPER = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [lore_read]\n---\nFixture helper: read what is asked.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF_WITH_TEAM, ".agents/helper.md": HELPER, ".agents/reader.md": READER },
+    config: "tools:\n  readerInTasks: false\n",
+    answers: [
+      // Lead Call 1: runs an unkept task piece and a delegate.
+      { pieces: [{ call: "task", args: { agent: "helper", pieces: [{ brief: "Check e-1." }] }, id: "t-1" }] },
+      // Helper (unkept task piece) Call 1: passes `question` anyway despite schema stripping.
+      { pieces: [{ call: "lore_read", args: { ids: ["e-1"], question: "What does Vane owe?" }, id: "h-q" }] },
+      // Helper Call 2: finishes after getting raw source directly (no reader spawned).
+      { pieces: [{ text: "Helper saw forty marks directly." }] },
+      // Lead Call 2: delegates to helper, which IS allowed to use reader.
+      { pieces: [{ call: "delegate", args: { agent: "helper", brief: "Check e-2 via reader." }, id: "d-1" }] },
+      // Delegate helper Call 1: uses `question`.
+      { pieces: [{ call: "lore_read", args: { ids: ["e-2"], question: "When is it due?" }, id: "d-q" }] },
+      // Reader Call 1: answers delegate's question.
+      { pieces: [{ text: "Midwinter." }] },
+      // Delegate helper Call 2: finishes.
+      { pieces: [{ text: "Delegate heard midwinter." }] },
+      // Lead Call 3: replies.
+      { pieces: [{ text: "<reply>Forty marks at midwinter.</reply>" }] },
+    ],
+  }));
+  await lore(s);
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Forty marks at midwinter." });
+
+  // Unkept task piece had `question` stripped from `lore_read` schema.
+  const taskHelperReq = s.model.requests[1]!;
+  const taskLoreProps = Object.keys((taskHelperReq.tools.find((t) => t.name === "lore_read")!.parameters as { properties: Record<string, unknown> }).properties);
+  expect(taskLoreProps).not.toContain("question");
+  // When it passed `question` anyway, it received the raw source text inline with zero reader spawned.
+  expect(lastResult(s.model.requests[2]!.messages)).toContain("Osric Vane owes the reeve forty marks for the lost barge.");
+  expect(lastResult(s.model.requests[2]!.messages)).not.toContain("read what you asked about");
+
+  // Delegate kept `question` in its schema and spawned exactly 1 reader.
+  const delegateReq = s.model.requests[4]!;
+  const delegateLoreProps = Object.keys((delegateReq.tools.find((t) => t.name === "lore_read")!.parameters as { properties: Record<string, unknown> }).properties);
+  expect(delegateLoreProps).toContain("question");
+  expect(s.trace.of("agent_started").filter((record) => record.event.operation === "reader")).toHaveLength(1);
+});
+
+test("tools.readerInlineTokens runs single-shot tool-less inline readers up to the threshold and doors + enforces tools.readerMaxCalls above it", async () => {
+  const CONFINED_READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: [file_read, file_find]\n---\nFixture reader: answer from what you are handed.\n";
+  const FACT = "Fixture ledger shelf 7, line 23: a crate of rope and tar.";
+  // Case A: ~7k-token LEDGER <= readerInlineTokens: 32000 (above results.doorTokens: 6000) -> laid whole inline, tools: [], calls: 1.
+  const inlineStage = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/reader.md": CONFINED_READER, [`${PLACE}ledger.md`]: LEDGER },
+    config: "tools:\n  readerInlineTokens: 32000\n  readerMaxCalls: 6\n",
+    answers: [
+      { pieces: [{ call: "file_read", args: { path: LEDGER_PATH, question: "What is on shelf 7, line 23?" }, id: "q-inline" }] },
+      { pieces: [{ text: "A crate of rope and tar." }] },
+      { pieces: [{ text: "<reply>Rope and tar on shelf 7.</reply>" }] },
+    ],
+  }));
+  const inlineOut = await inlineStage.turn(request("t1", { lead: "chief" }));
+  expect(inlineOut.outcome).toMatchObject({ status: "released", reply: "Rope and tar on shelf 7." });
+  const inlineReaderReq = inlineStage.model.requests[1]!;
+  expect(inlineReaderReq.tools).toEqual([]);
+  expect(allOf(inlineReaderReq.messages)).toContain(FACT);
+  expect(allOf(inlineReaderReq.messages)).not.toContain("cache/given/");
+  await inlineStage.close();
+  open = undefined;
+
+  // Case B: LEDGER (~7k tokens) > readerInlineTokens: 1000 -> doored to cache/given/, keeps tools, capped at readerMaxCalls: 2 cleanly.
+  const cappedStage = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/reader.md": CONFINED_READER, [`${PLACE}ledger.md`]: LEDGER },
+    config: "tools:\n  readerInlineTokens: 1000\n  readerMaxCalls: 2\n",
+    answers: [
+      { pieces: [{ call: "file_read", args: { path: LEDGER_PATH, question: "Find every shelf entry." }, id: "q-cap" }] },
+      // Reader Call 1: tool call.
+      () => ({ pieces: [{ call: "file_find", args: { by: "grep", pattern: "shelf 7" } as JsonObject, id: "r-c1" }] }),
+      // Reader Call 2: tool call (hits readerMaxCalls: 2 before Call 3).
+      () => ({ pieces: [{ call: "file_find", args: { by: "grep", pattern: "shelf 8" } as JsonObject, id: "r-c2" }] }),
+      // Lead receives the clean limit result and still finishes the turn.
+      { pieces: [{ text: "<reply>The reader stopped at its call limit.</reply>" }] },
+    ],
+  }));
+  const cappedOut = await cappedStage.turn(request("t1", { lead: "chief" }));
+  expect(cappedOut.outcome).toMatchObject({ status: "released", reply: "The reader stopped at its call limit." });
+  const cappedReaderReq = cappedStage.model.requests[1]!;
+  expect(cappedReaderReq.tools.map((t) => t.name)).toEqual(["file_read", "file_find"]);
+  expect(allOf(cappedReaderReq.messages)).toContain("cache/given/");
+  const readerCalls = cappedStage.trace.of("call_started").filter((r) => r.agent?.definition === "reader");
+  expect(readerCalls).toHaveLength(2);
+});
+
+test("tools.readersAtOnce caps concurrent active reader runs without leaking slots", async () => {
+  let active = 0;
+  let peak = 0;
+  const s = (open = await stage({
+    files: FILES,
+    config: "limits:\n  turn:\n    agentsAtOnce: 8\n  chat:\n    agentsAtOnce: 8\ntools:\n  readersAtOnce: 2\n",
+    answers: [
+      {
+        pieces: [
+          { call: "lore_read", args: { ids: ["e-1"], question: "Q1" }, id: "q-1" },
+          { call: "lore_read", args: { ids: ["e-2"], question: "Q2" }, id: "q-2" },
+          { call: "lore_read", args: { ids: ["e-1"], question: "Q3" }, id: "q-3" },
+          { call: "lore_read", args: { ids: ["e-2"], question: "Q4" }, id: "q-4" },
+        ],
+      },
+      async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await Bun.sleep(25);
+        active -= 1;
+        return { pieces: [{ text: "Answer." }] };
+      },
+      async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await Bun.sleep(25);
+        active -= 1;
+        return { pieces: [{ text: "Answer." }] };
+      },
+      async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await Bun.sleep(25);
+        active -= 1;
+        return { pieces: [{ text: "Answer." }] };
+      },
+      async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await Bun.sleep(25);
+        active -= 1;
+        return { pieces: [{ text: "Answer." }] };
+      },
+      { pieces: [{ text: "<reply>All four answered.</reply>" }] },
+    ],
+  }));
+  await lore(s);
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "All four answered." });
+  expect(s.trace.of("agent_started").filter((record) => record.event.operation === "reader")).toHaveLength(4);
+  expect(peak).toBeLessThanOrEqual(2);
+  expect(peak).toBe(2);
+});
+
+test("tools.readersPerStretch falls back to direct source text once a piece reaches its reader cap", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    config: "tools:\n  readersPerStretch: 2\n",
+    answers: [
+      { pieces: [{ call: "lore_read", args: { ids: ["e-1"], question: "First question?" }, id: "r-1" }] },
+      { pieces: [{ text: "First answer." }] },
+      { pieces: [{ call: "lore_read", args: { ids: ["e-2"], question: "Second question?" }, id: "r-2" }] },
+      { pieces: [{ text: "Second answer." }] },
+      { pieces: [{ call: "lore_read", args: { ids: ["e-1"], question: "Third question?" }, id: "r-3" }] },
+      { pieces: [{ text: "<reply>Got two readers and one direct read.</reply>" }] },
+    ],
+  }));
+  await lore(s);
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Got two readers and one direct read." });
+  expect(s.trace.of("agent_started").filter((record) => record.event.operation === "reader")).toHaveLength(2);
+  const thirdResult = lastResult(s.model.requests[5]!.messages);
+  expect(thirdResult).toStartWith("[Reader limit for this piece reached; returning the result directly.]\n\n");
+  expect(thirdResult).toContain("Osric Vane owes the reeve forty marks for the lost barge.");
+});

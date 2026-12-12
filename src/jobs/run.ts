@@ -8,7 +8,7 @@
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
-import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
+import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, StorePort, ToolCtx, Usage } from "../contract";
 import { canUseTool, createFacts, loadGuidance, type PartFields, rightState, windowRight } from "../files";
@@ -730,6 +730,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     receiptTokens: () => settings.taskReceiptTokens,
     answerReceiptTokens: () => settings.answerReceiptTokens,
     reader: () => settings.reader ?? undefined,
+    readerSettings: () => readerSettingsOf(settings),
     // On a seat (build 2): what a call of its agents starts runs on a conversation that call owns, on the seat whose call it is; what it runs apart from a call, on its root session's.
     loops: {
       child: (slot) => onCall((one) => one.child(slot)),
@@ -750,11 +751,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       saveMember: (parentConversation, id, data) => loops().saveMember!(parentConversation, id, data),
       readMembers: (parentConversation) => loops().readMembers!(parentConversation),
       abort: (conversation) => loops().abort?.(conversation),
+      evict: (conversation) => loops().evict?.(conversation),
     },
     ...(standing !== undefined && chat !== undefined
       ? {
           standing,
           chatPlaces: () => standing.chatPlaces(scope.user, chat, settings.chat.agentsAtOnce),
+          ...(standing.readerPlaces !== undefined ? { readerPlaces: (size: number) => standing.readerPlaces!(scope.user, chat, size) } : {}),
           shared: teamShared,
           // The words of a stretch's own run carry the stretch's cause; a job's or a talk's, its run's.
           cause: () => cause ?? piece?.cause?.(),
@@ -795,6 +798,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       saveMember: (parentConversation, id, data) => on().saveMember!(parentConversation, id, data),
       readMembers: (parentConversation) => on().readMembers!(parentConversation),
       abort: (conversation) => on().abort?.(conversation),
+      evict: (conversation) => on().evict?.(conversation),
     };
     // A piece of the job's own session (a job whose agent stands) is the job's first agent: it runs as a piece of its session and as a job's first agent.
     const made = new Team({ ...teamDeps, key, loops: stretchTeamLoops, means: (name, run) => means(name, run.session !== undefined && run.session === firstAt.key && !run.ways?.includes("job") ? { ...run, ways: [...(run.ways ?? []), "job"] } : run), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });

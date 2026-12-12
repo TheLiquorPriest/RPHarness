@@ -9,8 +9,9 @@
 /** A pattern's run on one text: its first match (or none), or that it ran out of time. */
 export type PatternRun = { match: { index: number; text: string } | null } | { timedOut: true };
 
-/** The worker: it compiles each pattern once, runs it from the text's start, and writes where it matched into the shared buffer. */
+/** The worker: it compiles each pattern once (bounded LRU/FIFO at 256 entries), runs it from the text's start, and writes where it matched into the shared buffer. */
 const WORKER = `
+const MAX_COMPILED = 256;
 const compiled = new Map();
 let shared;
 self.onmessage = (event) => {
@@ -27,6 +28,7 @@ self.onmessage = (event) => {
     const key = asked.flags + "/" + asked.source;
     let pattern = compiled.get(key);
     if (pattern === undefined) {
+      if (compiled.size >= MAX_COMPILED) compiled.delete(compiled.keys().next().value);
       pattern = new RegExp(asked.source, asked.flags);
       compiled.set(key, pattern);
     }
@@ -48,6 +50,8 @@ self.onmessage = (event) => {
 
 /** The longest wait for a new worker to be ready: its start is no pattern's time. */
 const READY_MS = 5_000;
+/** Terminate the idle regex worker after 30 s with no pattern runs so nested workers do not stay resident forever. */
+const IDLE_MS = 30_000;
 
 /** Slots of the shared buffer: the run answered (its number), where it matched, how long the match is, the worker is ready. */
 const ANSWERED = 0;
@@ -63,6 +67,28 @@ interface Running {
 let url: string | undefined;
 let running: Running | undefined;
 let runs = 0;
+let inFlight = 0;
+let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearIdle(): void {
+  if (idleTimer !== undefined) {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+  }
+}
+
+function armIdle(): void {
+  clearIdle();
+  if (inFlight !== 0 || running === undefined) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = undefined;
+    if (inFlight === 0 && running !== undefined) {
+      running.worker.terminate();
+      running = undefined;
+    }
+  }, IDLE_MS);
+  idleTimer.unref?.();
+}
 
 function started(): Running {
   url ??= URL.createObjectURL(new Blob([WORKER], { type: "application/javascript" }));
@@ -80,18 +106,25 @@ function started(): Running {
  * waits on the worker.
  */
 export function runPattern(pattern: RegExp, text: string, ms: number): PatternRun {
-  const now = (running ??= started());
-  if (Atomics.load(now.shared, READY) === 0) Atomics.wait(now.shared, READY, 0, READY_MS);
-  runs += 1;
-  const seq = runs;
-  Atomics.store(now.shared, ANSWERED, 0);
-  now.worker.postMessage({ seq, source: pattern.source, flags: pattern.flags, text });
-  Atomics.wait(now.shared, ANSWERED, 0, ms);
-  if (Atomics.load(now.shared, ANSWERED) !== seq) {
-    now.worker.terminate();
-    running = undefined;
-    return { timedOut: true };
+  clearIdle();
+  inFlight += 1;
+  try {
+    const now = (running ??= started());
+    if (Atomics.load(now.shared, READY) === 0) Atomics.wait(now.shared, READY, 0, READY_MS);
+    runs += 1;
+    const seq = runs;
+    Atomics.store(now.shared, ANSWERED, 0);
+    now.worker.postMessage({ seq, source: pattern.source, flags: pattern.flags, text });
+    Atomics.wait(now.shared, ANSWERED, 0, ms);
+    if (Atomics.load(now.shared, ANSWERED) !== seq) {
+      now.worker.terminate();
+      running = undefined;
+      return { timedOut: true };
+    }
+    const index = Atomics.load(now.shared, INDEX);
+    return { match: index < 0 ? null : { index, text: text.slice(index, index + Atomics.load(now.shared, LENGTH)) } };
+  } finally {
+    inFlight -= 1;
+    armIdle();
   }
-  const index = Atomics.load(now.shared, INDEX);
-  return { match: index < 0 ? null : { index, text: text.slice(index, index + Atomics.load(now.shared, LENGTH)) } };
 }

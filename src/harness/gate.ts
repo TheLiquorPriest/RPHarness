@@ -60,14 +60,16 @@ export function attachedPathFor(agent: AgentRef, name: string): string | undefin
  * Strips harness-added `into` from reading tools' declared schemas when the agent cannot reach
  * `window` (leaving `added` intact so stray `into` arguments are still stripped before tool runs
  * without emitting `left_out`), and strips `question` (and `into` when unreachable) from every
- * tool's `parameters.properties` and `parameters.required` when running as a `reader`.
+ * tool's `parameters.properties` and `parameters.required` when running as a `reader` or when
+ * readers are disabled for the agent (`noReader`).
  */
-export function gateToolSchemas(tools: readonly HeldTool[], options: { reachesWindow: boolean; isReader: boolean }): HeldTool[] {
-  if (options.reachesWindow && !options.isReader) return [...tools];
+export function gateToolSchemas<T extends { parameters: JsonObject; added?: readonly string[] }>(tools: readonly T[], options: { reachesWindow: boolean; isReader: boolean; noReader?: boolean }): T[] {
+  const stripQuestion = options.isReader || options.noReader === true;
+  if (options.reachesWindow && !stripQuestion) return [...tools];
   return tools.map((tool) => {
     const strip: string[] = [];
     if (!options.reachesWindow && (tool.added ?? []).includes("into")) strip.push("into");
-    if (options.isReader) strip.push("question");
+    if (stripQuestion) strip.push("question");
     if (strip.length === 0) return tool;
     const properties = tool.parameters["properties"];
     if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return tool;

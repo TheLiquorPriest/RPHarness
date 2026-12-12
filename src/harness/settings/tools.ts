@@ -44,6 +44,18 @@ export const TOOLS = worded(
     answerReceipt: { key: "tools.answerReceiptTokens", takes: { type: "whole", least: 0 }, default: 1_500, orNone: true, none: "whole", perConnection: false, at: "answerReceiptTokens" },
     // Series 1.2 (its plan's section 7.4): the definition whose agent answers a question a reading tool is asked with; `~`: no reader, and a question is answered with why not.
     reader: { key: "tools.reader", takes: { type: "text" }, default: "reader", orNone: true, none: "no reader", perConnection: false, at: "reader" },
+    // Below this total source size, a reading tool asked with a question skips spawning a reader and returns the source text directly; 0 spawns a reader for any size.
+    readerMinTokens: { key: "tools.readerMinTokens", takes: { type: "whole", least: 0 }, default: 0, perConnection: false, at: "readerMinTokens" },
+    // Whether unkept disposable task pieces may spawn readers; false strips `question` from their tool schemas and returns sources directly.
+    readerInTasks: { key: "tools.readerInTasks", takes: { type: "yesNo" }, default: true, perConnection: false, at: "readerInTasks" },
+    // Up to this total source size, a reader receives all handed sources whole inline and answers in one tool-less call; `~` doors sources past `results.doorTokens` as usual.
+    readerInlineTokens: { key: "tools.readerInlineTokens", takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "the door", perConnection: false, at: "readerInlineTokens" },
+    // Ceiling on model calls for a reader running with tools; `~` leaves the reader's own definition limit in force.
+    readerMaxCalls: { key: "tools.readerMaxCalls", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "no ceiling", perConnection: false, at: "readerMaxCalls" },
+    // How many reader sub-agents may run concurrently in a chat or team; `~` imposes no separate reader ceiling.
+    readersAtOnce: { key: "tools.readersAtOnce", takes: { type: "whole", least: 1 }, default: 3, orNone: true, none: "no ceiling", perConnection: false, at: "readersAtOnce" },
+    // How many readers one caller piece/stretch may spawn before further questions return the source text directly; `~` imposes no per-stretch ceiling.
+    readersPerStretch: { key: "tools.readersPerStretch", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "no ceiling", perConnection: false, at: "readersPerStretch" },
     // About 190 tokens: the schema of a tool of two or three arguments with their descriptions, as RPH's
     // own file tools are; a tool of many arguments, whose schema costs more to read than the call cost
     // to write, is answered with what did not fit alone.

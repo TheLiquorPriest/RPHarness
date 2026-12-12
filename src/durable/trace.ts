@@ -10,6 +10,21 @@ import { isRecord } from "../contract/json";
 import type { Seat } from "./seat";
 import type { SeatOwner, Seats } from "./seats";
 
+/** Number of trace records per immutable append-only `TRACE_CHUNK` page. */
+export const TRACE_CHUNK_SIZE = 128;
+
+/** Coalescing window (ms) for background trace commits; explicit `flush()`/`read*()` drains immediately. */
+const FLUSH_DEBOUNCE_MS = 20;
+/** Flush immediately once this many items accumulate in a seat's pending queue. */
+const FLUSH_IMMEDIATE_COUNT = 64;
+
+/** Sequence range and count metadata for one `TRACE_CHUNK` page stored in `TRACE_RUN`. */
+export interface TraceChunkMeta {
+  minSeq: number;
+  maxSeq: number;
+  count: number;
+}
+
 /** Stored trace document for a single run (`rph.trace-run`, keyed by `run`). */
 export interface StoredRunTrace {
   v: 1;
@@ -19,9 +34,26 @@ export interface StoredRunTrace {
   lead?: string;
   agents: Record<string, number>;
   aliases?: Record<string, number>;
+  /** Legacy pre-4.14 inline records (always read before chunk pages for backward compatibility). */
   records: TraceRecord[];
-  /** Parallel `[epoch, order]` pairs recording global emission order within one `TraceRecorder`. */
+  /** Parallel `[epoch, order]` pairs for legacy inline `records`. */
   orders?: [string, number][];
+  /** Fixed-size append-only chunk metadata (`0 .. chunks.length - 1`), stored in `TRACE_CHUNK` at `${run}:${chunk}`. */
+  chunks?: TraceChunkMeta[];
+}
+
+/** Stored append-only page of up to `TRACE_CHUNK_SIZE` trace records (`rph.trace-chunk`, keyed by `${run}:${chunk}`). */
+export interface StoredTraceChunk {
+  v: 1;
+  run: string;
+  chunk: number;
+  records: TraceRecord[];
+  orders?: [string, number][];
+}
+
+/** Builds the `TRACE_CHUNK` document key for `(run, chunkIndex)`. */
+export function traceChunkKey(run: string, chunk: number): string {
+  return `${run}:${chunk}`;
 }
 
 /** Stored index of runs belonging to or tagged with a turn (`rph.trace-turn`, keyed by `turn`). */
@@ -36,7 +68,16 @@ export const TRACE_RUN = defineDocFamily<JsonObject, null>({
   scope: "session",
   family: true,
   initial: () => ({ v: 1, run: "", agents: {}, records: [] }),
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
+});
+
+export const TRACE_CHUNK = defineDocFamily<JsonObject, null>({
+  kind: "rph.trace-chunk",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ v: 1, run: "", chunk: 0, records: [] }),
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
 
 export const TRACE_TURN = defineDocFamily<JsonObject, null>({
@@ -45,7 +86,7 @@ export const TRACE_TURN = defineDocFamily<JsonObject, null>({
   scope: "session",
   family: true,
   initial: () => ({ v: 1, runs: [] }),
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16,
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
 
 type PendingItem =
@@ -56,6 +97,7 @@ interface SeatQueue {
   owner: SeatOwner;
   pending: PendingItem[];
   scheduled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
   chain: Promise<void>;
   warned: boolean;
 }
@@ -115,6 +157,11 @@ function asStoredRunTrace(raw: JsonObject | undefined): StoredRunTrace | undefin
   return raw as unknown as StoredRunTrace;
 }
 
+function asStoredTraceChunk(raw: JsonObject | undefined): StoredTraceChunk | undefined {
+  if (!isRecord(raw) || raw["v"] !== 1 || !Array.isArray(raw["records"])) return undefined;
+  return raw as unknown as StoredTraceChunk;
+}
+
 function asStoredTurnTrace(raw: JsonObject | undefined): StoredTurnTrace | undefined {
   if (!isRecord(raw) || raw["v"] !== 1 || !Array.isArray(raw["runs"])) return undefined;
   return raw as unknown as StoredTurnTrace;
@@ -145,11 +192,11 @@ function sortOrdered(items: OrderedRecord[]): TraceRecord[] {
     .map((item) => item.record);
 }
 
-function pushOrderedDoc(doc: StoredRunTrace, runOrder: number, into: OrderedRecord[], filter?: (record: TraceRecord) => boolean): void {
-  for (let i = 0; i < doc.records.length; i++) {
-    const record = doc.records[i]!;
+function pushOrderedList(records: readonly TraceRecord[], orders: readonly [string, number][] | undefined, runOrder: number, into: OrderedRecord[], filter?: (record: TraceRecord) => boolean): void {
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]!;
     if (filter !== undefined && !filter(record)) continue;
-    const tag = doc.orders?.[i];
+    const tag = orders?.[i];
     into.push({
       record,
       runOrder,
@@ -158,8 +205,54 @@ function pushOrderedDoc(doc: StoredRunTrace, runOrder: number, into: OrderedReco
   }
 }
 
+/** Reads legacy inline records plus all non-skipped `TRACE_CHUNK` pages for `run` into `into`. */
+async function readRunChunksInto(
+  seat: Seat,
+  run: string,
+  doc: StoredRunTrace,
+  runOrder: number,
+  into: OrderedRecord[],
+  options?: { minSeq?: number; afterSeq?: number; filter?: (record: TraceRecord) => boolean },
+): Promise<void> {
+  const minSeq = options?.minSeq;
+  const afterSeq = options?.afterSeq;
+  const filter = options?.filter;
+  const matches =
+    minSeq === undefined && afterSeq === undefined && filter === undefined
+      ? undefined
+      : (record: TraceRecord): boolean => {
+          if (minSeq !== undefined && record.seq < minSeq) return false;
+          if (afterSeq !== undefined && record.seq <= afterSeq) return false;
+          return filter === undefined || filter(record);
+        };
+  if (doc.records.length > 0) {
+    pushOrderedList(doc.records, doc.orders, runOrder, into, matches);
+  }
+  const chunks = doc.chunks;
+  if (chunks === undefined || chunks.length === 0) return;
+  for (let i = 0; i < chunks.length; i++) {
+    const meta = chunks[i];
+    if (meta !== undefined) {
+      if (minSeq !== undefined && meta.maxSeq < minSeq) continue;
+      if (afterSeq !== undefined && meta.maxSeq <= afterSeq) continue;
+    }
+    const chunkDoc = asStoredTraceChunk(await seat.harness.snapshot(TRACE_CHUNK, traceChunkKey(run, i), seat.own));
+    if (chunkDoc === undefined || chunkDoc.records.length === 0) continue;
+    pushOrderedList(chunkDoc.records, chunkDoc.orders, runOrder, into, matches);
+  }
+}
+
+/** Reads all committed `TraceRecord`s stored for a run (legacy inline + chunked pages) on an open seat. */
+export async function readStoredRunRecords(seat: Seat, run: string, rawDoc: JsonObject | undefined): Promise<TraceRecord[]> {
+  const doc = asStoredRunTrace(rawDoc);
+  if (doc === undefined) return [];
+  const items: OrderedRecord[] = [];
+  await readRunChunksInto(seat, run, doc, 0, items);
+  return items.map((item) => item.record);
+}
+
 function applyTraffic(records: TraceRecord[], traffic: boolean): TraceRecord[] {
-  return traffic ? records.map((r) => plain(r)) : records.map((r) => withoutTrafficRecord(plain(r)));
+  return traffic ? records : records.map((r) => withoutTrafficRecord(r));
 }
 
 function matchesFilter(record: TraceRecord, filter: TraceWatchFilter): boolean {
@@ -242,7 +335,9 @@ export class TraceRecorder {
   async flushOnSeat(seat: Seat, owner: SeatOwner): Promise<void> {
     if (this.#seats.readOnly) return;
     const queue = this.#queues.get(queueKey(owner));
-    if (queue === undefined || queue.pending.length === 0) return;
+    if (queue === undefined) return;
+    this.#clearTimer(queue);
+    if (queue.pending.length === 0) return;
     const batch = queue.pending.splice(0);
     await this.#writeBatchOnSeat(seat, queue, batch);
   }
@@ -272,6 +367,7 @@ export class TraceRecorder {
   async flush(owner: SeatOwner): Promise<void> {
     const queue = this.#queues.get(queueKey(owner));
     if (queue === undefined) return;
+    this.#clearTimer(queue);
     const batch = queue.pending.splice(0);
     if (batch.length > 0) {
       queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
@@ -282,6 +378,7 @@ export class TraceRecorder {
   /** Flushes all currently open seats' pending trace writes (called before `seats.close()` during harness shutdown; never opens a closed database). */
   async settled(): Promise<void> {
     for (const queue of [...this.#queues.values()]) {
+      this.#clearTimer(queue);
       const batch = queue.pending.splice(0);
       if (batch.length > 0) {
         queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
@@ -293,7 +390,10 @@ export class TraceRecorder {
   /** Prevents new writes after shutdown and discards any unattached pending buffers. */
   close(): void {
     this.#closed = true;
-    for (const queue of this.#queues.values()) queue.pending.length = 0;
+    for (const queue of this.#queues.values()) {
+      this.#clearTimer(queue);
+      queue.pending.length = 0;
+    }
   }
 
   /** Resolves the `SeatOwner` and optional `ConversationId` for `(run, agent?)`. */
@@ -331,8 +431,8 @@ export class TraceRecorder {
     }
   }
 
-  /** Reads all committed `TraceRecord`s for `target.run`, ordered by `at` then `seq`. */
-  async readRun(user: string, target: { chat?: string; session?: string; run: string }, options?: { traffic?: boolean }): Promise<TraceRecord[]> {
+  /** Reads committed `TraceRecord`s for `target.run` (optionally from sequence `options.from` inclusive), ordered by `at` then `seq`. */
+  async readRun(user: string, target: { chat?: string; session?: string; run: string }, options?: { traffic?: boolean; from?: number }): Promise<TraceRecord[]> {
     const owner = await this.#resolveOwner(user, target);
     if (owner === undefined) return [];
     await this.flush(owner);
@@ -341,7 +441,9 @@ export class TraceRecorder {
     try {
       const doc = asStoredRunTrace(await held.seat.harness.snapshot(TRACE_RUN, target.run, held.seat.own));
       if (doc === undefined || doc.scope?.user !== user) return [];
-      return applyTraffic(sortRecords([...doc.records]), options?.traffic !== false);
+      const items: OrderedRecord[] = [];
+      await readRunChunksInto(held.seat, target.run, doc, 0, items, options?.from !== undefined ? { minSeq: options.from } : undefined);
+      return applyTraffic(sortRecords(items.map((item) => item.record)), options?.traffic !== false);
     } finally {
       held.release();
     }
@@ -446,7 +548,9 @@ export class TraceRecorder {
 
   #stealPending(owner: SeatOwner): PendingItem[] {
     const queue = this.#queues.get(queueKey(owner));
-    if (queue === undefined || queue.pending.length === 0) return [];
+    if (queue === undefined) return [];
+    this.#clearTimer(queue);
+    if (queue.pending.length === 0) return [];
     return queue.pending.splice(0);
   }
 
@@ -455,9 +559,12 @@ export class TraceRecorder {
     if (turnDoc === undefined || turnDoc.runs.length === 0) return [];
     const items: OrderedRecord[] = [];
     for (let i = 0; i < turnDoc.runs.length; i++) {
-      const runDoc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, turnDoc.runs[i]!, seat.own));
+      const runId = turnDoc.runs[i]!;
+      const runDoc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, runId, seat.own));
       if (runDoc === undefined) continue;
-      pushOrderedDoc(runDoc, i, items, (record) => record.scope.user === scope.user && record.scope.chat === scope.chat && record.scope.turn === scope.turn);
+      await readRunChunksInto(seat, runId, runDoc, i, items, {
+        filter: (record) => record.scope.user === scope.user && record.scope.chat === scope.chat && record.scope.turn === scope.turn,
+      });
     }
     return sortOrdered(items);
   }
@@ -478,9 +585,12 @@ export class TraceRecorder {
       const doc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, runId, seat.own));
       if (doc === undefined) continue;
       const floor = filter.after?.[runId] ?? 0;
-      pushOrderedDoc(doc, i, items, (record) => record.seq > floor && matchesFilter(record, filter));
+      await readRunChunksInto(seat, runId, doc, i, items, {
+        afterSeq: floor,
+        filter: (record) => matchesFilter(record, filter),
+      });
     }
-    return sortOrdered(items).map((record) => plain(record));
+    return sortOrdered(items);
   }
 
   async #resolveOwner(user: string, target: { chat?: string; session?: string; run?: string }): Promise<SeatOwner | undefined> {
@@ -515,15 +625,31 @@ export class TraceRecorder {
     return queue;
   }
 
+  #clearTimer(queue: SeatQueue): void {
+    if (queue.timer !== undefined) {
+      clearTimeout(queue.timer);
+      queue.timer = undefined;
+    }
+    queue.scheduled = false;
+  }
+
   #schedule(queue: SeatQueue): void {
+    if (queue.pending.length >= FLUSH_IMMEDIATE_COUNT) {
+      this.#clearTimer(queue);
+      const batch = queue.pending.splice(0);
+      if (batch.length > 0) queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
+      return;
+    }
     if (queue.scheduled) return;
     queue.scheduled = true;
-    queueMicrotask(() => {
+    queue.timer = setTimeout(() => {
+      queue.timer = undefined;
       queue.scheduled = false;
       const batch = queue.pending.splice(0);
       if (batch.length === 0) return;
       queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
-    });
+    }, FLUSH_DEBOUNCE_MS);
+    queue.timer.unref?.();
   }
 
   async #commitBatch(queue: SeatQueue, batch: PendingItem[]): Promise<void> {
@@ -618,10 +744,40 @@ export class TraceRecorder {
             }
           }
           if (doc.records === undefined) doc.records = [];
-          if (doc.orders === undefined) doc.orders = [];
-          for (const entry of group.records) {
-            doc.records.push(plain(entry.record));
-            doc.orders.push([this.#epoch, entry.order]);
+          if (group.records.length > 0) {
+            if (doc.chunks === undefined) doc.chunks = [];
+            let chunkIdx = doc.chunks.length === 0 ? 0 : doc.chunks.length - 1;
+            if (doc.chunks[chunkIdx] !== undefined && doc.chunks[chunkIdx]!.count >= TRACE_CHUNK_SIZE) {
+              chunkIdx += 1;
+            }
+            let chunkDoc: StoredTraceChunk | undefined;
+            let meta = doc.chunks[chunkIdx];
+            for (const entry of group.records) {
+              if (meta !== undefined && meta.count >= TRACE_CHUNK_SIZE) {
+                chunkIdx += 1;
+                chunkDoc = undefined;
+                meta = doc.chunks[chunkIdx];
+              }
+              if (chunkDoc === undefined) {
+                chunkDoc = (await tx.doc(TRACE_CHUNK, traceChunkKey(run, chunkIdx), null)) as unknown as StoredTraceChunk;
+                chunkDoc.v = 1;
+                chunkDoc.run = run;
+                chunkDoc.chunk = chunkIdx;
+                if (chunkDoc.records === undefined) chunkDoc.records = [];
+                if (chunkDoc.orders === undefined) chunkDoc.orders = [];
+              }
+              const seq = entry.record.seq;
+              if (meta === undefined) {
+                doc.chunks[chunkIdx] = { minSeq: seq, maxSeq: seq, count: chunkDoc.records.length };
+                meta = doc.chunks[chunkIdx]!;
+              }
+              chunkDoc.records.push(plain(entry.record));
+              if (chunkDoc.orders === undefined) chunkDoc.orders = [];
+              chunkDoc.orders.push([this.#epoch, entry.order]);
+              if (seq < meta.minSeq) meta.minSeq = seq;
+              if (seq > meta.maxSeq) meta.maxSeq = seq;
+              meta.count = chunkDoc.records.length;
+            }
           }
         }
         for (const [turn, runs] of turns) {

@@ -337,6 +337,7 @@ interface ChatState {
   /** Each turn of the chat whose latest run ended stopped or at its time's limit, as it ended: what a piece of that turn's own work that begins after is held to, until a later run of the turn is open (`turnEnded`). */
   readonly over: Map<string, TurnEnd>;
   places?: PlaceLine;
+  readerPlaces?: PlaceLine;
 }
 
 /** Words as `#deliver` takes them. */
@@ -3281,6 +3282,13 @@ export class Standing implements StandingApi {
     if (state.places === undefined) state.places = new PlaceLine(size);
     else if (state.places.size !== size) state.places.resize(size);
     return state.places;
+  }
+
+  readerPlaces(user: string, chat: string, size: number): PlaceLine {
+    const state = this.#chat(user, chat);
+    if (state.readerPlaces === undefined) state.readerPlaces = new PlaceLine(size);
+    else if (state.readerPlaces.size !== size) state.readerPlaces.resize(size);
+    return state.readerPlaces;
   }
 
   /** Each of the chat's sessions as its record stands, read and not held: one this process does not hold now is opened for the read and let go after it; `live` only for one at work, waited on, or being given words now. */

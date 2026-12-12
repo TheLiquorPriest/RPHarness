@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, FilesPort, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
-import { agentMessage, AGENT_TOOLS, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../../src/agents";
+import { agentMessage, AGENT_TOOLS, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
@@ -315,6 +315,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       receiptTokens: () => settings.taskReceiptTokens,
       answerReceiptTokens: () => settings.answerReceiptTokens,
       reader: () => settings.reader ?? undefined,
+      readerSettings: () => readerSettingsOf(settings),
       loops: seat.teamLoops(scope.session),
       ...options.team,
     });

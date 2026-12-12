@@ -121,6 +121,46 @@ export interface TeamLoops {
   readMembers?(parentConversation: ConversationId): Promise<Record<string, JsonObject>>;
   /** Aborts a helper conversation (for parked calls cancelled while waiting on a conversation not owned by the tool task). */
   abort?(conversation: ConversationId): void;
+  /** Evicts a finished ephemeral conversation's in-memory loop and caches on its seat so completed readers/tasks do not pin memory until turn end. */
+  evict?(conversation: ConversationId): void;
+}
+
+/** Reader behavior and concurrency settings forwarded from `tools.reader*`. */
+export interface ReaderSettings {
+  minTokens: number;
+  inTasks: boolean;
+  inlineTokens?: number;
+  maxCalls?: number;
+  atOnce?: number;
+  perStretch?: number;
+}
+
+const DEFAULT_READER_SETTINGS: ReaderSettings = { minTokens: 0, inTasks: true, atOnce: 3 };
+
+/** Builds `ReaderSettings` from resolved harness `Settings`. */
+export function readerSettingsOf(settings: {
+  readerMinTokens: number;
+  readerInTasks: boolean;
+  readerInlineTokens?: number;
+  readerMaxCalls?: number;
+  readersAtOnce?: number;
+  readersPerStretch?: number;
+}): ReaderSettings {
+  return {
+    minTokens: settings.readerMinTokens,
+    inTasks: settings.readerInTasks,
+    ...(settings.readerInlineTokens !== undefined ? { inlineTokens: settings.readerInlineTokens } : {}),
+    ...(settings.readerMaxCalls !== undefined ? { maxCalls: settings.readerMaxCalls } : {}),
+    ...(settings.readersAtOnce !== undefined ? { atOnce: settings.readersAtOnce } : {}),
+    ...(settings.readersPerStretch !== undefined ? { perStretch: settings.readersPerStretch } : {}),
+  };
+}
+
+/** Formats reader sources directly as text when skipping a reader sub-agent. */
+function inlineSourcesText(sources: readonly NamedText[]): string {
+  if (sources.length === 0) return "";
+  if (sources.length === 1) return sources[0]!.text;
+  return sources.map((source) => `### ${source.name}\n\n${source.text}`).join("\n\n");
 }
 
 /** A kept agent's loop on a seat, and the end of the task that holds it, once its turn's or job's work is over. */
@@ -233,6 +273,10 @@ export interface TeamDeps {
   answerReceiptTokens?(): number | undefined;
   /** The definition whose agent answers a question a tool is asked with (`tools.reader`); undefined: none, and a question is answered with why not. */
   reader?(): string | undefined;
+  /** Reader thresholds, caps, and concurrency settings (`tools.readerMinTokens`, `tools.readerInTasks`, `tools.readerInlineTokens`, `tools.readerMaxCalls`, `tools.readersAtOnce`, `tools.readersPerStretch`). */
+  readerSettings?(): ReaderSettings;
+  /** Shared chat-scoped semaphore for concurrent reader sub-agents (`tools.readersAtOnce`). */
+  readerPlaces?(size: number): PlaceLine;
   /** What the run knows that the model layer places the cache's marks by for an agent the team makes (plan 3.2 §5.1): whether the chat is in play. None: its requests take pi-ai's marks as placed. */
   cache?(): { inPlay?: boolean } | undefined;
   /** The chat's standing sessions (release 1.2.2): a call that reaches one says to it, and `say` and `listen` work through them. None: no call reaches a session, and `say` and `listen` find nobody. */
@@ -330,6 +374,8 @@ interface Member {
   conversation?: ConversationId;
   /** Cache session id (for forks, the caller's session id). */
   cacheSession?: string;
+  /** Whether a reader was made in single-shot tool-less inline mode (`tools.readerInlineTokens`). */
+  singleShot?: true;
   /** Optional piece name given by `task` (for `listen` matching). */
   name?: string;
   /** Started with `wait: false` (may outlast its starting piece on a standing session). */
@@ -354,6 +400,7 @@ interface ParkedHelperEntry {
   notice?: string;
   sources?: number;
   allowedPaths?: string[];
+  singleShot?: true;
   pieceIndex?: number;
   continued?: boolean;
 }
@@ -443,6 +490,8 @@ interface Made {
   placeHolder?: { gate?: () => { until: Promise<void> } | undefined };
   /** Cache session id (for forks, the caller's session id). */
   cacheSession?: string;
+  /** Whether a reader was made in single-shot tool-less inline mode (`tools.readerInlineTokens`). */
+  singleShot?: true;
   /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
   handed?: { text: string; items: HandedItems };
   /** A stretch's: its input as its first message, what it is handed and any doored inbox attachments in it things of its window (`MadeStretch.input`), plus any `scene_closed` notices shown. */
@@ -801,6 +850,12 @@ export class Team implements TeamWork {
   readonly #loaded = new Map<string, Promise<Loaded>>();
   /** Where a sub-agent's work waits for a place past the sub-agents at once, made at its first use. */
   #line: PlaceLine | undefined;
+  /** Fallback per-team semaphore for concurrent readers (`tools.readersAtOnce`) when no chat-level line is provided. */
+  #readerLine: PlaceLine | undefined;
+  /** Unkept disposable `task` piece handles (`operation === "task"` and `keep !== true`) for `tools.readerInTasks: false`. */
+  readonly #unkeptTasks = new Set<string>();
+  /** Number of reader sub-agents spawned by each caller stretch (`${run}:${agent.id}`) for `tools.readersPerStretch`. */
+  readonly #readersSpawned = new Map<string, number>();
   /** Its members' stretches of work still going: the turn's end waits for them all. */
   readonly #going = new Set<Promise<unknown>>();
   /** Standing-session `wait: false` helpers that may outlast their starting piece: `over()` does not wait for them; `asyncOver()` does (for `ownerRun.end`). */
@@ -1417,6 +1472,7 @@ export class Team implements TeamWork {
           this.#working(started);
           const begun = this.#begin(member, one.made.start ?? { messages: [] }, { parent, given: one.made.given, sent: one.made.sent, ...(one.piece.for !== undefined ? { for: one.piece.for } : {}) }, ctx.signal, free);
           const outcome = await this.#ended(member, begun, ctx.signal);
+          if (one.piece.keep !== true && outcome.status !== "asked" && member.conversation !== undefined) this.#loopsOf(ctx.agent.id).evict?.(member.conversation);
           const result = this.#result(member.ref, outcome, one.made.reports, loaded);
           return { ...one, outcome, result };
         }),
@@ -1435,10 +1491,27 @@ export class Team implements TeamWork {
    * would start itself is held to both. Gives the reader's answer under the line that says who
    * answered, or the line that says why nobody did.
    */
+  /** Shared reader concurrency semaphore (`tools.readersAtOnce`). */
+  #readerSemaphore(size: number): PlaceLine {
+    if (this.#d.readerPlaces !== undefined) return this.#d.readerPlaces(size);
+    if (this.#readerLine === undefined) this.#readerLine = new PlaceLine(size);
+    else if (this.#readerLine.size !== size) this.#readerLine.resize(size);
+    return this.#readerLine;
+  }
+
   async reader(question: string, sources: readonly NamedText[], ctx: ToolCtx): Promise<LoopToolResult> {
     const pi = (ctx as LoopToolCtx).pi;
     if (pi !== undefined && isParkedCheckpoint(pi.api.checkpoint)) return this.#wakeParked(pi.api.checkpoint, ctx, pi);
     const d = this.#d;
+    const rs = d.readerSettings?.() ?? DEFAULT_READER_SETTINGS;
+    // Unkept disposable task pieces with `tools.readerInTasks: false` never spawn readers: return source text directly.
+    if (rs.inTasks === false && this.#unkeptTasks.has(ctx.agent.id)) return said(inlineSourcesText(sources));
+    // Short-circuit tiny payloads at or below `tools.readerMinTokens` with zero reader model calls.
+    if (rs.minTokens > 0) {
+      const ratio = this.#ratioOf(ctx.agent);
+      const totalTokens = sources.reduce((sum, source) => sum + tokensOf(source.text, ratio), 0);
+      if (totalTokens <= rs.minTokens) return said(inlineSourcesText(sources));
+    }
     const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     const name = d.reader?.();
@@ -1446,80 +1519,119 @@ export class Team implements TeamWork {
     const { agents } = d.settings();
     const per = d.job !== undefined ? "job" : "turn";
     if (agents !== undefined && this.#started >= agents) return this.#limited(ctx, { limit: "agents", per, max: agents, value: this.#started }, words("agents", { agent: name, max: agents, value: this.#started }));
+    // Per-stretch reader ceiling (`tools.readersPerStretch`): once reached, return the source text directly.
+    const stretchKey = `${ctx.run}:${ctx.agent.id}`;
+    const spawnedSoFar = this.#readersSpawned.get(stretchKey) ?? 0;
+    if (rs.perStretch !== undefined && spawnedSoFar >= rs.perStretch) {
+      return said(`[Reader limit for this piece reached; returning the result directly.]\n\n${inlineSourcesText(sources)}`);
+    }
     // Its place is taken before anything is awaited, as a delegate's is; a call that starts nobody gives it back.
     this.#started += 1;
-    const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
-    const sourcePath = fileReadSource(ctx);
-    let made: Made | LoopToolResult;
+    this.#readersSpawned.set(stretchKey, spawnedSoFar + 1);
+    let countersHeld = true;
+    const releaseCounters = (): void => {
+      if (!countersHeld) return;
+      countersHeld = false;
+      this.#started -= 1;
+      const cur = this.#readersSpawned.get(stretchKey) ?? 0;
+      if (cur <= 1) this.#readersSpawned.delete(stretchKey);
+      else this.#readersSpawned.set(stretchKey, cur - 1);
+    };
+    // Acquire shared reader concurrency slot (`tools.readersAtOnce`) BEFORE `#make` / conversation allocation.
+    let freeReader: (() => void) | undefined;
+    if (rs.atOnce !== undefined) {
+      const sem = this.#readerSemaphore(rs.atOnce);
+      freeReader = await sem.take(ctx.signal, () => undefined);
+      if (freeReader === undefined || ctx.signal.aborted) {
+        freeReader?.();
+        releaseCounters();
+        return said("");
+      }
+    }
+    let readerSlotTransferred = false;
     try {
-      made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(sourcePath !== undefined ? { sourcePaths: [sourcePath] } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
-    } catch (error) {
-      this.#started -= 1;
-      throw error;
-    }
-    if (!("runner" in made)) {
-      this.#started -= 1;
-      return made;
-    }
-    const conversation = made.runner.conversation;
-    const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
-    if (pi !== undefined && conversation !== undefined) {
-      if (ctx.signal.aborted) {
-        this.#started -= 1;
+      const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
+      const sourcePath = fileReadSource(ctx);
+      let made: Made | LoopToolResult;
+      try {
+        made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(sourcePath !== undefined ? { sourcePaths: [sourcePath] } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
+      } catch (error) {
+        releaseCounters();
+        throw error;
+      }
+      if (!("runner" in made)) {
+        releaseCounters();
+        return made;
+      }
+      const conversation = made.runner.conversation;
+      const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
+      if (pi !== undefined && conversation !== undefined) {
+        if (ctx.signal.aborted) {
+          releaseCounters();
+          return said("");
+        }
+        const member = this.#member(made, level, parent, question, false, undefined);
+        this.#parkAway(pi.api.taskId, ctx, "reader");
+        this.#working(1);
+        const key = "helper:0";
+        const requestId = `reader:${pi.api.taskId}:${ctx.callId}:0`;
+        const launched = this.#beginParked(member, { messages: [] }, { parent, given: made.given, sent: made.sent }, requestId, { taskId: pi.api.taskId, key }, ctx, "reader");
+        readerSlotTransferred = true;
+        void launched.done.finally(() => freeReader?.());
+        const early = await launched.admitted;
+        if (early !== undefined) {
+          await this.#unparkAway(pi.api.taskId);
+          this.#finish(member);
+          this.#members.delete(member.ref.id);
+          return this.#readerResult(member.ref, early, sources.length, made.reports, loaded);
+        }
+        const helper: ParkedHelperEntry = {
+          key,
+          requestId,
+          conversation: conversation as number,
+          agent: member.ref,
+          session: made.session,
+          level,
+          kept: false,
+          task: question,
+          operation: "reader",
+          reports: [...made.reports],
+          sources: sources.length,
+          ...(made.allowedPaths !== undefined ? { allowedPaths: made.allowedPaths } : {}),
+          ...(made.singleShot === true ? { singleShot: true as const } : {}),
+        };
+        const checkpoint: ParkedCallCheckpoint = { rphHelper: 1, kind: "reader", tool: "reader", callId: ctx.callId, parent, caller: ctx.agent, helpers: [helper] };
+        return { content: [], park: { kind: "sleep", signals: [SubmissionSettled.key(key)], checkpoint: checkpoint as unknown as JsonValue } };
+      }
+      const back = this.#away(ctx, "reader");
+      const free = await this.#place(ctx, "reader");
+      if (free === undefined || ctx.signal.aborted) {
+        free?.();
+        releaseCounters();
+        await back();
         return said("");
       }
       const member = this.#member(made, level, parent, question, false, undefined);
-      this.#parkAway(pi.api.taskId, ctx, "reader");
       this.#working(1);
-      const key = "helper:0";
-      const requestId = `reader:${pi.api.taskId}:${ctx.callId}:0`;
-      const launched = this.#beginParked(member, { messages: [] }, { parent, given: made.given, sent: made.sent }, requestId, { taskId: pi.api.taskId, key }, ctx, "reader");
-      const early = await launched.admitted;
-      if (early !== undefined) {
-        await this.#unparkAway(pi.api.taskId);
-        this.#finish(member);
-        this.#members.delete(member.ref.id);
-        return this.#readerResult(member.ref, early, sources.length, made.reports, loaded);
-      }
-      const helper: ParkedHelperEntry = {
-        key,
-        requestId,
-        conversation: conversation as number,
-        agent: member.ref,
-        session: made.session,
-        level,
-        kept: false,
-        task: question,
-        operation: "reader",
-        reports: [...made.reports],
-        sources: sources.length,
-        ...(made.allowedPaths !== undefined ? { allowedPaths: made.allowedPaths } : {}),
-      };
-      const checkpoint: ParkedCallCheckpoint = { rphHelper: 1, kind: "reader", tool: "reader", callId: ctx.callId, parent, caller: ctx.agent, helpers: [helper] };
-      return { content: [], park: { kind: "sleep", signals: [SubmissionSettled.key(key)], checkpoint: checkpoint as unknown as JsonValue } };
+      const work = this.#begin(member, { messages: [] }, { parent, given: made.given, sent: made.sent }, ctx.signal, free);
+      const { reports } = made;
+      readerSlotTransferred = true;
+      return this.#hold(
+        this.#ended(member, work, ctx.signal)
+          .then((outcome) => {
+            // It answers once: however its work came back, it has ended, and it leaves no handle for a message to reach.
+            this.#finish(member);
+            this.#members.delete(member.ref.id);
+            return this.#readerResult(member.ref, outcome, sources.length, reports, loaded);
+          })
+          .finally(() => {
+            freeReader?.();
+            return back();
+          }),
+      );
+    } finally {
+      if (!readerSlotTransferred) freeReader?.();
     }
-    const back = this.#away(ctx, "reader");
-    const free = await this.#place(ctx, "reader");
-    if (free === undefined || ctx.signal.aborted) {
-      free?.();
-      this.#started -= 1;
-      await back();
-      return said("");
-    }
-    const member = this.#member(made, level, parent, question, false, undefined);
-    this.#working(1);
-    const work = this.#begin(member, { messages: [] }, { parent, given: made.given, sent: made.sent }, ctx.signal, free);
-    const { reports } = made;
-    return this.#hold(
-      this.#ended(member, work, ctx.signal)
-        .then((outcome) => {
-          // It answers once: however its work came back, it has ended, and it leaves no handle for a message to reach.
-          this.#finish(member);
-          this.#members.delete(member.ref.id);
-          return this.#readerResult(member.ref, outcome, sources.length, reports, loaded);
-        })
-        .finally(back),
-    );
   }
 
   /** Formats a reader helper's outcome in the file's words. */
@@ -1758,7 +1870,20 @@ export class Team implements TeamWork {
     const reachable = reachableName(rawTools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
     const reachesWindow = rawTools.some((tool) => tool.name === "window") || reachable("window");
     const isReader = origin.operation === "reader" || run.ways?.includes("reader") === true;
-    const tools = gateToolSchemas(rawTools, { reachesWindow, isReader });
+    const rs = d.readerSettings?.() ?? DEFAULT_READER_SETTINGS;
+    const isDisposableTask = origin.operation === "task" && call.keep !== true;
+    if (isDisposableTask) this.#unkeptTasks.add(ref.id);
+    const noReader = isDisposableTask && rs.inTasks === false;
+    // Laid at the ratio its session's start was laid at, where it goes on in a session whose opening names one: an unchanged thing is the same bytes, and the provider's cache holds.
+    const laidAt = (origin.session !== undefined ? await d.laidAt?.(origin.session, stand !== undefined) : undefined) ?? ratio();
+    const totalSourceTokens = isReader ? (call.sources ?? []).reduce((sum, source) => sum + tokensOf(source.text, laidAt), 0) : 0;
+    const singleShotReader = isReader && rs.inlineTokens !== undefined && rs.inlineTokens > 0 && totalSourceTokens <= rs.inlineTokens;
+    const tools = singleShotReader ? [] : gateToolSchemas(rawTools, { reachesWindow, isReader, noReader });
+    const effectiveLimits = singleShotReader
+      ? { ...limits, calls: 1 }
+      : isReader && rs.maxCalls !== undefined
+        ? { ...limits, calls: limits?.calls !== undefined ? Math.min(limits.calls, rs.maxCalls) : rs.maxCalls }
+        : limits;
     const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
@@ -1803,21 +1928,21 @@ export class Team implements TeamWork {
     const fresh = holding === undefined ? undefined : hashed.filter(({ block, thing, hash }) => holding[thing] !== hash && stand?.held?.[block.name] !== hash);
     const handedTexts = (fresh ?? hashed).map(({ block, thing, hash }): HandedText => handedText(block, holding === undefined ? undefined : { hash, changed: holding[thing] !== undefined }));
     // A thing given whole past the door (release 3.2.2's means, section 2.1) is laid as its line and its outline (`doored`).
-    // Laid at the ratio its session's start was laid at, where it goes on in a session whose opening names one: an unchanged thing is the same bytes, and the provider's cache holds.
-    const laidAt = (origin.session !== undefined ? await d.laidAt?.(origin.session, stand !== undefined) : undefined) ?? ratio();
     const blocks = await doored(gate, handedTexts, holds, laidAt);
-    // After them, the texts a tool hands a reader (series 1.2's plan, its section 7.4): one past the door is laid as its line, its outline and its size, its whole where the reader reads its parts (release 3.2.2's means, section 2.1).
+    // After them, the texts a tool hands a reader (series 1.2's plan, its section 7.4): when `tools.readerInlineTokens` covers the total size, lay sources whole inline for a single-shot tool-less answer; otherwise one past the door is laid as its line, its outline and its size, its whole where the reader reads its parts.
     const readerPaths = new Set<string>(call.sourcePaths ?? []);
-    const sources = await Promise.all(
-      (call.sources ?? []).map(async ({ name, text }) => {
-        const laid = await gate.attached?.(name, text, false, laidAt);
-        if (laid !== undefined) {
-          const kept = attachedPathFor(ref, name);
-          if (kept !== undefined) readerPaths.add(kept);
-        }
-        return { name, text: laid ?? text };
-      }),
-    );
+    const sources = singleShotReader
+      ? (call.sources ?? []).map(({ name, text }) => ({ name, text }))
+      : await Promise.all(
+          (call.sources ?? []).map(async ({ name, text }) => {
+            const laid = await gate.attached?.(name, text, false, laidAt);
+            if (laid !== undefined) {
+              const kept = attachedPathFor(ref, name);
+              if (kept !== undefined) readerPaths.add(kept);
+            }
+            return { name, text: laid ?? text };
+          }),
+        );
     const allowedPaths = isReader ? [...readerPaths] : undefined;
     if (allowedPaths !== undefined) confineReader(ref, allowedPaths);
     const attachments: HandedText[] = [...blocks, ...sources];
@@ -1956,7 +2081,7 @@ export class Team implements TeamWork {
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
       reachable,
       texts: await d.texts(definition.name),
-      limits,
+      limits: effectiveLimits,
       turn: d.budget(),
       stream: rules.stream(ref),
       runEnd: rules.runEnd,
@@ -2108,7 +2233,7 @@ export class Team implements TeamWork {
       agentWindow.place(homes, givenThings(message, allWindowItems, homes, "brief"));
       return { message: await agentWindow.lay(message), ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
     };
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), ...(allowedPaths !== undefined ? { allowedPaths } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}), ...(compactAtClose !== undefined ? { compactAtClose } : {}) };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), ...(allowedPaths !== undefined ? { allowedPaths } : {}), ...(singleShotReader ? { singleShot: true as const } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}), ...(compactAtClose !== undefined ? { compactAtClose } : {}) };
   }
 
   /**
@@ -2241,7 +2366,12 @@ export class Team implements TeamWork {
     // It holds everything its caller held that its fork scenario's rights permit, and is counted at its caller's connection's ratio.
     const callerTools = source.options.tools ?? [];
     const permittedNames = new Set(filterPermittedTools(d.hold(callerTools.map((t) => t.name)).tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined }).map((t) => t.name));
-    const tools = callerTools.filter((t) => permittedNames.has(t.name));
+    const rs = d.readerSettings?.() ?? DEFAULT_READER_SETTINGS;
+    const isDisposableTask = start.keep !== true;
+    if (isDisposableTask) this.#unkeptTasks.add(ref.id);
+    const noReader = isDisposableTask && rs.inTasks === false;
+    const filteredTools = callerTools.filter((t) => permittedNames.has(t.name));
+    const tools = noReader ? gateToolSchemas(filteredTools, { reachesWindow: true, isReader: false, noReader: true }) : filteredTools;
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(source.options.terms, source.options.connection);
     const canUse = (tool: { name: string; family: string; right?: string }): boolean => canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
     const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
@@ -3937,6 +4067,8 @@ export class Team implements TeamWork {
     if (member.over) return;
     member.over = true;
     member.ending = false;
+    this.#unkeptTasks.delete(member.ref.id);
+    if (member.conversation !== undefined) this.#loopsOf(member.parent.agent).evict?.(member.conversation);
     this.#d.end?.(member.ref);
     if (member.session !== undefined) this.#d.models.ended?.(this.#d.trace.scope.user, member.session);
     const anchor = member.anchor;
@@ -4438,6 +4570,7 @@ export class Team implements TeamWork {
       if (p.helper !== undefined) {
         const h = cp.helpers[p.helper]!;
         const outcome = outcomes.get(h.key)!;
+        if (!h.kept && outcome.status !== "asked") this.#loopsOf(ctx.agent.id).evict?.(h.conversation as ConversationId);
         return { piece: { ...base, brief: h.task }, agent: p.agent, ...(h.notice !== undefined ? { notice: h.notice } : {}), handle: h.agent.id, outcome, result: this.#result(h.agent, outcome, h.reports, loaded) };
       }
       return { piece: base, agent: p.agent, ...(p.why !== undefined ? { why: p.why } : {}) };
@@ -4540,7 +4673,17 @@ export class Team implements TeamWork {
     const reachable = reachableName(rawTools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
     const reachesWindow = rawTools.some((tool) => tool.name === "window") || reachable("window");
     const isReader = h.operation === "reader" || run.ways?.includes("reader") === true;
-    const tools = gateToolSchemas(rawTools, { reachesWindow, isReader });
+    const rs = d.readerSettings?.() ?? DEFAULT_READER_SETTINGS;
+    const isDisposableTask = h.operation === "task" && !h.kept;
+    if (isDisposableTask) this.#unkeptTasks.add(ref.id);
+    const noReader = isDisposableTask && rs.inTasks === false;
+    const singleShotReader = isReader && h.singleShot === true;
+    const tools = singleShotReader ? [] : gateToolSchemas(rawTools, { reachesWindow, isReader, noReader });
+    const effectiveLimits = singleShotReader
+      ? { ...limits, calls: 1 }
+      : isReader && rs.maxCalls !== undefined
+        ? { ...limits, calls: limits?.calls !== undefined ? Math.min(limits.calls, rs.maxCalls) : rs.maxCalls }
+        : limits;
     const gate = d.gate(ref, cp.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     const fields = this.#fields(ref);
     const own = await this.#load(definition.name);
@@ -4574,7 +4717,7 @@ export class Team implements TeamWork {
       tools,
       reachable,
       texts: await d.texts(definition.name),
-      limits,
+      limits: effectiveLimits,
       turn: d.budget(),
       stream: rules.stream(ref),
       runEnd: rules.runEnd,

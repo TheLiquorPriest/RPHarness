@@ -19,7 +19,7 @@ import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { Api, AssistantMessage, Model, ThinkingContent, Message } from "@earendil-works/pi-ai";
-import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
+import { attach, fieldsOf, laneOf, readerSettingsOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { AttachMoment, CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleasedPart, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
@@ -1399,6 +1399,8 @@ export class Turn {
       receiptTokens: () => this.#settings.taskReceiptTokens,
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
+      readerSettings: () => readerSettingsOf(this.#settings),
+      ...(standing.readerPlaces !== undefined ? { readerPlaces: (size: number) => standing.readerPlaces!(scope.user, scope.chat, size) } : {}),
       cache: () => ({ inPlay: this.#inPlay }),
       loops: this.#held().seat.teamLoops(this.scope.session),
       standing: standingView,

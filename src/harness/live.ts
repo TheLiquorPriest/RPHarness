@@ -79,6 +79,8 @@ interface Subscriber {
   /** What it follows, as the log names it. */
   readonly fields: Record<string, JsonValue>;
   readonly queue: Queued[];
+  /** Read pointer into `queue`, avoiding O(Q) `Array.prototype.shift()` on bursts. */
+  head: number;
   /** How many of each run's items are in its queue, by the run. */
   readonly behind: Map<string, number>;
   /** Whether its queue is being sent now: a new item then waits its turn. */
@@ -333,11 +335,12 @@ export class LiveHub implements LiveApi {
 
   subscribe(filter: LiveFilter, listener: (item: LiveItem) => unknown): () => void {
     const fields: Record<string, JsonValue> = { user: filter.user, ...(filter.chat !== undefined ? { chat: filter.chat } : {}), ...(filter.run !== undefined ? { run: filter.run } : {}) };
-    const subscriber: Subscriber = { filter, listener, fields, queue: [], behind: new Map(), sending: false, threw: false };
+    const subscriber: Subscriber = { filter, listener, fields, queue: [], head: 0, behind: new Map(), sending: false, threw: false };
     this.#subscribers.add(subscriber);
     return () => {
       this.#subscribers.delete(subscriber);
       subscriber.queue.length = 0;
+      subscriber.head = 0;
       subscriber.behind.clear();
     };
   }
@@ -369,13 +372,21 @@ export class LiveHub implements LiveApi {
 
   /** Sends the subscriber its queue in turn, each item once the one before it was taken, until the queue is empty or it is dropped. */
   async #sendOn(subscriber: Subscriber): Promise<void> {
-    while (subscriber.queue.length > 0 && this.#subscribers.has(subscriber)) {
-      const { item, run } = subscriber.queue.shift()!;
+    while (subscriber.head < subscriber.queue.length && this.#subscribers.has(subscriber)) {
+      const { item, run } = subscriber.queue[subscriber.head++]!;
+      if (subscriber.head >= 64 && subscriber.head * 2 >= subscriber.queue.length) {
+        subscriber.queue.splice(0, subscriber.head);
+        subscriber.head = 0;
+      }
       const left = subscriber.behind.get(run)! - 1;
       if (left === 0) subscriber.behind.delete(run);
       else subscriber.behind.set(run, left);
       const taking = this.#hand(subscriber, item);
       if (taking !== undefined) await taking;
+    }
+    if (subscriber.head >= subscriber.queue.length) {
+      subscriber.queue.length = 0;
+      subscriber.head = 0;
     }
     subscriber.sending = false;
   }
@@ -383,9 +394,10 @@ export class LiveHub implements LiveApi {
   /** Drops a subscriber that fell behind past the run's setting, logs it, and tells it how many items it had not taken. */
   #cut(subscriber: Subscriber, run: string, most: number): void {
     // What it had not taken: its queue, and the item that went past the setting.
-    const behind = subscriber.queue.length + 1;
+    const behind = subscriber.queue.length - subscriber.head + 1;
     this.#subscribers.delete(subscriber);
     subscriber.queue.length = 0;
+    subscriber.head = 0;
     subscriber.behind.clear();
     this.#log?.warn("A live listener fell behind and was cut off: more of a run's items were left untaken than live.backlog allows.", { ...subscriber.fields, cutAt: run, behind, backlog: most });
     // Told off the run's way too, and at once: a listener stalled on its last item still hears it.

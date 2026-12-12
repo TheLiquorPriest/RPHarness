@@ -1114,9 +1114,14 @@ export class SeatWork implements AgentWork {
     return undefined;
   }
 
-  /** Whether the run under way was explicitly aborted (`abort`). */
+  /** Whether the run under way was explicitly aborted (`abort`) or ended aborted by Pi Durable. */
   get aborted(): boolean {
     return this.#aborted;
+  }
+
+  /** Records that the run under way was ended by an external/cascaded abort in Pi Durable. */
+  markAborted(): void {
+    this.#aborted = true;
   }
 
   /** Whether the run under way was stopped or asked to terminate at a round's end (a question, a limit). */

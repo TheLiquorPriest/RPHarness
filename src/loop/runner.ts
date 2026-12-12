@@ -463,6 +463,8 @@ interface Stint {
   readonly refusals: Map<string, CallRefusal>;
   /** Calls pi answered in its own words, reworded by the runner and waiting to be held to the bound before the next request (`#finishTurn`), by call id. */
   readonly reworded: Map<string, { tool: string; made: AgentToolResult; ms: number }>;
+  /** Calls interrupted by abort during execution or tool-slot wait so they are never mis-reworded as invalid arguments. */
+  readonly abortedCalls: Set<string>;
   /** The rules on each call's arguments that remind, by call id: their texts come back with its answer. */
   readonly argued: Map<string, Fired[]>;
   /**
@@ -922,6 +924,7 @@ export class AgentRunner {
       rights: new Map(),
       refusals: new Map(),
       reworded: new Map(),
+      abortedCalls: new Set(),
       argued: new Map(),
       scriptNotes: new Map(),
       ran: new Map(),
@@ -1159,17 +1162,19 @@ export class AgentRunner {
     for (const [id, { tool, made, ms }] of stint.reworded) this.#ended(stint, id, tool, made, true, ms);
     stint.reworded.clear();
     const last = stint.last;
+    const aborted = stint.stopped.signal.aborted || this.#pi.aborted === true;
+    const stopped = stint.halt !== undefined || (aborted && (last === undefined || last.stopReason === "aborted"));
     // A request cut to fit whose tries are spent ends as a refusal as too long does: failed, under its kind (`Stint.broke`).
-    const failed = stint.halt === undefined && (failure !== undefined || last === undefined || last.stopReason === "error" || stint.broke !== undefined);
-    if (stint.halt !== undefined || failed) this.#settle(stint);
+    const failed = !stopped && (failure !== undefined || last === undefined || last.stopReason === "error" || stint.broke !== undefined);
+    if (stopped || failed) this.#settle(stint);
     // An answer that failed or was stopped before anything of it came (a stop from outside the run, Pi's task aborted) is no part of the work, however the stint ended.
     if (this.#pi.state.messages.some(isEmptyAnswer)) this.#pi.state.messages = this.#pi.state.messages.filter((message) => !isEmptyAnswer(message));
     // A message its provider broke off in the middle of is no answer: none of it is the outcome's text.
-    const base = { agent: this.agent, usage: stint.usage, text: last !== undefined && stint.halt === undefined && last.stopReason !== "error" ? textOf(last) : "" };
+    const base = { agent: this.agent, usage: stint.usage, text: last !== undefined && !stopped && last.stopReason !== "error" ? textOf(last) : "" };
     let outcome: AgentOutcome;
     const worked = { tools: stint.finished.size, wrote: last !== undefined && last.stopReason !== "error" ? textOf(last) : "" };
     if (stint.halt?.status === "limit") outcome = { ...base, status: "limit", limit: stint.halt.hit, worked };
-    else if (stint.halt !== undefined) outcome = { ...base, status: "stopped", worked };
+    else if (stopped) outcome = { ...base, status: "stopped", worked };
     else if (failed) outcome = { ...base, status: "failed", error: failure ?? last?.errorMessage ?? "", failure: failure !== undefined ? "harness" : "model", ...(failure === undefined && stint.broke !== undefined ? { broke: stint.broke } : {}), ...(stint.tooLarge !== undefined ? { tooLarge: stint.tooLarge } : {}) };
     else if (stint.asked !== undefined) {
       outcome = { ...base, status: "asked", question: stint.asked.question };
@@ -2585,15 +2590,18 @@ export class AgentRunner {
       case "tool_execution_end": {
         if (stint.halt !== undefined || stint.cut !== undefined) return;
         const id = event.toolCallId;
+        // Ignore duplicate end events for a call that already ended (e.g. CUT_OFF followed by a late settle on abort).
+        if (stint.finished.has(id)) return;
         stint.finished.add(id);
         // The very answer pi turns into the call's result message right after this event; pi types the event's field loosely.
         const made: AgentToolResult = event.result;
         const read = stint.read.get(id);
         const ms = event.durationMs ?? 0;
+        const callAborted = stint.abortedCalls.has(id) || stint.stopped.signal.aborted || this.#pi.aborted === true;
         // A call the hook before it answered in its tool's place: what the model reads is the gate's, never pi's words for a blocked call.
-        // One a crash cut off (`CUT_OFF`) comes already in the runner's words for that, and is recorded as it is.
+        // One a crash or abort cut off (`CUT_OFF` / aborted call) is never reworded as invalid arguments.
         if (read !== undefined) made.content.splice(0, made.content.length, ...read);
-        else if (!stint.results.has(id) && !isCutOff(made.details)) {
+        else if (!stint.results.has(id) && !isCutOff(made.details) && !callAborted) {
           this.#reword(stint, id, event.toolName, made);
           // The runner's words for it are held to the bound as a tool's own answer is, and recorded then, before the next request (`#finishTurn`).
           if (this.#o.gate?.bound !== undefined) {
@@ -3360,15 +3368,24 @@ export class AgentRunner {
     }
     // Calls of its answer that name what it names take effect in the answer's order: it waits for the earlier ones to end. A carrier waits in its found tool's place, which names what the carrier does.
     if (!this.#carriers.has(tool.name)) await this.#inTurn(stint, callId, signal);
-    if (stint.halt !== undefined) return { content: [], error: true };
+    if (stint.halt !== undefined || signal?.aborted === true) {
+      stint.abortedCalls.add(callId);
+      return { content: [], error: true };
+    }
     // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place; a tool whose call only waits on the calls it makes (code mode) takes none, and each call it makes takes one.
     const free = own && tool.takesNoPlace !== true ? await this.#place(stint, callId, tool.name, signal) : () => {};
-    if (free === undefined) return { content: [], error: true };
+    if (free === undefined) {
+      stint.abortedCalls.add(callId);
+      return { content: [], error: true };
+    }
     try {
       // The engine waits on a tool until it settles; a stop does not.
       const done = await untilAborted(this.#run(tool, args, ctx), signal);
       answered = true;
-      if (done === undefined) return { content: [], error: true };
+      if (done === undefined) {
+        stint.abortedCalls.add(callId);
+        return { content: [], error: true };
+      }
       // A call that parked on a nested task or on Pi Durable signals has no answer yet: it runs again once woken.
       if (done.parked !== undefined || done.park !== undefined) return done;
       if (readerPark !== undefined) return { content: [], park: readerPark };

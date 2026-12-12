@@ -54,7 +54,7 @@ import { LEFT_SAID } from "./said";
 import { KEYS, type Seat, TOOLS } from "./seat";
 import { isStoredSessionDoc, SESSION_DOC } from "./session-record";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
-import { TRACE_RUN, TRACE_TURN } from "./trace";
+import { readStoredRunRecords, TRACE_CHUNK, TRACE_RUN, TRACE_TURN } from "./trace";
 import { PICTURES } from "./turns";
 import { entriesOf } from "./view";
 
@@ -347,11 +347,13 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
         ? Object.values(agents).filter((v): v is number => typeof v === "number")
         : [];
     const scope = doc?.["scope"] as { session?: unknown } | undefined;
-    const records = Array.isArray(doc?.["records"]) ? (doc["records"] as { event?: { kind?: unknown; from?: unknown; to?: unknown; window?: unknown } }[]) : [];
-    const ownerSpokeToForgotten =
-      standingKeys.size > 0 &&
-      records.length > 0 &&
-      records.every((r) => r.event?.kind === "spoke" && r.event.from === "owner" && r.event.window !== true && typeof r.event.to === "string" && standingKeys.has(r.event.to));
+    let ownerSpokeToForgotten = false;
+    if (convs.length === 0 && standingKeys.size > 0) {
+      const records = (await readStoredRunRecords(seat, run, doc)) as { event?: { kind?: unknown; from?: unknown; to?: unknown; window?: unknown } }[];
+      ownerSpokeToForgotten =
+        records.length > 0 &&
+        records.every((r) => r.event?.kind === "spoke" && r.event.from === "owner" && r.event.window !== true && typeof r.event.to === "string" && standingKeys.has(r.event.to));
+    }
     const belongs = convs.length > 0 ? convs.every((c) => forgottenConvNums.has(c)) : ownerSpokeToForgotten || (typeof scope?.session === "string" && ours(scope.session));
     if (belongs) {
       forgottenRuns.add(run);
@@ -359,6 +361,11 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
     }
   }
   if (forgottenRuns.size > 0) {
+    for (const chunkKey of await seat.keysOf(TRACE_CHUNK.definition.kind, true)) {
+      const sep = chunkKey.lastIndexOf(":");
+      const run = sep >= 0 ? chunkKey.slice(0, sep) : chunkKey;
+      if (forgottenRuns.has(run)) out.push({ kind: TRACE_CHUNK.definition.kind, key: chunkKey });
+    }
     for (const turn of await seat.keysOf(TRACE_TURN.definition.kind, true)) {
       const doc = await seat.harness.snapshot(TRACE_TURN, turn, seat.own);
       const runs = Array.isArray(doc?.["runs"]) ? doc["runs"].filter((r): r is string => typeof r === "string") : [];

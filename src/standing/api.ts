@@ -622,6 +622,8 @@ export interface StandingApi {
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle, conversation?: ConversationId): { waiting(): Promise<Heard[]>; end(): void };
   /** The chat's line of places (`limits.chat.agentsAtOnce`). */
   chatPlaces(user: string, chat: string, size: number): PlaceLine;
+  /** The chat's line of reader places (`tools.readersAtOnce`). */
+  readerPlaces?(user: string, chat: string, size: number): PlaceLine;
   /** A stretch's agent waits on agents it started: its place in the chat's line is another's until what this answers is called. Undefined where `agent` is no stretch's agent of the chat. */
   away(user: string, chat: string, agent: AgentRef): (() => Promise<void>) | undefined;
   /** A turn's own time ran out: every stretch tagged with its turn still at work, but one a job's words woke, ends at that limit. */

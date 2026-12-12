@@ -2,6 +2,22 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.14 (patch of "Michel Delving", alpha), 12 Dec 2026
+
+**Added**
+
+- Six backward-compatible reader controls under `tools.*` (`tools.readerMinTokens`, `tools.readerInTasks`, `tools.readerInlineTokens`, `tools.readerMaxCalls`, `tools.readersAtOnce`, and `tools.readersPerStretch`) so hosts can short-circuit small reader payloads inline, omit `question` inside disposable `task` pieces, run single-shot tool-less inline readers up to a token ceiling, cap tool-using reader calls, gate concurrent readers across a chat or team (default `3`), and cap readers per piece/stretch with clean direct fallback.
+
+**Mended**
+
+- Durable trace storage now writes records into immutable 128-record `rph.trace-chunk` pages with coalesced flushes and range-skipping reads (preserving full backward compatibility with pre-`4.14` inline `rph.trace-run` records) and removes full-turn `JSON.parse(JSON.stringify(...))` deep-clones on `readRun`/`readTurn`, eliminating quadratic SQLite base rewrites and main-thread stalls on large turns.
+- Completed one-shot `reader` and finished ephemeral sub-agent conversations are now evicted immediately from `Seat.#loops` and per-conversation caches, `Seat.forget()` clears idle seat maps without disturbing recovered `taken-up` entries, `LiveHub` replaces $O(Q)$ queue `shift()` with a head pointer, and `runPattern` bounds its worker regex cache to 256 entries and terminates idle regex workers after 30 seconds.
+- Pre-Call-1 external or cascaded aborts now settle as `status: "stopped"` instead of `status: "failed", failure: "model", error: ""`, and aborted tool calls no longer emit a duplicate reworded `tool_ended` claiming invalid arguments after `CUT_OFF`.
+
+**For a host**
+
+- Nothing to do: the contract did not change, and all bare RPH defaults preserve existing behavior until a host configures the new `tools.reader*` settings.
+
 ## 1.2.2.4.13 (patch of "Michel Delving", alpha), 12 Dec 2026
 
 **Mended**

@@ -123,6 +123,8 @@ export interface AgentWork {
   armNet?(plan: NetCompactPlan): Promise<boolean>;
   /** Runs an idle net compaction on Pi Durable (`4.51 (e)`, at close) via `handle.compact("net")`. */
   compactNet?(plan: NetCompactPlan): Promise<boolean>;
+  /** Whether the run under way was aborted (explicitly or via parent/conversation cascade). */
+  readonly aborted?: boolean;
 }
 
 /** Submission options for an awaited helper's run: idempotent request id, parent notification, and admission signal. */

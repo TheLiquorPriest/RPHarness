@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "RPH: a harness for roleplay and creative writing on pi's agent loop. A host hands it an environment; it runs a lead agent with tools, sub-agents, sessions, rules and one reply per generation.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": "github:TheLiquorPriest/RPHarness",
   "engines": {
     "bun": ">=1.4"

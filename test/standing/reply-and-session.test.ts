@@ -18,9 +18,11 @@ import { expect, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AttachMoment, FilesPort, ReleasedPart, Scope, ThinkingPiece, UserScope } from "../../src/contract";
+import { Team } from "../../src/agents/team";
 import { KEYS, Seat } from "../../src/durable/seat";
 import { INDEX, STRETCH, TEXT, WINDOW } from "../../src/durable/standing";
 import { INPUT, VIEW } from "../../src/durable/view";
+import type { StretchInput } from "../../src/standing/api";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
 import { CHARACTER, CHAT, request, said, stage, USER, WatchedSink } from "../harness/support";
 import { all, ended, until, whose } from "./support";
@@ -1126,4 +1128,90 @@ test("1.2.2.4.07: carried Build-4 standing session holding, handoff, window toke
   // `window { bring_back: ["given:world:since"] }` restores the carried Build-4 text whole from `rph.window-text`!
   const gmReq2 = all(asked.gm![1]!);
   expect(gmReq2).toContain(SINCE_FULL_TEXT);
+});
+
+test('1.2.2.4.18: write_reply wakes standing writer with purpose "part" so for.part given views load over as.session off', async () => {
+  const stretchInputs: StretchInput[] = [];
+  const asked: Partial<Record<"author" | "narrator", RecordedRequest[]>> = {};
+  const seenRefs: string[] = [];
+  const origStretch = Team.prototype.stretch;
+  Team.prototype.stretch = function (this: Team, input: StretchInput) {
+    stretchInputs.push(input);
+    return origStretch.call(this, input);
+  };
+  try {
+    const s = await stage({
+      durable: true,
+      files: {
+        ...folderAgent("author", {
+          standing: true,
+          writer: "narrator",
+          tools: ["write_reply", "reply_release"],
+          permissions: 'windows:\n  reply: "write"\nreply:\n  release: "yes"\n',
+          body: "Fixture author: you plan and release the reply.",
+        }),
+        ...folderAgent("narrator", {
+          standing: true,
+          tools: [],
+          body: "Fixture narrator: write the requested reply part.",
+        }),
+        ".agents/narrator/context.yml": [
+          "as:",
+          "  session:",
+          "    given:",
+          '      "*": "off"',
+          "for:",
+          "  part:",
+          "    given:",
+          '      "reply:part": "on"',
+          "",
+        ].join("\n"),
+      },
+      events: (inner) => ({
+        ...inner,
+        attachments: async (_scope, agent, refs) => {
+          const blocks: { name: string; text: string }[] = [];
+          for (const item of refs) {
+            if (agent.definition === "narrator") seenRefs.push(item.ref);
+            if (item.ref === "reply:part") {
+              blocks.push({ name: item.ref, text: "VOICE_CARD_FOR_REPLY_PART: crisp harbor prose." });
+            }
+          }
+          return blocks;
+        },
+      }),
+      answers: byTag(
+        (r) => (whose(r).includes("Fixture narrator:") ? "narrator" : "author"),
+        {
+          author: [
+            call("write_reply", { part: "opening", brief: "Describe the tide reaching the harbor wall." }, "wr-1"),
+            call("reply_release", {}, "rr-1"),
+            words("Author done."),
+          ],
+          narrator: [words("The tide rises dark against the harbor stones.")],
+        },
+        asked,
+      ),
+    });
+
+    const { outcome, sink } = await s.turn(request("t1", { lead: "author" }));
+    expect(outcome).toMatchObject({ status: "released", form: "narrator", reply: "The tide rises dark against the harbor stones." });
+    expect(sink.text).toBe("The tide rises dark against the harbor stones.");
+
+    const narratorStretch = stretchInputs.find((input) => input.key === "narrator");
+    expect(narratorStretch).toBeDefined();
+    expect(narratorStretch!.purpose).toBe("part");
+
+    const narratorStarted = s.trace.of("agent_started").find((record) => record.agent?.definition === "narrator");
+    expect(narratorStarted).toBeDefined();
+    expect(narratorStarted!.event.for).toBe("part");
+    expect(narratorStarted!.event.given).toContain("reply:part");
+    expect(narratorStarted!.event.sent?.some((item) => item.name === "reply:part")).toBe(true);
+
+    expect(seenRefs).toContain("reply:part");
+    expect(asked.narrator).toHaveLength(1);
+    expect(all(asked.narrator![0]!)).toContain("VOICE_CARD_FOR_REPLY_PART: crisp harbor prose.");
+  } finally {
+    Team.prototype.stretch = origStretch;
+  }
 });

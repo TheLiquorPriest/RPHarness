@@ -3316,12 +3316,12 @@ export class Team implements TeamWork {
    * session as `say` says them, with `wait`, and what `write_reply` attaches found for it. What came
    * of them, and as the caller is given it where the stretch did not answer.
    */
-  async writeTo(key: SessionKey, words: { text: string; attach: readonly string[] }, ctx: ToolCtx): Promise<{ answer: SayAnswer; reports: string[]; said: LoopToolResult }> {
+  async writeTo(key: SessionKey, words: { text: string; attach: readonly string[]; purpose?: string }, ctx: ToolCtx): Promise<{ answer: SayAnswer; reports: string[]; said: LoopToolResult }> {
     const loaded = await this.#load(ctx.agent.definition);
     const scope = this.#chat();
     const standing = this.#d.standing;
     const to: Reached = { key };
-    const res = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [], notices: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false }, ctx, scope, standing, loaded);
+    const res = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [], notices: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false, purpose: words.purpose ?? "part" }, ctx, scope, standing, loaded);
     return { answer: res.answer, reports: res.reports, said: this.#sayAnswer(res.answer, addressOf(key), res.reports, loaded, res.notices.length > 0 ? { notices: res.notices } : undefined) };
   }
 

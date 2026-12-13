@@ -3383,7 +3383,7 @@ export class Turn {
     const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, part, ...(call.beats !== undefined ? { beats: call.beats } : {}), channel: new SwitchedReply(new SilentReply()) };
     writer.writing = writing;
     if (!call.live) this.#say("writing");
-    const said = await team.writeTo(writer.key, { text: brief, attach: call.attach }, ctx).finally(() => {
+    const said = await team.writeTo(writer.key, { text: brief, attach: call.attach, purpose: "part" }, ctx).finally(() => {
       writer.writing = undefined;
     });
     const back = said.answer;

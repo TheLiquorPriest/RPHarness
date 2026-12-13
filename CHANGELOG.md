@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.18 (patch of "Michel Delving", alpha), 13 Dec 2026
+
+**Mended**
+
+- `write_reply` to a standing writer (`Turn.#writeStanding` and `Team.writeTo`) now passes `purpose: "part"` when waking the writer session, so folder-agent `for.part` settings and context (`given: { "reply:part": "on" }`, style instructions, and `chat:since`) take precedence over `as.session` (`given: { "*": "off" }`) instead of starving the writer of part context.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.17 (patch of "Michel Delving", alpha), 12 Dec 2026
 
 **Mended**

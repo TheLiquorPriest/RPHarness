@@ -6,6 +6,7 @@
 
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Effort } from "../contract";
 
 /** The levels, lowest first, as pi-ai orders them. */
 const LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -28,6 +29,12 @@ const EFFORT_REFUSALS: readonly RegExp[] = [
 /** Whether a failed call's words are its provider refusing the thinking level it was asked for. */
 export function refusesEffort(words: string | undefined): boolean {
   return words !== undefined && EFFORT_REFUSALS.some((pattern) => pattern.test(words));
+}
+
+/** The thinking effort levels a pi-ai catalog model supports, in Pi's order (`["off"]` when it does not reason). */
+export function supportedEfforts(model: Model<Api>): readonly Effort[] {
+  const levels = getSupportedThinkingLevels(model);
+  return levels.length > 0 ? levels : ["off"];
 }
 
 /** The next level below `level` that `model` has, `off` at the last. */

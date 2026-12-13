@@ -272,7 +272,7 @@ const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
  * (the paths a call adds would land in them), with the slashes it ends in taken off. Its words never
  * repeat what was typed: it may hold a password.
  */
-function addressOf(raw: string): string {
+export function addressOf(raw: string): string {
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -778,6 +778,20 @@ export class Book {
     const kept = await this.keptNow();
     const wanted = id ?? kept.default;
     return wanted === null ? null : (kept.connections.find((c) => c.id === wanted) ?? null);
+  }
+
+  /** Finds one connection by id, exact name, or case-insensitive name (`null` or `"default"`: the default); null when none matches. */
+  async findConnection(wanted: string | null): Promise<Connection | null> {
+    const kept = await this.keptNow();
+    if (wanted === null || wanted === "default") {
+      return kept.default === null ? null : (kept.connections.find((c) => c.id === kept.default) ?? null);
+    }
+    const byId = kept.connections.find((c) => c.id === wanted);
+    if (byId !== undefined) return byId;
+    const byName = kept.connections.find((c) => c.name === wanted);
+    if (byName !== undefined) return byName;
+    const lower = wanted.toLowerCase();
+    return kept.connections.find((c) => c.name.toLowerCase() === lower) ?? null;
   }
 
   /** The key kept for a connection, waiting or not: whether one is set. What a call sends is `signing`'s. */

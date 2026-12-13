@@ -35,12 +35,12 @@ import { guardedLive } from "../loop/telemetry-guard";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
-import type { ConnectionTest, ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, Usage, UserScope } from "../contract";
+import type { ConnectionAuth, ConnectionTest, ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelChoice, ModelPreviewAsk, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
 import type { Connection } from "./book";
-import { Book, providerIdOf, withoutValues } from "./book";
+import { Book, addressOf, providerIdOf, withoutValues } from "./book";
 import type { CallDeps, CallShape } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
 import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider, supportsDeferred } from "./provider";
@@ -48,8 +48,9 @@ import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { type DrawCall, draw, kindDraws } from "./draw";
 import { classifierCannot, classify, classifyWhole, kindClassifies } from "./classify";
+import { supportedEfforts } from "./effort";
 import { isRecord } from "../contract/json";
-import { builtInProviders, kindOf, kinds, offerOf } from "./kinds";
+import { type ProviderKind, builtInProviders, embeddingDefaultsOf, kindOf, kinds, offerOf, settingsAddress } from "./kinds";
 import { reportedOf } from "./limits";
 import { Warmer } from "./warm";
 import { passRequest } from "./pass";
@@ -151,6 +152,67 @@ export interface ServerSignIns {
 
 /** Mebibytes, as `calls.maxModelListMiB` counts them, in bytes. */
 const MEGABYTE = 1024 * 1024;
+/** Maximum time spent on best-effort live `/models` discovery for built-in providers and previews. */
+const LIVE_MODELS_WAIT_CAP_MS = 8_000;
+/** Provider APIs with a standard HTTP `/models` listing endpoint. */
+const LIVE_MODELS_APIS = new Set<string>(["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai", "mistral-conversations"]);
+/** Built-in providers whose default `/models` endpoint is public and can be queried without a key. */
+const PUBLIC_MODELS_PROVIDERS = new Set<string>(["openrouter"]);
+
+/** Endpoint URL for a provider's `/models` list, avoiding duplicate `/v1/v1/models` segments. */
+function modelsEndpointUrl(baseUrl: string, api: string | undefined): string {
+  const clean = baseUrl.replace(/\/+$/, "");
+  if (api === "anthropic-messages" || api === "mistral-conversations") {
+    return clean.endsWith("/v1") ? `${clean}/models` : `${clean}/v1/models`;
+  }
+  return `${clean}/models`;
+}
+
+/** HTTP headers for a `/models` list request; keys are always sent in headers, never query strings. */
+function modelsRequestHeaders(api: string | undefined, key: string | undefined, extra: Readonly<Record<string, string>> | undefined): Record<string, string> {
+  const anthropic = api === "anthropic-messages";
+  const google = api === "google-generative-ai";
+  const signs: Record<string, string> =
+    key === undefined
+      ? {}
+      : anthropic
+        ? { "x-api-key": key }
+        : google
+          ? { "x-goog-api-key": key }
+          : { authorization: `Bearer ${key}` };
+  return { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...(extra ?? {}) };
+}
+
+/** Parses model entries from OpenAI, Anthropic, Google, or bare-array `/models` JSON payloads. */
+function parseListedModels(body: unknown, api: string | undefined): Listed[] {
+  const list: unknown[] = Array.isArray(body) ? body : isRecord(body) && Array.isArray(body.data) ? body.data : isRecord(body) && Array.isArray(body.models) ? body.models : [];
+  return list.flatMap((m) => {
+    if (!isRecord(m)) return [];
+    if (typeof m.id === "string" && m.id !== "") {
+      const name = typeof m.display_name === "string" ? m.display_name : typeof m.displayName === "string" ? m.displayName : typeof m.name === "string" ? m.name : m.id;
+      return [{ id: m.id, name, reported: reportedOf(m) }];
+    }
+    if (api === "google-generative-ai" && typeof m.name === "string" && m.name !== "") {
+      const id = m.name.startsWith("models/") ? m.name.slice("models/".length) : m.name;
+      if (id === "") return [];
+      const name = typeof m.displayName === "string" ? m.displayName : id;
+      return [{ id, name, reported: reportedOf(m) }];
+    }
+    return [];
+  });
+}
+
+/** A resolved target for `ModelsApi.models`: either a saved connection or an unsaved draft preview. */
+interface ModelTarget {
+  kind: ProviderKind;
+  auth: ConnectionAuth;
+  customBaseUrl: string | undefined;
+  api: string | undefined;
+  saved: Connection | null;
+  isPreview: boolean;
+  previewKey: string | undefined;
+  reuseSavedSecrets: boolean;
+}
 
 /**
  * What the SDKs under pi-ai read in the environment for themselves: each could sign a call, send it
@@ -325,13 +387,15 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     return desk;
   };
 
-  /** A signal the layer's own wait ends after the provider wait (`calls.providerWaitSeconds`), with words that say what didn't come in time (`late`, given the wait in words) and name that setting; and its timer's release. */
-  const deadline = (settings: ModelSettings, late: (wait: string) => string): { signal: AbortSignal; clear(): void } => {
-    const ms = settings.providerWait;
+  /** A signal the layer's own wait ends after `ms` milliseconds, with words that say what didn't come in time (`late`, given the wait in words) and name `calls.providerWaitSeconds`; and its timer's release. */
+  const deadlineMs = (ms: number, late: (wait: string) => string): { signal: AbortSignal; clear(): void } => {
     const stop = new AbortController();
     const timer = deps.setTimeout(() => stop.abort(new Error(`${late(durationWords(ms))} ${settingWords(MODELS.providerWait)} says how long to wait for it.`)), ms);
     return { signal: stop.signal, clear: () => deps.clearTimeout(timer) };
   };
+
+  /** A signal the layer's own wait ends after the provider wait (`calls.providerWaitSeconds`), with words that say what didn't come in time (`late`, given the wait in words) and name that setting; and its timer's release. */
+  const deadline = (settings: ModelSettings, late: (wait: string) => string): { signal: AbortSignal; clear(): void } => deadlineMs(settings.providerWait, late);
 
   const viewOf = async (book: Book, c: Connection, chosen: string | null): Promise<ConnectionView> => {
     const { headers, ...shown } = c;
@@ -345,27 +409,19 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     };
   };
 
-  /**
-   * A compatible server's own list of its models (`GET …/models`, Anthropic's under `/v1`), with what
-   * it says of each one's limits, asked with the key and headers the connection's auth resolved
-   * (provider.ts): no redirect followed, since its key and headers would go with it, and no more of it
-   * read than `calls.maxModelListMiB`. A list has no chat in view: its settings are the levels every
-   * chat shares.
-   */
-  const serverModels = async (calls: CallDeps, c: Connection, resolved: AuthResult, signal: AbortSignal): Promise<Listed[]> => {
+  /** Fetches a `/models` endpoint with `redirect: "error"`, a timeout, a body cap, and secret redaction on failure. */
+  const fetchEndpointModels = async (
+    calls: CallDeps,
+    ask: { baseUrl: string; api: string | undefined; key: string | undefined; headers: Record<string, string> | undefined; maxWaitMs?: number; extraSecrets?: readonly string[]; signal?: AbortSignal },
+  ): Promise<Listed[]> => {
     const settings = await calls.settings({ user: calls.user });
-    const secrets = async (): Promise<string[]> => calls.book.secretValues();
-    // What its auth found that keeps it from being signed is said in the auth's own words.
-    const { unmade } = unmadeIn(resolved.env);
-    if (unmade !== undefined) throw new Error(unmade.words);
-    const api = c.api ?? kindOf(c.provider)?.apis[0];
-    const key = c.auth === "key" ? resolved.auth.apiKey : undefined;
-    const anthropic = api === "anthropic-messages";
-    const signs: Record<string, string> = key === undefined ? {} : anthropic ? { "x-api-key": key } : { authorization: `Bearer ${key}` };
-    const headers = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
-    const wait = deadline(settings, (ms) => `it didn't answer within ${ms}.`);
+    const secrets = async (): Promise<string[]> => [...(await calls.book.secretValues().catch(() => [] as string[])), ...(ask.extraSecrets ?? [])];
+    const wait = deadlineMs(ask.maxWaitMs ?? settings.providerWait, (ms) => `it didn't answer within ${ms}.`);
     try {
-      const response = await fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...headers }, redirect: "error", signal: AbortSignal.any([signal, wait.signal]) });
+      const url = modelsEndpointUrl(ask.baseUrl, ask.api);
+      const headers = modelsRequestHeaders(ask.api, ask.key, ask.headers);
+      const ended = ask.signal === undefined ? wait.signal : AbortSignal.any([ask.signal, wait.signal]);
+      const response = await fetch(url, { headers, redirect: "error", signal: ended });
       const text = await cappedText(response, settings.listMost * MEGABYTE);
       if (text === null) throw new Error(`${response.ok ? "" : `${response.status}: `}its answer is larger than ${settings.listMost} MB, more than is read. ${settingWords(MODELS.listMost)} says how much of it is read.`);
       if (!response.ok) throw new Error(failureWords(`${response.status}: ${text}`));
@@ -376,17 +432,134 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         // Said plainly: the parser's own words quote whatever the server sent.
         throw new Error("its answer isn't JSON.");
       }
-      const list: unknown[] = Array.isArray(body) ? body : isRecord(body) && Array.isArray(body.data) ? body.data : isRecord(body) && Array.isArray(body.models) ? body.models : [];
-      return list.flatMap((m) => {
-        if (!isRecord(m) || typeof m.id !== "string") return [];
-        const name = typeof m.display_name === "string" ? m.display_name : typeof m.name === "string" ? m.name : m.id;
-        return [{ id: m.id, name, reported: reportedOf(m) }];
-      });
+      return parseListedModels(body, ask.api);
     } catch (error) {
       const words = errorWords(wait.signal.aborted ? wait.signal.reason : error);
       throw new Error(redact(`The server didn't list its models: ${REDIRECT_REFUSED.test(words) ? REDIRECT_WORDS : words}`, await secrets(), settings));
     } finally {
       wait.clear();
+    }
+  };
+
+  /**
+   * A compatible server's own list of its models (`GET …/models`, Anthropic's under `/v1`), with what
+   * it says of each one's limits, asked with the key and headers the connection's auth resolved
+   * (provider.ts): no redirect followed, since its key and headers would go with it, and no more of it
+   * read than `calls.maxModelListMiB`. A list has no chat in view: its settings are the levels every
+   * chat shares.
+   */
+  const serverModels = async (calls: CallDeps, c: Connection, resolved: AuthResult, signal: AbortSignal): Promise<Listed[]> => {
+    // What its auth found that keeps it from being signed is said in the auth's own words.
+    const { unmade } = unmadeIn(resolved.env);
+    if (unmade !== undefined) throw new Error(unmade.words);
+    const api = c.api ?? kindOf(c.provider)?.apis[0];
+    const key = c.auth === "key" ? resolved.auth.apiKey : undefined;
+    const headers = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
+    return fetchEndpointModels(calls, { baseUrl: c.baseUrl ?? "", api, key, headers, signal });
+  };
+
+  /** Resolves a saved connection (by id, name, `"default"`, or null) or an unsaved `ModelPreviewAsk` draft. */
+  const resolveModelTarget = async (book: Book, connection: string | null | ModelPreviewAsk): Promise<ModelTarget> => {
+    if (typeof connection === "string" || connection === null) {
+      const c = await book.findConnection(connection);
+      if (c === null) throw new Error(connection === null || connection === "default" ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
+      const kind = kindOf(c.provider);
+      if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
+      return {
+        kind,
+        auth: c.auth,
+        customBaseUrl: kind.takesAddress && c.auth !== "signin" ? c.baseUrl : undefined,
+        api: c.api,
+        saved: c,
+        isPreview: false,
+        previewKey: undefined,
+        reuseSavedSecrets: true,
+      };
+    }
+    const kind = kindOf(connection.provider);
+    if (kind === undefined) throw new Error(`"${connection.provider}" isn't a provider that is offered.`);
+    const saved = typeof connection.connection === "string" && connection.connection.trim() !== "" ? await book.findConnection(connection.connection) : null;
+    const auth: ConnectionAuth = connection.auth ?? saved?.auth ?? kind.auth[0] ?? "key";
+    const rawBaseUrl = typeof connection.baseUrl === "string" && connection.baseUrl.trim() !== "" ? connection.baseUrl : undefined;
+    let askBaseUrl: string | undefined;
+    if (rawBaseUrl !== undefined) {
+      if (kind.compatible !== undefined) {
+        askBaseUrl = addressOf(rawBaseUrl);
+      } else {
+        try {
+          askBaseUrl = addressOf(rawBaseUrl);
+        } catch {
+          askBaseUrl = undefined;
+        }
+      }
+    }
+    // A saved connection's secret key/headers may only be reused when provider and normalized baseUrl match its stored place.
+    const samePlace = saved !== null && connection.provider === saved.provider && (rawBaseUrl === undefined ? saved.baseUrl === undefined : askBaseUrl !== undefined && askBaseUrl === saved.baseUrl);
+    const previewKey = typeof connection.key === "string" && connection.key.trim() !== "" ? connection.key.trim() : undefined;
+    const api = typeof connection.api === "string" && connection.api !== "" ? connection.api : samePlace ? saved.api : undefined;
+    return {
+      kind,
+      auth,
+      customBaseUrl: kind.takesAddress && auth !== "signin" ? askBaseUrl : undefined,
+      api,
+      saved,
+      isPreview: true,
+      previewKey,
+      reuseSavedSecrets: samePlace,
+    };
+  };
+
+  /** Resolves the key and headers a target may legally send to its `/models` endpoint (never sending a waiting or mismatched secret). */
+  const resolveLiveCreds = async (book: Book, target: ModelTarget): Promise<{ key: string | undefined; headers: Record<string, string> | undefined; waiting: string | undefined }> => {
+    if (target.auth === "signin") return { key: undefined, headers: undefined, waiting: undefined };
+    if (target.auth === "none") {
+      if (target.reuseSavedSecrets && target.saved !== null) {
+        const signing = await book.signing(target.saved);
+        if ("waits" in signing) return { key: undefined, headers: undefined, waiting: signing.waits };
+        return { key: undefined, headers: signing.headers, waiting: undefined };
+      }
+      return { key: undefined, headers: undefined, waiting: undefined };
+    }
+    if (target.previewKey !== undefined) {
+      if (target.reuseSavedSecrets && target.saved !== null) {
+        const signing = await book.signing(target.saved).catch(() => ({ key: undefined, headers: undefined }));
+        return { key: target.previewKey, headers: "waits" in signing ? undefined : signing.headers, waiting: undefined };
+      }
+      return { key: target.previewKey, headers: undefined, waiting: undefined };
+    }
+    if (target.reuseSavedSecrets && target.saved !== null) {
+      const signing = await book.signing(target.saved);
+      if ("waits" in signing) return { key: undefined, headers: undefined, waiting: signing.waits };
+      return { key: signing.key, headers: signing.headers, waiting: undefined };
+    }
+    return { key: undefined, headers: undefined, waiting: undefined };
+  };
+
+  /** Best-effort live `/models` fetch for built-in providers, embedding lists, and picture lists; returns `[]` on any error or when unauthorized. */
+  const tryFetchLiveModels = async (calls: CallDeps, target: ModelTarget, catalogModels: readonly Model<Api>[]): Promise<Listed[]> => {
+    if (target.auth === "signin") return [];
+    const provider = calls.pi.getProvider(target.kind.id);
+    const filled = target.saved !== null && target.reuseSavedSecrets ? settingsAddress(target.kind.id, target.saved.settings) : undefined;
+    const baseUrl = target.customBaseUrl ?? (target.kind.compatible !== undefined ? undefined : (provider?.baseUrl ?? filled ?? catalogModels[0]?.baseUrl));
+    if (baseUrl === undefined || baseUrl === "" || baseUrl.includes("{")) return [];
+    const api = target.kind.id === "openrouter" && target.customBaseUrl === undefined ? "openai-completions" : (target.api ?? target.kind.apis[0]);
+    if (api === undefined || !LIVE_MODELS_APIS.has(api)) return [];
+    try {
+      const creds = await resolveLiveCreds(calls.book, target);
+      if (creds.waiting !== undefined) return [];
+      const isPublic = PUBLIC_MODELS_PROVIDERS.has(target.kind.id) && target.customBaseUrl === undefined;
+      if (creds.key === undefined && target.auth !== "none" && !isPublic) return [];
+      const settings = await calls.settings({ user: calls.user });
+      return await fetchEndpointModels(calls, {
+        baseUrl,
+        api,
+        key: creds.key,
+        headers: creds.headers,
+        maxWaitMs: Math.min(settings.providerWait, LIVE_MODELS_WAIT_CAP_MS),
+        ...(target.previewKey !== undefined ? { extraSecrets: [target.previewKey] } : {}),
+      });
+    } catch {
+      return [];
     }
   };
 
@@ -459,41 +632,104 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         wait?.clear();
       }
     },
-    async models(user, connectionId, of) {
+    async models(user, connection, of) {
       const desk = deskOf(user);
       const { book, calls } = desk;
-      const c = await book.connection(connectionId);
-      if (c === null) throw new Error(connectionId === null ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
-      const kind = kindOf(c.provider);
-      if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
-      // Its kind's image models, or its classifier models, as pi's catalogue lists them: none for a provider pi draws nothing on, or classifies nothing on. Its chat models are the same with no sense given: none, for a connection whose provider writes nothing.
-      if (of === "picture") return calls.pi.getModelsOfType("image", kind.id).map((m) => ({ id: m.id, name: m.name }));
+      const target = await resolveModelTarget(book, connection);
+      const { kind } = target;
       if (of === "classifier") return calls.pi.getModelsOfType("classifier", kind.id).map((m) => ({ id: m.id, name: m.name }));
-      if (kind.compatible === undefined) {
-        // A connection by a key, and one that signs in before any sign-in is there, list the whole catalogue.
-        if (c.auth !== "signin" || (await book.signin(kind.id)) === undefined) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
+      if (of === "picture") {
+        const merged = new Map<string, ModelChoice>(calls.pi.getModelsOfType("image", kind.id).map((m) => [m.id, { id: m.id, name: m.name }]));
+        if (kind.compatible !== undefined || target.customBaseUrl !== undefined) {
+          const live = await tryFetchLiveModels(calls, target, []);
+          for (const item of live) if (!merged.has(item.id)) merged.set(item.id, { id: item.id, name: item.name });
+        }
+        return [...merged.values()];
+      }
+      if (of === "embedding") {
+        const defaults = embeddingDefaultsOf(kind.id);
+        const defaultsById = new Map(defaults.map((m) => [m.id, m]));
+        const live = await tryFetchLiveModels(calls, target, calls.pi.getModels(kind.id));
+        const embedLive = live.filter((m) => m.id.toLowerCase().includes("embed"));
+        const otherLive = live.filter((m) => !m.id.toLowerCase().includes("embed"));
+        const merged = new Map<string, ModelChoice>();
+        for (const item of embedLive) {
+          const fallback = defaultsById.get(item.id);
+          merged.set(item.id, { id: item.id, name: fallback !== undefined && item.name === item.id ? fallback.name : item.name });
+        }
+        for (const item of defaults) if (!merged.has(item.id)) merged.set(item.id, item);
+        for (const item of otherLive) if (!merged.has(item.id)) merged.set(item.id, { id: item.id, name: item.name });
+        return [...merged.values()];
+      }
+      // Chat models (default / "chat"): none for a provider that writes nothing.
+      if (!kind.writes) return [];
+      const withBorrowedEfforts = (m: { id: string; name: string }): ModelChoice => {
+        const borrowed = kind.compatible !== undefined ? calls.pi.getModel(kind.compatible.borrows, m.id) : undefined;
+        return borrowed !== undefined ? { id: m.id, name: m.name, efforts: supportedEfforts(borrowed) } : { id: m.id, name: m.name };
+      };
+      if (kind.compatible !== undefined) {
+        if (!target.isPreview && target.saved !== null) {
+          // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
+          const id = providerIdOf(target.saved.id);
+          const provider = calls.pi.getProvider(id) as ConnectionProvider | undefined;
+          if (provider === undefined) throw new Error("That connection is no longer there: reload the page.");
+          const { errors } = await calls.pi.refresh({ providers: [id], force: true });
+          const failed = errors.get(id);
+          if (failed !== undefined) throw failed;
+          const listed = provider.listed();
+          // What the server says of each model's limits is kept with the connection, for a model pi doesn't know.
+          await book.noteReported(target.saved, Object.fromEntries(listed.filter((m) => Object.keys(m.reported).length > 0).map((m) => [m.id, m.reported])));
+          return listed.map(withBorrowedEfforts);
+        }
+        // Unsaved/edited preview of a compatible server: no baseUrl yet returns empty cleanly.
+        if (target.customBaseUrl === undefined) return [];
+        const creds = await resolveLiveCreds(book, target);
+        if (creds.waiting !== undefined) throw new Error(creds.waiting);
+        if (target.auth === "key" && creds.key === undefined) return [];
+        const settings = await calls.settings({ user });
+        const listed = await fetchEndpointModels(calls, {
+          baseUrl: target.customBaseUrl,
+          api: target.api ?? kind.apis[0],
+          key: creds.key,
+          headers: creds.headers,
+          maxWaitMs: Math.min(settings.providerWait, LIVE_MODELS_WAIT_CAP_MS),
+          ...(target.previewKey !== undefined ? { extraSecrets: [target.previewKey] } : {}),
+        });
+        return listed.map(withBorrowedEfforts);
+      }
+      // Built-in provider: gather Pi's catalogue with supported efforts, then augment with live `/models` where available.
+      let catalogModels: readonly Model<Api>[];
+      if (target.auth === "signin" && (await book.signin(kind.id)) !== undefined) {
         // Once signed in, a sign-in's models are its provider's as the provider's own policy gives them to that sign-in (an account's, on GitHub Copilot), its catalogue refreshed first where the provider fetches one; a refresh that failed leaves the catalogue last known, and the log says why.
         if (calls.pi.getProvider(kind.id)?.refreshModels !== undefined) {
           const { errors } = await calls.pi.refresh({ providers: [kind.id], force: true });
           const failed = errors.get(kind.id);
           if (failed !== undefined) deps.log(`${kind.name}'s list of models was not refreshed: ${redact(errorWords(failed), await book.secretValues(), await deps.settings({ user }))}`);
         }
-        return (await calls.pi.getAvailable(kind.id)).map((m) => ({ id: m.id, name: m.name }));
+        catalogModels = await calls.pi.getAvailable(kind.id);
+      } else {
+        catalogModels = calls.pi.getModels(kind.id);
       }
-      // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
-      const id = providerIdOf(c.id);
-      const provider = calls.pi.getProvider(id) as ConnectionProvider | undefined;
-      if (provider === undefined) throw new Error("That connection is no longer there: reload the page.");
-      const { errors } = await calls.pi.refresh({ providers: [id], force: true });
-      const failed = errors.get(id);
-      if (failed !== undefined) throw failed;
-      const listed = provider.listed();
-      // What the server says of each model's limits is kept with the connection, for a model pi doesn't know.
-      await book.noteReported(c, Object.fromEntries(listed.filter((m) => Object.keys(m.reported).length > 0).map((m) => [m.id, m.reported])));
-      return listed.map(({ id, name }) => ({ id, name }));
+      const merged = new Map<string, ModelChoice>();
+      for (const m of catalogModels) merged.set(m.id, { id: m.id, name: m.name, efforts: supportedEfforts(m) });
+      const live = await tryFetchLiveModels(calls, target, catalogModels);
+      if (live.length > 0) {
+        const nonChat = new Set<string>([
+          ...calls.pi.getModelsOfType("image", kind.id).map((m) => m.id),
+          ...calls.pi.getModelsOfType("classifier", kind.id).map((m) => m.id),
+        ]);
+        for (const item of live) {
+          if (merged.has(item.id) || nonChat.has(item.id)) continue;
+          merged.set(item.id, { id: item.id, name: item.name });
+        }
+      }
+      return [...merged.values()];
     },
     async limits(user, connectionId, model) {
-      return (await shapeOf(deskOf(user).calls, { connectionId, model: model ?? null })).limits;
+      const { book, calls } = deskOf(user);
+      const found = connectionId === null ? null : await book.findConnection(connectionId);
+      const resolvedId = found !== null ? found.id : connectionId === "default" ? null : connectionId;
+      return (await shapeOf(calls, { connectionId: resolvedId, model: model ?? null })).limits;
     },
     async count(scope, connectionId, prompt) {
       // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, by pi-ai's estimate at the ratio that connection's own reports show, else the chat's `tokens.charsPerToken`, each picture at `tokens.pictureTokens`. No provider has counted a host's prompt, so there is no count to start from.

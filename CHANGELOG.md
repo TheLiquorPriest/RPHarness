@@ -2,6 +2,18 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.19 (patch of "Michel Delving", alpha), 13 Dec 2026
+
+**Added**
+
+- `ModelsApi.models` now resolves saved connections by `id`, exact or case-insensitive `name`, `"default"`, or `null` (and `ModelsApi.limits` accepts `id`, `name`, `"default"`, or `null`), and accepts an unsaved/edited connection draft (`ModelPreviewAsk`) to preview models before saving while keeping stored keys and headers strictly bound to their saved provider and address.
+- Built-in providers now query live `/models` endpoints (using provider-appropriate headers, `redirect: "error"`, bounded timeout, and `calls.maxModelListMiB`) and merge newly discovered models with Pi's catalogue while falling back cleanly to Pi's catalogue when no key is set, on OAuth sign-ins, or when `/models` is unavailable.
+- `ModelChoice` now includes per-model supported thinking `efforts` read from Pi (`getSupportedThinkingLevels`) for known catalogue models (omitted for unknown live-only models so all efforts remain selectable), and `of: "embedding"` (`ModelListPurpose`) discovers live embedding models sorted first and merges well-known provider defaults for offline use.
+
+**For a host**
+
+- Backward-compatible contract extension (`src/contract/models.ts`): `ModelListPurpose` and `ModelPreviewAsk` are exported, `ModelChoice.efforts` is optional, and `ModelsApi.models` widens its second argument to `string | null | ModelPreviewAsk` and third argument to `ModelListPurpose`.
+
 ## 1.2.2.4.18 (patch of "Michel Delving", alpha), 13 Dec 2026
 
 **Mended**

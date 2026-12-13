@@ -43,13 +43,14 @@ describe("draw", () => {
     expect(pictures.map((m) => m.id)).toContain(GEMINI);
     // The chat list is as it was.
     expect((await r.layer.api.models(USER, null)).map((m) => m.id)).not.toContain(FLUX);
+    const beforeDraws = r.sent.length;
     // A connection on a provider that draws nothing is said so.
     await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
     r.configs.global = "pictures:\n  connection: Claude\n  model: any\n";
     expect(await r.layer.api.draw(USER, { prompt: "a quay" })).toEqual({ status: "failed", failure: { code: "draws_none", connection: "Claude", provider: "anthropic" } });
     r.configs.global = "pictures:\n  connection: Gone\n  model: any\n";
     expect(await r.layer.api.draw(USER, { prompt: "a quay" })).toEqual({ status: "failed", failure: { code: "connection_gone", connection: "Gone" } });
-    expect(r.sent).toHaveLength(0);
+    expect(r.sent).toHaveLength(beforeDraws);
     await r.done();
   });
 

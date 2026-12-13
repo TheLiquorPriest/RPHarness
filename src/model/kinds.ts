@@ -24,7 +24,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ConnectionAuth, ProviderOffer } from "../contract";
+import type { ConnectionAuth, ModelChoice, ProviderOffer } from "../contract";
 
 /** Sampling parameters by their usual names, as a chat application's preset sets them; each one left out is the connection's own. */
 export interface Sampling {
@@ -116,6 +116,37 @@ const EMBEDDINGS: Readonly<Record<string, EmbeddingWire>> = {
   mistral: { shape: "openai", path: "/v1/embeddings" },
   "openai-compatible": { shape: "openai", path: "/embeddings" },
 };
+
+/** Well-known embedding models by provider id, for pickers when offline or when a provider's `/models` omits them (pi-ai has no embedding catalog). */
+const EMBEDDING_DEFAULTS: Readonly<Record<string, readonly ModelChoice[]>> = {
+  openai: [
+    { id: "text-embedding-3-large", name: "Text Embedding 3 Large" },
+    { id: "text-embedding-3-small", name: "Text Embedding 3 Small" },
+    { id: "text-embedding-ada-002", name: "Text Embedding Ada 002" },
+  ],
+  openrouter: [
+    { id: "openai/text-embedding-3-large", name: "OpenAI: Text Embedding 3 Large" },
+    { id: "openai/text-embedding-3-small", name: "OpenAI: Text Embedding 3 Small" },
+    { id: "openai/text-embedding-ada-002", name: "OpenAI: Text Embedding Ada 002" },
+  ],
+  google: [
+    { id: "gemini-embedding-001", name: "Gemini Embedding 001" },
+    { id: "text-embedding-004", name: "Text Embedding 004" },
+  ],
+  mistral: [
+    { id: "mistral-embed", name: "Mistral Embed" },
+  ],
+  voyage: [
+    { id: "voyage-3-large", name: "Voyage 3 Large" },
+    { id: "voyage-3", name: "Voyage 3" },
+    { id: "voyage-3-lite", name: "Voyage 3 Lite" },
+  ],
+};
+
+/** Well-known embedding models for a provider id; empty where none are known. */
+export function embeddingDefaultsOf(providerId: string): readonly ModelChoice[] {
+  return Object.hasOwn(EMBEDDING_DEFAULTS, providerId) ? (EMBEDDING_DEFAULTS[providerId] ?? []) : [];
+}
 
 /** The APIs whose client takes no fetch of its caller's: the AWS SDK's own handler sends Bedrock's calls. */
 const NO_FETCH: Readonly<Record<string, true>> = { "bedrock-converse-stream": true };

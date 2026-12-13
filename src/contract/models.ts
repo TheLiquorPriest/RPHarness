@@ -228,10 +228,26 @@ export interface ConnectionList {
 /** A connection test's outcome: how long it took, and the model that answered or the provider's words. */
 export type ConnectionTest = { ok: true; ms: number; model: string } | { ok: false; ms: number; error: string };
 
+/** Which kind of model a picker asks a connection for: chat models (the default), picture models, classifier models, or embedding models. */
+export type ModelListPurpose = "chat" | "picture" | "classifier" | "embedding";
+
+/** An unsaved or edited connection draft to preview models for before saving. */
+export interface ModelPreviewAsk {
+  provider: string;
+  /** Optional existing connection id or name being edited (reuses its stored secret ONLY when provider and baseUrl match the stored connection). */
+  connection?: string | null;
+  auth?: ConnectionAuth;
+  baseUrl?: string | null;
+  api?: string | null;
+  key?: string | null;
+}
+
 /** A model a connection offers, for a picker. */
 export interface ModelChoice {
   id: string;
   name: string;
+  /** Thinking effort levels supported by this model when known (empty array if it takes none; omitted when unknown so all efforts remain available). */
+  efforts?: readonly Effort[];
 }
 
 /**
@@ -485,8 +501,8 @@ export interface ModelsApi {
   setDefault(user: string, id: string | null): Promise<void>;
   /** One tiny call on the user's connection. */
   test(user: string, id: string, signal?: AbortSignal): Promise<ConnectionTest>;
-  /** The models a connection of the user's offers (null: his default connection): its chat models, with no `of` as with `of: "chat"` (none, for a connection whose provider writes nothing); with `of: "picture"` the image models pi's catalogue lists for its provider, with `of: "classifier"` its classifier models. */
-  models(user: string, connection: string | null, of?: "chat" | "picture" | "classifier"): Promise<ModelChoice[]>;
+  /** The models a connection of the user's (by id, name, `"default"`, or null for his default) or an unsaved draft (`ModelPreviewAsk`) offers: its chat models (with no `of` or `of: "chat"`, merged from live `/models` and pi's catalogue with supported `efforts`; none for a provider that writes nothing), its image models (`of: "picture"`), its classifier models (`of: "classifier"`), or its embedding models (`of: "embedding"`). */
+  models(user: string, connection: string | null | ModelPreviewAsk, of?: ModelListPurpose): Promise<ModelChoice[]>;
   /** A model's limits as RPH uses them; the connection's own model when `model` is absent. */
   limits(user: string, connection: string | null, model?: string): Promise<ModelLimits>;
   /**

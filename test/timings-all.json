@@ -126,6 +126,7 @@
     "test/harness/settings.test.ts": 2116,
     "test/durable/window.test.ts": 2083,
     "test/harness/retry.test.ts": 2005,
+    "test/standing/patch-4-17.test.ts": 2000,
     "test/durable/close-loaded-question.test.ts": 1986,
     "test/harness/base-tools.test.ts": 1982,
     "test/durable/park-tools.test.ts": 1964,

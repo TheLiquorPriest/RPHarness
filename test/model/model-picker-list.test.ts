@@ -158,6 +158,21 @@ describe("built-in providers: Pi catalog + efforts + live /models merge", () => 
     expect(list.find((m) => m.id === "harbour/new-chat-1")).toEqual({ id: "harbour/new-chat-1", name: "Harbour New Chat 1" });
     expect(list.length).toBeGreaterThan(1);
   });
+
+  test("OpenAI and OpenAI Codex sign-in catalogs include gpt-6.3-astra with supported thinking efforts", async () => {
+    r = rig();
+    for (const provider of ["openai", "openai-codex"] as const) {
+      const list = await r.layer.api.models(USER, { provider, auth: "signin" });
+      const astra = list.find((m) => m.id === "gpt-6.3-astra");
+      expect(astra).toBeDefined();
+      expect(astra?.name).toBe("GPT-6.3 Astra");
+      expect(astra?.efforts).toBeDefined();
+      expect(astra?.efforts!.length).toBeGreaterThan(0);
+      expect(astra?.efforts).toContain("high");
+      expect(astra?.efforts).toContain("xhigh");
+    }
+    expect(r.sent).toHaveLength(0);
+  });
 });
 
 describe("ModelPreviewAsk and secret-to-place safety", () => {

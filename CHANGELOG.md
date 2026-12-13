@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.20 (patch of "Michel Delving", alpha), 13 Dec 2026
+
+**Changed**
+
+- Backported the `@earendil-works/pi-ai` `1.10.0` built-in model catalogues onto `@earendil-works/pi-ai@1.8.0` via `patches/@earendil-works%2Fpi-ai@1.8.0.patch`, adding `gpt-6.3-astra` ("GPT-6.3 Astra") on `OpenAI`, `OpenAI Codex`, `Azure`, `OpenRouter`, and `Vercel AI Gateway` alongside updated `OpenRouter`, `Bedrock`, `Fireworks`, `MiniMax`, `OpenCode`, `Radius`, `Together`, `Hugging Face`, `NVIDIA`, and `Baseten` entries while keeping all Pi packages pinned on `1.8.0`.
+
+**For a host**
+
+- A host bundling RPH with its own `@earendil-works/pi-ai@1.8.0` patch in `patchedDependencies` should copy `patches/@earendil-works%2Fpi-ai@1.8.0.patch`.
+
 ## 1.2.2.4.19 (patch of "Michel Delving", alpha), 13 Dec 2026
 
 **Added**

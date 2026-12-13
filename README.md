@@ -1,6 +1,6 @@
 # RPHarness
 
-RPH is a harness for roleplay and creative writing, built on pi's agent loop.
+RPH is the first AI harness built specifically for creative writing, long-form fiction, and multi-agent roleplay. Built on Pi's agent runtime, it is the creative-writing counterpart to coding harnesses like Claude Code. It powers host applications such as [RPEngine](https://github.com/TheLiquorPriest/RPEngine) and stays completely agnostic to any chat app or game engine across its frozen `src/contract/` boundary.
 
 A host hands it an *environment* (a chat, its lore, a file tree, the host's own tools) and a request to answer. RPH runs a lead agent with tools, sub-agents, sessions, rules and jobs, and releases one reply per generation. It knows what a chat turn is. It does not know any chat application, and it does not know any game engine.
 
@@ -120,4 +120,4 @@ Bun 1.4 or newer.
 
 ## License
 
-MIT. See `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md`.
+All rights reserved by TheLiquorPriest. Unmodified copies may be downloaded and used free of charge for personal, non-commercial use; commercial use, redistribution, and unauthorized derivative works are not permitted. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

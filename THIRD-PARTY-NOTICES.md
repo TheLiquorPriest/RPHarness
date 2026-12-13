@@ -1,6 +1,6 @@
 # Third-party notices
 
-RPH is MIT-licensed (see [LICENSE](LICENSE)). It ships TypeScript source and the guidance files under `guidance/`. It builds no bundle, so no third-party package's code is carried in a file of its own.
+RPH is all-rights-reserved, with free personal non-commercial use of unmodified copies permitted (see [LICENSE](LICENSE)). It ships TypeScript source and the guidance files under `guidance/`. It builds no bundle, so no third-party package's code is carried in a file of its own.
 
 What it depends on is installed beside it by `bun install`, each package under the licence its `package.json` names:
 

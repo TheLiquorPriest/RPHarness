@@ -3002,7 +3002,6 @@ export class Team implements TeamWork {
           },
         };
       };
-      if (hasExplicitHelperUntil && helpersPending) return parkListen();
       const onlyUnheard = hasExplicitHelperUntil || (explicitUntilFiltered && until.length === 0 && untilHelpers.length === 0);
       const polled = await standing.pollListen({
         scope,
@@ -3011,6 +3010,7 @@ export class Team implements TeamWork {
         ...(from.length > 0 ? { from } : {}),
         ...(until.length > 0 ? { until } : {}),
         ...(onlyUnheard ? { onlyUnheard: true } : {}),
+        ...(helpersPending ? { helpersPending: true } : {}),
         ...(ancestorKey !== undefined ? { ignoreBusy: ancestorKey } : {}),
         ...(windows.length > 0 ? { windows } : {}),
         conversation: pi.api.conversationId,

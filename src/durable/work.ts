@@ -341,9 +341,19 @@ export class SeatWork implements AgentWork {
     return await compaction.beforeCompact(input);
   }
 
-  /** Adopts a newly placed `CompactionEntry` into the runner and its window (`Q3`, `Q11`). */
-  adoptCompaction(info: { headId: number; fixed: Message[]; work: Message[]; data: JsonObject }): void {
+  /** Adopts a newly placed `CompactionEntry` into the runner and its window (`Q3`, `Q11`), marking any active `rph.said` entries already included in `info.work` as seen. */
+  adoptCompaction(info: { headId: number; fixed: Message[]; work: Message[]; data: JsonObject; saidEntries?: readonly { entryId: number; data: SaidData }[] }): void {
     this.#adoptedHead = info.headId;
+    if (info.saidEntries !== undefined && info.saidEntries.length > 0) {
+      const fresh: SaidData[] = [];
+      for (const one of info.saidEntries) {
+        const unseen = !this.#seenSaid.has(one.entryId) && !this.#seenSaidIds.has(one.data.id);
+        this.#seenSaid.add(one.entryId);
+        this.#seenSaidIds.add(one.data.id);
+        if (unseen) fresh.push(one.data);
+      }
+      if (fresh.length > 0) this.onExternalSaid?.(fresh);
+    }
     this.#o.compaction?.adopted(info);
   }
 
@@ -779,35 +789,39 @@ export class SeatWork implements AgentWork {
     if (dataIds !== undefined) for (const id of dataIds) this.#seenSaidIds.add(id);
   }
 
-  /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`), applying the attachment door where any attachment exceeds `results.doorTokens` (`4.51`). */
-  async #adoptExternalSaid(): Promise<void> {
-    const { fresh, prefix } = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid, this.#seenSaidIds);
-    if (fresh.length === 0) return;
-    for (const one of fresh) {
-      this.#seenSaid.add(one.entryId as number);
-      this.#seenSaidIds.add(one.data.id);
-    }
-    const grouped = [...prefix, ...fresh];
-    const entries = grouped.map((one) => inboxEntryOf(one.data));
-    const hasAttached = entries.some((entry) => entry.attached.length > 0);
-    const doored = hasAttached && this.#o.doorSaid !== undefined ? await this.#o.doorSaid(entries, this.inboxPart, grouped[0]!.timestamp) : undefined;
-    const message: Message | undefined =
-      doored !== undefined
-        ? doored
-        : (() => {
-            const text = inboxText(this.inboxPart, entries);
-            return text !== "" ? { role: "user", content: text, timestamp: grouped[0]!.timestamp } : undefined;
-          })();
-    if (message !== undefined) {
-      if (prefix.length > 0 && this.#messages.at(-1)?.role === "user") {
-        // Coalesce into the preceding user message laid from `prefix` so `this.#messages` matches `requestLaid`'s grouped `rph.said` message.
-        this.#messages[this.#messages.length - 1] = message;
-        if (this.#added.length > 0 && this.#added.at(-1)?.role === "user") this.#added[this.#added.length - 1] = message;
-      } else {
-        this.#place([message]);
+  /** Adopts any newly placed active `rph.said` entries (e.g. urgent steers placed at `postTools` or `placeAfterGate`), applying the attachment door when `allowDoor` is true (at `gate`, before `Seat.sync`) and any attachment exceeds `results.doorTokens` (`4.51`). */
+  async #adoptExternalSaid(allowDoor: boolean): Promise<void> {
+    const { groups } = await this.#seat.newSaidEntries(this.conversation, this.#seenSaid, this.#seenSaidIds);
+    if (groups.length === 0) return;
+    const allFresh: SaidData[] = [];
+    for (const { fresh, prefix } of groups) {
+      for (const one of fresh) {
+        this.#seenSaid.add(one.entryId as number);
+        this.#seenSaidIds.add(one.data.id);
+        allFresh.push(one.data);
+      }
+      const grouped = [...prefix, ...fresh];
+      const entries = grouped.map((one) => inboxEntryOf(one.data));
+      const hasAttached = entries.some((entry) => entry.attached.length > 0);
+      const doored = allowDoor && hasAttached && this.#o.doorSaid !== undefined ? await this.#o.doorSaid(entries, this.inboxPart, grouped[0]!.timestamp) : undefined;
+      const message: Message | undefined =
+        doored !== undefined
+          ? doored
+          : (() => {
+              const text = inboxText(this.inboxPart, entries);
+              return text !== "" ? { role: "user", content: text, timestamp: grouped[0]!.timestamp } : undefined;
+            })();
+      if (message !== undefined) {
+        if (prefix.length > 0 && this.#messages.at(-1)?.role === "user") {
+          // Coalesce into the preceding user message laid from `prefix` so `this.#messages` matches `requestLaid`'s grouped `rph.said` message.
+          this.#messages[this.#messages.length - 1] = message;
+          if (this.#added.length > 0 && this.#added.at(-1)?.role === "user") this.#added[this.#added.length - 1] = message;
+        } else {
+          this.#place([message]);
+        }
       }
     }
-    this.onExternalSaid?.(fresh.map((one) => one.data));
+    if (allFresh.length > 0) this.onExternalSaid?.(allFresh);
   }
 
   /**
@@ -835,7 +849,7 @@ export class SeatWork implements AgentWork {
       await this.#seat.syncCarry(this);
       await this.#placeGiven();
       await this.#seat.adoptCompaction(this);
-      await this.#adoptExternalSaid();
+      await this.#adoptExternalSaid(true);
       await this.#o.gate?.();
       this.#synced = await this.#seat.sync(this);
       if (this.#synced) return true;
@@ -907,7 +921,7 @@ export class SeatWork implements AgentWork {
     if (this.#failed !== undefined) throw this.#failed.error;
     await this.#placeGiven();
     await this.#seat.adoptCompaction(this);
-    await this.#adoptExternalSaid();
+    await this.#adoptExternalSaid(false);
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;

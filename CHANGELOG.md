@@ -2,6 +2,18 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.17 (patch of "Michel Delving", alpha), 12 Dec 2026
+
+**Mended**
+
+- Urgent owner steers (`LiveApi.tell` / `Standing.tell` with `wake: true, urgent: true`) now immediately wake standing sessions parked in `listen` (including `listen({ from })`, `listen({ until: ["@peer"] })`, and helper-only `listen({ until: ["helper"] })`) before waited peers or helpers finish, without `HEARD_SIGNAL` ping-pong: `Standing.#give` now calls `#notifyHeard` before returning `at-work` for active steered stretches, `Standing.#unheard` marks urgent owner `rph.said` items as `steered` ahead of turn and `from` filters in both session-level and chat-level scans, and `Team.listen` passes `helpersPending` into `Standing.pollListen` so queued steers short-circuit before re-parking.
+- `Turn.#writeStanding` and `Turn.#writeTurnWriter` now track `ReplyDraft` per-part revisions across each `write_reply` call and preserve prose written directly via `window_write(window: "reply", part)` (adopting its writer, beats, `reply_part` trace event, and `reply:<part>` window entry) instead of overwriting the draft part with the writer's final commentary or failing on an empty closing message.
+- `Seat.adoptCompaction` and `CompactionTask.beforeCompact` now pass `inbox: loop.inboxPart` into `requestLaid` (and `adoptCompaction` marks kept `rph.said` entries as seen so `#adoptExternalSaid` never duplicates them while `newSaidEntries` matches `requestLaid`'s consecutive same-`byTaskId` grouping), and empty-content `role: "system"` `toolsAdded`/`toolsRemoved` declarations are filtered consistently across `sent`, `#compared`, `adoptCompaction`, `beforeCompact`, `workLaid`, and `fixedContext` (delegating fresh declarations to Pi Durable's `pi.system` layer while still emitting legacy pre-`4.17` `rph.input` tool declarations in `Seat.laid()`), eliminating `Seat.laid()` record-vs-work mismatches after compaction, mid-stretch `rph.said`, and `window(let_go)`.
+
+**For a host**
+
+- Nothing to do: the contract did not change.
+
 ## 1.2.2.4.16 (patch of "Michel Delving", alpha), 12 Dec 2026
 
 **Mended**

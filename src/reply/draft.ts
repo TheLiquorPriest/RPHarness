@@ -118,6 +118,8 @@ function count(text: string, sought: string): number {
 export class ReplyDraft {
   readonly #d: DraftDeps;
   readonly #parts: DraftPart[] = [];
+  /** Monotonic per-part mutation counter incremented on every `write` or `edit`, used to detect `window_write(window: "reply", part)` updates during `write_reply`. */
+  readonly #revisions = new Map<string, number>();
   /** Each file's latest write, so a part's writes land in the order it changed. */
   readonly #writes = new Map<string, Promise<void>>();
   /** The reply went out: a part written or mended after it is a second reply. */
@@ -189,6 +191,24 @@ export class ReplyDraft {
     return this.#parts.find((part) => part.name === name);
   }
 
+  /** Monotonic revision counter for `name` (0 before its first write or edit in this process). */
+  revision(name: string): number {
+    return this.#revisions.get(name) ?? 0;
+  }
+
+  /** Adopts a part already written/edited via `window_write(window: "reply", part)` during `write_reply`: records its writer and any beats and clears `since` without rewriting the part's prose. */
+  adoptWritten(name: string, by: AgentRef, beats?: readonly string[]): DraftPart | undefined {
+    const part = this.part(name);
+    if (part === undefined) return undefined;
+    part.by = by;
+    part.since = [];
+    if (beats !== undefined) {
+      part.beats = [...beats];
+      this.#keepState();
+    }
+    return part;
+  }
+
   /** The file that holds a part whole, in the agents' view; none where the turn has no folder. */
   file(part: Pick<DraftPart, "name" | "order">): string | undefined {
     return this.#d.turn === undefined ? undefined : `${this.#d.turn}${DRAFT_FOLDER}${String(part.order).padStart(2, "0")}-${part.name}.md`;
@@ -204,6 +224,7 @@ export class ReplyDraft {
     if (beats !== undefined) part.beats = [...beats];
     else delete part.beats;
     if (had === undefined) this.#parts.push(part);
+    this.#revisions.set(name, (this.#revisions.get(name) ?? 0) + 1);
     this.#keep(part);
     this.#d.window?.changed(part, { text }, by, had === undefined, reason);
     return { part, again: had !== undefined };
@@ -219,6 +240,7 @@ export class ReplyDraft {
     part.text = mended.text;
     part.since.push(edit);
     part.edits += 1;
+    this.#revisions.set(name, (this.#revisions.get(name) ?? 0) + 1);
     this.#keep(part);
     this.#d.window?.changed(part, edit, by, false, reason);
     return { ok: true, part, times: mended.times, ...(mended.at !== undefined ? { at: lineAt(part.text, mended.at) } : {}) };

@@ -3316,6 +3316,8 @@ export class Turn {
       // on nothing is awaited until the writer's work is tracked and listening, so this is the last look.
       if (ctx.signal.aborted || this.#stopped) return { content: [] };
       if (usePrimary) this.#owed = undefined;
+      const hadBefore = this.#draft?.part(part) !== undefined;
+      const beforeRev = this.#draft?.revision(part) ?? 0;
       const work = writer.runner.start(input, { parent, given, sent });
       const entry = { runner: writer.runner, work };
       this.#track(entry);
@@ -3341,10 +3343,13 @@ export class Turn {
       // Stopped by the least room for an answer, with the limit not passed: its own line says what was left, and that its call was not made for it.
       const unwritten = outcome.status === "limit" && hit?.floor !== undefined ? "not_written_floor" : "not_written";
       if (shown !== undefined) return shown.released ? { content: [{ type: "text", text: shown.shown }] } : answer(words(unwritten, failedWords), true);
-      if (outcome.status !== "done" || outcome.text.trim() === "") return answer(words(unwritten, failedWords), true);
-      const stood = this.#keepPart(part, outcome.text, ref, parent, call.beats);
+      const afterPart = this.#draft?.part(part);
+      const wroteViaWindow = afterPart !== undefined && afterPart.text.trim() !== "" && (this.#draft?.revision(part) ?? 0) > beforeRev;
+      if (outcome.status !== "done" || (!wroteViaWindow && outcome.text.trim() === "")) return answer(words(unwritten, failedWords), true);
+      const prose = wroteViaWindow ? afterPart.text : outcome.text;
+      const stood = wroteViaWindow ? this.#adoptPart(part, ref, parent, hadBefore, call.beats) : this.#keepPart(part, outcome.text, ref, parent, call.beats);
       const head = words("part_written", { writer: ref.definition, agent: ref.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
-      return { content: [{ type: "text", text: joined([head ?? "", outcome.text, ...attached.reports]) }] };
+      return { content: [{ type: "text", text: joined([head ?? "", prose, ...attached.reports]) }] };
     } finally {
       this.#activeParts.delete(part);
       if (usePrimary) this.#primaryWriterBusy = false;
@@ -3373,6 +3378,8 @@ export class Turn {
     const brief = partBrief(writer.layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: writer.shown ? changed : [], written });
     if (ctx.signal.aborted || this.#stopped) return { content: [] };
     writer.shown = true;
+    const hadBefore = draft?.part(part) !== undefined;
+    const beforeRev = draft?.revision(part) ?? 0;
     const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, part, ...(call.beats !== undefined ? { beats: call.beats } : {}), channel: new SwitchedReply(new SilentReply()) };
     writer.writing = writing;
     if (!call.live) this.#say("writing");
@@ -3384,12 +3391,16 @@ export class Turn {
     if (back.kind !== "answered") return said.said;
     const failed = { writer: name, ...(back.status === "failed" || back.status === "limit" || back.status === "stopped" ? { [back.status]: true } : {}) };
     if (call.live) return writing.shown?.released === true ? { content: [{ type: "text", text: writing.shown.shown }] } : answer(words("not_written", failed), true);
-    if (back.status !== "done" || back.words.trim() === "") return answer(words("not_written", failed), true);
+    const afterPart = draft?.part(part);
+    const wroteViaWindow = afterPart !== undefined && afterPart.text.trim() !== "" && (draft?.revision(part) ?? 0) > beforeRev;
+    if (back.status !== "done" || (!wroteViaWindow && back.words.trim() === "")) return answer(words("not_written", failed), true);
     // Its stretch's agent wrote it; words taken into a stretch already at work were written by the session's.
     const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
-    const stood = this.#keepPart(part, back.words, by, { agent: ctx.agent.id, run: this.run, call: ctx.callId }, call.beats);
+    const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
+    const prose = wroteViaWindow ? afterPart.text : back.words;
+    const stood = wroteViaWindow ? this.#adoptPart(part, by, parent, hadBefore, call.beats) : this.#keepPart(part, back.words, by, parent, call.beats);
     const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
-    return { content: [{ type: "text", text: joined([head ?? "", back.words, ...said.reports]) }] };
+    return { content: [{ type: "text", text: joined([head ?? "", prose, ...said.reports]) }] };
   }
 
   /**
@@ -3649,6 +3660,17 @@ export class Turn {
     const { part, again } = draft.write(name, text, by, undefined, beats);
     const file = draft.file(part);
     this.#trace.event(by, this.#parents.get(by.id), { kind: "reply_part", part: name, order: part.order, op: again ? "rewritten" : "written", by, callId: parent.call, length: text.length, ...(file !== undefined ? { file } : {}) });
+    this.#wholeIn(parent.agent, name, `call:${parent.call}`);
+    return { order: part.order, count: draft.parts().length, ...(file !== undefined ? { file } : {}), again };
+  }
+
+  /** Adopts prose already written to `window:reply` during `write_reply`, recording trace and window metadata without overwriting the draft part. */
+  #adoptPart(name: string, by: AgentRef, parent: ParentCall, again: boolean, beats?: readonly string[]): { order: number; count: number; file?: string; again: boolean } {
+    const draft = this.#draft;
+    const part = draft?.adoptWritten(name, by, beats);
+    if (draft === undefined || part === undefined) return { order: 0, count: 0, again: false };
+    const file = draft.file(part);
+    this.#trace.event(by, this.#parents.get(by.id), { kind: "reply_part", part: name, order: part.order, op: again ? "rewritten" : "written", by, callId: parent.call, length: part.text.length, ...(file !== undefined ? { file } : {}) });
     this.#wholeIn(parent.agent, name, `call:${parent.call}`);
     return { order: part.order, count: draft.parts().length, ...(file !== undefined ? { file } : {}), again };
   }

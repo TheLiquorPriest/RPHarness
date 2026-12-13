@@ -1087,6 +1087,7 @@ export class Seat {
         message.isError = true;
       }
       const loop = new SeatWork(this, conversation, options, tools, view, calls, kept, left, queued, span);
+      if (inbox !== undefined) loop.inboxPart = inbox;
       if (initialCompactionHead !== undefined) loop.adoptedHead = initialCompactionHead;
       if (options.stamp !== undefined) {
         this.#onAgentConversation?.({ run: options.stamp.run, scope: options.stamp.scope, agent: options.stamp.agent, conversation });
@@ -1241,12 +1242,12 @@ export class Seat {
     return this.#closing;
   }
 
-  /** Unedited active `rph.said` entries in `conversation`'s current context whose ids are not in `seen` (and whose item `data.id`s are not in `seenIds`), plus any immediately preceding consecutive unedited `rph.said` entries with the same `byTaskId` that `requestLaid` coalesces into the same inbox user message. */
+  /** Unedited active `rph.said` entries in `conversation`'s current context whose ids are not in `seen` (and whose item `data.id`s are not in `seenIds`), grouped into consecutive same-`byTaskId` runs matching `requestLaid`, each with any immediately preceding consecutive unedited `rph.said` entries with the same `byTaskId` that `requestLaid` coalesces into the same inbox user message. */
   async newSaidEntries(
     conversation: ConversationId,
     seen: ReadonlySet<number>,
     seenIds?: ReadonlySet<string>,
-  ): Promise<{ fresh: { entryId: EntryId; data: SaidData; timestamp: number }[]; prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] }> {
+  ): Promise<{ groups: { fresh: { entryId: EntryId; data: SaidData; timestamp: number }[]; prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] }[] }> {
     const handle = await this.#conversation(conversation, this.own);
     const view = await handle.context(this.own);
     const out: { entryId: EntryId; data: SaidData; timestamp: number; index: number; byTaskId: TaskId | undefined }[] = [];
@@ -1259,9 +1260,26 @@ export class Seat {
       if (data === undefined || seenIds?.has(data.id)) return;
       out.push({ entryId: entry.id, data, timestamp: contrib[0]!.timestamp, index, byTaskId: entry.byTaskId });
     });
-    const prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] = [];
-    if (out.length > 0) {
-      const first = out[0]!;
+    const groups: { fresh: { entryId: EntryId; data: SaidData; timestamp: number }[]; prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] }[] = [];
+    let pos = 0;
+    while (pos < out.length) {
+      const first = out[pos]!;
+      const run = [first];
+      while (pos + 1 < out.length) {
+        const next = out[pos + 1]!;
+        if (next.byTaskId !== first.byTaskId) break;
+        let contiguous = true;
+        for (let k = run.at(-1)!.index + 1; k < next.index; k += 1) {
+          if ((view.contributions[k]?.length ?? 0) > 0) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (!contiguous) break;
+        run.push(next);
+        pos += 1;
+      }
+      const prefix: { entryId: EntryId; data: SaidData; timestamp: number }[] = [];
       for (let j = first.index - 1; j >= 0; j -= 1) {
         const contrib = view.contributions[j];
         if (contrib === undefined || contrib.length === 0) continue;
@@ -1272,11 +1290,13 @@ export class Seat {
         if (data === undefined) break;
         prefix.unshift({ entryId: prev.id, data, timestamp: contrib[0]!.timestamp });
       }
+      groups.push({
+        fresh: run.map(({ entryId, data, timestamp }) => ({ entryId, data, timestamp })),
+        prefix,
+      });
+      pos += 1;
     }
-    return {
-      fresh: out.map(({ entryId, data, timestamp }) => ({ entryId, data, timestamp })),
-      prefix,
-    };
+    return { groups };
   }
 
   /** Omits entries from `conversation`'s context via an `rph.window` write. */
@@ -1853,22 +1873,27 @@ export class Seat {
     const headId = view.head.id as number;
     if (loop.adoptedHead === headId) return;
     const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
-    const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), words: loop.words() });
+    const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), ...(loop.inboxPart !== undefined ? { inbox: loop.inboxPart } : {}), words: loop.words() });
     const messages: Message[] = [];
     const sources: Source[] = [];
     laid.messages.forEach((message, i) => {
       const source = laid.sources[i];
-      if (source === undefined && message.role === "system") return;
-      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
+      if (isSystemOnlyRecordMessage(message, source, entries)) return;
       messages.push(message);
       sources.push(source);
+    });
+    const saidEntries: { entryId: number; data: SaidData }[] = [];
+    view.entries.forEach((entry, idx) => {
+      if (entry.kind !== SAID || (view.contributions[idx]?.length ?? 0) === 0) return;
+      const data = saidDataOf(entry);
+      if (data !== undefined) saidEntries.push({ entryId: entry.id as number, data });
     });
     const startCount = fixedCount(view, { messages, sources });
     const fixed = messages.slice(0, startCount);
     const work = messages.slice(startCount);
     const rawData = view.head.data;
     const data: JsonObject = typeof rawData === "object" && rawData !== null && !Array.isArray(rawData) ? (rawData as JsonObject) : {};
-    loop.adoptCompaction({ headId, fixed, work, data });
+    loop.adoptCompaction({ headId, fixed, work, data, saidEntries });
   }
 
   /** Computes the exact Pi `keepRecentTokens` and current Pi `estimateContext` for a net compaction cut (`4.51 (e)`). */
@@ -2221,7 +2246,7 @@ export class Seat {
         if (opening !== undefined) out.push(opening);
         return;
       }
-      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind && message.role === "system") {
+      if (source !== undefined && "entry" in source && message.role === "system" && (entries.get(source.entry)?.kind === SystemEntry.kind || isEmptyToolSystem(message))) {
         out.push(loop.memoUpdate(source.entry as number, message, (m) => void madeAs(m, "reminder")));
         return;
       }
@@ -2242,8 +2267,7 @@ export class Seat {
     const sources: Source[] = [];
     laid.messages.forEach((message, i) => {
       const source = laid.sources[i];
-      if (source === undefined && message.role === "system") return;
-      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
+      if (isSystemOnlyRecordMessage(message, source, entries)) return;
       messages.push(message);
       sources.push(source);
     });
@@ -2424,8 +2448,7 @@ export class Seat {
     const laid = requestLaid(view, { first: true, keyOf: () => undefined, notices: undefined, words: {} });
     const nonSystem = laid.messages.flatMap((message, at) => {
       const source = laid.sources[at];
-      if (source === undefined && message.role === "system") return [];
-      if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return [];
+      if (isSystemOnlyRecordMessage(message, source, entries)) return [];
       return [{ message, source }];
     });
     const fixed = fixedCount(view, { messages: nonSystem.map(({ message }) => message), sources: nonSystem.map(({ source }) => source) });
@@ -4053,12 +4076,11 @@ export class Seat {
                       ? "would-not-fit"
                       : "background";
               const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
-              const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), words: loop.words() });
+              const laid = requestLaid(view, { first: loop.openingFirst, keyOf: (key) => loop.keyOf(key), notices: loop.openingNotices(), ...(loop.inboxPart !== undefined ? { inbox: loop.inboxPart } : {}), words: loop.words() });
               const nonSystem: { message: Message; source: Source }[] = [];
               laid.messages.forEach((message, i) => {
                 const source = laid.sources[i];
-                if (source === undefined && message.role === "system") return;
-                if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return;
+                if (isSystemOnlyRecordMessage(message, source, entries)) return;
                 nonSystem.push({ message, source });
               });
               const startCount = fixedCount(view, { messages: nonSystem.map((x) => x.message), sources: nonSystem.map((x) => x.source) });
@@ -4335,9 +4357,21 @@ export function keptState(data: JsonObject, texts: ReadonlyMap<string, string>):
   return kept as unknown as KeptWindow;
 }
 
-/** A message the record's copy of the work holds as the runner's does: none that failed or was stopped (Pi leaves those out of its context), and no answer stopped before anything of it came. */
+/** Whether `message` is an empty-content tool-declaration system message (`toolsAdded` / `toolsRemoved` with no text content), managed natively by Pi Durable's `pi.system` layer rather than `rph.input`. */
+function isEmptyToolSystem(message: Message): boolean {
+  return message.role === "system" && message.content === "" && ((message.toolsAdded?.length ?? 0) > 0 || (message.toolsRemoved?.length ?? 0) > 0);
+}
+
+/** Whether a laid context message belongs to Pi's system layer (the baseline opening, a `pi.system` entry, or a legacy empty-content tool-declaration `rph.input` entry) and is excluded from record-vs-work comparison. */
+function isSystemOnlyRecordMessage(message: Message, source: Source, entries: ReadonlyMap<EntryId, EntryRecord>): boolean {
+  if (source === undefined && message.role === "system") return true;
+  if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return true;
+  return isEmptyToolSystem(message);
+}
+
+/** A message the record's copy of the work holds as the runner's does: none that failed or was stopped (Pi leaves those out of its context), no empty-content tool-declaration system message (Pi Durable writes those via `pi.system`), and no answer stopped before anything of it came. */
 function sent(message: Message): boolean {
-  if (!isMessage(message) || isEmptyAnswer(message)) return false;
+  if (!isMessage(message) || isEmptyAnswer(message) || isEmptyToolSystem(message)) return false;
   return message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted");
 }
 
@@ -4388,8 +4422,7 @@ export function workLaid(view: ContextView, under: ReadonlySet<string>, inbox?: 
   const laid = requestLaid(view, { first: true, keyOf: () => undefined, notices: undefined, ...(inbox !== undefined ? { inbox } : {}), words: {}, cut: (message) => CUT_RESULTS.add(message) });
   const nonSystem = laid.messages.flatMap((message, at) => {
     const source = laid.sources[at];
-    if (source === undefined && message.role === "system") return [];
-    if (source !== undefined && "entry" in source && entries.get(source.entry)?.kind === SystemEntry.kind) return [];
+    if (isSystemOnlyRecordMessage(message, source, entries)) return [];
     return [{ message, source }];
   });
   const fixed = fixedCount(view, { messages: nonSystem.map(({ message }) => message), sources: nonSystem.map(({ source }) => source) });

@@ -146,6 +146,11 @@ function isOwnerWords(item: { from: Speaker; cause?: unknown }): boolean {
   return "owner" in item.from && item.cause === undefined;
 }
 
+/** Whether a queued `rph.said` item is an urgent owner steer that must immediately unpark `listen`. */
+function isUrgentOwnerSaid(data: SaidData): boolean {
+  return data.urgent === true && typeof data.from === "object" && data.from !== null && "owner" in data.from;
+}
+
 /** A cause as this process keeps it: its run (once the run has ended, only what the words that still carry it need), what of it waits and what of it works. */
 interface CauseState {
   run: CauseRun;
@@ -1115,7 +1120,7 @@ export class Standing implements StandingApi {
   }
 
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
-  async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
+  async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; helpersPending?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
     const whoId = speakerId(listen.who);
     if ("helper" in listen.who) {
@@ -1125,9 +1130,10 @@ export class Standing implements StandingApi {
     const working = session?.stretch;
     const cause = listen.cause !== undefined ? this.#causes.get(listen.cause.ids.run) : (working?.cause ?? chat.leads.get(whoId)?.cause);
     const { items: found, steered } = await this.#unheard(chat, listen.who, whoId, listen.from, listen.windows ?? [], listen.conversation);
-    // If a waiting `say(wait: true)` / `ask_author` submission is already queued to steer into `whoId`'s next request,
+    // If a waiting `say(wait: true)` / `ask_author` or urgent owner steer is already queued to steer into `whoId`'s next request,
     // never park in `listen` (and never withdraw that submission — Pi will lay it immediately at the next request).
     if (steered) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation), steered: true };
+    if (listen.helpersPending === true) return { ready: false };
     if (listen.onlyUnheard === true) {
       return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation) };
     }
@@ -1214,6 +1220,10 @@ export class Standing implements StandingApi {
         const places = turns.length > 0 ? await this.#lineOf(chat, working.session, working.turn)(turns) : [];
         const on = new Set(turns.filter((_, at) => places[at] !== null && places[at] !== undefined));
         for (const one of queued) {
+          if (isUrgentOwnerSaid(one.data)) {
+            steered = true;
+            continue;
+          }
           if (!on.has(one.data.turn)) continue;
           if (one.data.waits === true) {
             steered = true;
@@ -1241,7 +1251,7 @@ export class Standing implements StandingApi {
         for (const one of queued) {
           if (seenSubs.has(one.submissionId)) continue;
           seenSubs.add(one.submissionId);
-          if (one.data.waits === true) {
+          if (isUrgentOwnerSaid(one.data) || one.data.waits === true) {
             steered = true;
             continue;
           }
@@ -1663,6 +1673,7 @@ export class Standing implements StandingApi {
         for (const event of untold ?? []) working.run?.trace?.host(event);
         untold = undefined;
         this.#pulse();
+        this.#notifyHeard(chat);
         return { id: item.id, became: "at-work" };
       }
       let became: "at-work" | "inbox" | "woken" = steered || session.listening > 0 ? "at-work" : "inbox";

@@ -205,7 +205,7 @@ that time takes the file as it was.
   to where one was named); a resume that cannot be gone on with
   ends `failed` with `code: "resume"` and why (`resume`). The session's next run, `turnLeft` and
   `turnShown` of its turn, and `resume.keepHours` let it go; nothing is deleted.
-- `harness.talk(scope, agent, message, sink, signal)`, there only where you give the `durable` port:
+- `harness.talk(scope, agent, message, sink, signal, options)`, there only where you give the `durable` port:
   the user's message to the agent `agent` names, outside any turn (the Assistant). `scope.session`
   is the thread, an id you pick; its first message opens it as a talk session, which stays open. A
   thread of a chat (`{user, chat, session}`) reads every level of that chat; a thread of no chat
@@ -220,6 +220,9 @@ that time takes the file as it was.
   stored; its answer is part of the answer the running message's sink gets. One the work ended
   before taking becomes a run of its own, answered to its own sink. A run a restart cut off is ended
   when the thread's database is next opened; the thread takes its next message.
+  Pass `options.stored` to know when this message is safe across a restart. It is called once after
+  storage succeeds, even on a busy thread, never if storage fails. It does not mean the agent has
+  answered. A call that started a run still settles when that run ends.
 - `harness.talks`, there whenever `talk` is: the Assistant page's ways in.
   - `list(user, {chat})` gives a page of the user's threads of that chat, or of no chat
     (`chat: null`), newest opened first, `talk.page` of them unless `limit` says otherwise, from

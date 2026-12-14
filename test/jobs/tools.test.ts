@@ -7,7 +7,8 @@ import type { JobView, JsonObject } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import type { LinesPart } from "../../src/files/api";
 import { type Answer, gate, type Reply } from "../../src/testing/rig";
-import { request, type Stage, stage, textOf, USER } from "../harness/support";
+import { CHAT, request, said, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
+import { all, whose } from "../standing/support";
 import { jobOf } from "./support";
 import { Jobs } from "../../src/jobs/jobs";
 import type { JobsWork } from "../../src/jobs/tool";
@@ -79,6 +80,84 @@ async function words(s: Stage): Promise<LinesPart> {
 }
 
 describe("the job tools behind the search", () => {
+  test("a fourth piece reads a running job beside two reads, lists separately, then resumes with three finished pieces and no repeated writes", async () => {
+    const thread = { user: USER, chat: CHAT, session: "fixture-thread" };
+    const messages = ["Fixture: check four doors.", "Fixture: note east.", "Fixture: note west.", "Fixture: continue."];
+    const doors = ["north", "south", "east", "west"];
+    const writes: string[] = [];
+    const held = gate();
+    const ready = Promise.withResolvers<void>();
+    const checked = Promise.withResolvers<void>();
+    let job = "";
+    let resumed = false;
+    const route: Answer = async (r) => {
+      if (whose(r).includes("Fixture keeper:")) return { pieces: [{ hold: held }, { text: "Fixture: counted." }] };
+      if (whose(r).includes("Fixture checker:")) {
+        const door = doors.find((name) => all(r).includes(`Inspect ${name}.`))!;
+        const has = (id: string) => r.messages.some((m) => m.role === "toolResult" && m.toolCallId === id);
+        if (door !== "west") {
+          if (!has(`write-${door}`)) return { pieces: [call(`write-${door}`, "log_write", {})] };
+          return { pieces: [{ text: `Fixture: checked ${door}.` }] };
+        }
+        if (!has("search-jobs")) {
+          await ready.promise;
+          return { pieces: [call("search-jobs", "tool_search", { words: "job" })] };
+        }
+        if (!has("status")) return { pieces: [call("lamp-a", "lamp_check", {}), use("status", "job_read", { job }), call("lamp-b", "lamp_check", {})] };
+        if (!has("listing")) return { pieces: [use("listing", "job_list", {})] };
+        checked.resolve();
+        return resumed ? { pieces: [{ text: "Fixture: checked west." }] } : { pieces: [{ hold: held }, { text: "Not sent." }] };
+      }
+      if (!resumed) return { pieces: [call("doors", "task", { agent: "checker", pieces: doors.map((name) => ({ name, brief: `Inspect ${name}.` })) })] };
+      return { pieces: [{ text: "Fixture: reported." }] };
+    };
+    const s = (open = await stage({
+      durable: true,
+      files: {
+        ".agents/keeper.md": KEEPER,
+        ".agents/chief.md": "---\nname: chief\ndescription: Fixture chief.\nmodel: default\ntools: [task]\n---\nFixture chief: lead the inspection.\n",
+        ".agents/checker.md": "---\nname: checker\ndescription: Fixture checker.\nmodel: default\ntools: [tool_search, tool_use, lamp_check, log_write]\n---\nFixture checker: inspect a door.\n",
+      },
+      tools: {
+        lamp_check: { tier: "read", parallel: true, description: "Fixture: read a lamp.", run: async () => said("Fixture: lit.") },
+        log_write: { tier: "write", lane: "log", description: "Fixture: log a door.", run: async (_args, ctx) => {
+          writes.push(ctx.agent.id);
+          return said("Fixture: logged.");
+        } },
+      },
+      answers: Array(24).fill(route),
+    }));
+    job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF })).id;
+    await jobIn(s, "running");
+    const send = (i: number) => s.harness.talk!(thread, "chief", messages[i]!, new WatchedSink());
+    const first = send(0);
+    try {
+      await s.trace.seen(() => s.trace.of("agent_ended").filter((rec) => rec.agent?.definition === "checker").length === 3);
+      ready.resolve();
+      await checked.promise;
+      expect(answerTo(s, "lamp-a")).toContain("Fixture: lit.");
+      expect(answerTo(s, "lamp-b")).toContain("Fixture: lit.");
+      expect(answerTo(s, "status")).toContain("running");
+      expect(answerTo(s, "listing")).toContain(job);
+      expect((await s.harness.jobs!.get(USER, job))?.state).toBe("running");
+      await s.harness.jobs!.cancel(USER, job);
+      await Promise.all([send(1), send(2)]);
+      await s.restart(true);
+      await first;
+      resumed = true;
+      await send(3);
+      const result = answerTo(s, "doors");
+      for (const door of doors) expect(result).toContain(`Fixture: checked ${door}.`);
+      expect(writes.sort()).toEqual(["checker-1", "checker-2", "checker-3"]);
+      const entries = (await s.harness.talks!.read(thread)).entries;
+      expect(entries.flatMap((e) => e.kind === "user" ? [e.text] : [])).toEqual(messages);
+      expect(entries.at(-1)).toMatchObject({ kind: "agent", text: "Fixture: reported." });
+    } finally {
+      ready.resolve();
+      held.open();
+    }
+  });
+
   test("an agent lists the jobs its turn started, reads one whole and cancels one through tool_use, and starts one again by naming it; the declared tool list is unchanged; the list and the read give data that fits their schemas", async () => {
     // What the list and the read answered, data and all.
     const answered: { tool: string; result: LoopToolResult }[] = [];

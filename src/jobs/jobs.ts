@@ -137,7 +137,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** What is being kept and told, until it settles. */
   readonly #pending = new Set<Promise<unknown>>();
   /** Each job's latest write to the store, so its writes land in the order its state changed. */
-  readonly #writes = new Map<string, Promise<unknown>>();
+  readonly #writes = new Map<string, { scope: JobView["scope"]; write: Promise<unknown> }>();
   /** For each user this process has acted for: settles once the jobs a restart found him under way are kept as interrupted or queued again. */
   readonly #recovered = new Map<string, Promise<void>>();
   /** The harness's close has begun: nothing a restart cut off is taken up. */
@@ -380,7 +380,12 @@ export class Jobs implements JobsApi, JobsWork {
   async list(filter: { user: string } & JobQuery): Promise<JobPage> {
     const { user, ...query } = filter;
     if (!this.#recoveredDone.has(user)) await this.#recovery(user);
-    await Promise.allSettled([...this.#writes.values()]);
+    // A page depends on writes in its own scope, not another chat's stalled store.
+    const pending: Promise<unknown>[] = [];
+    for (const { scope, write } of this.#writes.values()) {
+      if (scope.user === user && (query.chat === undefined || scope.chat === query.chat)) pending.push(write);
+    }
+    if (pending.length > 0) await Promise.allSettled(pending);
     // Only the page is read from the store; a job of this process is shown as it stands now.
     const page = await this.#core.env.store.jobs.list({ user }, query);
     const jobs = page.jobs.map((view) => {
@@ -394,7 +399,8 @@ export class Jobs implements JobsApi, JobsWork {
     if (!this.#recoveredDone.has(user)) await this.#recovery(user);
     const live = this.#live.get(id);
     if (live !== undefined && live.view.scope.user === user) return { ...live.view };
-    await this.#writes.get(id);
+    const pending = this.#writes.get(id);
+    if (pending?.scope.user === user) await pending.write;
     return this.#core.env.store.jobs.get({ user }, id);
   }
 
@@ -1076,22 +1082,22 @@ export class Jobs implements JobsApi, JobsWork {
     const { store, log } = this.#core.env;
     // A job that ended (done, failed, cancelled, interrupted, off the path) lets go of the owner's pause of it kept past a restart: one gone on with later is not held by it.
     const forgot = UNDER_WAY.includes(view.state) ? undefined : this.#core.hub.forgetJob(view.scope.user, view.id);
-    const write = (this.#writes.get(view.id) ?? Promise.resolve())
+    const write = (this.#writes.get(view.id)?.write ?? Promise.resolve())
       .then(() => store.jobs.set(view.scope, view))
       .then(() => forgot)
       .catch((error: unknown) => log.error("A job could not be kept.", { job: view.id, error: errorWords(error) }));
-    this.#writes.set(view.id, write);
+    this.#writes.set(view.id, { scope: view.scope, write });
     this.#pend(write, "A job could not be kept.", view.id);
     void write.finally(() => {
-      if (this.#writes.get(view.id) === write) this.#writes.delete(view.id);
+      if (this.#writes.get(view.id)?.write === write) this.#writes.delete(view.id);
     });
     return write;
   }
 
-  /** Tells the host of the job; resolves once told, or once it could not be (logged). */
-  #tell(view: JobView): Promise<unknown> {
+  /** The host may itself read or list jobs in this callback. Close waits for it; recovery must not. */
+  #tell(view: JobView): void {
     const told = this.#core.env.events.job?.(view.scope, view);
-    return told === undefined ? Promise.resolve() : this.#pend(told, "The host could not be told of a job.", view.id);
+    if (told !== undefined) this.#pend(told, "The host could not be told of a job.", view.id);
   }
 
   #pend(promise: Promise<unknown>, message: string, job: string): Promise<unknown> {
@@ -1160,7 +1166,8 @@ export class Jobs implements JobsApi, JobsWork {
       const settledView: JobView = afterSpent !== undefined ? { ...view, usage: afterSpent.usage, counted: afterSpent.counted } : view;
       const { asks: _asked, unkept: _was, ...cut } = settledView;
       const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" }, ...(unkept !== undefined ? { unkept } : {}) };
-      done.push(this.#keep(interrupted), this.#tell(interrupted));
+      done.push(this.#keep(interrupted));
+      this.#tell(interrupted);
     }
     for (const { view, unkept } of deferredStandingEnd) {
       const standingKey = `${view.scope.chat!}\0${view.key!}`;
@@ -1169,9 +1176,10 @@ export class Jobs implements JobsApi, JobsWork {
       const settledView: JobView = afterSpent !== undefined ? { ...view, usage: afterSpent.usage, counted: afterSpent.counted } : view;
       const { asks: _asked, unkept: _was, ...cut } = settledView;
       const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" }, ...(unkept !== undefined ? { unkept } : {}) };
-      done.push(this.#keep(interrupted), this.#tell(interrupted));
+      done.push(this.#keep(interrupted));
+      this.#tell(interrupted);
     }
-    // Its own writes and words alone: other users' jobs may be running and writing meanwhile.
+    // Its own writes alone: other users' jobs may be running and writing meanwhile.
     await Promise.all(done);
     this.#recoveredDone.add(user);
     this.#recovered.set(user, Promise.resolve());
@@ -1215,7 +1223,8 @@ export class Jobs implements JobsApi, JobsWork {
           const doneStretch = await records.standingJobStretch?.(scope.user, scope.chat, view.key, view.id);
           if (doneStretch !== undefined && doneStretch.status === "done") {
             const finished: JobView = { ...view, state: "done", ended: env.clock.now(), ...(doneStretch.words !== undefined && doneStretch.words !== "" ? { report: doneStretch.words } : {}) };
-            await Promise.all([this.#keep(finished), this.#tell(finished)]);
+            this.#tell(finished);
+            await this.#keep(finished);
             return { going: true };
           }
           return { going: false };

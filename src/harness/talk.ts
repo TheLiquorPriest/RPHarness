@@ -20,7 +20,7 @@
 // opening any thread's database. A thread is read from the work its database keeps, not from its
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
-import type { CarryProgress, AgentRef, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
+import type { CarryProgress, AgentRef, Harness, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import { type Seat, unclaimedAnswer } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
@@ -49,6 +49,8 @@ export interface TalksDeps {
   /** The connections read again before a run begins, as before a turn. */
   starting(user: string): Promise<unknown>;
 }
+
+type TalkOptions = Parameters<NonNullable<Harness["talk"]>>[5];
 
 /** A thread at work: a message for its run's first agent once it is made, the run's end, and its stop. */
 interface Thread {
@@ -147,6 +149,9 @@ function firstLine(message: string): string {
 export class Talks {
   readonly #d: TalksDeps;
   readonly #threads = new Map<string, Thread>();
+  /** Order arrivals before any asynchronous store or settings read, without serializing replies. */
+  readonly #admissions = new Map<string, Promise<void>>();
+  #closing = false;
   /** The threads RPH's close left, by their keys: a stop of one during the close is kept for the next open. */
   readonly #leftThreads = new Map<string, Thread>();
   readonly #running = new Set<Promise<void>>();
@@ -165,20 +170,46 @@ export class Talks {
    * `sink`; or, where the thread's agent is at work, a message into that work as `talk.whileBusy`
    * says, settled once it is stored.
    */
-  async talk(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }): Promise<void> {
+  async talk(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: TalkOptions): Promise<void> {
     const key = threadKey(scope);
-    await this.#written(scope, agent, message);
+    const before = this.#admissions.get(key);
+    const next = Promise.withResolvers<void>();
+    this.#admissions.set(key, next.promise);
+    let run: Promise<void> | undefined;
+    try {
+      if (before !== undefined) await before;
+      ({ run } = await this.#admit(key, scope, agent, message, sink, signal, options));
+    } finally {
+      if (this.#admissions.get(key) === next.promise) this.#admissions.delete(key);
+      next.resolve();
+    }
+    if (run === undefined) return;
+    try {
+      await run;
+    } finally {
+      this.#running.delete(run);
+      await this.#worked(scope);
+    }
+  }
+
+  async #admit(key: string, scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: TalkOptions): Promise<{ run?: Promise<void> }> {
+    if (!this.#closing) await this.#written(scope, agent, message);
     for (;;) {
+      if (this.#closing) {
+        sink.error({ code: "closed", agent });
+        return {};
+      }
       const thread = this.#threads.get(key);
       if (thread === undefined) break;
       await thread.made;
-      if (this.#threads.get(key) === thread && thread.tell !== undefined) {
+      if (!this.#closing && this.#threads.get(key) === thread && thread.tell !== undefined) {
         const as = (await this.#settings(scope)).talk.whileBusy;
         // Its work may have ended while the settings were read: it then takes no message.
-        if (this.#threads.get(key) === thread && thread.tell?.(message, as) === true) {
+        if (!this.#closing && this.#threads.get(key) === thread && thread.tell?.(message, as) === true) {
           thread.late = sink;
-          await thread.stored?.();
-          return;
+          await thread.stored!();
+          options?.stored?.();
+          return {};
         }
       }
       // Its work ended between: the message is a run of its own once that run is done.
@@ -193,18 +224,13 @@ export class Talks {
     }
     const thread: Thread = { made: made.promise, done: done.promise, stop };
     this.#threads.set(key, thread);
-    const run = this.#run(scope, agent, message, sink, thread, made.resolve, options?.purpose).finally(() => {
+    const run = this.#run(scope, agent, message, sink, thread, made.resolve, options).finally(() => {
       made.resolve();
       if (this.#threads.get(key) === thread) this.#threads.delete(key);
       done.resolve();
     });
     this.#running.add(run);
-    try {
-      await run;
-    } finally {
-      this.#running.delete(run);
-      await this.#worked(scope);
-    }
+    return { run };
   }
 
   /** The user's settings as the thread reads them: its chat's levels, or the shipped and global ones for a thread of no chat. */
@@ -238,7 +264,8 @@ export class Talks {
     });
   }
 
-  async #run(scope: RunScope, agent: string, message: string, sink: ReplySink, thread: Thread, made: () => void, purpose?: string): Promise<void> {
+  async #run(scope: RunScope, agent: string, message: string, sink: ReplySink, thread: Thread, made: () => void, options?: TalkOptions): Promise<void> {
+    const purpose = options?.purpose;
     const { core, seats } = this.#d;
     const { env } = core;
     await this.#d.starting(scope.user);
@@ -279,9 +306,10 @@ export class Talks {
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
       const conversation = await seat.conversation(talkKey(scope, agent), context);
       thread.conversation = conversation;
-      thread.stored = () => seat.queued(conversation, context);
+      thread.stored = () => seat.queued(conversation, context, true);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       await seat.give(conversation, userMessage(message, env.clock.now()), context);
+      options?.stored?.();
       if ((await guidance.definition(agent, { ways: ["talk"], ...(purpose !== undefined ? { purpose } : {}) })) === undefined) {
         sink.error({ code: "no-definition", agent });
         return;
@@ -507,6 +535,7 @@ export class Talks {
    * stopped. Only the leaving is waited for, never an answer.
    */
   async close(): Promise<void> {
+    this.#closing = true;
     for (const thread of this.#threads.values()) {
       if (thread.stop.signal.aborted) continue;
       if (thread.leave !== undefined) void thread.leave();

@@ -764,7 +764,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
     ...(talks !== undefined
       ? {
-          talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }) => {
+          talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: Parameters<NonNullable<Harness["talk"]>>[5]) => {
             if (closing) return sink.error({ code: "closed", agent });
             watches.invalidate(scope);
             return talks.talk(scope, agent, message, sink, signal, options);

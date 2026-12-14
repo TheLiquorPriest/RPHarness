@@ -1,11 +1,13 @@
 // Async helpers (`wait: false`), played-person invariant, partial start failures, `listen` with
 // `until`, outlasting the starting piece, and SIGKILL restart recovery on the session's seat
 // (task 4.46). Every name and text is invented.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { NamesPort, TraceRecord } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
+import { HELPER_REPORTER } from "../../src/durable/helpers";
 import { type Answer, gate, type RecordedRequest, type Reply } from "../../src/testing/rig";
 import { CHARACTER, CHAT, type HostToolFixture, request, stage, stageAt, textOf, USER } from "../harness/support";
 import { all, ended, until, whose } from "./support";
@@ -83,6 +85,141 @@ async function restartChild(dir: string): Promise<void> {
 if (process.env.ASYNC_HELPERS_CHILD !== undefined) {
   await restartChild(process.env.ASYNC_HELPERS_CHILD);
 } else {
+  for (const wait of ["from", "until"] as const) {
+    test(`listen ${wait} resumes its live named producer after restart and does not turn idle into an answer`, async () => {
+      const held = gate();
+      const taken = Promise.withResolvers<void>();
+      let chief = 0;
+      let checks = 0;
+      const beforeListen = Promise.withResolvers<void>();
+      const s = await stage({
+        durable: true,
+        files: { ".agents/chief.md": CHIEF.replace("[say, listen]", "[task, listen]"), ".agents/scribe.md": SCRIBE },
+        answers: Array(10).fill(async (r: RecordedRequest): Promise<Reply> => {
+          if (whose(r).includes("Fixture scribe:")) {
+            if (++checks === 1) return { pieces: [{ hold: gate() }, { text: "Not sent." }] };
+            taken.resolve();
+            return { pieces: [{ hold: held }, { text: SCRIBE_DONE }] };
+          }
+          if (++chief === 1) return { pieces: [{ call: "task", args: { agent: "scribe", wait: false, pieces: [{ name: "lamp", brief: "Fixture: inspect the lamp." }] }, id: "dispatch" }] };
+          if (chief === 2) {
+            await beforeListen.promise;
+            return { pieces: [{ call: "listen", args: { [wait]: wait === "until" ? ["lamp", "lost"] : ["lamp"] }, id: "listen-lamp" }] };
+          }
+          return { pieces: [{ text: "<reply>Fixture: received the inspection.</reply>" }] };
+        }),
+      });
+      const child = Seat.prototype.asyncChild;
+      let seat: Seat | undefined;
+      const observing = spyOn(Seat.prototype, "asyncChild").mockImplementation(function (this: Seat, ...args: Parameters<typeof child>) {
+        seat = this;
+        return child.apply(this, args);
+      });
+      try {
+        const turn = s.turn(request("t1", { lead: "chief" }));
+        await until(s, () => checks === 1 && chief === 2);
+        if (wait === "until") {
+          // Leave a second genuine Pi reporter at the cut between owning a conversation and admitting its first input.
+          const [helper] = await seat!.activeHelpers();
+          const input = helper!.input;
+          const caller = await seat!.harness.conversation(input.callerConversation, seat!.own);
+          await caller!.commit(async (tx) => {
+            const taskId = await tx.createTask(HELPER_REPORTER, {
+              ...input, name: "lost", agent: { ...input.agent, id: "scribe-2" }, requestId: "fixture-lost",
+            }, { ownership: { kind: "conversation" }, background: true, abandonOnRestart: false });
+            await tx.createConversation({ ownership: { kind: "task", taskId } });
+          }, seat!.own);
+        }
+        beforeListen.resolve();
+        await until(s, async () => {
+          if (seat === undefined) return false;
+          const [helper] = await seat.activeHelpers();
+          return helper !== undefined && (await seat.parkedTasks(helper.input.callerConversation, seat.own)).some((t) => t.callId === "listen-lamp");
+        });
+        await s.restart(true);
+        await turn;
+        const next = s.turn(request("t1", { lead: "chief", resume: {} }));
+        await taken.promise;
+        expect(ended(s, "listen")).toEqual([]);
+        held.open();
+        expect((await next).outcome.status).toBe("released");
+        expect(ended(s, "listen").map((result) => result.text)).toEqual([expect.stringContaining(SCRIBE_DONE)]);
+        if (wait === "until") expect(ended(s, "listen")[0]?.text).toContain("scribe-2 (lost), which you started, did not finish: it was stopped");
+        expect(ended(s, "task")).toHaveLength(1);
+        expect(checks).toBe(2);
+      } finally {
+        beforeListen.resolve();
+        observing.mockRestore();
+        held.open();
+        await s.close();
+      }
+    });
+  }
+
+  test("a missing helper is refused, from waits only for its own producer, and cancellation wakes until without restarting either piece", async () => {
+    const east = gate();
+    const west = gate();
+    const started: string[] = [];
+    let gm = 0;
+    let chief = 0;
+    const s = await stage({
+      durable: true,
+      files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM, ".agents/scribe.md": SCRIBE },
+      answers: Array(20).fill((r: RecordedRequest): Reply => {
+        const sys = whose(r);
+        if (sys.includes("Fixture scribe:")) {
+          const place = all(r).includes("east door") ? "east" : "west";
+          started.push(place);
+          return { pieces: [{ hold: place === "east" ? east : west }, { text: `Fixture: checked ${place}.` }] };
+        }
+        if (sys.includes("Fixture GM:")) {
+          switch (++gm) {
+            case 1: return { pieces: [{ call: "task", id: "doors", args: { agent: "scribe", wait: false, pieces: [
+              { name: "east", brief: "Check the east door." }, { name: "west", brief: "Check the west door." },
+            ] } }] };
+            case 2: return { pieces: [{ call: "listen", args: { from: ["missing"] }, id: "bad-from" }] };
+            case 3: return { pieces: [{ call: "listen", args: { until: ["missing"] }, id: "bad-until" }] };
+            case 4: return { pieces: [{ call: "listen", args: { from: ["east"] }, id: "east-answer" }] };
+            case 5: return { pieces: [{ call: "listen", args: { until: ["west"] }, id: "west-answer" }] };
+            default: return { pieces: [{ text: "Fixture: only east answered." }] };
+          }
+        }
+        if (++chief === 1) return { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture: check both.", wait: true }, id: "ask" }] };
+        return { pieces: [{ text: "<reply>Fixture: east checked.</reply>" }] };
+      }),
+    });
+    const active = Seat.prototype.activeHelpers;
+    let seat: Seat | undefined;
+    const observing = spyOn(Seat.prototype, "activeHelpers").mockImplementation(async function (this: Seat, ...args: Parameters<typeof active>) {
+      const helpers = await active.apply(this, args);
+      if (helpers.some((h) => h.input.name === "west")) seat = this;
+      return helpers;
+    });
+    const parked = async (call: string) => {
+      if (seat === undefined) return false;
+      const helper = (await active.call(seat)).find((h) => h.input.name === "west");
+      return helper !== undefined && (await seat.parkedTasks(helper.input.callerConversation, seat.own)).some((task) => task.callId === call);
+    };
+    try {
+      const turn = s.turn(request("t1", { lead: "chief" }));
+      await until(s, async () => started.length === 2 && await parked("east-answer"));
+      expect(ended(s, "listen").map((item) => item.text)).toEqual([expect.stringContaining("missing"), expect.stringContaining("missing")]);
+      east.open();
+      await until(s, () => parked("west-answer"));
+      expect(ended(s, "listen")[2]?.text).toContain("Fixture: checked east.");
+      const producer = (await active.call(seat!)).find((h) => h.input.name === "west")!;
+      await seat!.harness.abortTask(producer.taskId, seat!.own);
+      expect((await turn).outcome.status).toBe("released");
+      expect(ended(s, "listen")[3]?.text).toContain("it was stopped");
+      expect(started.sort()).toEqual(["east", "west"]);
+    } finally {
+      observing.mockRestore();
+      east.open();
+      west.open();
+      await s.close();
+    }
+  });
+
   test("task with wait: false returns started handles immediately while helpers run concurrently, and listen with until parks and wakes with both helper_answers", async () => {
     const eastGate = gate();
     const westGate = gate();

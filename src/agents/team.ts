@@ -108,7 +108,7 @@ export interface TeamLoops {
   /** All live (non-terminal) `rph.helper` tasks on the seat (optionally filtered to those owned by `conversation`). */
   activeHelpers?(conversation?: ConversationId): Promise<{ taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }[]>;
   /** Aborts live `rph.helper` tasks matching `filter`. */
-  abortHelpers?(filter: { conversation?: ConversationId; turn?: string }): Promise<void>;
+  abortHelpers?(filter: { conversation?: ConversationId; turn?: string; taskId?: TaskId }): Promise<void>;
   /** Signals `HEARD_SIGNAL` on sleeping parked `listen` tool tasks on the seat. */
   notifyHeard?(): Promise<void>;
   /** Persists a helper stretch's outcome on its conversation so a parked caller waking after a restart reads it without re-running the helper. */
@@ -1062,7 +1062,7 @@ export class Team implements TeamWork {
     if (isAsync && pi !== undefined && conversation !== undefined && made.reporterTaskId !== undefined) {
       if (ctx.signal.aborted) {
         this.#started -= 1;
-        loops.abort?.(conversation);
+        await loops.abortHelpers?.({ conversation: pi.api.conversationId, taskId: made.reporterTaskId });
         return said("");
       }
       const member = this.#member(made, level, parent, call.brief, call.keep === true, call.for);
@@ -1075,7 +1075,7 @@ export class Team implements TeamWork {
       const launched = this.#beginAsync(member, { messages: [] }, { parent: member.parent, given: made.given, sent: made.sent }, requestId, { taskId: made.reporterTaskId, key: "helper:0" }, ctx, "delegate", wakeStarter, d.trace.scope.turn ?? "", ctx.agent.key ?? ctx.agent.id);
       const early = await launched.admitted;
       if (early !== undefined) {
-        await loops.abortHelpers?.({ conversation: pi.api.conversationId }).catch(() => undefined);
+        await loops.abortHelpers?.({ conversation: pi.api.conversationId, taskId: made.reporterTaskId });
         return withNotice(await this.#receipted(member.ref, early, this.#result(member.ref, early, made.reports, loaded), { agent: ctx.agent, callId: ctx.callId }, loaded), notice);
       }
       const startedLine = words("started", { one: true, count: 1, names: listOnce([member.ref.id]) }) ?? "";
@@ -1325,7 +1325,7 @@ export class Team implements TeamWork {
         }
         if (ctx.signal.aborted) {
           this.#started -= 1;
-          loops.abort?.(conversation);
+          await loops.abortHelpers?.({ conversation: pi.api.conversationId, taskId: one.made.reporterTaskId });
           notStarted.push({ agent: one.askedAgent ?? one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), why: words("piece_stopped", { agent: one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}) }) ?? "" });
           detailPieces.push({ agent: one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: "not_started" });
           continue;
@@ -1348,6 +1348,8 @@ export class Team implements TeamWork {
         const item = admittedPromises[i]!;
         const early = admissions[i];
         if (early !== undefined) {
+          const taskId = item.one.made?.reporterTaskId;
+          if (taskId !== undefined) await loops.abortHelpers?.({ conversation: pi.api.conversationId, taskId });
           notStarted.push({ agent: item.one.askedAgent ?? item.one.agent, ...(item.one.piece.name !== undefined ? { name: item.one.piece.name } : {}), why: resultText(this.#result(item.member.ref, early, [], loaded)) });
           detailPieces[item.idx]!.status = "not_started";
         } else {
@@ -2932,11 +2934,11 @@ export class Team implements TeamWork {
                 const target = targetOf(name);
                 if (!("session" in target)) return [];
                 const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
-                if (resolved !== undefined && "nobody" in resolved) {
-                  nobody.push({ who: name, ...(resolved.near !== undefined ? { near: resolved.near } : {}) });
+                if (resolved === undefined || "nobody" in resolved) {
+                  nobody.push({ who: name, ...(resolved?.near !== undefined ? { near: resolved.near } : {}) });
                   return [];
                 }
-                return [resolved?.key ?? target.session.written];
+                return [resolved.key];
               }),
             )
           ).flat();
@@ -2958,16 +2960,17 @@ export class Team implements TeamWork {
         }
         from = [...new Set([...from, ...fromHelpers])];
         const namedUntil = call.until.filter((name) => !name.startsWith("@"));
-        untilHelpers = [...new Set(namedUntil.flatMap((name) => {
-          const handles = helperHandlesOf(name);
-          return handles.length > 0 ? handles : [name];
-        }))];
+        untilHelpers = [...new Set(namedUntil.flatMap(helperHandlesOf))];
         unfound = nobody.map((one) => words("listen_nobody", { who: one.who, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "").filter((line) => line !== "");
-        if (call.from.length > 0 && from.length === 0 && windowCandidates.length === 0) return answer(joined(unfound), true);
         const shared = d.sharedWindows;
         windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : windowCandidates.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
+        const missing = new Set([...windowCandidates.filter((name) => !windows.includes(name)), ...namedUntil.filter((name) => helperHandlesOf(name).length === 0)]);
+        for (const agent of missing) unfound.push(words("no_handle", { agent }) ?? "");
+        if (call.from.length > 0 && from.length === 0 && windows.length === 0) return answer(joined(unfound), true);
+        if (call.until.length > 0 && until.length === 0 && untilHelpers.length === 0 && !explicitUntilFiltered) return answer(joined(unfound), true);
         seq = 0;
       }
+      await pi.api.memo("rph.listening", until.length + untilHelpers.length === 0 ? "open" : "until", pi.context);
       const active = (await this.#loopsOf(ctx.agent.id).activeHelpers?.(pi.api.conversationId)) ?? [];
       const helpersPending = untilHelpers.some((u) => active.some((h) => h.input.agent.id === u || h.input.name === u));
       const hasExplicitHelperUntil = untilHelpers.length > 0 && until.length === 0;
@@ -3002,7 +3005,8 @@ export class Team implements TeamWork {
           },
         };
       };
-      const onlyUnheard = hasExplicitHelperUntil || (explicitUntilFiltered && until.length === 0 && untilHelpers.length === 0);
+      const helperFrom = call.from.length > 0 && call.from.every((name) => !name.startsWith("@")) && windows.length === 0 && until.length === 0 && untilHelpers.length === 0;
+      const onlyUnheard = helperFrom || hasExplicitHelperUntil || (explicitUntilFiltered && until.length === 0 && untilHelpers.length === 0);
       const polled = await standing.pollListen({
         scope,
         who: this.#speaker(ctx.agent),
@@ -3017,7 +3021,9 @@ export class Team implements TeamWork {
       });
       if (!polled.ready) return parkListen();
       if (polled.steered !== true && helpersPending) return parkListen();
-      if (polled.steered !== true && !onlyUnheard && polled.heard.length === 0 && until.length === 0 && untilHelpers.length === 0 && active.length > 0) return parkListen();
+      if (polled.steered !== true && polled.heard.length === 0 && until.length === 0 && untilHelpers.length === 0) {
+        if (helperFrom ? active.some((h) => from.includes(h.input.agent.id)) : !onlyUnheard && active.length > 0) return parkListen();
+      }
       await this.#unparkAway(pi.api.taskId);
       const heard = polled.heard;
       if (heard.length === 0) return answer(joined([...unfound, words("listen_none") ?? ""].filter((line) => line !== "")));
@@ -4333,14 +4339,15 @@ export class Team implements TeamWork {
       add(m.ref.id, m.ref.id);
       if (m.name !== undefined) add(m.name, m.ref.id);
     }
-    const stored = (await this.#d.loops.readMembers?.(conversation)) ?? {};
+    const loops = this.#loopsOf(callerId);
+    const stored = (await loops.readMembers?.(conversation)) ?? {};
     for (const raw of Object.values(stored)) {
       const m = raw as unknown as StoredMember;
       if (typeof m?.ref?.id !== "string") continue;
       add(m.ref.id, m.ref.id);
       if (typeof m.name === "string") add(m.name, m.ref.id);
     }
-    const active = (await this.#d.loops.activeHelpers?.(conversation)) ?? [];
+    const active = (await loops.activeHelpers?.(conversation)) ?? [];
     for (const h of active) {
       add(h.input.agent.id, h.input.agent.id);
       if (h.input.name !== undefined) add(h.input.name, h.input.agent.id);

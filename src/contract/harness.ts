@@ -1738,8 +1738,10 @@ export interface Harness {
    * the thread takes its next message. The harness has `talk` where the host gives each root session a database
    * (`Environment.durable`), which keeps the thread's work; `talk` is absent until the harness has it: a host asks
    * whether it is there and offers what depends on it only then. Nothing stands in for a missing one.
+   * `stored` is called once when this message is durably admitted, never on failure to store it.
+   * It does not say that the message has been answered or change when the call settles.
    */
-  talk?(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string }): Promise<void>;
+  talk?(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: { purpose?: string; stored?(): void }): Promise<void>;
   /** The user's talk threads, there whenever `talk` is. */
   talks?: TalksApi;
   /** Jobs and sessions are always there (Appendix A): a host offers them without asking. */

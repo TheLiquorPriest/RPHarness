@@ -12,13 +12,14 @@ import {
   type ConversationId,
   type JsonObject,
   type SettledSubmissionRecord,
+  type Cursor,
   type TaskId,
 } from "@earendil-works/pi-durable";
 import type { AgentRef } from "../contract";
 import { renderTemplate } from "../files/template";
 import type { ParentCall } from "../loop/trace";
 import type { CauseIds, SessionKey } from "../standing/api";
-import { assistantTextOf, HEARD_SIGNAL, isParkedListenCheckpoint, SAID_UPDATE, type SaidData, saidDraft } from "./said";
+import { assistantTextOf, HEARD_SIGNAL, heardSequence, SAID_UPDATE, type SaidData, saidDraft } from "./said";
 
 /** Task name for a `wait: false` helper reporter (`rph.helper`). */
 export const HELPER = "rph.helper";
@@ -228,8 +229,7 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
         }, phaseContext);
       }
       if (helperConv === undefined) {
-        await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), phaseContext);
-        return;
+        return finish([task, runtime, phaseContext], renderFailed(input, "failed", "", ""), true);
       }
 
       const sig = await runtime.readSignal(SubmissionSettled, input.signalKey, phaseContext);
@@ -247,68 +247,70 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
 
       const upd = await runtime.readSignal(SAID_UPDATE, input.signalKey, phaseContext);
       const updateStatus = upd?.kind === "value" && upd.value.action === "status" ? { status: upd.value.status, words: upd.value.words } : undefined;
-      const { text: formatted, stopped } = await formatHelperOutcome(input, helperConv, sig.value, updateStatus, runtime, phaseContext);
-
-      const callerHandle = await runtime.conversation(input.callerConversation, phaseContext);
-      if (callerHandle !== undefined && formatted.trim() !== "") {
-        // Stopping a helper, turn, job, or session must never wake the starter back up.
-        const wake = !stopped && input.wakeStarter;
-        const saidData: SaidData = {
-          id: `helper:${task.id}`,
-          to: input.callerKey,
-          from: { helper: input.agent },
-          text: formatted,
-          attached: [],
-          turn: input.turn,
-          wake,
-          urgent: false,
-          ...(input.cause !== undefined ? { cause: input.cause } : {}),
-          session: input.session,
-          answer: true,
-          at: runtime.now(),
-        };
-        const draft = saidDraft(saidData, {
-          passive: !wake,
-          whenBusy: "followUp",
-          requestId: `helper:${task.id}`,
-        });
-        await runtime.commit(async (tx) => {
-          await callerHandle.admit(tx, draft);
-          return undefined;
-        }, phaseContext);
-      }
-
-      // Locate any sleeping parked `listen` tool tasks on `callerConversation` so `HEARD_SIGNAL` wakes them atomically with terminal transition.
-      const listenTargets: { taskId: TaskId; seq: number }[] = [];
-      await runtime.commit(async (tx) => {
-        const page = await tx.scanTasks({ conversationId: input.callerConversation, kind: "pi.tool", status: "sleeping" }, 50);
-        for (const t of page.items) {
-          const cp = t.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
-          if (cp?.phase === "parked" && isParkedListenCheckpoint(cp.checkpoint)) {
-            listenTargets.push({ taskId: t.id, seq: cp.checkpoint.seq });
-          }
-        }
-        return undefined;
-      }, phaseContext);
-
-      // Signal all but the last in separate commits (avoiding ReadAfterWrite), then signal the last atomically with terminal transition.
-      for (let i = 0; i < listenTargets.length - 1; i += 1) {
-        const target = listenTargets[i]!;
-        await runtime.commit(async (tx) => {
-          await tx.signal(target.taskId, HEARD_SIGNAL, `heard:${target.seq}`, {});
-          return undefined;
-        }, phaseContext);
-      }
-      const lastTarget = listenTargets.at(-1);
-      await runtime.commit(async (tx) => {
-        if (lastTarget !== undefined) {
-          await tx.signal(lastTarget.taskId, HEARD_SIGNAL, `heard:${lastTarget.seq}`, {});
-        }
-        return { status: "terminal", outcome: { status: "completed", result: null } };
-      }, phaseContext);
+      const { text, stopped } = await formatHelperOutcome(input, helperConv, sig.value, updateStatus, runtime, phaseContext);
+      await finish([task, runtime, phaseContext], text, stopped);
     },
   },
-  abort: async (_task, runtime, abortContext) => {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), abortContext);
+  abort: async (task, runtime, context) => {
+    await finish([task, runtime, context], renderFailed(task.input, "stopped", "", ""), true, true);
   },
 });
+
+type Invocation = Parameters<Parameters<typeof defineTask<HelperReporterInput, HelperReporterState, null>>[0]["abort"]>;
+
+/** Admit once, then stop counting the helper as pending before waking listeners. A stop never starts a new stretch. */
+async function finish([task, runtime, context]: Invocation, text: string, stopped: boolean, aborted = false): Promise<void> {
+  const input = task.input;
+  const caller = await runtime.conversation(input.callerConversation, context);
+  if (caller !== undefined && text.trim() !== "") {
+    const wake = !stopped && input.wakeStarter;
+    const data: SaidData = {
+      id: `helper:${task.id}`,
+      to: input.callerKey,
+      from: { helper: input.agent },
+      text,
+      attached: [],
+      turn: input.turn,
+      wake,
+      urgent: false,
+      ...(input.cause !== undefined ? { cause: input.cause } : {}),
+      session: input.session,
+      answer: true,
+      at: runtime.now(),
+    };
+    const draft = saidDraft(data, { passive: !wake, whenBusy: "followUp", requestId: data.id });
+    await runtime.commit(async (tx) => {
+      await caller.admit(tx, draft);
+      return undefined;
+    }, context);
+  }
+  await runtime.memo("rph.reported", true, context);
+  const targets: { taskId: TaskId; seq: number }[] = [];
+  await runtime.commit(async (tx) => {
+    for (const status of ["sleeping", "running"] as const) {
+      let cursor: Cursor | undefined;
+      do {
+        const page = await tx.scanTasks({ conversationId: input.callerConversation, kind: "pi.tool", status }, 50, cursor);
+        for (const tool of page.items) {
+          const seq = heardSequence(tool);
+          if (seq !== undefined) targets.push({ taskId: tool.id, seq });
+        }
+        cursor = page.next;
+      } while (cursor !== undefined);
+    }
+    return undefined;
+  }, context);
+
+  // Separate commits avoid Pi's read-after-write guard. The last wake commits with the terminal transition.
+  const last = targets.pop();
+  for (const target of targets) {
+    await runtime.commit(async (tx) => {
+      await tx.signal(target.taskId, HEARD_SIGNAL, `heard:${target.seq}`, {});
+      return undefined;
+    }, context);
+  }
+  await runtime.commit(async (tx) => {
+    if (last !== undefined) await tx.signal(last.taskId, HEARD_SIGNAL, `heard:${last.seq}`, {});
+    return { status: "terminal", outcome: aborted ? { status: "aborted" } : { status: "completed", result: null } };
+  }, context);
+}

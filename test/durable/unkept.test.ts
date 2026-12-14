@@ -174,7 +174,9 @@ test("a talk whose session's database is behind on a host that reads alone fails
   await s.restart("read");
   const sink = new WatchedSink(s.clock);
 
-  await s.harness.talk!({ user: USER, chat: CHAT, session: "talk-1" }, "keeper", "Fixture: was the lamp lit?", sink);
+  let stored = false;
+  await s.harness.talk!({ user: USER, chat: CHAT, session: "talk-1" }, "keeper", "Fixture: was the lamp lit?", sink, undefined, { stored: () => { stored = true; } });
+  expect(stored).toBe(false);
 
   expect(sink.errors).toEqual([{ code: "failed", detail: filled(await shipped("session_behind"), { path: file, version: "2", current: String(CURRENT_SQLITE_SCHEMA_VERSION) }) }]);
   expect(unkept(s)).toEqual([{ session: "talk-1", code: "seat_behind", path: file, version: 2, current: CURRENT_SQLITE_SCHEMA_VERSION }]);

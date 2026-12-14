@@ -292,6 +292,21 @@ export function isParkedListenCheckpoint(value: unknown): value is ParkedListenC
   return isObject(value) && value["rphListen"] === 1 && typeof value["callerKey"] === "string" && typeof value["seq"] === "number" && Array.isArray(value["from"]) && Array.isArray(value["until"]);
 }
 
+/** Pi keeps a signal sent before sleep. Arm the next key before polling so a change between poll and park is not lost. */
+export function heardSequence(task: { state: { status: string; checkpoint?: unknown }; memos?: Readonly<Record<string, unknown>> }, onlyOpenBusy = false): number | undefined {
+  const state = task.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+  const cp = isParkedListenCheckpoint(state?.checkpoint) ? state.checkpoint : undefined;
+  if (task.state.status === "sleeping" && state?.phase === "parked" && cp !== undefined) {
+    if (onlyOpenBusy && (cp.until.length > 0 || (cp.untilHelpers?.length ?? 0) > 0)) return undefined;
+    return cp.seq;
+  }
+  if (task.state.status === "running" && state?.phase === "execute" && task.memos?.["rph.listening"] !== undefined) {
+    if (onlyOpenBusy && task.memos["rph.listening"] !== "open") return undefined;
+    return cp === undefined ? 0 : cp.seq + 1;
+  }
+  return undefined;
+}
+
 /** Extracts plain assistant text from a `pi.assistant` entry's model message. */
 export function assistantTextOf(entry: EntryRecord | undefined): string {
   const message = entry?.model?.[0];

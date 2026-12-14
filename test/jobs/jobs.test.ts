@@ -488,9 +488,22 @@ describe("what stops a job", () => {
     // A process that ended without closing left a job kept as running.
     const crashed = { ...toldJobs(s)[0]!, id: "crashed-1", state: "running" as const, report: "Half the ledger read." };
     await s.env.store.jobs.set(crashed.scope, crashed);
-    const again = createHarness(s.env, { models: { agentModel: async () => scriptedModel([], { clock: s.clock }).agentModel() }, ids: () => "again" });
+    const seen = Promise.withResolvers<(JobView | undefined)[]>();
+    const again = createHarness({
+      ...s.env,
+      events: {
+        ...s.env.events,
+        job: async (scope, view) => {
+          await s.env.events.job?.(scope, view);
+          const read = await again.jobs!.get(scope.user, view.id);
+          const page = await again.jobs!.list({ user: scope.user, chat: scope.chat });
+          seen.resolve([read, page.jobs.find((job) => job.id === view.id)]);
+        },
+      },
+    }, { models: { agentModel: async () => scriptedModel([], { clock: s.clock }).agentModel() }, ids: () => "again" });
     try {
       expect(await again.jobs!.get(USER, "crashed-1")).toMatchObject({ state: "interrupted", report: "Half the ledger read.", stoppedBy: { by: "engine", reason: "restart" } });
+      expect(await seen.promise).toMatchObject([{ state: "interrupted" }, { state: "interrupted" }]);
       expect(toldJobs(s).at(-1)).toMatchObject({ id: "crashed-1", state: "interrupted" });
       expect((await again.jobs!.list({ user: USER, states: ["interrupted"] })).jobs.map((job) => job.id).sort()).toEqual(["crashed-1", id].sort());
     } finally {
@@ -500,6 +513,38 @@ describe("what stops a job", () => {
 });
 
 describe("a job and the user it is for", () => {
+  test("a stalled write in another chat cannot hold a scoped list or a live status read", async () => {
+    const s = (open = await stage({ files: { ".agents/keeper.md": KEEPER() }, answers: [] }));
+    const writing = Promise.withResolvers<string>();
+    const release = Promise.withResolvers<void>();
+    const store: StorePort = {
+      ...s.env.store,
+      jobs: {
+        ...s.env.store.jobs,
+        set: async (scope, job) => {
+          if (job.state === "running") {
+            writing.resolve(job.id);
+            await release.promise;
+          }
+          await s.env.store.jobs.set(scope, job);
+        },
+      },
+    };
+    const held = gate();
+    const { harness } = userHarness(s, { "": scriptedModel([{ pieces: [{ hold: held }, { text: "Counted." }] }], { clock: s.clock }) }, { store });
+    const start = harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF });
+    try {
+      const id = await writing.promise;
+      expect(await harness.jobs!.get(USER, id)).toMatchObject({ id, state: "running" });
+      expect((await harness.jobs!.list({ user: USER, chat: "other" })).jobs).toEqual([]);
+    } finally {
+      release.resolve();
+      held.open();
+      await start;
+      await harness.close();
+    }
+  });
+
   test("a store whose list fails once for the user, then a start, then a list: the job is told queued, running and done, never interrupted, and the store holds its true state", async () => {
     const s = (open = await stage({ files: { ".agents/keeper.md": KEEPER() }, answers: [] }));
     let failures = 1;

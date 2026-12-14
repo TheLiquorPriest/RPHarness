@@ -100,7 +100,7 @@ import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, u
 import { type OpeningKey, requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
-import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
+import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
 import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
 import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
@@ -571,7 +571,7 @@ export class Seat {
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
-  readonly #queued = new Map<ConversationId, Promise<void>>();
+  readonly #queued = new Map<ConversationId, Promise<void | { error: unknown }>>();
   readonly #report: (report: Report) => void;
   /**
    * Its own context, cancelled once it has closed: pi durable's invocations run under it, as its
@@ -790,7 +790,7 @@ export class Seat {
     const inspection = await this.harness.inspect(context);
     const { tasks, submissions } = inspection;
     const generations = tasks.filter((task) => task.record.kind === "pi.generation");
-    if (generations.length === 0) {
+    if (generations.length === 0 && !tasks.some(({ record }) => record.kind === HELPER)) {
       if (this.kept) await this.#changed();
       return;
     }
@@ -934,6 +934,24 @@ export class Seat {
       if (cp?.phase === "request" && typeof cp.model?.provider === "string" && typeof cp.model.modelId === "string" && cp.model.provider !== "rph") {
         this.#waitingModels.add(`${cp.model.provider}/${cp.model.modelId}`);
       }
+    }
+    // A reporter and its owned conversation are made before the helper's first submission.
+    // Only a still-replayable launching tool can supply that missing submission after restart.
+    for (const { record } of asyncHelpers.values()) {
+      const input = record.input as unknown as HelperReporterInput;
+      if (record.memos?.["rph.reported"] === true) continue;
+      const launching = tasks.some(({ record: tool }) => {
+        if (tool.kind !== "pi.tool" || tool.conversationId !== input.callerConversation || tool.state.status === "terminal" || tool.state.status === "completing") return false;
+        return Object.entries(tool.memos ?? {}).some(([key, memo]) =>
+          key.startsWith("rph.async.") && typeof memo === "object" && memo !== null && !Array.isArray(memo) && memo["reporter"] === record.id,
+        );
+      });
+      if (launching) continue;
+      const admitted = await this.harness.commit(async (tx) => {
+        const child = (await tx.scanConversations({ ownerTaskId: record.id }, 1)).items[0];
+        return child !== undefined && (await tx.submissionByRequest(child.id, input.requestId)) !== undefined;
+      }, context);
+      if (!admitted) await this.harness.abortTask(record.id, context);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
     for (const snap of preAborted) {
@@ -1645,7 +1663,7 @@ export class Seat {
     }
   }
 
-  /** Signals `HEARD_SIGNAL` (`rph.heard`) on live sleeping `listen` tool tasks on this seat. */
+  /** Signals `HEARD_SIGNAL` (`rph.heard`) on listeners that are polling or parked on this seat. */
   async notifyHeard(options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): Promise<void> {
     if (options?.waitForTask !== undefined) {
       for (let step = 0; step < 50; step += 1) {
@@ -1659,11 +1677,9 @@ export class Seat {
     const inspection = await this.harness.inspect(this.own);
     for (const task of inspection.tasks) {
       if (options?.excludeTaskId !== undefined && task.record.id === options.excludeTaskId) continue;
-      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
-      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
-      if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
-      if (options?.onlyOpenBusy === true && (toolState.checkpoint.until.length > 0 || (toolState.checkpoint.untilHelpers?.length ?? 0) > 0)) continue;
-      await this.harness.signal(task.record.id, HEARD_SIGNAL, `heard:${toolState.checkpoint.seq}`, {}, this.own);
+      if (task.record.kind !== "pi.tool") continue;
+      const seq = heardSequence(task.record, options?.onlyOpenBusy);
+      if (seq !== undefined) await this.harness.signal(task.record.id, HEARD_SIGNAL, `heard:${seq}`, {}, this.own);
     }
   }
 
@@ -1735,10 +1751,8 @@ export class Seat {
       this.#report({ kind: "storage_failed", error });
       return undefined;
     });
-    this.#queued.set(
-      loop.conversation,
-      settled.then(() => undefined),
-    );
+    // The runner can still carry a failed input at the gate. That is not a durable admission.
+    this.#queued.set(loop.conversation, admitted.then(() => undefined, (error: unknown) => ({ error })));
     return settled;
   }
 
@@ -1786,9 +1800,10 @@ export class Seat {
     return { conversations: fp.conversations, entries: fp.entries, bytes: fp.bytes };
   }
 
-  /** Settles once every message given to the conversation's agent so far is stored; `context` bounds the wait. */
-  async queued(conversation: ConversationId, context: Context): Promise<void> {
-    await awaitWithContext(this.#queued.get(conversation) ?? Promise.resolve(), context);
+  /** Waits for pending submissions. A busy talk captures its own submission synchronously and needs its actual verdict. */
+  async queued(conversation: ConversationId, context: Context, requireStored = false): Promise<void> {
+    const result = await awaitWithContext(this.#queued.get(conversation) ?? Promise.resolve(), context);
+    if (requireStored && result !== undefined) throw result.error;
   }
 
   /**
@@ -2411,7 +2426,7 @@ export class Seat {
   async activeHelpers(conversation?: ConversationId, context: Context = this.own): Promise<{ taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }[]> {
     const inspection = await this.harness.inspect(context);
     const matches = inspection.tasks.filter((task) => {
-      if (task.record.kind !== HELPER) return false;
+      if (task.record.kind !== HELPER || task.record.memos?.["rph.reported"] === true) return false;
       const status = task.record.state.status;
       if (status === "terminal" || status === "completing") return false;
       if (conversation !== undefined && task.record.conversationId !== conversation) return false;
@@ -2432,9 +2447,10 @@ export class Seat {
   }
 
   /** Aborts live `rph.helper` tasks matching `filter` (by owner conversation and/or turn); Pi cascades each abort to the helper's conversation. */
-  async abortHelpers(filter: { conversation?: ConversationId; turn?: string }, context: Context = this.own): Promise<void> {
+  async abortHelpers(filter: { conversation?: ConversationId; turn?: string; taskId?: TaskId }, context: Context = this.own): Promise<void> {
     const active = await this.activeHelpers(filter.conversation, context);
     for (const item of active) {
+      if (filter.taskId !== undefined && item.taskId !== filter.taskId) continue;
       if (filter.turn !== undefined && item.input.turn !== filter.turn) continue;
       await this.harness.abortTask(item.taskId, context).catch(() => undefined);
     }
@@ -2986,6 +3002,10 @@ export class Seat {
         await this.#takeUp(conversation, context);
         // Any parked helper tool calls of this conversation wake and take up their live child conversations now.
         await loop.resumeParked?.();
+        // A producer may have settled while this seat was closed. Re-evaluate the predicate, not the work.
+        for (const task of await this.parkedTasks(conversation, context)) {
+          if (isParkedListenCheckpoint(task.checkpoint)) await this.harness.signal(task.taskId, HEARD_SIGNAL, `heard:${task.checkpoint.seq}`, {}, context);
+        }
         submit?.onAdmitted?.();
         const runSub = claimedRun !== undefined ? await this.harness.submission(claimedRun, context) : undefined;
         const settled = runSub !== undefined ? await runSub.wait(context) : undefined;

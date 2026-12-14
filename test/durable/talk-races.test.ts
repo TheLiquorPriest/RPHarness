@@ -4,7 +4,8 @@
 // back are both answered; a message sent while a stop is under way runs; and a thread closed while a
 // run goes on gets that run's answer. Each race is made certain by holding the model's first call.
 // Every text is invented.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Seat } from "../../src/durable/seat";
 import type { RunScope, TalkEntry } from "../../src/contract";
 import { CHAT, gate, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
@@ -29,6 +30,78 @@ type Bare = TalkEntry extends infer E ? (E extends TalkEntry ? Omit<E, "id" | "a
 async function entries(s: Stage): Promise<Bare[]> {
   return (await s.harness.talks!.read(THREAD)).entries.map(({ id: _id, at: _at, ...entry }) => entry as Bare);
 }
+
+test("admissions queued when close begins cannot start a new run or be acknowledged", async () => {
+  const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [] }));
+  const sinks = [new WatchedSink(), new WatchedSink()];
+  const stored: number[] = [];
+  const sends = sinks.map((sink, i) => s.harness.talk!(THREAD, "keeper", `Fixture: ${i}`, sink, undefined, { stored: () => stored.push(i) }));
+  await Promise.all([...sends, s.harness.close()]);
+  expect(stored).toEqual([]);
+  expect(sinks.map((sink) => sink.errors.map((error) => error.code))).toEqual([["closed"], ["closed"]]);
+  expect(s.model.requests).toEqual([]);
+});
+
+test("each concurrent send is acknowledged once in order before the first reply, and those inputs survive a restart in order", async () => {
+  const started = Promise.withResolvers<void>();
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/keeper.md": KEEPER },
+    answers: [() => {
+      started.resolve();
+      return { pieces: [{ hold: gate() }, { text: "Not sent." }] };
+    }, { pieces: [{ text: "Fixture: all logged." }] }],
+  }));
+  const stored: string[] = [];
+  const send = (text: string) => s.harness.talk!(THREAD, "keeper", text, new WatchedSink(), undefined, { stored: () => stored.push(text) });
+  const messages = ["Fixture: first.", "Fixture: second.", "Fixture: third."];
+  let ended = false;
+  const first = send(messages[0]!).then(() => { ended = true; });
+  await started.promise;
+  expect(stored).toEqual(messages.slice(0, 1));
+  await Promise.all(messages.slice(1).map(send));
+  expect(stored).toEqual(messages);
+  expect(ended).toBe(false);
+  await s.restart(true);
+  await first;
+  await send("Fixture: continue.");
+  expect(stored).toEqual([...messages, "Fixture: continue."]);
+  expect((await entries(s)).flatMap((entry) => entry.kind === "user" ? [entry.text] : [])).toEqual(stored);
+});
+
+test("a failed busy input submission is not acknowledged as stored", async () => {
+  const held = gate();
+  const started = Promise.withResolvers<void>();
+  const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [() => {
+    started.resolve();
+    return { pieces: [{ hold: held }, { text: "Fixture: answered." }] };
+  }] }));
+  const give = Seat.prototype.give;
+  let seat: Seat | undefined;
+  const observed = spyOn(Seat.prototype, "give").mockImplementation(function (this: Seat, ...args: Parameters<typeof give>) {
+    seat = this;
+    return give.apply(this, args);
+  });
+  const first = s.harness.talk!(THREAD, "keeper", "Fixture: first.", new WatchedSink());
+  try {
+    await started.promise;
+    // Fail only this admission's lookup in Pi, without destroying the session of the ongoing request.
+    const error = new Error("Fixture: cannot open conversation for submission.");
+    const lookup = spyOn(seat!.harness, "conversation").mockRejectedValueOnce(error);
+    try {
+      let stored = false;
+      const rejected = s.harness.talk!(THREAD, "keeper", "Fixture: not stored.", new WatchedSink(), undefined, { stored: () => { stored = true; } });
+      expect(await rejected.catch((cause: unknown) => cause)).toBe(error);
+      expect(stored).toBe(false);
+    } finally {
+      lookup.mockRestore();
+    }
+  } finally {
+    observed.mockRestore();
+    held.open();
+    await first;
+  }
+});
 
 test("a message sent to a new thread while its agent is made, before its first model call, is taken by that run and answered", async () => {
   let s: Stage;

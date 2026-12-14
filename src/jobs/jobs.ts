@@ -29,7 +29,7 @@ import { HarnessClosed } from "../harness/closed";
 import { lines } from "../harness/means";
 import { type ConnectionCounts, jobCountsFor, readSettings, type Settings } from "../harness/settings";
 import type { JobCount } from "../harness/usage";
-import { Budget, emptyUsage, type LoopToolResult } from "../loop";
+import { Budget, emptyUsage, type LoopToolCtx, type LoopToolResult } from "../loop";
 import { answer } from "../tools";
 import { joined, startedRef } from "../agents/attachments";
 import { type JobAsk, type JobCore, type JobHooked, type JobResume, type PreparedJob, prepareJob, readJobSpent } from "./run";
@@ -85,8 +85,8 @@ interface Live {
 /** What came of making a job: the job, as it stands once it had its chance at a place; the user's limit it would pass; why none may be made; or the answer that says why none could be made. */
 type Begun = { view: JobView } | { hit: LimitHit } | { refusal: JobRefusal } | JobHooked | LoopToolResult;
 
-/** What making a job is asked (`#begin`): a job's ask, the job it starts again and what becomes of it at a restart; and its id where it was made at the start's entry (the owner's own start). */
-type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; repeats?: string; afterRestart?: "interrupted"; startedIn?: string };
+/** An id made at entry belongs to an owner's start or to an owed call. Only a call with a Pi memo can replay its start. */
+type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; replayable?: boolean; repeats?: string; afterRestart?: "interrupted"; startedIn?: string };
 
 /** A user and a chat (none: his jobs of no chat) as one key. */
 function chatKey(user: string, chat: string | undefined): string {
@@ -350,7 +350,7 @@ export class Jobs implements JobsApi, JobsWork {
     return this.#admit(this.#oweFor(call, ctx));
   }
 
-  async #oweFor(call: OwedCall, ctx: ToolCtx) {
+  async #oweFor(call: OwedCall, ctx: LoopToolCtx) {
     const { scope } = ctx;
     if (scope.chat === undefined) return { error: "Work owed requires a chat." };
     if (call.replay) {
@@ -368,6 +368,7 @@ export class Jobs implements JobsApi, JobsWork {
     const attach = await Promise.all(call.attach.map((ref) => startedRef(this.#core.env.files, scope, ref)));
     const begun = await this.#begin({
       id: call.id,
+      replayable: ctx.pi !== undefined,
       scope: { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
       startedIn: scope.session,
       call: {
@@ -960,7 +961,13 @@ export class Jobs implements JobsApi, JobsWork {
       const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by, ask.owed !== true) });
       if (!("run" in prepared)) return prepared;
       const own = jobCountsFor(prepared.settings, prepared.connection);
-      const hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own));
+      let hit: LimitHit | undefined;
+      try {
+        hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own, ask.replayable ? id : undefined));
+      } catch (error) {
+        await prepared.release();
+        throw error;
+      }
       if (hit !== undefined) {
         prepared.trace.event(by ?? prepared.agent, parent, { kind: "limit", hit });
         await prepared.release();
@@ -1036,9 +1043,9 @@ export class Jobs implements JobsApi, JobsWork {
    * of those on its connection: then the limit it would pass. The usage book keeps the count, so it
    * holds across a restart and across jobs started at once.
    */
-  #count(user: string, settings: Settings, own: readonly ConnectionCounts[]): Promise<LimitHit | undefined> {
+  #count(user: string, settings: Settings, own: readonly ConnectionCounts[], job?: string): Promise<LimitHit | undefined> {
     const counts: JobCount[] = [...(settings.jobs.perDay !== undefined ? [{ max: settings.jobs.perDay }] : []), ...own.flatMap(({ key, counts }) => (counts.perDay !== undefined ? [{ max: counts.perDay, connection: key }] : []))];
-    return this.#core.usage.countJob(user, counts, own.map(({ key }) => key));
+    return this.#core.usage.countJob(user, counts, own.map(({ key }) => key), job);
   }
 
   /** Starts the waiting jobs that have a place: within the user's count at once, of every job of theirs, of those on each job's connection and of those whose first agent is of its definition. */

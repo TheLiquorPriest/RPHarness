@@ -10,6 +10,8 @@
 // that ended whole (a call a stop or a limit cut off) counts as its work ends. A job's calls are
 // marked as a job's, so the jobs' own day cap reads the same record. Each job started is counted in
 // the same documents, with its time and its connection's own counts, for the jobs' counts a day.
+// Pi Durable remembers an owed job's id in the tool invocation, not the user's rolling counts across
+// seats. Its start keeps that id so a replay before the job was stored can use the same place.
 //
 // A run's usage is counted from the trace as each agent's work ends, by agent and by what its calls
 // are for (its start record's `operation`); once the run is over it is kept in the store for as many
@@ -97,6 +99,9 @@ interface Started {
   at: number;
   all: number;
   connections: Record<string, number>;
+  /** Only an owed call with a Pi memo can claim its place again. Its write is shared in memory alone. */
+  job?: string;
+  pending?: Promise<void>;
 }
 
 /** How many of `starts` count: every job, or those on a connection's own count (its settings key). */
@@ -199,12 +204,13 @@ function hourStarts(value: JsonValue | undefined): Started[] {
   if (!Array.isArray(kept)) return [];
   return kept.flatMap((item) => {
     const counts = countsOf(item);
-    return isObject(item) && typeof item["at"] === "number" && counts !== undefined ? [{ at: item["at"], ...counts }] : [];
+    if (!isObject(item) || typeof item["at"] !== "number" || counts === undefined) return [];
+    return [{ at: item["at"], ...counts, ...(typeof item["job"] === "string" ? { job: item["job"] } : {}) }];
   });
 }
 
 function startedValue(started: Started): JsonObject {
-  return { at: started.at, all: started.all, connections: started.connections };
+  return { at: started.at, all: started.all, connections: started.connections, ...(started.job !== undefined ? { job: started.job } : {}) };
 }
 
 /** The start of the UTC hour `at` falls in. */
@@ -548,17 +554,42 @@ export class UsageBook implements UsageApi {
    * counted. Checked and counted with nothing awaited between, so jobs started side by side are
    * counted one after another; kept in its hour's document, so the count holds across a restart.
    */
-  async countJob(user: string, counts: readonly JobCount[], connections: readonly string[]): Promise<LimitHit | undefined> {
+  async countJob(user: string, counts: readonly JobCount[], connections: readonly string[], job?: string): Promise<LimitHit | undefined> {
     const day = await this.#day(user);
     const starts = this.#startsOf(day);
+    if (job !== undefined) {
+      const reserved = starts.find((start) => start.job === job);
+      if (reserved !== undefined) {
+        await reserved.pending;
+        return undefined;
+      }
+    }
     for (const { max, connection } of counts) {
       const value = startedOf(starts, connection);
       if (value >= max) return { limit: "jobs", per: "day", max, value, ...(connection !== undefined ? { connection } : {}) };
     }
     const now = this.#d.clock.now();
-    const started: Started = { at: now, all: 1, connections: Object.fromEntries(connections.map((key) => [key, 1])) };
-    day.starts.push(started);
-    this.#pend(this.#keepIn(user, day, now, (doc) => ({ ...doc, starts: [...hourStarts(doc).map(startedValue), startedValue(started)] })), "A job's start could not be kept in the day's count of jobs.", { at: now });
+    const started: Started = { at: now, all: 1, connections: Object.fromEntries(connections.map((key) => [key, 1])), ...(job !== undefined ? { job } : {}) };
+    starts.push(started);
+    const kept = this.#keepIn(user, day, now, (doc) => ({ ...doc, starts: [...(Array.isArray(doc["starts"]) ? doc["starts"] : []), startedValue(started)] }));
+    this.#pend(kept, "A job's start could not be kept in the day's count of jobs.", { at: now });
+    if (job !== undefined) {
+      // Count it against concurrent starts immediately, but never let a replay take an
+      // in-memory place for proof that the host committed it.
+      started.pending = kept;
+      try {
+        await kept;
+      } catch (error) {
+        // A lost acknowledgement need not mean a lost write. Undo only this place, and
+        // only if its hour proves it absent. Either way this attempt must not queue.
+        // If even the read fails, the rejected promise still bars admission on this book.
+        const doc = await this.#d.store.get({ user }, hourKey(hourOf(now)));
+        if (!hourStarts(doc).some((start) => start.job === job)) day.starts = day.starts.filter((start) => start !== started);
+        delete started.pending;
+        throw error;
+      }
+      delete started.pending;
+    }
     return undefined;
   }
 

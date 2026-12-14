@@ -21,6 +21,9 @@ const BRIEF = "Count the bells in the tower.";
 const OTHER_BRIEF = "Count the lamps on the quay.";
 const MORE = { call: "todo", args: { items: [{ text: "count the rest" }] } };
 
+/** A call that sends 900 tokens and writes 200: 1,100 together. */
+const BIG = (...more: Reply["pieces"][number][]): Reply => ({ pieces: [{ text: "Counted three so far." }, ...more], usage: { input: 900, output: 200 } });
+
 /** Every call's answer, by whose call it is: each of `keepers`' briefs has its own list, in order, and every other call is the lead's. */
 function routed(lead: Reply[], keepers: Record<string, Reply[]>): Answer[] {
   const lists = new Map(Object.entries(keepers));
@@ -289,6 +292,88 @@ describe("releasing a job as the harness closes", () => {
     });
   }
 
+  async function finishesOnRestart(s: Stage, id: string) {
+    const model = scriptedModel([{ pieces: [{ text: "Counted seven." }] }], { clock: s.clock });
+    const { harness } = userHarness(s, { "": model });
+    try {
+      await harness.jobs.list({ user: USER });
+      await jobIn(s, "done");
+      expect(await harness.jobs.get(USER, id)).toMatchObject({ state: "done", report: "Counted seven." });
+      expect(model.requests).toHaveLength(1);
+    } finally {
+      await harness.close();
+    }
+  }
+
+  test("an answer just before close lets the asking job go on only after restart", async () => {
+    const { s, closing } = await closingStage([BIG(MORE)]);
+    const { jobs, live } = s.harness;
+    const job = jobOf(await jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF, limits: { askAt: 1_000 } }));
+    await s.trace.seen((r) => r.run === job.id && r.event.kind === "paused");
+    expect(await jobs.get(USER, job.id)).toMatchObject({ state: "asking", asks: { at: 1_000, tokens: 1_100 } });
+    await closing(async () => {
+      expect(await jobs.answer(USER, job.id, { go: "on" })).toMatchObject({ id: job.id, state: "running" });
+      // The other user's recovery is still open. The answer lifted the question, not the close.
+      expect(live.running(USER).map((view) => view.held)).toEqual([true]);
+    }, true);
+    expect(s.model.requests).toHaveLength(1);
+    await finishesOnRestart(s, job.id);
+  });
+
+  test("close waits for a start still pruning and its queued write, leaving the job for restart", async () => {
+    const pruning = gate();
+    const pruned = gate();
+    const writing = gate();
+    const write = gate();
+    const order: string[] = [];
+    const s = (open = await stage({
+      durable: true,
+      files: FILES,
+      answers: [],
+      around: (env) => ({
+        ...env,
+        store: {
+          ...env.store,
+          jobs: {
+            ...env.store.jobs,
+            prune: async (scope, before) => {
+              pruning.open();
+              await pruned.opened;
+              return env.store.jobs.prune(scope, before);
+            },
+            set: async (scope, job) => {
+              writing.open();
+              await write.opened;
+              await env.store.jobs.set(scope, job);
+              order.push(job.state);
+            },
+          },
+        },
+      }),
+    }));
+    const start = s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF });
+    await pruning.opened;
+    const close = s.harness.close().then(() => order.push("closed"));
+    try {
+      await s.clock.idle();
+      expect(order).toEqual([]);
+      pruned.open();
+      await writing.opened;
+      await s.clock.idle();
+      expect(order).toEqual([]);
+    } finally {
+      pruned.open();
+      write.open();
+      await close;
+    }
+    const job = jobOf(await start);
+    expect(job.state).toBe("queued");
+    expect(order).toEqual(["queued", "closed"]);
+    expect(s.harness.kept().find((row) => row.name === "Jobs held in memory")?.count).toBe(0);
+    expect(s.model.requests).toHaveLength(0);
+    await finishesOnRestart(s, job.id);
+  });
+
   test("the owner can still cancel a queued job during close", async () => {
     const { s, closing } = await closingStage([]);
     const { jobs } = s.harness;
@@ -332,9 +417,6 @@ describe("releasing a job as the harness closes", () => {
 });
 
 describe("a job that asks at a point", () => {
-  /** A call that sends 900 tokens and writes 200: 1,100 together. */
-  const BIG = (...more: Reply["pieces"][number][]): Reply => ({ pieces: [{ text: "Counted three so far." }, ...more], usage: { input: 900, output: 200 } });
-
   test("a job with an ask point of 1,000 that passes it is asking, not done; going on resumes the same session", async () => {
     const s = (open = await stage({ files: FILES, answers: [BIG(MORE), { pieces: [{ text: "Counted seven." }], usage: { input: 50, output: 10 } }] }));
     const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF, limits: { askAt: 1_000 } }));

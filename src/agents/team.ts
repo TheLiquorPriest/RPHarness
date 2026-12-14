@@ -69,6 +69,7 @@ import type { CauseHandle, HandedItems, Heard, MadeStretch, ParkedSayPlan, Resol
 import { type HandNotice, type InboxEntry, inboxText } from "../standing/inbox";
 import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
+import type { JobsWork } from "../jobs/tool";
 
 /** The frame every brief is laid out by (`.prompts/delegate-brief.md`). */
 const BRIEF_PART = "delegate-brief";
@@ -304,7 +305,7 @@ export interface TeamDeps {
   /** For an agent the team did not start (a job's first agent, a stretch's agent): gives back the place its run holds for it in the chat's line, and gives what takes it again, in line. None, or undefined: it holds none, and waits as it is. */
   away?(agent: AgentRef): (() => Promise<void>) | undefined;
   /** Begins work owed on a standing session when an agent calls `say` with `for: "owed"` (`4.45 (c)`). */
-  oweFor?(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }>;
+  oweFor?: JobsWork["oweFor"];
   /** Full tool registry for checking whole-file record rights (`4.01-definitions.md`, section 8.2). */
   registry?: RightRegistry;
   /** Records runs that fell back to general keys for `DefinitionsApi.generalRuns`. */
@@ -2868,9 +2869,21 @@ export class Team implements TeamWork {
       const reader = await this.#sessionRef(to);
       const { allowedRefs, notLaid } = await this.#checkPlayedAttachments(call.attach, reader, to.plays?.name ?? reader.plays ?? "", ctx.agent, scope);
       const notLaidNotices = notLaid.length > 0 ? [words("said_not_laid", { to: addressOf(key), refs: listOnce(notLaid), one: notLaid.length === 1 }) ?? ""].filter((l) => l !== "") : [];
-      d.trace.event(ctx.agent, undefined, { kind: "spoke", to: key, text: call.text, ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}), wait: effectiveWait, wake: true, urgent, callId: ctx.callId });
-      const owed = await d.oweFor({ to: key, ...(resolved?.plays !== undefined ? { plays: resolved.plays.name } : {}), text: call.text, attach: allowedRefs, ...(call.leave !== undefined ? { leave: call.leave } : {}), ...(effectiveWait ? { wait: true } : {}) }, ctx);
-      if ("error" in owed) return answer(owed.error, true);
+      // Pi may replay this very tool before it has committed its answer. Reserve the job's
+      // identity in the invocation *before* admission, even if its first write outlives the call.
+      const prior = await pi?.api.memo<string>("rph.owed.job", pi.context);
+      const id = prior ?? (pi === undefined ? d.ids() : await pi.api.memo("rph.owed.job", d.ids(), pi.context));
+      if (prior === undefined) {
+        d.trace.event(ctx.agent, undefined, { kind: "spoke", to: key, text: call.text, ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}), wait: effectiveWait, wake: true, urgent, callId: ctx.callId });
+      } else {
+        const refusal = await pi?.api.memo<string>("rph.owed.refusal", pi.context);
+        if (refusal !== undefined) return answer(refusal, true);
+      }
+      const owed = await d.oweFor({ id, replay: prior !== undefined, to: key, ...(resolved?.plays !== undefined ? { plays: resolved.plays.name } : {}), text: call.text, attach: allowedRefs, ...(call.leave !== undefined ? { leave: call.leave } : {}), ...(effectiveWait ? { wait: true } : {}) }, ctx);
+      if ("error" in owed) {
+        await pi?.api.memo("rph.owed.refusal", owed.error, pi.context);
+        return answer(owed.error, true);
+      }
       const meta = notLaidNotices.length > 0 ? { notices: notLaidNotices } : undefined;
       if (effectiveWait && owed.waitDone !== undefined) return this.#sayAnswer(await owed.waitDone, addressOf(key), [], loaded, meta);
       return this.#sayAnswer({ kind: "given", item: owed.item, became: owed.became }, addressOf(key), [], loaded, meta);

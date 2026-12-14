@@ -22,7 +22,7 @@
 // host's files or pruning its store before there is any such work. Close waits for those starts too.
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, OwedStart, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
-import type { SayAnswer, SessionKey } from "../standing/api";
+import type { SayAnswer } from "../standing/api";
 import { givenFor, loadGuidance, permittedNames, purposeFields, startPermission } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { HarnessClosed } from "../harness/closed";
@@ -130,6 +130,8 @@ function unmade(result: LoopToolResult, agent: string): JobRefusal {
 function startOf(view: JobView): DelegateCall {
   return { agent: view.agent, brief: view.brief, attach: view.attach ?? [], ...(view.for !== undefined ? { for: view.for } : {}), ...(view.leave !== undefined ? { leave: view.leave } : {}), ...(view.plays !== undefined ? { plays: view.plays } : {}) };
 }
+
+type OwedCall = Parameters<NonNullable<JobsWork["oweFor"]>>[0];
 
 export class Jobs implements JobsApi, JobsWork {
   readonly #core: Omit<JobCore, "jobs">;
@@ -343,19 +345,29 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /** Begins work owed on a standing session for an agent's `say` with `for: "owed"` (`4.45 (c)`). */
-  oweFor(call: Parameters<NonNullable<JobsWork["oweFor"]>>[0], ctx: ToolCtx) {
+  oweFor(call: OwedCall, ctx: ToolCtx) {
     if (this.#closed) return Promise.reject(new HarnessClosed("jobs.owe", ""));
     return this.#admit(this.#oweFor(call, ctx));
   }
 
-  async #oweFor(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }> {
+  async #oweFor(call: OwedCall, ctx: ToolCtx) {
     const { scope } = ctx;
     if (scope.chat === undefined) return { error: "Work owed requires a chat." };
+    if (call.replay) {
+      // A reservation alone is not a start. The job is its receipt: rejoin its original
+      // completion or read its kept outcome, without preparing, counting or queuing it again.
+      if (!this.#recoveredDone.has(scope.user)) await this.#recovery(scope.user);
+      const live = this.#live.get(call.id);
+      if (live !== undefined && live.view.scope.user === scope.user) return this.#owedAnswer(call, live.view, live);
+      const kept = await this.get(scope.user, call.id);
+      if (kept !== undefined) return this.#owedAnswer(call, kept);
+    }
     const sep = call.to.indexOf(":");
     const definition = sep < 0 ? call.to : call.to.slice(0, sep);
     const plays = call.plays ?? (sep < 0 ? undefined : call.to.slice(sep + 1));
     const attach = await Promise.all(call.attach.map((ref) => startedRef(this.#core.env.files, scope, ref)));
     const begun = await this.#begin({
+      id: call.id,
       scope: { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
       startedIn: scope.session,
       call: {
@@ -377,8 +389,10 @@ export class Jobs implements JobsApi, JobsWork {
       const text = begun.content.find((part) => part.type === "text");
       return { error: text?.type === "text" ? text.text : "Work owed could not start." };
     }
-    const { view } = begun;
-    const live = this.#live.get(view.id);
+    return this.#owedAnswer(call, begun.view, this.#live.get(begun.view.id));
+  }
+
+  #owedAnswer(call: OwedCall, view: JobView, live?: Live) {
     const waitDone =
       call.wait === true
         ? (live !== undefined ? live.done : Promise.resolve(view)).then((ended): SayAnswer => ({
@@ -393,7 +407,7 @@ export class Jobs implements JobsApi, JobsWork {
       became: view.state === "running" ? "woken" : "inbox",
       item: view.id,
       ...(waitDone !== undefined ? { waitDone } : {}),
-    };
+    } as const;
   }
 
   /** How many jobs are held in memory now: those running or waiting, and those waiting for a place among them. */

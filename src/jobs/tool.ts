@@ -44,7 +44,7 @@ export interface JobsWork {
   /** Stops a job of the caller's chat that an agent started; one the player started is his to stop. */
   cancelFor(ctx: ToolCtx, id: string): Promise<LoopToolResult>;
   /** Begins work owed on a standing session for an agent's `say` with `for: "owed"` (`4.45 (c)`). */
-  oweFor?(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }>;
+  oweFor?(call: { id: string; replay: boolean; to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }>;
 }
 
 /**

@@ -125,7 +125,7 @@ export function withoutTrafficRecord(record: TraceRecord): TraceRecord {
   const { event } = record;
   switch (event.kind) {
     case "call_ended": {
-      const { thinking: _thinking, ...rest } = event;
+      const { thinking: _thinking, thinkingSummary: _summary, ...rest } = event;
       return {
         ...record,
         event: {
@@ -477,7 +477,9 @@ export class TraceRecorder {
         if (!(await this.#seats.stored(owner))) return [];
         const held = await this.#seats.hold(owner, this.#seats.latest, "step");
         try {
-          return await this.#readMatchingOnSeat(held.seat, filter);
+          const items: OrderedRecord[] = [];
+          await this.#readMatchingOnSeat(held.seat, filter, items);
+          return sortOrdered(items);
         } finally {
           held.release();
         }
@@ -515,19 +517,20 @@ export class TraceRecorder {
           }
         }
       }
-      const all: TraceRecord[] = [];
+      // Keep the writer's order through the merge: seq is local to a run, even on the same seat.
+      const all: OrderedRecord[] = [];
       for (const item of known.values()) {
-        const readOne = async (): Promise<TraceRecord[]> => {
-          if (!(await this.#seats.stored(item.owner))) return [];
+        const readOne = async (): Promise<void> => {
+          if (!(await this.#seats.stored(item.owner))) return;
           const held = await this.#seats.hold(item.owner, this.#seats.latest, "step");
           try {
-            return await this.#readMatchingOnSeat(held.seat, filter);
+            await this.#readMatchingOnSeat(held.seat, filter, all);
           } finally {
             held.release();
           }
         };
         if (item.queue === undefined) {
-          all.push(...(await readOne()));
+          await readOne();
         } else {
           const q = item.queue;
           const res = q.chain.then(async () => {
@@ -538,10 +541,10 @@ export class TraceRecorder {
             () => undefined,
             () => undefined,
           );
-          all.push(...(await res));
+          await res;
         }
       }
-      return sortRecords(all);
+      return sortOrdered(all);
     })();
     return { promise };
   }
@@ -569,7 +572,7 @@ export class TraceRecorder {
     return sortOrdered(items);
   }
 
-  async #readMatchingOnSeat(seat: Seat, filter: TraceWatchFilter): Promise<TraceRecord[]> {
+  async #readMatchingOnSeat(seat: Seat, filter: TraceWatchFilter, items: OrderedRecord[]): Promise<void> {
     let runIds: string[];
     if (filter.run !== undefined) {
       runIds = [filter.run];
@@ -579,18 +582,17 @@ export class TraceRecorder {
     } else {
       runIds = await seat.scanDocKeys(TRACE_RUN.definition.kind, seat.own);
     }
-    const items: OrderedRecord[] = [];
+    const base = (items.at(-1)?.runOrder ?? -1) + 1;
     for (let i = 0; i < runIds.length; i++) {
       const runId = runIds[i]!;
       const doc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, runId, seat.own));
       if (doc === undefined) continue;
       const floor = filter.after?.[runId] ?? 0;
-      await readRunChunksInto(seat, runId, doc, i, items, {
+      await readRunChunksInto(seat, runId, doc, base + i, items, {
         afterSeq: floor,
         filter: (record) => matchesFilter(record, filter),
       });
     }
-    return sortOrdered(items);
   }
 
   async #resolveOwner(user: string, target: { chat?: string; session?: string; run?: string }): Promise<SeatOwner | undefined> {

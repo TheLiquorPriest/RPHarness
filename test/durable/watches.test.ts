@@ -4,7 +4,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ConversationEntryRecord, ConversationLiveState, ConversationViewSnapshot, LiveItem, TaskGraphSnapshot, TraceRecord, WatchSubscription } from "../../src/contract";
-import { gate } from "../../src/testing/rig";
+import { type Answer, gate } from "../../src/testing/rig";
+import { all, whose } from "../standing/support";
 import { CHARACTER, CHAT, request, said, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
 let open: Stage | undefined;
@@ -49,6 +50,113 @@ function withTimeout<T>(promise: Promise<T>, label: string, ms = 1500): Promise<
 }
 
 describe("harness.watches", () => {
+  test("live, late and resumed watches agree on parallel helpers while one still needs approval", async () => {
+    let asked = "";
+    let dispatched = false;
+    let started = false;
+    const pieces = ["East", "West", "North"].map((name) => ({ name, brief: `Inspect ${name}` }));
+    const answer: Answer = (r) => {
+      if (whose(r).includes("Chief fixture.")) {
+        if (dispatched) return { pieces: [{ text: "<reply>Ready.</reply>" }] };
+        dispatched = true;
+        return { pieces: [{ call: "say", args: { to: "@gm", text: "Inspect.", wait: true }, id: "dispatch" }] };
+      }
+      if (whose(r).includes("GM fixture.")) {
+        if (started) return { pieces: [{ text: "Checks ended." }] };
+        started = true;
+        return { pieces: [{ call: "task", args: { agent: "scribe", pieces }, id: "checks" }] };
+      }
+      if (all(r).includes("Inspect West")) return { pieces: [], end: { error: "Fixture failure." } };
+      if (all(r).includes("Inspect North")) {
+        if (asked) return { pieces: [{ text: "North marked." }] };
+        return { pieces: [{ thinking: "Private notes." }, { call: "mark", args: {}, id: "mark-north" }] };
+      }
+      const signature = JSON.stringify({ type: "reasoning", summary: [{ type: "summary_text", text: "Checked the east door." }], content: [{ type: "reasoning_text", text: "Private content." }] });
+      return { pieces: [{ thinking: "Private notes.", signature }, { text: "East clear." }] };
+    };
+    const s = (open = await stage({
+      durable: true,
+      config: "calls:\n  retries: 0\n",
+      speaks: { api: "openai-codex-responses", compat: {} },
+      files: {
+        ".agents/chief.md": "---\nname: chief\ndescription: Fixture.\nmodel: default\ntools: [say]\n---\nChief fixture.",
+        ".agents/gm.md": "---\nname: gm\ndescription: Fixture.\nmodel: default\nstanding: true\ntools: [task]\n---\nGM fixture.",
+        ".agents/scribe.md": "---\nname: scribe\ndescription: Fixture.\nmodel: default\ntools: [mark]\n---\nScribe fixture.",
+      },
+      tools: { mark: { tier: "write", lane: "ledger", description: "Fixture mark.", run: async () => said("Marked.") } },
+      approvals: {
+        permission: async () => "confirm",
+        asked: async (_, ask) => { asked = ask.id; },
+        settled: async () => {},
+      },
+      answers: Array(10).fill(answer),
+    }));
+    const scope = { user: USER, chat: CHAT, turn: "t1" };
+    const live: TraceRecord[] = [];
+    const collect = (records: TraceRecord[]) => (item: LiveItem) => {
+      if (item.type === "event") records.push(item.record);
+    };
+    const watch = await s.harness.watches.watchTrace({ user: USER }, collect(live));
+    const playing = s.turn(request(scope.turn, { lead: "chief" }));
+    await waitUntil(() => asked !== "" && live.some((r) => r.event.kind === "approval_asked") && live.filter((r) => r.event.kind === "agent_ended").length === 2, "two helpers ended and one held");
+    s.clock.advance(1250);
+
+    // All runs started at the same instant. A seq on the second run cannot order it before its caller.
+    const parent = live.find((r) => r.event.kind === "tool_started" && r.event.tool === "task")!;
+    const dispatch = live.find((r) => r.event.kind === "tool_started" && r.event.tool === "say")!;
+    expect(dispatch.run).not.toBe(parent.run);
+    expect(dispatch.event).toMatchObject({ args: { to: "@gm", wait: true } });
+    expect(parent.event).toMatchObject({ callId: "checks", args: { agent: "scribe", pieces } });
+    expect(s.clock.now() - parent.at).toBe(1250);
+    const helpers = live.filter((r) => r.event.kind === "agent_started" && r.agent?.definition === "scribe");
+    expect(new Set(helpers.map((r) => r.agent!.id)).size).toBe(3);
+    for (const helper of helpers) expect(helper.parent).toEqual({ run: parent.run, agent: parent.agent!.id, call: "checks" });
+    const east = live.find((r) => r.event.kind === "call_ended" && r.event.text === "East clear.")!;
+    const west = live.find((r) => r.event.kind === "call_failed")!;
+    const north = live.find((r) => r.event.kind === "approval_asked")!;
+    expect(east.event).toMatchObject({ thinkingSummary: "Checked the east door." });
+    expect(north.event).toMatchObject({ tool: "mark", callId: "mark-north" });
+    const endOf = (agent: TraceRecord) => live.find((r) => r.run === agent.run && r.agent?.id === agent.agent?.id && r.event.kind === "agent_ended")?.event;
+    expect(endOf(east)).toMatchObject({ status: "done" });
+    expect(endOf(west)).toMatchObject({ status: "failed" });
+    expect(endOf(north)).toBeUndefined();
+    expect(endOf(parent)).toBeUndefined();
+    expect(live.some((r) => r.event.kind === "approval_answered")).toBe(false);
+    expect(live.filter((r) => r.event.kind === "call_ended" && r.event.thinkingSummary !== undefined)).toEqual([east]);
+
+    const late: TraceRecord[] = [];
+    const lateWatch = await s.harness.watches.watchTrace({ user: USER }, collect(late));
+    expect(late).toEqual(live);
+    expect(await s.harness.watches.turnRecords(scope)).toEqual(live);
+    const split = live.indexOf(parent) + 1;
+    const after = Object.fromEntries(live.slice(0, split).map((r) => [r.run, r.seq]));
+    const resumed: TraceRecord[] = [];
+    const resumedWatch = await s.harness.watches.watchTrace({ user: USER, after }, collect(resumed));
+    expect(resumed).toEqual(live.slice(split));
+
+    expect(await s.harness.approvals.answer(USER, asked, { go: true })).toEqual({ answered: true });
+    expect((await playing).outcome.status).toBe("released");
+    await waitUntil(() => resumed.some((r) => r.event.kind === "turn_settled"), "settled after approval");
+    await Promise.all([watch.close(), lateWatch.close(), resumedWatch.close()]);
+    expect(late).toEqual(live);
+    expect(resumed).toEqual(live.slice(split));
+    expect(endOf(north)).toMatchObject({ status: "done" });
+    const answered = live.find((r) => r.event.kind === "approval_answered")!;
+    expect(answered.at - north.at).toBe(1250);
+    expect(answered.event).toMatchObject({ callId: "mark-north" });
+    expect(live.find((r) => r.event.kind === "tool_ended" && r.event.callId === "mark-north")?.event).toMatchObject({ result: { content: [{ type: "text", text: "Marked." }] } });
+
+    const reader = await s.restart("read");
+    expect(await reader.watches.turnRecords(scope)).toEqual(live);
+    expect(await reader.watches.runRecords(USER, { chat: CHAT, run: parent.run })).toEqual(live.filter((r) => r.run === parent.run));
+    const kept = await reader.watches.turnRecords(scope, { traffic: false });
+    expect(kept.some((r) => "thinkingSummary" in r.event)).toBe(false);
+    const tail: TraceRecord[] = [];
+    const replay = await reader.watches.watchTrace({ ...scope, after }, collect(tail));
+    expect(tail).toEqual(resumed);
+    await replay.close();
+  });
+
   test("drops and resumes watchConversation and watchTrace mid-run with zero missed or duplicated entries and records", async () => {
     const inProbe1 = gate();
     const holdProbe1 = gate();

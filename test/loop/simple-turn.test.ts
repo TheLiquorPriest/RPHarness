@@ -3,6 +3,7 @@
 // model's piece; a message that makes tool calls gets a further call.
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { thinkingSummaryOf } from "../../src/loop/trace";
 import { TagReply } from "../../src/reply";
 import { type Reply, rigAgent, said, SinkRecorder, tool, user } from "./support";
 
@@ -33,6 +34,23 @@ function simpleTurn(calls: boolean): Reply {
 }
 
 describe("a simple turn", () => {
+  test("only non-redacted Responses summary parts count, never raw thinking or replay content", () => {
+    const part = { type: "summary_text", text: "Checking the lamp." };
+    const item = { type: "reasoning", summary: [part], content: [{ type: "reasoning_text", text: "Private content." }], encrypted_content: "Opaque." };
+    const block = { type: "thinking" as const, thinking: "Private thinking.", thinkingSignature: JSON.stringify(item) };
+    const mixed = { ...item, summary: [null, part, ...item.content, { ...part, redacted: true }, { ...part, text: "   " }, { ...part, text: "Checking the door." }] };
+    const content = [{ ...block, thinkingSignature: JSON.stringify(mixed) }, { ...block, redacted: true }, block];
+    expect(thinkingSummaryOf({ api: "azure-openai-responses", content })).toBe("Checking the lamp.\n\nChecking the door.\n\nChecking the lamp.");
+    expect(thinkingSummaryOf({ api: "openai-completions", content })).toBeUndefined();
+    const unknown = [
+      { type: "thinking" as const, thinking: "Not a summary." },
+      { ...block, thinkingSignature: "{broken" },
+      { ...block, redacted: true },
+      ...[{ ...item, type: "message" }, { ...item, redacted: true }, { ...item, summary: part }, { ...item, summary: [] }, { ...item, summary: [{ ...part, text: 4 }, { ...part, redacted: true }, ...item.content] }].map((value) => ({ ...block, thinkingSignature: JSON.stringify(value) })),
+    ];
+    expect(thinkingSummaryOf({ api: "openai-responses", content: unknown })).toBeUndefined();
+  });
+
   test("an intent and a reply in tags, in a message that makes no call, make exactly one model call, and the reply streams to the sink", async () => {
     const { sink, reply } = writer();
     const { runner, scripted, clock } = await rigAgent(author, [simpleTurn(false)], { channel: reply });

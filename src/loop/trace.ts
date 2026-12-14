@@ -1,11 +1,37 @@
 // One run's trace (a turn's, a job's or a talk's): every agent of the run writes through the same
 // writer, so records are numbered from 1 with no gap across all of them, and each carries the agent
-// and the run it belongs to.
+// and the run it belongs to. Pi AI's Responses stream (§13.4) puts either a summary or raw reasoning
+// in `thinking`; only the completed provider item kept for replay distinguishes them.
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, RunOutcome, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
+import { isRecord } from "../contract/json";
 import { rphSpans } from "./telemetry";
 import { type ConnectionRatios, ratioOn } from "../model/ratio";
 import type { LoopClock, RunHold } from "./types";
+
+/** Pi's openai-responses-shared keeps each reasoning item as JSON. Only its marked summary parts are public. */
+export function thinkingSummaryOf({ api, content }: Pick<AssistantMessage, "api" | "content">): string | undefined {
+  if (api !== "openai-responses" && api !== "azure-openai-responses" && api !== "openai-codex-responses") return undefined;
+  let summary: string | undefined;
+  for (const block of content) {
+    if (block.type !== "thinking" || block.redacted || !block.thinkingSignature?.startsWith("{")) continue;
+    let item: unknown;
+    try {
+      item = JSON.parse(block.thinkingSignature);
+    } catch {
+      continue;
+    }
+    if (!isRecord(item) || item["type"] !== "reasoning" || item["redacted"] || !Array.isArray(item["summary"])) continue;
+    for (const part of item["summary"]) {
+      if (!isRecord(part) || part["type"] !== "summary_text" || part["redacted"]) continue;
+      const text = part["text"];
+      if (typeof text !== "string" || text.trim() === "") continue;
+      summary = summary === undefined ? text : `${summary}\n\n${text}`;
+    }
+  }
+  return summary;
+}
 
 /** The agent, run and tool call that started or continued a sub-agent's work. */
 export type ParentCall = NonNullable<TraceRecord["parent"]>;

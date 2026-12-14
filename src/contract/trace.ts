@@ -374,9 +374,10 @@ export type TraceEvent =
    * counted the request, and `answerCost`, the answer's share of what the call cost in the same terms
    * (with the parts' it adds up to the call's cost, its bill where it was billed). A call the run stopped (a stop, a limit, the time) ends `aborted`, with what
    * its stream last said it spent, which may be less than it did: `cutShort`, so a page can say "at
-   * least".
+   * least". `thinkingSummary` is only a summary the provider explicitly supplied as such. Where it
+   * is absent none is known. Neither `thinking` nor a stream delta is a substitute for it.
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; answerCost?: number; pastWindow?: true; cutToFit?: true; cutShort?: true; deferred?: { waitedMs: number; billed?: true; fallback?: true } }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; thinkingSummary?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; answerCost?: number; pastWindow?: true; cutToFit?: true; cutShort?: true; deferred?: { waitedMs: number; billed?: true; fallback?: true } }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.

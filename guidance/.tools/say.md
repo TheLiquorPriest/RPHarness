@@ -4,7 +4,7 @@ doing: speaking to another agent
 arguments:
   to: Whom you speak to - a session as @ and its name, such as @gm or @character:Mara (a person's session by the person's name or id), the agent that leads the turn as @ and its definition, or a shared window by its name.
   text: What you say, in full. The one you speak to sees only this and what you attach.
-  attach: What to give with your words in full, each by name, as delegate takes it (file:<path>, chat:history[-30:], lore:<id>, window:<name>). A session that plays a person is laid only what that person could read themselves; anything else is named to it and not laid, and you are told.
+  attach: Give by name (file:<path>, chat:history[-30:], lore:<id>, window:<name>). Long texts may go as outlines. A session playing a person gets only what that person could read. Anything else is named but withheld, and you are told.
   hear: Into a window - the members your line wakes, each by name, by session, or owner for whoever owns the window. An empty list wakes nobody. Left out, it wakes the owner and every writer.
   wait: true to wait for the answer - the last words of the piece of work your words began, or in a window the words of each member they woke. A question back ends the wait early.
   wake: false to leave your words to be read when the session next works, waking nobody.

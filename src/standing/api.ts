@@ -520,10 +520,11 @@ export type SaidStatus = StretchStatus | "reset" | "nothing_to_answer";
  * window did (`window`), the one waited on asked back first (`asked`), they were given and the call
  * did not wait (`given`), or they reached nobody (`off`). Words into a window carry each member's name
  * the host found nobody for (`nobody`), with the names nearest it where it gives them; where every
- * name found nobody, the answer is `off` with them alone.
+ * name found nobody, the answer is `off` with them alone. Only the job whose brief the stretch
+ * runs gets the limit that denied its first call.
  */
 export type SayAnswer = (
-  | { kind: "answered"; by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: true }
+  | { kind: "answered"; by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: true; limit?: LimitHit }
   | { kind: "window"; window: string; answers: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: true }[] }
   | { kind: "asked"; by: SessionKey; words: string; window?: string }
   | { kind: "given"; item: string; became: "at-work" | "inbox" | "woken" }

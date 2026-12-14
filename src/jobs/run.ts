@@ -1256,7 +1256,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
               ? Promise.resolve(sessionOutcome(ref, { kind: "off", why: "no-session" }, budget.used))
               : team.startSession(session, call, ctx).then(({ answer, reports }) => {
                   unhanded = reports;
-                  return sessionOutcome(ref, answer, budget.used);
+                  const result = sessionOutcome(ref, answer, budget.used);
+                  // Only a new child inherits its starter's first-call denial. The last permitted call can itself exhaust the starter.
+                  if (ask.over !== undefined && ask.goOn === undefined && ask.owed !== true && answer.kind === "answered" && answer.limit !== undefined) result.limit = answer.limit;
+                  return result;
                 });
         }
       } else {

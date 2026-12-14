@@ -186,6 +186,8 @@ interface Stretch {
   ref?: AgentRef;
   runner?: AgentRunner;
   work?: Work;
+  /** The job's first call was refused: only its own waiting start gets the runner's limit. */
+  firstDenial?: LimitHit;
   stopped: boolean;
   /** RPH stopped in order while its agent worked: its run is left parked in its session's database, as a restart leaves it. */
   left?: boolean;
@@ -2361,6 +2363,7 @@ export class Standing implements StandingApi {
           status = done.status;
           words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
           Object.assign(usage, done.usage);
+          if (job !== undefined && done.usage.calls === 0 && done.limit?.per === "job" && done.limit.limit === "calls") stretch.firstDenial = done.limit;
           // A stretch that failed keeps its cause whole: on its record, in the outcome of the owner's run that caused it, and in the log; never in its words, which go back to whoever spoke to it.
           if (status === "failed") {
             failureKind = done.broke?.failure;
@@ -2603,7 +2606,8 @@ export class Standing implements StandingApi {
       const hasUnwaited = stretch.took.some((item) => speakerId(item.from) === id && !stretch.waitedItems.has(item.id));
       if (waiting.length > 0) waitedSpeakers.add(id);
       if (waiting.length === 0 && hasUnwaited && !stretch.answeredMidPiece.has(id)) back.set(id, from);
-      for (const waiter of waiting) this.#finish(waiter, { kind: "answered", ...answer });
+      const limit = id === stretch.run?.ids.job ? stretch.firstDenial : undefined;
+      for (const waiter of waiting) this.#finish(waiter, { kind: "answered", ...answer, ...(limit !== undefined ? { limit } : {}) });
     }
     if (this.#d.records?.answerDirectParkedSay !== undefined) {
       this.#hold(

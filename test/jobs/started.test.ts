@@ -10,8 +10,8 @@ import { type Answer, type Gate, gate, type RecordedRequest } from "../../src/te
 import { type HostToolFixture, request, type Stage, stage, USER } from "../harness/support";
 import { whose } from "../standing/support";
 
-function def(name: string, tools: string): string {
-  return `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\ntools: [${tools}]\n---\nFixture ${name}: walk where you are sent.\n`;
+function def(name: string, tools: string, standing = false): string {
+  return `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\n${standing ? "standing: true\n" : ""}tools: [${tools}]\n---\nFixture ${name}: walk where you are sent.\n`;
 }
 
 const FILES = { ".agents/scout.md": def("scout", "job_start"), ".agents/mapper.md": def("mapper", "lamp_check, chart") };
@@ -79,14 +79,14 @@ async function mapperOf(s: Stage, scout: string): Promise<string> {
 
 const mapperAsked = (asked: readonly RecordedRequest[]): number => asked.filter((r) => whose(r).includes("Fixture mapper:")).length;
 
-for (const { active, calls, spent } of [
+for (const standing of [false, true]) for (const { active, calls, spent } of [
   { active: false, calls: 1, spent: 1 },
   { active: false, calls: 2, spent: 2 },
   { active: false, calls: 3, spent: 2 },
   { active: true, calls: 1, spent: 1 },
   { active: true, calls: 2, spent: 1 },
 ]) {
-  test(`the mapper's first call when the scout ${active ? "is still working" : "finished first"} and has spent ${spent} of ${calls} calls`, async () => {
+  test(`the ${standing ? "standing " : ""}mapper's first call when the scout ${active ? "is still working" : "finished first"} and has spent ${spent} of ${calls} calls`, async () => {
     // One place keeps the mapper queued until the scout ends. With two, a tool of the very
     // answer that started the mapper holds the scout until the mapper ends, even at its limit.
     const charted = gate();
@@ -94,7 +94,7 @@ for (const { active, calls, spent } of [
     const s = await stage({
       durable: true,
       config: `jobs:\n  atOnce: ${active ? 2 : 1}\n`,
-      files: { ...FILES, ".agents/scout.md": def("scout", "job_start, chart") },
+      files: { ".agents/scout.md": def("scout", "job_start, chart"), ".agents/mapper.md": def("mapper", "lamp_check, chart", standing) },
       tools: tools(charted.opened),
       answers: by({
         scout: active ? [{ pieces: [...START.pieces, { call: "chart", args: {} as never, id: "s-2" }] }] : [START, words("Fixture scout: finished.")],
@@ -119,12 +119,18 @@ for (const { active, calls, spent } of [
         expect(ended).toBeLessThan(began);
       }
       const child = await s.harness.jobs.get(USER, mapper);
+      expect(child?.key).toBe(standing ? "mapper" : undefined);
+      expect(child?.owed).not.toBe(true);
       if (spent === calls) {
         expect(mapperAsked(asked)).toBe(0);
-        expect(child).toMatchObject({ usage: { calls: 0 }, limit: { limit: "calls", per: "job", max: calls, value: spent } });
+        const limit = { limit: "calls", per: "job", max: calls, value: spent } as const;
+        if (standing) expect(s.trace.of("agent_ended").find(({ agent }) => agent?.key === "mapper")?.event.limit).toEqual(limit);
+        expect(child).toMatchObject({ usage: { calls: 0 }, limit, stoppedBy: { by: "engine", reason: "limit" } });
       } else {
         expect(mapperAsked(asked)).toBe(1);
         expect(child).toMatchObject({ usage: { calls: 1 }, report: "Fixture mapper: mapped." });
+        expect(child?.limit).toBeUndefined();
+        expect(child?.stoppedBy).toBeUndefined();
       }
     } finally {
       charted.open();

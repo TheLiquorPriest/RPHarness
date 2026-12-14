@@ -135,6 +135,85 @@ function work(usage: UsageBook, clock: FakeClock, run: string, agent: AgentRef, 
 }
 
 describe("the day", () => {
+  test("only the same owed job can use its place again, on its original connection and until its original hour and minute expire", async () => {
+    const clock = new FakeClock(START);
+    const store = memoryStore();
+    const hour = "usage/hours/2026-05-01T09";
+    const entry = { at: START, all: 1, connections: { quay: 1 } };
+    await store.set(scope, hour, { starts: [entry] });
+    const first = book(store, clock);
+    const caps = [{ connection: "quay", max: 3 }, { max: 3 }];
+    // Same instant and line as the anonymous entry and each other. An ordinary start stays anonymous.
+    expect(await first.countJob(USER, caps, ["quay"], "owed-a")).toBeUndefined();
+    expect(await first.countJob(USER, caps, ["quay"])).toBeUndefined();
+    await first.settled();
+    clock.advance(24 * HOUR - 1);
+    const again = book(store, clock);
+    expect(await again.countJob(USER, caps, ["bay"], "owed-a")).toBeUndefined();
+    expect(await again.countJob(USER, caps, ["quay"], "owed-b")).toMatchObject({ limit: "jobs", connection: "quay", value: 3 });
+    expect(await again.countJob(USER, [{ max: 3 }], ["bay"], "owed-b")).toMatchObject({ limit: "jobs", value: 3 });
+    expect(await again.jobsStarted(USER, "bay")).toBe(0);
+    expect(await store.get(scope, hour)).toEqual({ starts: [entry, { ...entry, job: "owed-a" }, entry] });
+    clock.advance(1);
+    expect(await again.jobsStarted(USER)).toBe(0);
+    expect(await again.countJob(USER, caps, ["bay"], "owed-a")).toBeUndefined();
+    const last = book(store, clock);
+    expect(await last.jobsStarted(USER, "quay")).toBe(0);
+    expect(await last.jobsStarted(USER, "bay")).toBe(1);
+    expect(await last.jobsStarted(USER)).toBe(1);
+  });
+
+  test("overlapping starts share a pending debit, reserve against the cap and leave other changes to that hour intact", async () => {
+    const clock = new FakeClock(START);
+    const store = memoryStore();
+    const hour = "usage/hours/2026-05-01T09";
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const update = store.update;
+    store.update = async (scope, key, change) => {
+      entered.resolve();
+      await release.promise;
+      return update(scope, key, change);
+    };
+    const usage = book(store, clock);
+    const caps = [{ max: 2 }];
+    const first = usage.countJob(USER, caps, ["quay"], "owed-a");
+    await entered.promise;
+    const order: string[] = [];
+    const same = usage.countJob(USER, caps, ["quay"], "owed-a").then((hit) => {
+      order.push("joined");
+      return hit;
+    });
+    const second = usage.countJob(USER, caps, ["quay"], "owed-b");
+    expect(await usage.countJob(USER, caps, ["quay"], "owed-c")).toMatchObject({ limit: "jobs", value: 2 });
+    await store.set(scope, hour, { other: "kept" });
+    order.push("release");
+    release.resolve();
+    expect(await Promise.all([first, same, second])).toEqual([undefined, undefined, undefined]);
+    expect(order).toEqual(["release", "joined"]);
+    const entry = { at: START, all: 1, connections: { quay: 1 } };
+    expect(await store.get(scope, hour)).toEqual({ other: "kept", starts: [{ ...entry, job: "owed-a" }, { ...entry, job: "owed-b" }] });
+    expect(await book(store, clock).jobsStarted(USER, "quay")).toBe(2);
+  });
+
+  test("an unconfirmed debit cannot admit its job, even on a second call before restart", async () => {
+    const clock = new FakeClock(START);
+    const store = memoryStore();
+    const usage = book(store, clock);
+    await usage.spend(USER);
+    const unavailable = async (): Promise<never> => { throw new Error("Fixture store offline."); };
+    const { get, update } = store;
+    store.update = store.get = unavailable;
+    await expect(usage.countJob(USER, [], [], "owed")).rejects.toThrow("Fixture store offline.");
+    store.get = get;
+    store.update = update;
+    await expect(usage.countJob(USER, [], [], "owed")).rejects.toThrow("Fixture store offline.");
+    const reopened = book(store, clock);
+    expect(await reopened.jobsStarted(USER)).toBe(0);
+    expect(await reopened.countJob(USER, [{ max: 1 }], [], "owed")).toBeUndefined();
+    expect(await book(store, clock).jobsStarted(USER)).toBe(1);
+  });
+
   test("past the day's tokens no call of a turn or of a job is made, and the limit is named; calls older than 24 hours no longer count", async () => {
     const clock = new FakeClock(START);
     const usage = book(memoryStore(), clock);

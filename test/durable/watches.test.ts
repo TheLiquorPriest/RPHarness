@@ -157,6 +157,169 @@ describe("harness.watches", () => {
     await replay.close();
   });
 
+  test("a talk twice taken up keeps the finished helpers, one question and one answer in order even when the clock goes back", async () => {
+    const scope = { user: USER, chat: CHAT, session: "talk-checks" };
+    const told: string[] = [];
+    let written = 0;
+    let sent = false;
+    const answer: Answer = (r) => {
+      if (whose(r).includes("Chief fixture.")) {
+        if (sent) return { pieces: [{ text: "Ready." }] };
+        sent = true;
+        const pieces = ["East", "West", "North"].map((name) => ({ brief: `Inspect ${name}` }));
+        return { pieces: [{ call: "task", args: { agent: "scribe", pieces }, id: "checks" }] };
+      }
+      if (all(r).includes("Inspect West")) return { pieces: [], end: { error: "Fixture failure." } };
+      if (all(r).includes("Inspect North")) return written ? { pieces: [{ text: "North marked." }] } : { pieces: [{ call: "mark", args: {}, id: "write" }] };
+      return { pieces: [{ text: "East clear." }] };
+    };
+    const s = (open = await stage({
+      durable: true,
+      config: "calls:\n  retries: 0\n",
+      files: {
+        ".agents/chief.md": "---\nname: chief\ndescription: Fixture.\nmodel: default\ntools: [task]\n---\nChief fixture.",
+        ".agents/scribe.md": "---\nname: scribe\ndescription: Fixture.\nmodel: default\ntools: [mark]\n---\nScribe fixture.",
+      },
+      tools: { mark: { tier: "write", lane: "ledger", description: "Fixture mark.", run: async () => { written++; return said("Marked."); } } },
+      approvals: {
+        permission: async () => "confirm",
+        asked: async (_, ask) => { told.push(ask.id); },
+        settled: async () => {},
+      },
+      answers: Array(12).fill(answer),
+    }));
+    s.clock.advance(2000);
+    const start = () => s.harness.talk!(scope, "chief", "Inspect.", new WatchedSink());
+    const observed: TraceRecord[] = [];
+    const collect = (item: LiveItem) => {
+      if (item.type === "event") observed.push(item.record);
+    };
+    await s.harness.watches.watchTrace(scope, collect);
+    const first = start();
+    await waitUntil(() => s.trace.of("approval_asked").length === 1 && s.trace.of("agent_ended").length === 2, "two finished helpers");
+    const finished = s.trace.of("agent_ended");
+    expect(finished.map((r) => r.event.status).sort()).toEqual(["done", "failed"]);
+    const original = s.trace.of("approval_asked")[0]!;
+    const question = told[0]!;
+    expect(original.event.question).toBe(question);
+    // Closing the seat under parked work can tell the live port it broke off after the last
+    // durable commit. Compare every record through the park; account for those endings separately.
+    const parked = new Map<string, number>();
+    const closeParked = async (run: string) => {
+      const live = s.trace.records.filter((r) => r.run === run);
+      expect(await s.harness.watches.runRecords(USER, { chat: CHAT, run })).toEqual(live);
+      parked.set(run, live.at(-1)!.seq);
+      await s.restart(true);
+    };
+    await closeParked(original.run);
+    await first;
+    await s.harness.watches.watchTrace({ ...scope, after: { [original.run]: s.trace.records.at(-1)!.seq } }, collect);
+    const second = start();
+    await waitUntil(() => s.trace.of("approval_asked").length === 2, "first re-telling");
+    await closeParked(s.trace.of("approval_asked")[1]!.run);
+    await second;
+    const going = start();
+    await waitUntil(() => s.trace.of("approval_asked").length === 3, "second re-telling");
+    expect(told).toEqual([question, question, question]);
+    const runs = s.trace.of("run_started").map((r) => r.run);
+    expect(new Set(runs).size).toBe(3);
+    const links = s.trace.of("resumed").filter((r) => "run" in r.event && r.event.run === "talk");
+    expect(links.map((r) => r.run)).toEqual(runs.slice(1));
+    for (const [i, link] of links.entries()) expect(link.event).toMatchObject({ after: "restart", agents: [link.agent!.id], previousRun: runs[i] });
+    expect(s.trace.of("approval_asked").map((r) => [r.run, r.event.question])).toEqual(runs.map((run) => [run, question]));
+    expect(s.trace.of("approval_answered")).toEqual([]);
+    expect(written).toBe(0);
+    const late: TraceRecord[] = [];
+    const watch = await s.harness.watches.watchTrace(scope, (item) => {
+      if (item.type === "event") late.push(item.record);
+    });
+    for (const [run, seq] of parked) {
+      const live = s.trace.records.filter((r) => r.run === run);
+      const committed = late.filter((r) => r.run === run);
+      expect(observed.filter((r) => r.run === run)).toEqual(live);
+      expect(committed.length).toBeGreaterThanOrEqual(seq);
+      expect(committed).toEqual(live.slice(0, committed.length));
+      const interrupted = live.slice(seq);
+      expect(interrupted.map((r) => r.agent!.id).sort()).toEqual([original.agent!.id, original.parent!.agent].sort());
+      for (const [index, ending] of interrupted.entries()) {
+        expect(ending).toMatchObject({ run, seq: seq + index + 1, event: { kind: "agent_ended", status: "failed" } });
+        expect(ending.parent).toEqual(ending.agent!.id === original.agent!.id ? original.parent : undefined);
+      }
+    }
+    expect(late.filter((r) => r.event.kind === "approval_asked").map((r) => r.run)).toEqual(runs);
+    const through = late.at(-1)!;
+    const cursor = Object.fromEntries(late.map((r) => [r.run, r.seq]));
+    const current = (r: TraceRecord) => r.run === through.run;
+    expect(late.filter(current)).toEqual(s.trace.records.filter(current));
+    s.clock.advance(-1250);
+    expect(await s.harness.approvals.answer(USER, question, { go: true })).toEqual({ answered: true });
+    await going;
+    await waitUntil(() => late.at(-1)?.seq === s.trace.records.at(-1)?.seq, "completion on the live tail");
+    await watch.close();
+    expect(written).toBe(1);
+    expect(s.trace.of("approval_answered").map((r) => [r.run, r.event.question])).toEqual([[through.run, question]]);
+    expect(s.trace.of("tool_ended").filter((r) => r.event.callId === "write")).toHaveLength(1);
+    for (const helper of finished) expect(s.trace.of("agent_started").filter((r) => r.agent!.id === helper.agent!.id)).toHaveLength(1);
+    const run = late.filter(current);
+    expect(run).toEqual(s.trace.records.filter(current));
+    const reader = await s.restart("read");
+    expect(run.at(-1)!.at).toBeLessThan(through.at);
+    expect(await reader.watches.runRecords(USER, { chat: CHAT, run: through.run })).toEqual(run);
+    const partial = { [through.run]: through.seq };
+    for (const after of [undefined, cursor, partial]) {
+      const replay: TraceRecord[] = [];
+      const sub = await reader.watches.watchTrace({ ...scope, after }, (item) => {
+        if (item.type === "event") replay.push(item.record);
+      });
+      await sub.close();
+      const expected = late.filter((r) => r.seq > (after?.[r.run] ?? 0));
+      if (after === partial) {
+        // This cursor omits two writers and cuts out the third's previousRun link. Only
+        // the order within each run can be checked when the clock moved back between them.
+        expect(replay).toHaveLength(expected.length);
+        for (const id of runs) expect(replay.filter((r) => r.run === id)).toEqual(expected.filter((r) => r.run === id));
+      } else {
+        expect(replay).toEqual(expected);
+      }
+    }
+  });
+
+  test("two talks in one chat can reuse the agent and tool call without sharing an approval", async () => {
+    const told: string[] = [];
+    const written: string[] = [];
+    const s = (open = await stage({
+      durable: true,
+      files: { ".agents/chief.md": "---\nname: chief\ndescription: Fixture.\nmodel: default\ntools: [mark]\n---\nChief fixture." },
+      tools: { mark: { tier: "write", lane: "ledger", description: "Fixture mark.", run: async (_, ctx) => { written.push(ctx.scope.session); return said("Marked."); } } },
+      approvals: {
+        permission: async () => "confirm",
+        asked: async (_, ask) => { told.push(ask.id); },
+        settled: async () => {},
+      },
+      answers: [
+        { pieces: [{ call: "mark", args: {}, id: "write" }] },
+        { pieces: [{ call: "mark", args: {}, id: "write" }] },
+        { pieces: [{ text: "Marked." }] },
+        { pieces: [{ text: "Declined." }] },
+      ],
+    }));
+    const first = s.harness.talk!({ user: USER, chat: CHAT, session: "one" }, "chief", "Mark.", new WatchedSink());
+    await waitUntil(() => s.trace.of("approval_asked").length === 1, "first question");
+    const second = s.harness.talk!({ user: USER, chat: CHAT, session: "two" }, "chief", "Mark.", new WatchedSink());
+    await waitUntil(() => s.trace.of("approval_asked").length === 2, "second question");
+    const asks = s.trace.of("approval_asked");
+    expect(asks[0]!.agent!.id).toBe(asks[1]!.agent!.id);
+    expect(asks.map((r) => [r.event.callId, r.event.question])).toEqual([["write", told[0]], ["write", told[1]]]);
+    expect(told[0]).not.toBe(told[1]);
+    expect(await s.harness.approvals.answer(USER, told[1]!, { go: true })).toEqual({ answered: true });
+    await second;
+    expect(await s.harness.approvals.answer(USER, told[0]!, { go: false })).toEqual({ answered: true });
+    await first;
+    expect(written).toEqual(["two"]);
+    expect(s.trace.of("approval_answered").map((r) => [r.scope.session, r.event.question])).toEqual([["two", told[1]], ["one", told[0]]]);
+    expect(s.trace.of("resumed").filter((r) => "run" in r.event && r.event.run === "talk")).toEqual([]);
+  });
+
   test("drops and resumes watchConversation and watchTrace mid-run with zero missed or duplicated entries and records", async () => {
     const inProbe1 = gate();
     const holdProbe1 = gate();

@@ -82,7 +82,8 @@ test("the host answers yes itself: the call runs, nothing is kept or settled, an
   expect(port.told).toHaveLength(1);
   expect(port.settledWith).toEqual([]);
   expect(s.trace.records.map((record) => record.event.kind).filter((kind) => kind === "approval_asked" || kind === "approval_answered")).toEqual(["approval_asked", "approval_answered"]);
-  expect(s.trace.of("approval_answered")[0]?.event.answer).toEqual({ go: true });
+  expect(s.trace.of("approval_asked")[0]?.event.question).toBe(port.told[0]!.id);
+  expect(s.trace.of("approval_answered")[0]?.event).toMatchObject({ question: port.told[0]!.id, answer: { go: true } });
 });
 
 test("the host answers no itself, with a reason: the call is answered as declined with it, its tool never runs, and nothing is settled", async () => {
@@ -98,13 +99,25 @@ test("the host answers no itself, with a reason: the call is answered as decline
 test("the host keeps the question: the call waits; his word through the harness reaches it, it runs, and the host is told it is settled, once; a second word finds it settled, and an id of nothing is unknown", async () => {
   const ran: { tool: string }[] = [];
   const port = host({ engine: "confirm" });
+  const saving = gate();
+  const saved = gate();
+  const asked = port.asked;
+  port.asked = async (scope, ask) => {
+    saving.open();
+    await saved.opened;
+    return asked(scope, ask);
+  };
   const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, approvals: port, tools: tools(ran), answers: [OPEN_LEDGER, REPLY] }));
   const turn = s.turn(request("t1", { lead: "lead" }));
+  await saving.opened;
+  expect(s.trace.of("approval_asked")).toEqual([]);
+  saved.open();
   await s.trace.seen((record) => record.event.kind === "approval_asked");
+  const [ask] = port.told;
+  expect(s.trace.of("approval_asked")[0]?.event.question).toBe(ask!.id);
   // Everything that can happen while he has not answered has happened: the tool has not run.
   await s.clock.idle();
   expect(ran).toEqual([]);
-  const [ask] = port.told;
   expect(ask).toMatchObject({ callId: "w-1", tool: "ledger_open", lane: "engine", args: { holder: "Mira" } });
   expect(ask!.id).toMatch(/^[A-Za-z0-9_-]+$/);
   expect(await s.harness.approvals.answer(request("t1").scope.user, ask!.id, { go: true })).toEqual({ answered: true });
@@ -114,6 +127,18 @@ test("the host keeps the question: the call waits; his word through the harness 
   // A session kept in a database still knows the question, answered; one in memory keeps nothing once its turn has ended, so nothing knows it.
   expect(await s.harness.approvals.answer(request("t1").scope.user, ask!.id, { go: false })).toEqual({ answered: false, why: s.env.durable !== undefined ? "settled" : "unknown" });
   expect(await s.harness.approvals.answer(request("t1").scope.user, "bm90aGluZw", { go: true })).toEqual({ answered: false, why: "unknown" });
+});
+
+test("a question the host failed to keep never appears as an outstanding approval", async () => {
+  const port = host({ engine: "confirm" });
+  port.asked = async () => { throw new Error("Fixture storage failed."); };
+  const ran: { tool: string }[] = [];
+  const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, approvals: port, tools: tools(ran), answers: [OPEN_LEDGER, REPLY] }));
+  await s.turn(request("t1", { lead: "lead" }));
+  expect(s.trace.of("tool_ended").find((record) => record.event.callId === "w-1")?.event.refused).toMatchObject({ by: "unasked" });
+  expect(s.trace.of("approval_asked")).toEqual([]);
+  expect(s.trace.of("approval_answered")).toEqual([]);
+  expect(ran).toEqual([]);
 });
 
 test("a stop while the call waits: the host is told the question was taken down, stopped, and a word after it finds it settled", async () => {

@@ -304,11 +304,13 @@ export type TraceEvent =
    * 2, a host that gives each root session a database, the work the process that stopped had under
    * way); or at the host's press, after a turn's or a job's run failed, was stopped or cancelled, or
    * reached a limit. `agents`: the handles of the agents whose work went on, each of which starts
-   * again with `agent_started` marked `resumed`. `changed`: what the press changed for the run's main
+   * again with `agent_started` marked `resumed` for a turn or job. A talk names its lead and the
+   * `previousRun` whose parked work it took up, not just another exchange in the same thread.
+   * `changed`: what the press changed for the run's main
    * agent; `back`: the point of its work it went back to, and how many writes of tools after it
    * stand; `whole: false`: the work was rebuilt without its thinking.
    */
-  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" | HaltCause | "cancelled"; changed?: { connection?: string; model?: string; effort?: Effort }; back?: { call: number; writes: number }; whole?: false }
+  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" | HaltCause | "cancelled"; previousRun?: string; changed?: { connection?: string; model?: string; effort?: Effort }; back?: { call: number; writes: number }; whole?: false }
   /**
    * An agent began work, on its model, in its own session, with what it was given by name. `effort`:
    * the level its model is sent; `set`: the level it is set to (by its definition, a setting or its
@@ -516,9 +518,9 @@ export type TraceEvent =
    * what it added. The record's agent is the one it ran for.
    */
   | { kind: "hook"; hook: string; on: HookEvent; outcome: "ok" | "added" | "changed" | "blocked" | "failed" | "timed-out"; ms: number; callId?: string; text?: string }
-  /** A write to a lane set to Confirm waits for the user's word (§6.8). */
-  | { kind: "approval_asked"; callId: string; tool: string; lane: string }
-  | { kind: "approval_answered"; callId: string; tool: string; lane: string; answer: ApprovalAnswer }
+  /** A Confirm question (§6.8), after the host took it. `question` is `ApprovalAsk.id`, the same at each re-telling after a restart and on the answer; absent on older records. */
+  | { kind: "approval_asked"; callId: string; tool: string; lane: string; question?: string }
+  | { kind: "approval_answered"; callId: string; tool: string; lane: string; question?: string; answer: ApprovalAnswer }
   /**
    * Prompt notices of this turn (§4.8). `pictures`: each message of the prompt, by its place, that
    * held pictures the agent's request could not carry (a system or assistant message carries text

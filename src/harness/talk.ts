@@ -334,7 +334,12 @@ export class Talks {
   async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[], carried: CarryProgress[], purpose?: string): Promise<boolean> {
     const { core } = this.#d;
     const id = core.ids();
-    const loop = await seat.loop(conversation, { fresh: false }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
+    const loop = await seat.loop(conversation, {
+      fresh: false,
+      resumedTalk(previousRun) {
+        trace.event(lead, undefined, { kind: "resumed", run: "talk", after: "restart", agents: [lead.id], previousRun });
+      },
+    }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
     const record = await this.#record(scope);
     const kept = record?.rules as unknown as RuleMemory | undefined;
@@ -360,22 +365,22 @@ export class Talks {
       sink.error({ code: "limit", limit: hit });
       return false;
     }
-    const lead = prepared.agent;
+    const { agent: lead, trace } = prepared;
     thread.run = id;
     thread.begun = id;
     thread.tell = (text, as) => prepared.tell?.(text, as) ?? false;
     // A message that comes before its agent is at work waits for it to start, then goes into its work.
-    prepared.trace.watch((record) => {
+    trace.watch((record) => {
       if (record.event.kind === "agent_started" && record.agent.id === lead.id) made();
     });
     // Its answer and its thinking reach the sink as they are written; a stretch of thinking is headed again after a piece of answer came between.
     let thinking: { call: number } | undefined;
-    prepared.trace.watchText((who, _call, text) => {
+    trace.watchText((who, _call, text) => {
       if (who.id !== lead.id) return;
       thinking = undefined;
       sink.content(text);
     });
-    prepared.trace.watchThinking((who, call, text) => {
+    trace.watchThinking((who, call, text) => {
       if (who.id !== lead.id || sink.thinking === undefined) return;
       const first = thinking?.call !== call;
       thinking = { call };

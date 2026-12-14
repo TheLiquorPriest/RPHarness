@@ -492,7 +492,7 @@ function isMessage(message: Message): message is Message {
  * the conversation holds already (`view`); the work it holds as a reopen finds it (`on`); or an
  * earlier build's work, from its records, carried once (`carry`, every entry the conversation sees).
  */
-type Begin = { from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] };
+type Begin = ({ from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] }) & { resumedTalk?: (previousRun: string) => void };
 
 /** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
 export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
@@ -1060,7 +1060,7 @@ export class Seat {
    * leave it to be taken up (a turn's, a piece's, a talk's, a job's first agent's); kept, so a host
    * is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false; resumedTalk?: (previousRun: string) => void }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
     let view: Message[];
     let left: Message[] = [];
     let begin: Begin;
@@ -1091,6 +1091,7 @@ export class Seat {
         if (now.head?.kind === CompactionEntry.kind) initialCompactionHead = now.head.id as number;
         begin = { from: "on" };
       }
+      if (start.resumedTalk !== undefined) begin.resumedTalk = start.resumedTalk;
     }
     const queued = await this.inbox(conversation, context);
     const kept = await this.#kept(conversation, context);
@@ -2970,7 +2971,9 @@ export class Seat {
         claimedRun = live.run.inputs[0];
         if (claimedRun !== undefined) {
           this.#takenRun.set(conversation, claimedRun);
-          this.#fromRestart.delete(claimedRun);
+          // Only the first claim of the surviving Pi input proves this talk continues the prior run.
+          const restored = this.#fromRestart.delete(claimedRun);
+          if (restored && oldAbout?.what === "talk" && enrichedAbout?.what === "talk" && oldAbout.run !== enrichedAbout.run) begin?.resumedTalk?.(oldAbout.run);
         }
         // The run a restart left or a waking `rph.said` started, taken up: what it is given joins its work now, and its gate writes any diff to the record before its next request; it goes on from its gate in this loop, its conversation configured to the model its agent has now.
         await loop.join(written, false);

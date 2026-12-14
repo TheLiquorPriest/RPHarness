@@ -2,6 +2,21 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.21 (patch of "Michel Delving", alpha), 14 Dec 2026
+
+**Mended**
+
+- A wait for a named helper follows that helper across a restart. It distinguishes an answer from an interruption and no longer takes silence for completion. Messages stored while a talk is busy keep their order across a restart.
+- When a job asks another agent to do owed work, replaying the same `say` request rejoins the job or returns its saved result or refusal instead of starting it twice. The request counts once against the daily limit. If it never resumes, its reserved place can still count until it expires.
+- Closing the harness waits for job starts already under way to reach the queue. Jobs released as it closes wait for restart. A child job’s first call still needs a call left in its parent’s allowance, even if the parent has finished.
+- A job now logs missing items from its first agent’s starting window together as information. Other missing attachments still draw warnings. The job record keeps both.
+
+**For a host**
+
+- The contract additions are optional. Pass `talk`’s `options.stored` to acknowledge storage, not an answer. Match approval requests and answers by `question` (`ApprovalAsk.id`), including after restart. Follow `resumed.previousRun` to the talk that continued. Older records may have neither field.
+- Keep replay in the order delivered and resume by `seq` per run. A live interruption at close may not be in the saved record. Show only `call_ended.thinkingSummary` as a provider summary; if absent, never substitute raw thinking or streamed text.
+- Bundle the updated `guidance/.tools/` files for `delegate`, `delegate.guide`, `job_start` and `say`. Update any overrides of their attachment labels and guide: a helper may get an outline rather than the full text.
+
 ## 1.2.2.4.20 (patch of "Michel Delving", alpha), 13 Dec 2026
 
 **Changed**

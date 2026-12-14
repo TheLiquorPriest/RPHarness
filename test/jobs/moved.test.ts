@@ -4,7 +4,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { request, type Stage, stage, textOf, USER } from "../harness/support";
+import { heard, request, type Stage, stage, textOf, USER } from "../harness/support";
 import { jobOf } from "./support";
 
 let open: Stage | undefined;
@@ -16,7 +16,9 @@ afterEach(async () => {
 const COUNTER = (name: string): string => `---\nname: ${name}\ndescription: Fixture keeper of the tower's records.\nmodel: default\ntools: [todo]\n---\nFixture ${name}: you count what you are asked to count.\n`;
 
 test("a job kept under a definition's old name, carried on after the name moved, goes on under the new name from where it stood", async () => {
+  const ear = heard();
   const s = (open = await stage({
+    filesPort: ear.wrap,
     files: { ".agents/keeper.md": COUNTER("keeper") },
     answers: [{ pieces: [{ call: "todo", args: { items: [{ text: "count the bells", done: false }] }, id: "c-1" }] }, { pieces: [{ text: "Seven bells." }] }],
   }));
@@ -29,6 +31,7 @@ test("a job kept under a definition's old name, carried on after the name moved,
   await writeFile(join(s.dir, "host", "moved.json"), JSON.stringify({ definitions: { keeper: "warden" } }), "utf8");
   await rm(join(s.dir, "files", ".agents", "keeper.md"));
   await writeFile(join(s.dir, "files", ".agents", "warden.md"), COUNTER("warden"), "utf8");
+  await ear.until(() => ear.paths.includes("@global/.agents/warden.md"));
 
   jobOf(await s.harness.jobs.carryOn(USER, job.id, { calls: 2 }));
   await ended(2);

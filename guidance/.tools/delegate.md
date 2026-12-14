@@ -4,7 +4,7 @@ doing: giving another agent a task
 arguments:
   agent: The name of the agent definition to start.
   brief: Its task, in full. It sees nothing of your conversation, only this and what you give it.
-  attach: What to give it in full beside the task, each by name (file:<path>, chat:history[-30:], lore:<id>).
+  attach: Give by name (file:<path>, chat:history[-30:], lore:<id>). Long texts may go as outlines.
   plays: The character it plays, when it plays one.
   returns: What to send back, in a form you want.
   keep: true to keep the agent past this turn's reply.

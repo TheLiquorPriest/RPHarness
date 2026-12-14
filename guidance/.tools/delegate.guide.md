@@ -7,13 +7,15 @@ delegate starts another agent on a task, as its definition says: its own model, 
 
 **brief** - Its task, in full. It sees nothing of your conversation, only this and what you give it.
 
-**attach** - What to give it in full beside the task, each by name:
+**attach** - What to give it beside the task, each by name:
 - file:<path> for a file (from the chat's folder, or from this turn's folder);
 - chat:history[scene], chat:history[-30:] or chat:history[#120..#179] for a stretch of the chat;
 - lore:<id> for a lore entry;
 - prompt:<name> for a part of the prompt by the name the prompt tool gives it (prompt:persona, prompt:kind(style), prompt:history[-10:]);
-- a thing of your own window by the name the window tool gives it (call:<id>, work:<id>..<id>, briefing:<section>, given:<name>, carry), whole, even where you let it go;
+- a thing of your own window by the name the window tool gives it (call:<id>, work:<id>..<id>, briefing:<section>, given:<name>, carry), even where you let it go;
 - or the name of a view of the story the system offers.
+
+A short text goes whole. A long one can go as a line and an outline, with the whole kept for the agent. Where it can bring the text back with `window` or read it with `file_read`, the line tells it how. If the work turns on the words of a passage, name the passage in the brief and ask the agent to read it. An outline shows where to look, not what the passage says.
 
 **plays** - The character it plays, when it plays one.
 

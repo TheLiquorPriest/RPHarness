@@ -4,7 +4,7 @@ doing: starting a job in the background
 arguments:
   agent: The name of the agent definition to start.
   brief: Its task, in full. It sees nothing of your conversation, only this and what you give it.
-  attach: What to give it in full beside the task, each by name, as delegate takes them.
+  attach: Give by name as for delegate. Long texts may go as outlines.
   plays: The character it plays, when it plays one.
   returns: What its report should hold, when you want it in a particular form.
   repeats: The id of an earlier job of this chat that was interrupted, failed or canceled, to start it again. Its agent, its task, what it was given, its purpose and its limits are used, except where you give others here.

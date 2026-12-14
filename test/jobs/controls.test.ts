@@ -292,13 +292,18 @@ describe("releasing a job as the harness closes", () => {
     });
   }
 
-  async function finishesOnRestart(s: Stage, id: string) {
+  async function finishesOnRestart(s: Stage, id: string, connection?: string) {
     const model = scriptedModel([{ pieces: [{ text: "Counted seven." }] }], { clock: s.clock });
-    const { harness } = userHarness(s, { "": model });
+    const { harness } = userHarness(s, { [connection ?? ""]: model });
     try {
       await harness.jobs.list({ user: USER });
       await jobIn(s, "done");
-      expect(await harness.jobs.get(USER, id)).toMatchObject({ state: "done", report: "Counted seven." });
+      const ended = await harness.jobs.get(USER, id);
+      if (connection === undefined) expect(ended).toMatchObject({ state: "done", report: "Counted seven." });
+      else {
+        expect(ended).toMatchObject({ state: "done", check: { connection } });
+        expect(await harness.jobs.tagChecks(USER)).toMatchObject([{ job: id, connection, tried: 1 }]);
+      }
       expect(model.requests).toHaveLength(1);
     } finally {
       await harness.close();
@@ -320,16 +325,25 @@ describe("releasing a job as the harness closes", () => {
     await finishesOnRestart(s, job.id);
   });
 
-  test("close waits for a start still pruning and its queued write, leaving the job for restart", async () => {
+  const standing = KEEPER.replace("model: default", "model: default\nstanding: true");
+  test.each(["start", "owe", "tagCheck", "job_start", "say"])("close waits for %s still pruning and its queued write, leaving the job for restart", async (entry) => {
     const pruning = gate();
     const pruned = gate();
     const writing = gate();
     const write = gate();
     const order: string[] = [];
+    const owed = entry === "owe" || entry === "say";
+    const agent = entry === "say" || entry === "job_start";
+    const ask = { agent: "keeper", brief: BRIEF };
     const s = (open = await stage({
       durable: true,
-      files: FILES,
-      answers: [],
+      files: {
+        ".agents/lead.md": entry === "say" ? LEAD.replace("job_start", "say") : LEAD,
+        ".agents/keeper.md": owed ? standing : KEEPER,
+        ".prompts/tag-check.md": "---\ndescription: Fixture turns of a tag check.\nformat: lines\n---\nask: Fixture ask: keep the tags.\nfirst: Fixture turn: the boat is late.\n",
+      },
+      config: "reply:\n  check:\n    turns: 1\n",
+      answers: agent ? [{ pieces: [{ call: entry, args: owed ? { to: "@keeper", text: BRIEF, for: "owed", wait: true } : ask, id: "start-1" }] }] : [],
       around: (env) => ({
         ...env,
         store: {
@@ -351,7 +365,11 @@ describe("releasing a job as the harness closes", () => {
         },
       }),
     }));
-    const start = s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF });
+    const req = request("t1", { lead: "lead" });
+    const { jobs } = s.harness;
+    const connection = entry === "tagCheck" ? (await s.harness.models.save(USER, { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" }, "sk-ant-api03-fixture-0123456789abcdef")).id : undefined;
+    const turn = agent ? s.turn(req) : undefined;
+    const start = agent ? undefined : connection !== undefined ? jobs.tagCheck(USER, connection) : owed ? jobs.owe(req.scope, ask) : jobs.start(req.scope, ask);
     await pruning.opened;
     const close = s.harness.close().then(() => order.push("closed"));
     try {
@@ -366,8 +384,80 @@ describe("releasing a job as the harness closes", () => {
       write.open();
       await close;
     }
-    const job = jobOf(await start);
+    await turn;
+    const kept = await s.env.store.jobs.list({ user: USER }, {});
+    expect(kept.jobs).toHaveLength(1);
+    const job = kept.jobs[0]!;
     expect(job.state).toBe("queued");
+    expect(job.owed === true).toBe(owed);
+    expect(job.startedBy === "user").toBe(!agent);
+    if (start !== undefined) expect(jobOf(await start)).toMatchObject({ id: job.id, state: "queued" });
+    expect(order).toEqual(["queued", "closed"]);
+    expect(s.harness.kept().find((row) => row.name === "Jobs held in memory")?.count).toBe(0);
+    expect(s.model.requests).toHaveLength(agent ? 1 : 0);
+    await finishesOnRestart(s, job.id, connection);
+  });
+
+  test.each(["again", "carryOn", "resume"])("close includes a %s press still reading the job, even when another start fails", async (entry) => {
+    const read = gate();
+    const fail = gate();
+    const failure = new Error("Fixture: could not read the earlier job.");
+    const order: string[] = [];
+    const s = (open = await stage({
+      durable: true,
+      files: { ".agents/keeper.md": standing },
+      answers: [],
+      around: (env) => ({
+        ...env,
+        store: {
+          ...env.store,
+          jobs: {
+            ...env.store.jobs,
+            get: async (scope, id) => {
+              if (id === "broken") {
+                await fail.opened;
+                throw failure;
+              }
+              await read.opened;
+              return env.store.jobs.get(scope, id);
+            },
+            set: async (scope, job) => {
+              await env.store.jobs.set(scope, job);
+              order.push(job.state);
+            },
+          },
+        },
+      }),
+    }));
+    const earlier: JobView = {
+      id: "earlier", agent: "keeper", brief: BRIEF, key: "keeper",
+      scope: { user: USER, chat: "lighthouse", session: "job-session-kept" },
+      startedBy: "user", started: s.clock.now(),
+      usage: { calls: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 5 },
+      ...(entry === "carryOn" ? { state: "done", limit: { limit: "calls", per: "job", max: 1, value: 1 } } : { state: "interrupted" }),
+    };
+    await s.env.store.jobs.set({ user: USER }, earlier);
+    const { jobs } = s.harness;
+    await jobs.list({ user: USER });
+    const broken = jobs.again(USER, "broken").catch((error: unknown) => error);
+    const press = entry === "again" ? jobs.again(USER, earlier.id) : entry === "carryOn" ? jobs.carryOn(USER, earlier.id, { calls: 2 }) : jobs.resume(USER, earlier.id);
+    const close = s.harness.close().then(() => order.push("closed"));
+    try {
+      await expect(jobs.owe(request("t1").scope, { agent: "keeper", brief: BRIEF })).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.owe" });
+      await expect(jobs.tagCheck(USER, "absent")).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.tagCheck" });
+      fail.open();
+      expect(await broken).toBe(failure);
+      await s.clock.idle();
+      expect(order).toEqual([]);
+    } finally {
+      fail.open();
+      read.open();
+      await close;
+    }
+    const job = jobOf(await press);
+    expect(job.state).toBe("queued");
+    if (entry === "again") expect(job.repeats).toBe(earlier.id);
+    else expect(job.id).toBe(earlier.id);
     expect(order).toEqual(["queued", "closed"]);
     expect(s.harness.kept().find((row) => row.name === "Jobs held in memory")?.count).toBe(0);
     expect(s.model.requests).toHaveLength(0);

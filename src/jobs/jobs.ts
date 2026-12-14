@@ -18,12 +18,14 @@
 // over all of his jobs (kept in the store, so a restart keeps them), one waiting job held, a job
 // started again, and the answer to a job that asks. A job whose start named an ask point is held,
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
-// until he answers.
+// until he answers. Pi durable drains work submitted to it, but a job can still be reading the
+// host's files or pruning its store before there is any such work. Close waits for those starts too.
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, OwedStart, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import type { SayAnswer, SessionKey } from "../standing/api";
 import { givenFor, loadGuidance, permittedNames, purposeFields, startPermission } from "../files";
 import type { Fields, LinesPart } from "../files/api";
+import { HarnessClosed } from "../harness/closed";
 import { lines } from "../harness/means";
 import { type ConnectionCounts, jobCountsFor, readSettings, type Settings } from "../harness/settings";
 import type { JobCount } from "../harness/usage";
@@ -134,6 +136,8 @@ export class Jobs implements JobsApi, JobsWork {
   readonly #live = new Map<string, Live>();
   /** The jobs waiting for a place, oldest first. */
   readonly #queue: Live[] = [];
+  /** Starts that can still add to the queue, including presses still looking up an earlier job. */
+  readonly #admissions = new Set<Promise<unknown>>();
   /** What is being kept and told, until it settles. */
   readonly #pending = new Set<Promise<unknown>>();
   /** Each job's latest write to the store, so its writes land in the order its state changed. */
@@ -160,6 +164,17 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /**
+   * Keep the start's own promise, never the job's end or the answer an agent may wait for.
+   * Only close waits here: an agent waits on #building for the owner's starts, never on itself.
+   */
+  #admit<T>(start: Promise<T>): Promise<T> {
+    this.#admissions.add(start);
+    const settled = () => this.#admissions.delete(start);
+    void start.then(settled, settled);
+    return start;
+  }
+
+  /**
    * `job_start`: a job tied to the caller's turn, in a session of its own, counted among the jobs of
    * the caller's run (`run`), and for a caller that is a job's agent, against that job's run too; the
    * answer says what became of it, and names what its agent was not given. A call that names an
@@ -167,7 +182,13 @@ export class Jobs implements JobsApi, JobsWork {
    * agent, brief, attachments and limits where the call gives none of its own: through this same
    * path, so an agent's limits hold, and never the owner's start again, which only his presses call.
    */
-  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
+  startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
+    // Agent calls do not pass through the host's gate.
+    if (this.#closed) return Promise.reject(new HarnessClosed("jobs.start", ""));
+    return this.#admit(this.#startFor(call, ctx, run, startedIn));
+  }
+
+  async #startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
     const { scope } = ctx;
     // Its place among the run's jobs is taken before anything is awaited, so the calls of one step
     // cannot pass the limit together; a call that starts nothing gives it back.
@@ -322,7 +343,12 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /** Begins work owed on a standing session for an agent's `say` with `for: "owed"` (`4.45 (c)`). */
-  async oweFor(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }> {
+  oweFor(call: Parameters<NonNullable<JobsWork["oweFor"]>>[0], ctx: ToolCtx) {
+    if (this.#closed) return Promise.reject(new HarnessClosed("jobs.owe", ""));
+    return this.#admit(this.#oweFor(call, ctx));
+  }
+
+  async #oweFor(call: { to: SessionKey; plays?: string; text: string; attach: string[]; leave?: string[]; wait?: boolean }, ctx: ToolCtx): Promise<{ became: "woken" | "inbox"; item: string; waitDone?: Promise<SayAnswer> } | { error: string }> {
     const { scope } = ctx;
     if (scope.chat === undefined) return { error: "Work owed requires a chat." };
     const sep = call.to.indexOf(":");
@@ -420,7 +446,11 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /** The user starts a job, tied to no turn: of the scope's chat, or of none where it names only him (C-23). The limits of his start stand in place of the settings' for it. The job, or why none could be started. */
-  async start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
+  start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
+    return this.#admit(this.#start(scope, start));
+  }
+
+  async #start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
     const bad = badLimit(start.limits);
     if (bad !== undefined) return bad;
     const call = {
@@ -436,7 +466,11 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /** Begins a piece of a standing session as work owed, tied to `scope.turn` (`4.45 (c)`). */
-  async owe(scope: Scope, start: OwedStart): Promise<JobView | JobRefusal> {
+  owe(scope: Scope, start: OwedStart): Promise<JobView | JobRefusal> {
+    return this.#admit(this.#owe(scope, start));
+  }
+
+  async #owe(scope: Scope, start: OwedStart): Promise<JobView | JobRefusal> {
     const bad = badLimit(start.limits);
     if (bad !== undefined) return bad;
     const standing = this.#core.standing;
@@ -576,12 +610,16 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /** Starts an interrupted, failed or cancelled job again, as a new job with its agent, brief, attachments and limits, that names the one it repeats. */
-  async again(user: string, id: string): Promise<JobView | JobRefusal> {
+  again(user: string, id: string): Promise<JobView | JobRefusal> {
+    return this.#admit(this.#againFrom(user, id));
+  }
+
+  async #againFrom(user: string, id: string): Promise<JobView | JobRefusal> {
     const old = await this.get(user, id);
     if (old === undefined) return { refused: "no-job", id };
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
     // A tag check is started again as a check of the same connection, all its turns played afresh.
-    if (old.check !== undefined) return this.tagCheck(user, old.check.connection);
+    if (old.check !== undefined) return this.#tagCheck(user, old.check.connection);
     const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}), ...(old.startedIn !== undefined ? { startedIn: old.startedIn } : {}) });
     return this.#started(begun, old.agent);
   }
@@ -591,7 +629,11 @@ export class Jobs implements JobsApi, JobsWork {
    * all his jobs') goes on from its own session where it stood, with more of each limit named added to
    * what it had; its agent is told it was given more (`.prompts/jobs.md` `carried_on`).
    */
-  async carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal> {
+  carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal> {
+    return this.#admit(this.#carryOn(user, id, more));
+  }
+
+  async #carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal> {
     const bad = badLimit(more);
     if (bad !== undefined) return bad;
     const old = await this.get(user, id);
@@ -608,7 +650,11 @@ export class Jobs implements JobsApi, JobsWork {
    * owner's options changed (`resumed_after`), its first agent on the connection, model and effort
    * they name, its work cut back to the point they name, with more of the limits they name.
    */
-  async resume(user: string, id: string, options: JobResumeOptions = {}): Promise<JobView | JobRefusal> {
+  resume(user: string, id: string, options?: JobResumeOptions): Promise<JobView | JobRefusal> {
+    return this.#admit(this.#resume(user, id, options));
+  }
+
+  async #resume(user: string, id: string, options: JobResumeOptions = {}): Promise<JobView | JobRefusal> {
     const old = await this.get(user, id);
     if (old === undefined) return { refused: "no-job", id };
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
@@ -714,7 +760,11 @@ export class Jobs implements JobsApi, JobsWork {
    * turns of `.prompts/tag-check.md` on it, held to his switches, counted in his day and waiting for a
    * place as any job he starts, which keeps its record and sets the connection's form at its end.
    */
-  async tagCheck(user: string, connection: string): Promise<JobView | JobRefusal> {
+  tagCheck(user: string, connection: string): Promise<JobView | JobRefusal> {
+    return this.#admit(this.#tagCheck(user, connection));
+  }
+
+  async #tagCheck(user: string, connection: string): Promise<JobView | JobRefusal> {
     const core = this.#core;
     if (!this.#recoveredDone.has(user)) await this.#recovery(user);
     if (this.#switchesOf(user).off) return { refused: "off" };
@@ -777,9 +827,9 @@ export class Jobs implements JobsApi, JobsWork {
       if (view.state === "running" || view.state === "asking") this.#core.hub.holds.add(view.id, "all");
     }
     await Promise.allSettled([...this.#recovered.values()]);
-    // An owner's start already under way can still join the queue. Let it do so before taking
-    // stock of the jobs to leave for restart. #next cannot run it, and its writes settle below.
-    for (const building of this.#building.values()) await Promise.allSettled(building);
+    // Starts admitted before close can still join the queue. Take stock only once they have
+    // settled. #next cannot run them, and their writes settle below.
+    if (this.#admissions.size > 0) await Promise.allSettled(this.#admissions);
     await Promise.all([...this.#live.values()].map((live) => this.#closing(live)));
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
   }

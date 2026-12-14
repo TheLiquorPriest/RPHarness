@@ -771,12 +771,15 @@ export class Jobs implements JobsApi, JobsWork {
   async close(): Promise<void> {
     // Nothing a restart cut off is taken up from now: a list or a read answers from the store.
     this.#closed = true;
-    // A press just before close may already have woken a runner. Hold its next request while other
-    // users' recoveries settle. This hold is local: no owner's switch or pause is written for it.
+    // A press just before close may wake a runner, even by answering its question. Hold its next
+    // request locally until it is parked: no owner's switch or pause is written for this hold.
     for (const { view } of this.#live.values()) {
-      if (view.state === "running") this.#core.hub.holds.add(view.id, "all");
+      if (view.state === "running" || view.state === "asking") this.#core.hub.holds.add(view.id, "all");
     }
     await Promise.allSettled([...this.#recovered.values()]);
+    // An owner's start already under way can still join the queue. Let it do so before taking
+    // stock of the jobs to leave for restart. #next cannot run it, and its writes settle below.
+    for (const building of this.#building.values()) await Promise.allSettled(building);
     await Promise.all([...this.#live.values()].map((live) => this.#closing(live)));
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
   }

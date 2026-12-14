@@ -851,11 +851,26 @@ export class Jobs implements JobsApi, JobsWork {
   /**
    * For a job an agent of another job started (its `by` names that job): that job's limits while its
    * run is under way, asked at each count, whichever run of it that is, after a restart or the owner's
-   * carrying either on as much as before (`JobAsk.over`). Nothing for any other job.
+   * carrying either on as much as before (`JobAsk.over`). For a new start only, keep the starting
+   * run's call count and ceiling for the first check: the run can end while the child waits for a
+   * place or while its first request is being made ready. Never charge a run that ended.
    */
-  #starterOf(by: AgentRef | "user" | undefined): Pick<JobAsk, "over"> {
+  #starterOf(by: AgentRef | "user" | undefined, starting = false): Pick<JobAsk, "over"> {
     const starter = by === undefined || by === "user" ? undefined : by.job;
-    return starter === undefined ? {} : { over: () => this.#live.get(starter)?.prepared.bound?.() };
+    if (starter === undefined) return {};
+    const live = () => this.#live.get(starter)?.prepared.bound?.();
+    const run = starting ? this.#live.get(starter)?.prepared : undefined;
+    if (run?.callLimit === undefined) return { over: live };
+    const calls = run.callLimit;
+    const counted = run.limits.used;
+    let exhausted: Budget | undefined;
+    return {
+      over: (made) => {
+        const current = live();
+        if (current !== undefined || made !== 0 || counted.calls < calls) return current;
+        return (exhausted ??= new Budget("job", { calls }, undefined, { spent: () => counted }));
+      },
+    };
   }
 
   /**
@@ -875,7 +890,7 @@ export class Jobs implements JobsApi, JobsWork {
       if (this.#switchesOf(scope.user).off) return { refusal: { refused: "off" } };
       const id = ask.id ?? core.ids();
       const spend = await core.usage.spend(scope.user);
-      const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by) });
+      const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by, ask.owed !== true) });
       if (!("run" in prepared)) return prepared;
       const own = jobCountsFor(prepared.settings, prepared.connection);
       const hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own));

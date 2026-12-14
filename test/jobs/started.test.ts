@@ -2,7 +2,8 @@
 // under way, so a chain of jobs spends no more than the first one may: after a restart that cut
 // both off and both went on, the starter first or the started job first, and after the owner
 // carried the started job on while its starter ran. While the starter's run is not under way the
-// started job's calls count into none of it. Every name and text is invented.
+// started job's calls count into none of it, but a new job still checks its starter's allowance
+// before its first call. Every name and text is invented.
 import { expect, test } from "bun:test";
 import type { JobLimits, JobView } from "../../src/contract";
 import { type Answer, type Gate, gate, type RecordedRequest } from "../../src/testing/rig";
@@ -16,7 +17,7 @@ function def(name: string, tools: string): string {
 const FILES = { ".agents/scout.md": def("scout", "job_start"), ".agents/mapper.md": def("mapper", "lamp_check, chart") };
 const SCOPE = request("t1").scope;
 const OVER: Partial<Record<JobView["state"], true>> = { done: true, failed: true, cancelled: true, "off-path": true, interrupted: true };
-const START: Answer = { pieces: [{ call: "job_start", args: { agent: "mapper", brief: "Fixture brief: map the shore." } as never, id: "s-1" }] };
+const START = { pieces: [{ call: "job_start", args: { agent: "mapper", brief: "Fixture brief: map the shore." } as never, id: "s-1" }] } satisfies Answer;
 
 const call = (tool: string, id: string): Answer => ({ pieces: [{ call: tool, args: {} as never, id }] });
 const words = (text: string): Answer => ({ pieces: [{ text }] });
@@ -77,6 +78,61 @@ async function mapperOf(s: Stage, scout: string): Promise<string> {
 }
 
 const mapperAsked = (asked: readonly RecordedRequest[]): number => asked.filter((r) => whose(r).includes("Fixture mapper:")).length;
+
+for (const { active, calls, spent } of [
+  { active: false, calls: 1, spent: 1 },
+  { active: false, calls: 2, spent: 2 },
+  { active: false, calls: 3, spent: 2 },
+  { active: true, calls: 1, spent: 1 },
+  { active: true, calls: 2, spent: 1 },
+]) {
+  test(`the mapper's first call when the scout ${active ? "is still working" : "finished first"} and has spent ${spent} of ${calls} calls`, async () => {
+    // One place keeps the mapper queued until the scout ends. With two, a tool of the very
+    // answer that started the mapper holds the scout until the mapper ends, even at its limit.
+    const charted = gate();
+    const asked: RecordedRequest[] = [];
+    const s = await stage({
+      durable: true,
+      config: `jobs:\n  atOnce: ${active ? 2 : 1}\n`,
+      files: { ...FILES, ".agents/scout.md": def("scout", "job_start, chart") },
+      tools: tools(charted.opened),
+      answers: by({
+        scout: active ? [{ pieces: [...START.pieces, { call: "chart", args: {} as never, id: "s-2" }] }] : [START, words("Fixture scout: finished.")],
+        mapper: [words("Fixture mapper: mapped.")],
+      }, asked),
+    });
+    const scout = await scoutStarted(s, { calls });
+    try {
+      await s.trace.seen(() => s.trace.of("job").some(({ event }) => event.job.agent === "mapper" && event.job.state === "done"));
+      const mapper = await mapperOf(s, scout);
+      const jobs = s.trace.of("job").map(({ event }) => event.job);
+      const queued = jobs.findIndex((job) => job.id === mapper && job.state === "queued");
+      const began = jobs.findIndex((job) => job.id === mapper && job.state === "running");
+      const ended = jobs.findIndex((job) => job.id === scout && job.state === "done");
+      expect(queued).toBeGreaterThanOrEqual(0);
+      expect(began).toBeGreaterThan(queued);
+      if (active) {
+        expect(ended).toBe(-1);
+        expect(await s.harness.jobs.get(USER, scout)).toMatchObject({ state: "running" });
+      } else {
+        expect(ended).toBeGreaterThan(queued);
+        expect(ended).toBeLessThan(began);
+      }
+      const child = await s.harness.jobs.get(USER, mapper);
+      if (spent === calls) {
+        expect(mapperAsked(asked)).toBe(0);
+        expect(child).toMatchObject({ usage: { calls: 0 }, limit: { limit: "calls", per: "job", max: calls, value: spent } });
+      } else {
+        expect(mapperAsked(asked)).toBe(1);
+        expect(child).toMatchObject({ usage: { calls: 1 }, report: "Fixture mapper: mapped." });
+      }
+    } finally {
+      charted.open();
+    }
+    await over(s, scout);
+    expect(await s.harness.jobs.get(USER, scout)).toMatchObject({ usage: { calls: spent }, counted: { calls: active ? calls : spent } });
+  });
+}
 
 test("a job its agent started, both cut off by a restart and both gone on with, the starter first: the started job's calls count into the starter's limits again, and it stops at them", async () => {
   const charted = gate();

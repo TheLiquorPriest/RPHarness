@@ -126,9 +126,10 @@ export interface JobAsk {
    * (`PreparedJob.bound`), asked at each count and each check, whichever run of it that is (one gone
    * on with after a restart, or carried on by the owner), so a chain of jobs spends no more than the
    * first one may. Its calls and tokens count against them too; while that run is not under way they
-   * count into none of it.
+   * count into none of it. Until the new job has made a call (`made`), its starter's spent call
+   * allowance still holds the first request even if that run has ended.
    */
-  over?: () => Budget | undefined;
+  over?: (made: number) => Budget | undefined;
   /** What the user's agents have spent in the last 24 hours, every agent's and his jobs' alone, as it stands each time it is asked: the daily caps this job's calls are held to. */
   spend: DaySpend;
   /** Limits of its own from the start. The owner's own start (none names an agent) gives his word for this job: each stands in place of the settings', looser or tighter. An agent's start only makes each tighter than the settings', never looser. */
@@ -207,6 +208,8 @@ export interface PreparedJob {
   trace: RunTrace;
   /** Its limits: what its own agents spend counts here, with what the pieces its words woke spend while it runs and what the jobs its agents start spend (`JobAsk.over`); what it reports is its own agents' alone. */
   limits: Budget;
+  /** This run's ceiling on calls, for the first check of a job its agent starts (`JobAsk.over`). */
+  callLimit?: number;
   /** Its limits while its run is under way, what a job one of its agents started counts into (`JobAsk.over`); none while it is not. None: its agents start no job (a tag check). */
   bound?(): Budget | undefined;
   /** What all of the user's jobs have spent today, held to this job's `jobs.tokensPerDay`: a call of any of its agents past it is not made. */
@@ -490,7 +493,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             cachedWeight: settings.cachedWeight,
             // It holds limits alone: calls and tokens, never a cost, which its own agents' count (`usage`) reports.
             limits: true,
-            ...(ask.over !== undefined ? { under: ask.over } : {}),
+            ...(ask.over !== undefined ? { under: () => ask.over?.(bounds.used.calls) } : {}),
             ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}),
             ended: () => {
               if (!running) return;
@@ -544,7 +547,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     return core.usage.madeUp(scope.user, ask.id, own, past);
   };
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
-  const bounds = limits ?? budget;
+  const bounds: Budget = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
   /** The last runner of each agent of the job, by its id, kept after its work ended: what its documents hold for the job's run is read through it (`AgentRunner.todo`), and a classifier's spend on a question about what it wrote, answered after its work ended, is kept with its conversation. */
   const runners = new Map<string, AgentRunner>();
@@ -1117,6 +1120,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     agent: ref,
     trace,
     limits: bounds,
+    ...(calls !== undefined ? { callLimit: calls } : {}),
     day,
     missing: [...(first?.missing ?? [])],
     tell: (text, as) => first?.runner.tell(text, as) ?? false,

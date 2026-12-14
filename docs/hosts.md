@@ -399,16 +399,34 @@ seats.
   `until` & `signals`, `blocked`, and owned `conversations`). On `readOnly: true` when no database
   exists yet, emits `{ tasks: {} }`.
 - **`runRecords(user, target, options?)`** and **`turnRecords(scope, options?)`**: read complete
-  ordered `TraceRecord[]` (`at`, then `seq`) from the seat's Pi Durable record (`rph.trace-run`,
+  ordered `TraceRecord[]` from the seat's Pi Durable record (`rph.trace-run`,
   `rph.trace-turn`) in any process, including `durable.readOnly: true` after the writer closes.
   `turnRecords` returns every run belonging to or tagged with `scope.turn`. `traffic: true` (default)
-  returns full `call_ended` text/thinking/`toolCalls.args`, `tool_started.args`, and
+  returns full `call_ended` text/thinking/`thinkingSummary`/`toolCalls.args`, `tool_started.args`, and
   `tool_ended.result`; `traffic: false` returns lightweight records with empty traffic fields
   matching `TurnTrace.kept`.
 - **`watchTrace(filter, listener)`**: replays committed `TraceRecord`s matching `{ user, chat?,
   session?, turn?, run?, after? }` with `seq > (after?.[run] ?? 0)` in order, deduplicates cleanly
   against live `LiveHub` arrivals at the subscribe seam with zero drops or duplicates, and continues
   streaming live `event` and `delta` items under `LiveHub` backlog protection (`cut`).
+
+Keep the order delivered. `seq` counts within a run, not across runs. At the same `at`, runs
+recorded together keep the writer's order; where that order was not recorded, a tie between runs
+does not establish which happened first. Resume with the last `seq` of **each** `run`. After a
+restart give the chat or root session: a user-only watch knows only the seats the process knows.
+
+Identify a helper by `(run, agent.id)`, not its definition, and its caller by `parent.run`,
+`parent.agent` and `parent.call`. A helper's `agent_ended.status` is its own, not the caller's or
+its siblings'. `call_ended.text` is what that call wrote; `tool_ended.result` is what the caller
+got. Match `tool_started` and `tool_ended`, or `approval_asked` and `approval_answered`, by run,
+agent and `callId`. The tool and its arguments can name the operation or party waited on; measure
+from the start's `at` to the end's `at` or, while still open, to now on the same clock. A missing
+start, stripped argument, gap or silence is not evidence of an idle agent or a zero-length wait.
+
+Only `call_ended.thinkingSummary` carries a provider's explicit summary (Responses reasoning
+items' non-redacted `summary_text`). Older records, other providers, stripped traffic and calls
+without one may have none. Never substitute raw `thinking`, live deltas or replay data: they can
+contain private reasoning. A summary is not evidence of completion.
 
 ### What `LiveApi` and `TraceRecord` carry beyond raw Pi `ConversationView` and `TaskGraph`
 

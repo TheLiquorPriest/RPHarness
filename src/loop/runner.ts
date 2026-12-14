@@ -60,7 +60,7 @@ import { PlaceLine } from "./line";
 import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
-import type { Counting, ParentCall, RunTrace } from "./trace";
+import { type Counting, type ParentCall, type RunTrace, thinkingSummaryOf } from "./trace";
 import type { AgentLimits, AgentWork, AgentOutcome, BeforeCompactDecision, BeforeCompactInput, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopCompaction, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, HelperSubmit, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOpening, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, NetCompactPlan, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 import { sentOf } from "../durable/edits";
@@ -2549,12 +2549,14 @@ export class AgentRunner {
         stint.deferredResolved = undefined;
         stint.deferredFallback = undefined;
         const thinking = thinkingOf(message);
+        const thinkingSummary = thinkingSummaryOf(message);
         this.#emit(stint, {
           kind: "call_ended",
           call: this.#calls,
           model: message.model,
           text: textOf(message),
           ...(thinking !== "" ? { thinking } : {}),
+          ...(thinkingSummary !== undefined ? { thinkingSummary } : {}),
           toolCalls: message.content.flatMap((part, at) => {
             if (part.type !== "toolCall") return [];
             const began = stint.writing.get(at);

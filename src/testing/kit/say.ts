@@ -7,11 +7,39 @@
 // invented.
 
 import { expect } from "bun:test";
+import { HarnessClosed } from "../../helpers";
 import type { KitFactory } from "./context";
 import { caseNeeding, type KitGives, played, requestText, resultText } from "./play";
 import { calls, reply, says, words } from "./standing";
 
 export function sayCases(make: KitFactory, gives: KitGives): void {
+  caseNeeding(gives, [], "once close begins a turn is told closed, a job or a message that would start work is refused, and nothing runs", () =>
+    played(make, {}, async (play) => {
+      const { user, chat } = play.scope;
+      const { jobs, live, approvals } = play.harness;
+      const refused = async (entry: string, request: Promise<unknown>) => {
+        const error = await request.then(() => undefined, (cause: unknown) => cause);
+        expect(error).toBeInstanceOf(HarnessClosed);
+        expect(error).toMatchObject({ code: "harness_closed", entry });
+      };
+      const closing = play.harness.close();
+      await refused("jobs.start", jobs.start(play.scope, { agent: "kit-chief", brief: "Kit brief: count the boats." }));
+      await refused("live.tell", live.tell(user, chat, "@kit-gm", "Kit words: rule on the tide."));
+      expect(await play.turn("kit-play-1", "kit-chief")).toMatchObject({ status: "failed", released: false, error: { code: "closed" } });
+      expect(await approvals.answer(user, "bm90aGluZw", { go: true })).toEqual({ answered: false, why: "closed" });
+      expect(live.say(user, "kit-run", "Kit words: and now?")).toBe(false);
+      await closing;
+      await refused("jobs.owe", jobs.owe(play.scope, { agent: "kit-gm", brief: "Kit brief: check the count." }));
+      await refused("jobs.again", jobs.again(user, "kit-job"));
+      await refused("jobs.carryOn", jobs.carryOn(user, "kit-job", { tokens: 100 }));
+      await refused("jobs.resume", jobs.resume(user, "kit-job"));
+      await refused("jobs.answer", jobs.answer(user, "kit-job", { go: "on" }));
+      await refused("jobs.tagCheck", jobs.tagCheck(user, "kit-connection"));
+      expect(play.of("run_started")).toEqual([]);
+      expect(play.models["kit-chief"]!.requests).toHaveLength(0);
+    }),
+  );
+
   caseNeeding(gives, ["standing", "played"], "`@<definition>:<words>` reaches one session, keyed by the host's own id for the character, whether the words name the character or that id; `played` is told the definition", () => {
     // The host keeps its own ids: the character the seed's cast names, as the host's `played` finds it by name.
     let wren: { id: string; name: string } | undefined;

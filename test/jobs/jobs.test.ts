@@ -255,6 +255,26 @@ describe("a job an agent starts", () => {
 });
 
 describe("a job the player starts", () => {
+  test("its first agent's missing starter-window names are logged together at info; other misses still warn, and the record keeps both", async () => {
+    const given = ["briefing:lore-map", "file:notes/absent.md", "first:at-hand:call:bell", "window:ledger", "given:chart", "harbor:weather"];
+    const reader = `---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: [window]\ngiven:\n  - ${given.join("\n  - ")}\n---\nFixture reader: read the chart.\n`;
+    const s = (open = await stage({
+      files: { ".agents/reader.md": reader },
+      events: (events) => ({ ...events, attachments: async () => [{ name: "given:chart", text: "Fixture chart: seven bells." }] }),
+      answers: [{ pieces: [{ text: "Seven." }] }],
+    }));
+    const job = jobOf(await s.harness.jobs.start({ user: USER }, { agent: "reader", brief: BRIEF }));
+    await jobEnded(s, "done");
+
+    const logged = s.logged.filter(({ fields }) => fields?.job === job.id && (fields.names !== undefined || fields.missing !== undefined));
+    expect(logged.map(({ level, fields }) => [level, fields?.names ?? fields?.missing])).toEqual([
+      ["info", ["briefing:lore-map", "first:at-hand:call:bell"]],
+      ["warn", ["file:notes/absent.md", "window:ledger", "harbor:weather"]],
+    ]);
+    expect((await s.harness.jobs.get(USER, job.id))?.missing).toEqual(["briefing:lore-map", "file:notes/absent.md", "first:at-hand:call:bell", "window:ledger", "harbor:weather"]);
+    expect(s.model.requests[0]!.messages.map(textOf).join("\n")).toContain("Fixture chart: seven bells.");
+  });
+
   /** What the keeper writes, and a call that would need another call. */
   const ONE_MORE: Reply = { pieces: [{ text: "Counted three so far." }, { call: "todo", args: { items: [{ text: "count the rest" }] } }] };
 

@@ -25,7 +25,7 @@ import { type DaySpend, emitDeadTrace, storedUsage, type UsageBook } from "../ha
 import { windowOverFacts, Windows } from "../harness/window";
 import type { External } from "../external";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
-import { joined } from "../agents/attachments";
+import { joined, ofStartersWindow } from "../agents/attachments";
 import type { CallsThrough, RunCall } from "../loop/types";
 import { addUsage } from "../loop/budget";
 import { keySegment } from "../keys";
@@ -1093,7 +1093,17 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     rawBound !== undefined && typeof rawBound.group === "string" && rawBound.group.trim() !== "" && Number.isInteger(rawBound.atOnce) && rawBound.atOnce > 0
       ? { group: rawBound.group.trim(), atOnce: rawBound.atOnce }
       : undefined;
-  if (first !== undefined && first.missing.length > 0) env.log.warn("A job's agent was not given what nobody could find.", { job: ask.id, agent: first.ref.id, missing: first.missing });
+  if (first !== undefined && first.missing.length > 0) {
+    // A job runs in a team of its own. Only the host can supply a view of the starter's window there.
+    const names: string[] = [];
+    const missing: string[] = [];
+    for (const ref of first.missing) {
+      if (ask.talk === undefined && ofStartersWindow(ref)) names.push(ref);
+      else missing.push(ref);
+    }
+    if (names.length > 0) env.log.info("A job's first agent has no starting agent's window, and the host did not give it these names.", { job: ask.id, agent: first.ref.id, names });
+    if (missing.length > 0) env.log.warn("A job's agent was not given what nobody could find.", { job: ask.id, agent: first.ref.id, missing });
+  }
   // The job itself speaks to a session that stands for it, as a one-off speaker: never as that session.
   const ref = first?.ref ?? asJob;
   /** The lines its report ends with for what was not handed over with the brief said to a session. */

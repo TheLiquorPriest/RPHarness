@@ -591,6 +591,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   });
   hub.connect({
     standing,
+    closing: () => closing,
     // A run listed in a database no seat of this process has open waits to be taken up.
     waiting: async (user, chat) => (await seats.records?.waiting(user, chat, (owner) => seats.opened(owner))) ?? [],
     holdsChanged: async (user, at) => seats.records?.holdsChanged({ user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: "standing" in at ? (records?.sessionOf(at.standing) ?? at.standing) : at.session }),

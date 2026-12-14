@@ -187,6 +187,11 @@ function kindOf(ref: string): Kind {
   return { kind: "host" };
 }
 
+/** Names the starting agent's own window, not a shared window (`window:<name>`). */
+export function ofStartersWindow(ref: string): boolean {
+  return kindOf(marksOff(ref)).kind === "window";
+}
+
 /**
  * A shared window, or one part of it, by what follows `window:`, as `reader` may read it. A window's
  * name may hold `/` and a part's never does, so a path with `/` is first the window before its last

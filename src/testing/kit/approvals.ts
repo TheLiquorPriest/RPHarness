@@ -28,11 +28,13 @@ export function approvalCases(make: KitFactory, gives: KitGives): void {
       await play.seen((r) => r.event.kind === "approval_asked");
       const [ask] = play.questions.asked;
       expect(ask).toMatchObject({ tool: gives.approvals!.tool.name, lane: gives.approvals!.tool.lane, args: gives.approvals!.tool.args });
+      expect(play.of("approval_asked").map((r) => r.event.question)).toEqual([ask!.id]);
       expect(await play.host.env.approvals!.asked(play.scope, ask!)).toBeUndefined();
       expect(await play.harness.approvals.answer(play.scope.user, ask!.id, { go: true })).toEqual({ answered: true });
       expect((await turn).status).toBe("released");
       const ended = play.of("tool_ended").find((r) => r.event.tool === gives.approvals!.tool.name);
       expect(ended?.event.refused).toBeUndefined();
+      expect(play.of("approval_answered").map((r) => r.event.question)).toEqual([ask!.id]);
       expect(play.questions.settled).toEqual([[ask!.id, { answered: { go: true } }]]);
       expect((await play.harness.approvals.answer(play.scope.user, ask!.id, { go: true })).answered).toBe(false);
       expect(await play.harness.approvals.answer(play.scope.user, "bm90aGluZw", { go: true })).toEqual({ answered: false, why: "unknown" });
@@ -67,6 +69,8 @@ export function approvalCases(make: KitFactory, gives: KitGives): void {
       await play.seen((r) => r.event.kind === "job" && r.event.job.state === "done");
       // Whenever the host was told it, before his word or after, it was the one question.
       expect(new Set(play.questions.asked.map((one) => one.id))).toEqual(new Set([ask!.id]));
+      expect(play.of("approval_asked").map((r) => r.event.question)).toEqual(play.questions.asked.map((one) => one.id));
+      expect(play.of("approval_answered").map((r) => r.event.question)).toEqual([ask!.id]);
       expect(play.of("tool_ended").find((r) => r.event.tool === gives.approvals!.tool.name)?.event.refused).toBeUndefined();
     }),
   );

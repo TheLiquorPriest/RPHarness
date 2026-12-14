@@ -130,14 +130,14 @@ describe("before a tool runs, in Pi's beforeTool", () => {
 
     const turn = s.turn(request("t1", { lead: "lead" }));
     // He is asked about both, the found call as itself, while his answer to the first is still to come.
-    await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-1");
-    await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "u-1");
+    await s.trace.seen((record) => record.event.kind === "approval_asked");
+    expect(port.questions.toSorted()).toEqual(["ledger_open:u-1", "ledger_open:w-1"]);
     answered.open();
     expect((await turn).outcome.status).toBe("released");
 
     const lines = await notices(s);
     const declined = lines.line("declined", { tool: "ledger_open", reason: "Not tonight." }) ?? "";
-    expect(port.questions.toSorted()).toEqual(["ledger_open:u-1", "ledger_open:w-1"]);
+    expect(s.trace.of("approval_asked").map((record) => record.event.callId).sort()).toEqual(["u-1", "w-1"]);
     expect(ran).toEqual([]);
     expect([answerTo(s, "w-1"), answerTo(s, "u-1")]).toEqual([declined, declined]);
     expect(s.trace.of("tool_started").map((record) => [record.event.callId, record.event.tool, record.event.via])).toEqual([

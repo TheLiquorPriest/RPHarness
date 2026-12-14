@@ -20,11 +20,12 @@ const HOOKS_ON: SwitchesPort = { state: async (_user, thing) => (thing.kind === 
 const REPLY = { pieces: [{ text: "<reply>The ledger is open.</reply>" }] };
 
 /** The player's word on the ledger's lane: asked, and `answer` (yes where none is given), once `held` lets him answer. */
-function confirms(order: string[], answer: ApprovalAnswer = { go: true }, held?: Promise<void>): ApprovalsPort {
+function confirms(order: string[], answer: ApprovalAnswer = { go: true }, held?: Promise<void>, both?: () => void): ApprovalsPort {
   return {
     permission: async (_scope, lane) => (lane === "ledger" ? "confirm" : "auto"),
     asked: async (_scope, ask): Promise<ApprovalAnswer> => {
       order.push(ask.callId === "w-1" ? "asked" : `asked:${ask.callId}`);
+      if (order.length === 2) both?.();
       await held;
       return answer;
     },
@@ -96,16 +97,17 @@ test("the calls of one answer past its agent's count of them are answered in the
 test("two writes of one answer that both wait on the player, of a tool its host says may run beside the others: he is asked about both before he answers either, and on his no neither runs, each answered so", async () => {
   const ran: string[] = [];
   const order: string[] = [];
+  const both = gate();
   const answered = gate();
   const s = await stage({
     files: { ".agents/lead.md": LEAD },
-    approvals: confirms(order, { go: false, reason: "Not tonight." }, answered.opened),
+    approvals: confirms(order, { go: false, reason: "Not tonight." }, answered.opened, () => both.open()),
     tools: ledger(ran, true),
     answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }, { call: "ledger_write", args: { holder: "Okoro" }, id: "w-2" }] }, REPLY],
   });
   const turn = s.turn(request("t1", { lead: "lead" }));
-  await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-1");
-  await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-2");
+  await both.opened;
+  expect(s.trace.of("approval_asked")).toEqual([]);
   expect(s.trace.of("approval_answered")).toEqual([]);
   answered.open();
   expect((await turn).outcome.status).toBe("released");
@@ -121,16 +123,17 @@ test("two writes of one answer that both wait on the player, of a tool its host 
 test("two writes of one answer that both wait on the player, of a tool that says nothing of running beside others: he is asked about both at once, and they take effect in the answer's order", async () => {
   const ran: string[] = [];
   const order: string[] = [];
+  const both = gate();
   const answered = gate();
   const s = await stage({
     files: { ".agents/lead.md": LEAD },
-    approvals: confirms(order, { go: true }, answered.opened),
+    approvals: confirms(order, { go: true }, answered.opened, () => both.open()),
     tools: ledger(ran),
     answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }, { call: "ledger_write", args: { holder: "Okoro" }, id: "w-2" }] }, REPLY],
   });
   const turn = s.turn(request("t1", { lead: "lead" }));
-  await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-1");
-  await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-2");
+  await both.opened;
+  expect(s.trace.of("approval_asked")).toEqual([]);
   expect(ran).toEqual([]);
   answered.open();
   expect((await turn).outcome.status).toBe("released");

@@ -68,6 +68,7 @@ test("a talk runs the agent in its thread: its answer streams to the sink, a mes
   expect(after).toContain("Fixture: was the lamp lit last night?");
   expect(after).toContain("Yes, the keeper wrote it down.");
   expect(after).toContain("Fixture: how many nights?");
+  expect(s.trace.of("resumed").filter((r) => "run" in r.event && r.event.run === "talk")).toEqual([]);
 });
 
 test("a host with no place for databases has no talk", async () => {

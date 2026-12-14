@@ -335,14 +335,14 @@ export interface WatchesApi {
   watchTaskGraph(target: WatchSeatTarget, listener: (graph: TaskGraphSnapshot) => unknown): Promise<WatchSubscription>;
 
   /**
-   * Returns all durable `TraceRecord`s for a run, in order (`at`, then `seq`), in any process
+   * Returns all durable `TraceRecord`s for a run in `seq` order even if the clock goes back, in any process
    * (including `durable.readOnly: true` after the writer has closed).
    */
   runRecords(user: string, target: { chat?: string; session?: string; run: string }, options?: TraceReadOptions): Promise<TraceRecord[]>;
 
   /**
-   * Returns all durable `TraceRecord`s for every run belonging to or tagged with `scope.turn`, ordered
-   * by `at` then `seq`, in any process (including `durable.readOnly: true`).
+   * Returns all durable `TraceRecord`s for every run belonging to or tagged with `scope.turn`, in
+   * run-local sequence and recorded writer order, in any process (including `durable.readOnly: true`).
    */
   turnRecords(scope: { user: string; chat: string; session?: string; turn: string }, options?: TraceReadOptions): Promise<TraceRecord[]>;
 

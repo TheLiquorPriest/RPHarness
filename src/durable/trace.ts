@@ -174,22 +174,49 @@ interface OrderedRecord {
   order?: number;
 }
 
-function sortRecords(records: TraceRecord[]): TraceRecord[] {
-  return records.sort((a, b) => a.at - b.at || a.seq - b.seq);
-}
-
 function sortOrdered(items: OrderedRecord[]): TraceRecord[] {
-  return items
-    .sort((a, b) => {
-      if (a.record.at !== b.record.at) return a.record.at - b.record.at;
-      if (a.record.run === b.record.run) return a.record.seq - b.record.seq;
-      if (a.epoch !== undefined && a.epoch === b.epoch && a.order !== undefined && b.order !== undefined) {
-        return a.order - b.order;
-      }
-      if (a.runOrder !== b.runOrder) return a.runOrder - b.runOrder;
-      return a.record.seq - b.record.seq;
-    })
-    .map((item) => item.record);
+  // `at` can go backwards. Mixing it pairwise with writer order is not transitive and can put a
+  // high seq before a low one, which makes a watch discard the latter as already seen. Keep each
+  // writer's stream intact; legacy records without a writer have only their own run's sequence.
+  if (items.every((item) => item.runOrder === items[0]!.runOrder)) return items.map((item) => item.record).sort((a, b) => a.seq - b.seq);
+  if (items.every((item) => item.epoch !== undefined && item.epoch === items[0]!.epoch)) return items.sort((a, b) => a.order! - b.order!).map((item) => item.record);
+
+  // Different writers have no common counter. Use the clock only between independent streams:
+  // an earlier page of the same run, or the run a talk demonstrably resumed, must come first.
+  type Stream = { items: OrderedRecord[]; before: Set<Stream>; resumed: string[] };
+  const streams = new Map<string | number, Stream>();
+  const last = new Map<string, Stream>();
+  for (const item of items) {
+    const key = item.epoch ?? item.runOrder;
+    let stream = streams.get(key);
+    if (stream === undefined) {
+      stream = { items: [], before: new Set(), resumed: [] };
+      streams.set(key, stream);
+    }
+    stream.items.push(item);
+    const { run, event } = item.record;
+    const prior = last.get(run);
+    if (prior !== undefined && prior !== stream) stream.before.add(prior);
+    last.set(run, stream);
+    if (event.kind === "resumed" && "previousRun" in event && event.previousRun !== undefined) stream.resumed.push(event.previousRun);
+  }
+  for (const stream of streams.values()) {
+    stream.items.sort((a, b) => (a.order ?? a.record.seq) - (b.order ?? b.record.seq));
+    for (const run of stream.resumed) {
+      const prior = last.get(run);
+      if (prior !== undefined) stream.before.add(prior);
+    }
+  }
+  const records: TraceRecord[] = [];
+  const emit = (stream: Stream): void => {
+    if (!stream.items.length) return;
+    const batch = stream.items;
+    stream.items = [];
+    for (const prior of stream.before) emit(prior);
+    for (const item of batch) records.push(item.record);
+  };
+  for (const stream of [...streams.values()].sort((a, b) => a.items[0]!.record.at - b.items[0]!.record.at)) emit(stream);
+  return records;
 }
 
 function pushOrderedList(records: readonly TraceRecord[], orders: readonly [string, number][] | undefined, runOrder: number, into: OrderedRecord[], filter?: (record: TraceRecord) => boolean): void {
@@ -431,7 +458,7 @@ export class TraceRecorder {
     }
   }
 
-  /** Reads committed `TraceRecord`s for `target.run` (optionally from sequence `options.from` inclusive), ordered by `at` then `seq`. */
+  /** Reads committed `TraceRecord`s for `target.run` (optionally from sequence `options.from` inclusive) in sequence order. */
   async readRun(user: string, target: { chat?: string; session?: string; run: string }, options?: { traffic?: boolean; from?: number }): Promise<TraceRecord[]> {
     const owner = await this.#resolveOwner(user, target);
     if (owner === undefined) return [];
@@ -443,13 +470,13 @@ export class TraceRecorder {
       if (doc === undefined || doc.scope?.user !== user) return [];
       const items: OrderedRecord[] = [];
       await readRunChunksInto(held.seat, target.run, doc, 0, items, options?.from !== undefined ? { minSeq: options.from } : undefined);
-      return applyTraffic(sortRecords(items.map((item) => item.record)), options?.traffic !== false);
+      return applyTraffic(items.map((item) => item.record).sort((a, b) => a.seq - b.seq), options?.traffic !== false);
     } finally {
       held.release();
     }
   }
 
-  /** Reads all committed `TraceRecord`s for every run belonging to or tagged with `scope.turn`, ordered by `at` then `seq`. */
+  /** Reads all committed `TraceRecord`s for every run belonging to or tagged with `scope.turn` in recorded writer order. */
   async readTurn(scope: { user: string; chat: string; session?: string; turn: string }, options?: { traffic?: boolean }): Promise<TraceRecord[]> {
     const owner: SeatOwner = { user: scope.user, chat: scope.chat, session: scope.session ?? "" };
     await this.flush(owner);

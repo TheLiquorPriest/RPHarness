@@ -285,11 +285,9 @@ export class TurnGate implements ToolGate {
   }
 
   /**
-   * The user's word on a call's lane set to Confirm, under `key`. Asked once (`approval_asked`): where
-   * the host answers itself, its answer stands and nothing is kept; else the question is kept in the
-   * call's task, and the call waits on its key. At each pass after, the word given on the key, where it
-   * came (`approval_answered`, and the host told it is settled); where none came yet, the host is told
-   * the question again, by the same id, and the call waits again.
+   * The user's word on a call's lane set to Confirm, under `key`. Record each presentation once
+   * the host has taken it, including a re-telling after a restart. The call's task keeps the one
+   * question; its answer comes from the host at once or from the signal on a later pass.
    */
   async #word(approvals: ApprovalsPort, call: GateCall, lane: string, args: JsonValue, key: string): Promise<{ answer: ApprovalAnswer } | { wait: string }> {
     const d = this.#d;
@@ -300,10 +298,10 @@ export class TurnGate implements ToolGate {
       // Kept before the host is told it, so whatever ends the call from then on finds the question and takes it down.
       await pass?.keep(`${ASKED}:${key}`, { ask: ask as unknown as JsonObject, scope: d.scope as unknown as JsonObject });
       pass?.tell(ask.id);
-      d.trace.event(d.agent, d.parent, { kind: "approval_asked", callId: call.callId, tool: call.tool, lane });
       const said = await approvals.asked(d.scope, ask);
+      d.trace.event(d.agent, d.parent, { kind: "approval_asked", question: ask.id, callId: call.callId, tool: call.tool, lane });
       if (said !== undefined) {
-        d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
+        d.trace.event(d.agent, d.parent, { kind: "approval_answered", question: ask.id, callId: call.callId, tool: call.tool, lane, answer: said });
         // The host answered it as it was asked: it keeps nothing to be told of.
         await pass?.keep(`${SETTLED}:${key}`, true);
         return { answer: said };
@@ -315,10 +313,13 @@ export class TurnGate implements ToolGate {
     const said = await pass?.answer(key);
     if (said === undefined) {
       // Told again only where this process has not told it: after a restart, by the same id; a wake tells nothing.
-      if (pass?.tell(kept.ask.id) === true) await approvals.asked(d.scope, kept.ask);
+      if (pass?.tell(kept.ask.id) === true) {
+        await approvals.asked(d.scope, kept.ask);
+        d.trace.event(d.agent, d.parent, { kind: "approval_asked", question: kept.ask.id, callId: call.callId, tool: call.tool, lane });
+      }
       return { wait: key };
     }
-    d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
+    d.trace.event(d.agent, d.parent, { kind: "approval_answered", question: kept.ask.id, callId: call.callId, tool: call.tool, lane, answer: said });
     await pass?.keep(`${SETTLED}:${key}`, true);
     await approvals.settled(d.scope, kept.ask.id, { answered: said });
     return { answer: said };

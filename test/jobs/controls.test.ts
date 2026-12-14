@@ -209,6 +209,128 @@ describe("a job that waits, held", () => {
   });
 });
 
+describe("releasing a job as the harness closes", () => {
+  // Hold another user's recovery open so the close has begun but has not yet parked this user's jobs.
+  async function closingStage(answers: Answer[]) {
+    const reading = gate();
+    const finish = gate();
+    const s = (open = await stage({
+      durable: true,
+      files: FILES,
+      answers,
+      around: (env) => ({
+        ...env,
+        store: {
+          ...env.store,
+          get: async (scope, key) => {
+            if (scope.user !== "other-reader") return env.store.get(scope, key);
+            reading.open();
+            await finish.opened;
+            return undefined;
+          },
+          jobs: { ...env.store.jobs, list: (scope, query) => scope.user === "other-reader" ? Promise.resolve({ jobs: [] }) : env.store.jobs.list(scope, query) },
+        },
+      }),
+    }));
+    const closing = async <T>(press: () => Promise<T>, early = false) => {
+      const recovery = s.harness.jobs.switches("other-reader");
+      await reading.opened;
+      const pressed = early ? press() : undefined;
+      const close = s.harness.close();
+      try {
+        return await (pressed ?? press());
+      } finally {
+        finish.open();
+        await Promise.all([recovery, close]);
+      }
+    };
+    return { s, closing };
+  }
+
+  for (const hold of ["switch", "waiting", "cause"] as const) {
+    for (const early of [false, true]) test(`a ${hold} release ${early ? "in flight at" : "after"} close leaves the queue for restart`, async () => {
+      const { s, closing } = await closingStage([]);
+      const { jobs, live } = s.harness;
+      await jobs.setSwitches(USER, { held: true });
+      const job = jobOf(await jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
+      if (hold === "waiting") await jobs.hold(USER, job.id);
+      if (hold === "cause") expect(await live.pauseJob(USER, job.id)).toBe(true);
+      if (hold !== "switch") await jobs.setSwitches(USER, { held: false });
+      if (hold === "switch") expect(await closing(() => jobs.setSwitches(USER, { held: false }), early)).toMatchObject({ held: !early });
+      if (hold === "waiting") expect(await closing(() => jobs.letGo(USER, job.id), early)).toMatchObject({ state: "held" });
+      if (hold === "cause") expect(await closing(() => live.letGoJob(USER, job.id), early)).toBe(early);
+      expect(toldJobs(s).some((view) => view.state === "running")).toBe(false);
+      expect(s.model.requests).toHaveLength(0);
+
+      const model = scriptedModel([{ pieces: [{ text: "Counted seven." }] }], { clock: s.clock });
+      const { harness } = userHarness(s, { "": model });
+      try {
+        const waiting = await harness.jobs.get(USER, job.id);
+        // A switch write or cause release already accepted takes effect here. A letGo still
+        // awaiting the job's state at close had not released it, even if the press came first.
+        if (hold === "cause" && !early) {
+          await s.trace.seen((r) => r.run === job.id && r.event.kind === "paused");
+          expect(model.requests).toHaveLength(0);
+          expect(await harness.live.letGoJob(USER, job.id)).toBe(true);
+        } else if (hold === "waiting") {
+          expect(waiting?.state).toBe("held");
+          await harness.jobs.letGo(USER, job.id);
+        } else if (hold === "switch" && !early) {
+          expect(waiting?.state).toBe("queued");
+          expect(await harness.jobs.switches(USER)).toMatchObject({ held: true });
+          await harness.jobs.setSwitches(USER, { held: false });
+        }
+        await jobIn(s, "done");
+        expect(await harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", report: "Counted seven." });
+        expect(model.requests).toHaveLength(1);
+      } finally {
+        await harness.close();
+      }
+    });
+  }
+
+  test("the owner can still cancel a queued job during close", async () => {
+    const { s, closing } = await closingStage([]);
+    const { jobs } = s.harness;
+    await jobs.setSwitches(USER, { held: true });
+    const job = jobOf(await jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
+    expect(await closing(() => jobs.cancel(USER, job.id))).toMatchObject({ state: "cancelled" });
+    expect(await jobs.get(USER, job.id)).toMatchObject({ state: "cancelled" });
+    expect(s.model.requests).toHaveLength(0);
+  });
+
+  for (const early of [false, true]) {
+    test(`a paused job released ${early ? "just before" : "during"} close makes its next call only after restart`, async () => {
+      const first = gate();
+      const { s, closing } = await closingStage([{ pieces: [{ hold: first }, { text: "Counted three." }, MORE] }]);
+      const { jobs, live } = s.harness;
+      const job = jobOf(await jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
+      await s.trace.seen((r) => r.event.kind === "call_started");
+      expect(await live.pause(USER, job.id)).toBe(true);
+      first.open();
+      await s.trace.seen((r) => r.event.kind === "paused");
+      expect(await closing(() => live.letGo(USER, job.id), early)).toBe(early);
+      expect(s.model.requests).toHaveLength(1);
+
+      const model = scriptedModel([{ pieces: [{ text: "Counted seven." }] }], { clock: s.clock });
+      const { harness } = userHarness(s, { "": model });
+      try {
+        await harness.jobs.list({ user: USER });
+        if (!early) {
+          await s.trace.seen(() => s.trace.of("paused").length === 2);
+          expect(model.requests).toHaveLength(0);
+          expect(await harness.live.letGo(USER, job.id)).toBe(true);
+        }
+        await jobIn(s, "done");
+        expect(await harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", report: "Counted seven." });
+        expect(model.requests).toHaveLength(1);
+      } finally {
+        await harness.close();
+      }
+    });
+  }
+});
+
 describe("a job that asks at a point", () => {
   /** A call that sends 900 tokens and writes 200: 1,100 together. */
   const BIG = (...more: Reply["pieces"][number][]): Reply => ({ pieces: [{ text: "Counted three so far." }, ...more], usage: { input: 900, output: 200 } });

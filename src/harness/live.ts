@@ -24,6 +24,8 @@ import { TRACE } from "./settings/trace";
 /** What the hub reaches the chat's standing sessions and shared windows by (RPH 3.6 gives it, once they are made: `LiveHub.connect`). */
 export interface LiveDeps {
   standing: Standing;
+  /** Once shutdown begins, a release must not wake a paused run or erase its pause for the next start. */
+  closing(): boolean;
   /** What waits of the user's, of one chat where it is given, as each root session's database keeps it. */
   waiting(user: string, chat?: string): Promise<WaitView[]>;
   /** The owner's holds of the user's changed, of a run (its scope) or of a standing session of a chat: the list of what waits of the database it is on is written again with them, settled once kept. */
@@ -227,6 +229,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGo(user: string, run: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     const freed = this.#owns(user, run) && this.holds.drop(run, "paused");
     if (freed) await this.#keep(user, runHoldKey(run), false);
     if (freed) await this.#heldOn(user, run);
@@ -318,6 +321,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGoJob(user: string, job: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     const freed = this.holds.letGoJobCause(user, job);
     if (freed) await this.#keep(user, jobCauseHoldKey(job), false);
     if (freed) await this.#heldOn(user, job);

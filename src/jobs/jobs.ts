@@ -532,9 +532,18 @@ export class Jobs implements JobsApi, JobsWork {
   /** Sets either switch, or both, as the user's own press; kept in the store, so a restart keeps them. A running job is held or let go at its next call; a waiting one starts only while neither is on. */
   async setSwitches(user: string, change: Partial<JobSwitches>): Promise<JobSwitches> {
     if (!this.#recoveredDone.has(user)) await this.#recovery(user);
+    if (this.#closed) return { ...this.#switchesOf(user) };
     const now: JobSwitches = { ...this.#switchesOf(user), ...(change.off !== undefined ? { off: change.off } : {}), ...(change.held !== undefined ? { held: change.held } : {}) };
-    await this.#core.env.store.set({ user }, SWITCHES, { off: now.off, held: now.held });
+    // The close waits for a switch already being kept. It takes effect on the next start, not on a run being parked.
+    const write = this.#core.env.store.set({ user }, SWITCHES, { off: now.off, held: now.held });
+    this.#pending.add(write);
+    try {
+      await write;
+    } finally {
+      this.#pending.delete(write);
+    }
     this.#switches.set(user, now);
+    if (this.#closed) return { ...now };
     const { holds } = this.#core.hub;
     for (const live of this.#live.values()) {
       const { id, scope, state } = live.view;
@@ -559,6 +568,7 @@ export class Jobs implements JobsApi, JobsWork {
   async letGo(user: string, id: string): Promise<JobView | JobRefusal> {
     const live = await this.#control(user, id, ["held"]);
     if ("refused" in live) return live;
+    if (this.#closed) return { ...live.view };
     live.view = { ...live.view, state: "queued" };
     this.#changed(live);
     this.#next();
@@ -761,6 +771,11 @@ export class Jobs implements JobsApi, JobsWork {
   async close(): Promise<void> {
     // Nothing a restart cut off is taken up from now: a list or a read answers from the store.
     this.#closed = true;
+    // A press just before close may already have woken a runner. Hold its next request while other
+    // users' recoveries settle. This hold is local: no owner's switch or pause is written for it.
+    for (const { view } of this.#live.values()) {
+      if (view.state === "running") this.#core.hub.holds.add(view.id, "all");
+    }
     await Promise.allSettled([...this.#recovered.values()]);
     await Promise.all([...this.#live.values()].map((live) => this.#closing(live)));
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
@@ -949,6 +964,7 @@ export class Jobs implements JobsApi, JobsWork {
     outsideCall(() => {
       const holds = this.#core.hub.holds;
       for (const live of [...this.#queue]) {
+        if (this.#closed) return;
         const user = live.view.scope.user;
         // Held by the owner, or his jobs switched off or held: it keeps its place and waits.
         const switches = this.#switchesOf(user);

@@ -1,7 +1,7 @@
 // §5.revisions. Authenticated folder calls are scoped to one asynchronous
 // operation. The host never exposes the controller, key or actor as a port.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type {
   AuthorityUse, HostUserScope, OwnerCandidate, OwnerScope, StockTraceRecord, StreamPiece,
   TrustedScope, WorkEvent, WorkLimits,
@@ -27,7 +27,7 @@ function within(request: WorkLimits, maximum: WorkLimits) {
     });
 }
 
-type Request = Operation & { enrollment?: FolderEnrollment; committed?: Extract<AuthorityUse, { kind: "effect" }> };
+type Request = Operation & { enrollment?: FolderEnrollment };
 type Registration = { proof: string; revoked: boolean; generation: string; retired: string[] };
 
 export function attachAuthority(host: FolderHost, site: Site, appender: Appender, options: FolderAuthorityOptions) {
@@ -157,7 +157,10 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
         check(access.kind === "effect" && intent.actor === principal && same(intent.origin, facts.origin) && same(intent.basis, basis) &&
           intent.target === access.target && intent.op === access.op && intent.index === access.index && intent.argsDigest === access.argsDigest &&
           intent.kind === access.action && enrolled.registry.actions.includes(access.action));
-        return run({ kind: "effect", action: access.action, bindingRev: access.bindingRev, intent, local: true }, () => call(structuredClone(scope)));
+        return run({ kind: "effect", action: access.action, bindingRev: access.bindingRev, intent, local: true }, async () => {
+          await fences.begin(operation(scope));
+          return call(structuredClone(scope));
+        });
       },
       async publish(value, call) {
         const event = structuredClone(value);
@@ -175,9 +178,8 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
           authenticated = await options.hold(structuredClone(input));
           check(authenticated && authenticated.current() && await fresh());
           await host.trace.flush();
-          for (const key of await host.store.list({ user }, "authority/pins/")) {
-            const entry = await records.read<{ decision: { state: string } }>(user, key);
-            check(entry && ["aborted", "committed"].includes(entry.decision.state));
+          for (const prefix of ["authority/pins/", "authority/effects/"]) {
+            for (const key of await host.store.list({ user }, prefix)) check(await fences.settled(user, key));
           }
           const files = await databases(site, user);
           pin = await options.inventory(user, [...files]);
@@ -213,13 +215,18 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
     recover(user, store, op, index, apply) {
       return admitted(async () => {
         site.serves({ user });
-        const entry = await fences.committed(user, store, op, index);
+        const entry = await fences.resume(user, store, op, index);
         const ctx: Request = {
-          ...entry, use: { kind: "recover", op, index }, committed: entry.use,
+          facts: entry.facts, materials: [], registry: entry.registry,
+          use: { kind: "recover", op, index }, original: entry.use,
           current: () => open() && active.has(ctx),
           async refresh() { return ctx.current(); },
         };
-        return execute(ctx, () => apply(structuredClone(entry.facts.scope)));
+        return execute(ctx, async () => {
+          ctx.decision = await fences.verify(ctx, entry);
+          check(ctx.current());
+          return apply(structuredClone(entry.facts.scope));
+        });
       });
     },
     disconnect() {
@@ -234,7 +241,9 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
       const ctx = context.getStore();
       if (!ctx || !await ctx.refresh()) return;
       const { facts, use } = ctx;
-      const cursorKey = createHmac("sha256", secret).update(digest(["cursor", facts.store, facts.scope.user])).digest();
+      // Recovery has no reader. Never derive a usable store signing key.
+      const cursorKey = use.kind === "recover" ? randomBytes(32) :
+        createHmac("sha256", secret).update(digest(["cursor", facts.store, facts.scope.user])).digest();
       let released = false;
       const current = () => !released && ctx.current();
       return {
@@ -247,7 +256,7 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
         },
         confirmed(intent, receipt) {
           return current() && ctx.decision?.state === "committed" && same(ctx.decision.receipt, receipt) &&
-            same(ctx.committed?.intent ?? (use.kind === "effect" ? use.intent : null), intent);
+            same(ctx.original?.intent ?? (use.kind === "effect" ? use.intent : null), intent);
         },
       };
     },

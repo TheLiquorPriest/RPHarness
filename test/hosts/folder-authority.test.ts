@@ -1,13 +1,19 @@
+// §5.contracts, §5.recovery. Invented operations over the folder host and Pi Durable.
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { defineDocFamily } from "@earendil-works/pi-durable";
+import { createArtifactService } from "../../src/artifacts/service";
+import { type Authority, pins } from "../../src/artifacts/store";
+import { hash } from "../../src/artifacts/declarations";
+import { loadGuidance } from "../../src/files";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
-  AuthorityLimits, AuthorityUse, EffectIntent, FenceDecision, Ref, StockTraceRecord, TrustedRunScope, WorkEvent, WorkLimits,
+  AuthorityLease, AuthorityLimits, AuthorityUse, ContractsPort, EffectIntent, FenceDecision, Ref, StockTraceRecord, TrustedRunScope, WorkEvent, WorkLimits,
 } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
-import { digest, inventory, withAuthority } from "../../src/harness/authority";
+import { digest, inventory, same, sameScope, withAuthority } from "../../src/harness/authority";
 import { createFolderHost, type FolderController, type FolderEnrollment, type FolderHost } from "../../src/hosts/folder";
 import { KIT_SEED } from "../../src/testing/kit/seed";
 import { layFolderSeed } from "./folder-kit";
@@ -17,7 +23,7 @@ const target: Ref = { space: "space", id: "item", rev: "v1", kind: "item", diges
 const use = { kind: "summary", target } as const satisfies AuthorityUse;
 const key = randomBytes(32);
 const limits: AuthorityLimits = {
-  rows: 5, bytes: 4096, scan: 32, preview: 128, chunk: 256, nodes: 100, depth: 8, documentBytes: 8192,
+  rows: 5, bytes: 4096, scan: 32, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 8192,
   pieces: 8, observers: 4, graph: 20, inputBytes: 1024, minCheckMs: 100, maxCheckMs: 500, retryMs: 500,
 };
 function request(grant = "g"): FolderEnrollment & { chat: string } {
@@ -31,6 +37,7 @@ let dir: string;
 let now: number;
 let held: boolean;
 let files: string[];
+let piPending: (() => Promise<boolean>) | undefined;
 let controller: FolderController;
 let host: FolderHost;
 async function open(durable: boolean | "read" = true, users: string | string[] = user) {
@@ -44,6 +51,7 @@ async function open(durable: boolean | "read" = true, users: string | string[] =
       async hold() { return { current: () => held, release() {} }; },
       async inventory(_, found) {
         files = [...found];
+        if (await piPending?.()) return;
         return { current: () => held, release() {} };
       },
     },
@@ -52,6 +60,7 @@ async function open(durable: boolean | "read" = true, users: string | string[] =
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "authority-"));
   now = 1;
+  piPending = undefined;
   held = true;
   await layFolderSeed(KIT_SEED, dir);
   await open();
@@ -303,7 +312,7 @@ test("durable producer intake accepts only the assigned event and deduplicates a
   await work.publish(event, async s => expect((await host.work!.record(s, event)).status).toBe("duplicate"));
 });
 
-test("only the owning committed decision admits recovery after principal change", async () => {
+test("only the owning receipt confirms a committed effect after principal change", async () => {
   const origin = { assignment: "a", attempt: "t" };
   const access = { kind: "effect", action: "save", op: "op", index: 0, argsDigest: "x", bindingRev: "r", target: "item" } as const;
   const grant = await controller.enroll({ ...request(), origin, access });
@@ -357,4 +366,327 @@ test("only the owning committed decision admits recovery after principal change"
   await expect(recover()).rejects.toThrow();
   decision = actual;
   expect(await recover()).toBe("committed");
+});
+
+const effectDoc = defineDocFamily<{ writes: number; target: string }, null>({
+  kind: "fixture.folder-effect", version: 1, scope: "session", family: true,
+  initial: () => ({ writes: 0, target: "" }), checkpointWhen: () => true,
+});
+
+// Use the service's real coordinator and private decision callback. Only the
+// transport is interrupted. No decision or participant reply is supplied here.
+async function paired() {
+  const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
+  const origin = { assignment: "day", attempt: "t" };
+  const spec = { ...request("book"), chat: undefined, turn: undefined, origin, workflows: ["kit-night-watch"] };
+  const entry = await loadGuidance(host.files, { user }).workflow(spec.workflows[0]);
+  if (!entry) throw new Error();
+  const written = { ...target, rev: "1" };
+  let interrupted = false;
+  let recovering = 0;
+  let ordinaryKey = "";
+  let seats: Seats;
+  let service: ReturnType<typeof createArtifactService>;
+  let port: ContractsPort;
+
+  function authority(lease: AuthorityLease): Authority {
+    const ordinary = () => lease.use.kind !== "recover" && lease.current();
+    return {
+      lookup: () => undefined, scope: () => false, predicate: () => undefined,
+      definition: () => undefined, right: () => false, role: () => undefined, predicateValue: () => undefined,
+      workflows: () => ordinary() ? [entry!] : [], workflow: name => ordinary() && name === entry!.name ? entry : undefined,
+      principal: id => ordinary() && lease.scope.principal === id,
+      workPath: work => ordinary() && same(work, origin) ? lease.scope.path : undefined,
+      visible: ref => ordinary() && (same(ref, lease.basis.contracts[0]) || same(ref, target) ||
+        (ref.kind === "binding" && ref.id === digest(origin) && ref.digest === digest([origin, ref.rev]))),
+      work: work => ordinary() && same(work, origin), absent: work => ordinary() && same(work, origin) ? "verified" : "unknown",
+      basis: basis => ordinary() && same(basis, lease.basis) ? "current" : "forbidden",
+      review: (rows, selection) => ordinary() && !rows.length && selection.state === "empty" && same(selection.proof, target),
+      appliesTo: () => false, held: fence => lease.held(fence),
+      checkpoint: (intent, action) => lease.use.kind === "effect" && action === lease.use.action && same(intent, lease.use.intent)
+        ? { bindingRev: lease.use.bindingRev, local: true } : undefined,
+      async confirmed(intent, receipt, tx) {
+        if (!tx) return lease.confirmed(intent, receipt);
+        const doc = await tx.doc(effectDoc, intent.op, null);
+        return ordinary() && doc.writes === 1 && doc.target === intent.target && same(receipt.changes, [written]);
+      },
+    };
+  }
+
+  function connect() {
+    seats = new Seats(host.durable, host.log, settings);
+    port = { ...host.contracts! };
+    service = createArtifactService({
+      port, limits: () => limits, now: () => now, cursorKey: key, releaseAction: "release",
+      async withAuthority(s, mode, run) {
+        const lease = await host.authority!.acquire();
+        if (!lease) throw new Error("unscoped");
+        try {
+          if (!sameScope(s, lease.scope) || !lease.current()) throw new Error("stale");
+          if (lease.use.kind === "recover") {
+            if (mode !== "recover") throw new Error("revoked");
+            expect(lease.use).toEqual({ kind: "recover", op: "save", index: 2 });
+            expect(digest([...lease.cursorKey])).not.toBe(ordinaryKey);
+            ++recovering;
+            return await withAuthority(host, s, lease.use, binding => run(authority(binding.lease)));
+          }
+          if (interrupted) throw new Error("revoked");
+          return await run(authority(lease));
+        } finally { lease.release(); }
+      },
+      async hold(s) {
+        const lease = await host.authority!.acquire();
+        if (!lease) throw new Error("unscoped");
+        try {
+          if (!sameScope(s, lease.scope) || !lease.current()) throw new Error("stale");
+          return await seats.hold({ user, session: lease.root }, settings);
+        } finally { lease.release(); }
+      },
+    });
+  }
+  async function close() {
+    service.commits.close();
+    controller.disconnect();
+    await seats.close();
+    await host.close();
+  }
+  connect();
+  try {
+    const book = await controller.enroll({ ...spec, access: { kind: "artifact", action: "rebind", target } });
+    const workflow = book.basis.contracts[0];
+    const bindingRev = await book.run(async s => {
+      const result = await service.contracts.resolve(s, workflow);
+      if (result.status !== "resolved") throw new Error(result.status);
+      const selected = await service.contracts.rebind(s, "select", null, {
+        work: origin, basis: book.basis, state: "empty", proof: target, comparison: target, workflow, contractDigest: result.digest,
+      });
+      if (!selected.ok) throw new Error(JSON.stringify(selected));
+      return selected.bindingRev;
+    });
+    const access = { kind: "effect", action: "save", op: "save", index: 2, argsDigest: "d", bindingRev, target: target.id } as const;
+    const grant = await controller.enroll({ ...spec, grant: "writer", access });
+    const intent: EffectIntent = { op: access.op, index: access.index, target: target.id, origin, basis: grant.basis,
+      argsDigest: access.argsDigest, actor: grant.scope.principal, kind: access.action };
+    const { op, index } = intent;
+    // The folder cannot infer Pi confirmation from a locally persisted reply.
+    // Hold the barrier closed while the actual work pin survives in SQLite.
+    const { scope } = grant;
+    const namespace = hash([scope.host, user, scope.chat, scope.path.space, scope.path.branch]);
+    const pending = async () => {
+      const held = await seats.hold({ user, session }, settings);
+      try {
+        const pin = await held.seat.harness.snapshot(pins, hash([namespace, origin]), held.seat.own);
+        return !!pin?.data;
+      } finally { await held.letGo(); }
+    };
+    piPending = pending;
+    async function restart() {
+      if (!interrupted) {
+        await grant.revoke();
+        await book.revoke();
+        interrupted = true;
+      }
+      await close();
+      await open();
+      connect();
+    }
+    async function recover() {
+      const before = recovering;
+      return controller.recover(user, grant.store, op, index, async s => {
+        expect(recovering).toBeGreaterThan(before);
+        expect(s).toEqual(grant.scope);
+        await expect(host.contracts!.registry(s)).rejects.toThrow();
+        await expect(host.contracts!.prepare(s, intent, access.action)).rejects.toThrow();
+        await expect(service.contracts.resolve(s, workflow)).rejects.toThrow("revoked");
+        return service.commits.recover(s, op, index);
+      });
+    }
+    async function writes() {
+      const held = await seats.hold({ user, session }, settings);
+      try { return (await held.seat.harness.snapshot(effectDoc, op, held.seat.own))?.writes ?? 0; }
+      finally { await held.letGo(); }
+    }
+    async function inventoryState() {
+      const next = await controller.enroll({ ...request("writer"), chat: undefined, turn: undefined, generation: "g2", principal: "next" });
+      return next.barrier(s => inventory(host, s));
+    }
+    return {
+      grant, intent, bindingRev, restart, recover, writes, inventoryState, pending, close,
+      get port() { return port; },
+      async start(run: (s: TrustedRunScope, commits: typeof service.commits) => Promise<void>) {
+        await grant.effect(intent, async s => {
+          const lease = (await host.authority!.acquire())!;
+          ordinaryKey = digest([...lease.cursorKey]);
+          lease.release();
+          await run(s, service.commits);
+        });
+      },
+      async commit() {
+        await grant.effect(intent, async s => {
+          const prepared = await service.commits.prepare(s, intent, access.action);
+          if (!prepared.prepared) throw new Error();
+          const lease = (await host.authority!.acquire())!;
+          ordinaryKey = digest([...lease.cursorKey]);
+          const held = await seats.hold({ user, session }, settings);
+          const { seat } = held;
+          try {
+            await seat.harness.commit(async tx => {
+              const doc = await tx.doc(effectDoc, op, null);
+              ++doc.writes;
+              doc.target = intent.target;
+              await service.commits.decide(s, prepared.fence, {
+                fence: prepared.fence.id, state: "committed", receipt: { op, index, state: "committed",
+                  attempt: origin.attempt, seq: "1", changes: [written], resultRefs: [], prior: [] },
+              }, { seat, tx, auth: authority(lease), scope: s });
+            }, seat.own);
+          } finally { lease.release(); await held.letGo(); }
+        });
+      },
+    };
+  } catch (error) { await close(); throw error; }
+}
+
+test("a missing folder prepare is excluded only by the exact Pi abort after reopening", async () => {
+  const f = await paired();
+  try {
+    const { op, index } = f.intent;
+    await f.start(async (s, commits) => {
+      f.port.prepare = async () => { throw new Error("lost"); };
+      await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow("lost");
+      await expect(commits.abort(s, op, index, "cancel")).rejects.toThrow("lost");
+    });
+    await f.restart();
+    await expect(f.inventoryState()).rejects.toThrow();
+    const prepare = f.port.prepare;
+    f.port.prepare = async (s, intent, action, proof) => {
+      if (!proof) throw new Error("ordinary");
+      await expect(prepare(s, intent, action, { ...proof, bindingRev: "other" })).rejects.toThrow();
+      await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, cause: "wrong" } })).rejects.toThrow();
+      await expect(prepare({ ...s, generation: "other" }, intent, action, proof)).rejects.toThrow();
+      await expect(prepare(s, { ...intent, target: "else" }, action, proof)).rejects.toThrow();
+      await expect(prepare(s, intent, "else", proof)).rejects.toThrow();
+      await expect(prepare(s, { ...intent, actor: "other" }, action, proof)).rejects.toThrow();
+      await expect(prepare(s, { ...intent, index: index + 1 }, action, proof)).rejects.toThrow();
+      await expect(prepare(s, { ...intent, argsDigest: "other" }, action, proof)).rejects.toThrow();
+      await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, cause: " " } })).rejects.toThrow();
+      await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, cause: "x".repeat(limits.documentBytes + 1) } })).rejects.toThrow();
+      expect(await prepare(s, intent, action, proof)).toEqual({ prepared: false, checks: [] });
+      expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
+      throw new Error("lost refusal");
+    };
+    await expect(f.recover()).rejects.toThrow("lost refusal");
+    await f.restart();
+    expect(await f.pending()).toBe(true);
+    await expect(f.inventoryState()).rejects.toThrow();
+    expect(await f.recover()).toMatchObject({ state: "aborted", cause: "cancel" });
+    expect(await f.inventoryState()).toBe("ready");
+    expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
+});
+
+test("a real committed Pi receipt reconciles after revocation and a lost finish reply", async () => {
+  const f = await paired();
+  try {
+    await f.commit();
+    let replayed = false;
+    await expect(f.start(async () => { replayed = true; })).rejects.toThrow();
+    expect(replayed).toBe(false);
+    await f.restart();
+    await expect(f.inventoryState()).rejects.toThrow();
+    const finish = f.port.finish;
+    f.port.finish = async (...args) => { await finish(...args); throw new Error("lost finish"); };
+    await expect(f.recover()).rejects.toThrow("lost finish");
+    await f.restart();
+    expect(await f.pending()).toBe(true);
+    await expect(f.inventoryState()).rejects.toThrow();
+    expect(await f.recover()).toMatchObject({ state: "committed", receipt: { op: "save", index: 2 } });
+    expect(await f.inventoryState()).toBe("ready");
+    expect(await f.writes()).toBe(1);
+  } finally { await f.close(); }
+});
+
+for (const first of ["abort", "admission"] as const) {
+  test(`delayed prepare and Pi cancellation serialize when ${first} wins`, async () => {
+    const f = await paired();
+    try {
+      const { op, index } = f.intent;
+      let delayed: (() => ReturnType<ContractsPort["prepare"]>) | undefined;
+      await f.start(async (s, commits) => {
+        const prepare = f.port.prepare;
+        f.port.prepare = async (scope, intent, action, abort) => {
+          if (!abort) {
+            delayed = () => prepare(scope, intent, action);
+            throw new Error("delay");
+          }
+          if (first === "admission") {
+            const admitted = await delayed!();
+            if (!admitted.prepared) throw new Error();
+            expect(admitted.fence.pinned).toEqual(f.grant.basis.contracts);
+            const result = await prepare(scope, intent, action, abort);
+            expect(result).toEqual({ prepared: true, checks: [], fence: { ...admitted.fence, pinned: [] } });
+            expect(await host.contracts!.decision(s, op, index)).toMatchObject({ state: "unresolved" });
+            return result;
+          }
+          const result = await prepare(scope, intent, action, abort);
+          expect(result).toEqual({ prepared: false, checks: [] });
+          expect(await delayed!()).toEqual(result);
+          expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
+          return result;
+        };
+        await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow("delay");
+        // Even the correct digest cannot prove a still undecided coordinator aborted.
+        const claim = { bindingRev: f.bindingRev, decision: { state: "aborted" as const, cause: "cancel",
+          fence: digest([s, f.intent, "save", f.bindingRev]) } };
+        await expect(prepare(s, f.intent, "save", claim)).rejects.toThrow();
+        expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
+        expect(await commits.abort(s, op, index, "cancel")).toMatchObject({ state: "aborted", cause: "cancel" });
+        const decision = await host.contracts!.decision(s, op, index);
+        expect(decision?.state).toBe(first === "admission" ? "aborted" : undefined);
+      });
+      let replayed = false;
+      await expect(f.start(async () => { replayed = true; })).rejects.toThrow();
+      expect(replayed).toBe(false);
+      await f.restart();
+      expect(await f.recover()).toMatchObject({ state: "aborted" });
+      expect(await f.inventoryState()).toBe("ready");
+      expect(await f.writes()).toBe(0);
+    } finally { await f.close(); }
+  });
+}
+
+test("a received prepare survives a lost reply and its revoked abort settles through finish", async () => {
+  const f = await paired();
+  try {
+    await f.start(async (s, commits) => {
+      const prepare = f.port.prepare;
+      f.port.prepare = async (...args) => { await prepare(...args); throw new Error("lost admission"); };
+      await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow("lost admission");
+      f.port.finish = async () => { throw new Error("offline"); };
+      await expect(commits.abort(s, f.intent.op, f.intent.index, "cancel")).rejects.toThrow("offline");
+    });
+    await f.restart();
+    await expect(f.inventoryState()).rejects.toThrow();
+    f.port.prepare = async () => { throw new Error("unexpected admission"); };
+    expect(await f.recover()).toMatchObject({ state: "aborted", cause: "cancel" });
+    expect(await f.inventoryState()).toBe("ready");
+    expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
+});
+
+test("an undecided Pi operation stays unresolved without admitting the recovery callback", async () => {
+  const f = await paired();
+  try {
+    await f.start(async (s, commits) => {
+      f.port.prepare = async () => { throw new Error("offline"); };
+      await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow("offline");
+    });
+    await f.restart();
+    let applied = false;
+    for (const store of ["other", f.grant.store]) {
+      await expect(controller.recover(user, store, f.intent.op, f.intent.index, async () => { applied = true; })).rejects.toThrow();
+    }
+    expect(applied).toBe(false);
+    await expect(f.inventoryState()).rejects.toThrow();
+    expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
 });

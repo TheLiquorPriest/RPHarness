@@ -275,13 +275,18 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     delayed.resolve({ ...held, release: () => released.resolve() });
     await released.promise;
     expect((await watches.tracePage(target, { bytes: 32 })).unavailable).toBe("overloaded");
-    expect((await watches.streamRange(target, "a", 1, 1, "text", 0, 11)).missing).toEqual([{ from: 0, to: 6 }]);
+    const partial = await watches.streamRange(target, "a", 1, 1, "text", 0, 11);
+    expect(partial.missing).toEqual([{ from: 0, to: 6 }]);
+    expect(partial.next).toBe(6);
+    expect((await watches.streamRange(target, "a", 1, 1, "text", 6, 11, { cursor: partial.cursor })).text).toBe("world");
+    expect((await watches.streamRange(target, "a", 1, 1, "text", 7, 11, { cursor: partial.cursor })).unavailable).toBe("stale");
     await seat.harness.commit(async tx => {
       await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);
       await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);
       await appendStream(tx, scope, { ...piece, attempt: 3, text: "hello wo", textAt: 0 }, limits);
       await appendStream(tx, scope, { ...piece, attempt: 3, text: "foo", textAt: 2 }, limits);
     }, seat.own);
+    expect((await watches.streamRange(target, "a", 1, 1, "text", 6, 11, { cursor: partial.cursor })).unavailable).toBe("stale");
     expect((await watches.streamRange(target, "a", 1, 3, "text", 0, 8)).unavailable).toBe("unreadable");
   } finally {
     held.release();

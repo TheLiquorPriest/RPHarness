@@ -304,6 +304,16 @@ export class Read {
         ...out, to: at, ...(text ? { text } : {}), missing,
         ...(at < end ? { next: at, cursor: seal(host, query, at) } : { next: undefined, cursor: undefined }),
       });
+      // A piece can land between two snapshots of a live stream. Do not
+      // combine blocks from different revisions into a single range.
+      const checked = async () => {
+        if (!meta.complete) {
+          const latest = await get<Field>(seat, id);
+          if (latest?.conflict) return fail("unreadable");
+          if (latest?.rev !== meta.rev) return fail("stale");
+        }
+        return result();
+      };
       for (let visited = 0; at < end && visited < this.scan; visited++) {
         budget.signal?.throwIfAborted();
         const block = Math.floor(at / meta.width);
@@ -317,7 +327,7 @@ export class Read {
             const gap = at;
             do { at++; } while (at < limit && part?.present[at - start] !== "1");
             missing.push({ from: gap, to: at });
-            return result();
+            return checked();
           }
           if (!text && /[\uDC00-\uDFFF]/.test(part.text[offset]!)) return fail("unavailable");
           let stop = offset;
@@ -335,7 +345,7 @@ export class Read {
         text = shorter;
       }
       if (at === from && end > from) return fail("overloaded");
-      return result();
+      return checked();
     });
   }
 }

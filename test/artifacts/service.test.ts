@@ -1,0 +1,353 @@
+// §5.contracts. Invented data on the existing folder fixture and both Pi Durable stores.
+import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { defineDocFamily } from "@earendil-works/pi-durable";
+import { Seats } from "../../src/durable/seats";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import type { ContractFences, ContractHeader, EffectIntent, FenceDecision, JsonObject, Receipt, Ref, Selection, TrustedScope } from "../../src/contract";
+import { bench } from "../files/support";
+import { createArtifactService } from "../../src/artifacts/service";
+import { artifactRef, type Authority, type Options, same } from "../../src/artifacts/store";
+import { definitionRef, hash } from "../../src/artifacts/declarations";
+import { workflowRef } from "../../src/files/workflows";
+import type { WorkflowEntry } from "../../src/files/api";
+
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+
+const space = "isle";
+const ref = (id: string): Ref => ({ id, kind: "source", space, rev: "1", digest: hash(id) });
+const s: TrustedScope = { host: "host", user: "reader", chat: undefined, principal: "writer", path: { space, branch: "main", epoch: "1" },
+  generation: "first", grant: ref("grant") };
+const reader = { ...s, principal: "visitor" };
+const basis = { scope: s.path, sources: [], reads: [], contracts: [] };
+const work = { assignment: "day", attempt: "one", run: "run" };
+const part = (value: string) => ({ key: "shade", value, sources: [] });
+const reference = ref("catalog");
+const schema = { version: 2, storage: "document" as const, fields: { shade: "text" as const, count: "number?" as const } };
+const definition = definitionRef(reference, "record", schema);
+const create = { artifact: "fold", definition, expectedRev: null, op: "one", basis, parts: [part("abc🌕xyz")] };
+const use = { id: "start", definition: "record@2", role: "maker", scope: "day", before: ["release"], require: "locked", fresh: "current" } as const;
+const data: ContractHeader = { version: 1, definitions: {}, uses: [{ ...use, before: ["release"] }] };
+const windowDoc = defineDocFamily<{ rev: string; lock: string; body: JsonObject }, null>({
+  kind: "fixture.window", version: 1, scope: "session", family: true, initial: () => ({ rev: "", lock: "", body: {} }), checkpointWhen: () => true,
+});
+
+function ok<T extends { ok: boolean }>(result: T): Extract<T, { ok: true }> {
+  expect(result).toMatchObject({ ok: true });
+  return result as Extract<T, { ok: true }>;
+}
+
+async function fixture(disk: boolean, header: ContractHeader | undefined = data) {
+  const b = await bench();
+  cleanup.push(b.close);
+  const settings = DEFAULT_SETTINGS.durable;
+  const open = () => new Seats(disk ? b.host.durable : undefined, b.host.log, settings);
+  let seats = open();
+  const owner = { user: s.user, session: "library" };
+  const entry: WorkflowEntry = { name: "choice", source: { path: "choice.md", level: "global", hash: "one" },
+    header: { contracts: structuredClone(header) as unknown as JsonObject }, phases: [], replaces: [] };
+  const workflow = workflowRef(space, entry);
+  const peer = new Map<string, FenceDecision>();
+  let internal: ContractFences;
+  const state = { role: true, held: true, local: true, bindingRev: "", count: 2, valid: true };
+  const auth: Authority = {
+    lookup: (name, version) => name === "record" && version === 2 ? { origin: reference, definition: schema } : undefined,
+    scope: n => n === "day", predicate: n => n === "count" ? "number" : undefined,
+    workflows: () => [entry], workflow: n => n === entry.name ? entry : undefined,
+    definition: r => same(r, definition) ? schema : undefined,
+    right: () => true, role: (_, who, role) => who === "writer" && state.role && ["maker", "judge"].includes(role) ? ref(role) : undefined,
+    absent: () => "verified",
+    visible: r => r.space === space, work: w => same(w, work),
+    review: (rows, sel) => same(sel.comparison, ref(rows[0]?.rev ?? "none")) && (sel.state !== "empty" || same(sel.proof, ref("empty"))),
+    appliesTo: () => true, basis: () => state.valid ? "current" : "stale",
+    predicateValue: () => ({ value: state.count, proof: ref(String(state.count)) }),
+    checkpoint: () => ({ bindingRev: state.bindingRev, local: state.local }), held: () => state.held,
+  };
+  const options: Options = {
+    releaseAction: "release",
+    now: () => 10, cursorKey: new Uint8Array([1, 2, 3]), limits: () => ({ chunk: 4, rows: 10, bytes: 8192, nodes: 1000, depth: 30, documentBytes: 65536, scan: 20 }),
+    hold: () => seats.hold(owner, settings), withAuthority: (_, __, run) => run(auth),
+    port: {
+      registry: async () => ({ rev: "1", actions: ["release"], roles: ["maker", "judge"], predicates: ["count"] }),
+      connect(h) { internal = h; },
+      async prepare(scope, intent, action) {
+        const r = await internal.prepare(scope, intent, action);
+        if (r.prepared) peer.set(intent.op, { state: "unresolved", fence: r.fence.id });
+        return r;
+      },
+      async finish(_, op, __, decision) { peer.set(op, decision); return decision; },
+      async decision(_, op) { return peer.get(op); },
+    },
+  };
+  let service = createArtifactService(options);
+  cleanup.push(async () => { service.commits.close(); await seats.close(); });
+  const r = await service.contracts.resolve(s, workflow);
+  if (r.status !== "resolved") throw new Error(JSON.stringify(r));
+  const selection = { work, workflow, contractDigest: r.digest, basis };
+  const declared = (artifact?: Ref, rev = "none"): Selection => ({ ...selection, comparison: ref(rev), state: "declared",
+    requirements: [artifact ? { state: "bound", use: "start", artifact } : { state: "pending", use: "start" }] });
+  const choose = async (op: string, artifact?: Ref) => {
+    const result = ok(await service.contracts.rebind(s, op, state.bindingRev || null, declared(artifact, state.bindingRev || "none")));
+    state.bindingRev = result.bindingRev;
+    return result.bindingRev;
+  };
+  return { state, auth, selection, declared, choose, entry, peer, options,
+    get internal() { return internal; },
+    get service() { return service; },
+    async reopen() {
+      service.commits.close();
+      expect(seats.live(owner)).toBe(false);
+      await seats.close();
+      seats = open();
+      service = createArtifactService(options);
+    },
+    async check() { return (await service.contracts.check(s, work, "release", state.bindingRev)).status; },
+  };
+}
+
+test("standalone content, bounded Unicode pages, CAS and immutable history on Pi SQLite after reopen", async () => {
+  const f = await fixture(true);
+  const a = f.service.artifacts;
+  const first = ok(await a.create(s, create));
+  expect(await a.create(s, create)).toEqual(first);
+  expect(await a.create(s, { ...create, parts: [part("other")] })).toMatchObject({ status: "conflict" });
+  const expectedRev = first.revision.rev;
+  const base = { ...create, expectedRev };
+  const share = ok(await a.share(s, { ...base, op: "share", aclRev: first.revision.aclRev, recipient: "visitor", rights: ["read"] }));
+  const request = { from: 0, to: 8, scan: 1 };
+  const p = await a.read(reader, "fold", expectedRev, "shade", request);
+  expect(p).toMatchObject({ text: "abc", next: 3 });
+  expect((await a.read(reader, "fold", expectedRev, "shade", { ...request, from: 3, cursor: p.cursor })).text).toBe("🌕xy");
+  expect(await a.read(s, "fold", expectedRev, "shade", { ...request, from: 3, cursor: p.cursor })).toMatchObject({ unavailable: "stale" });
+  expect(await a.revise(reader, { ...base, op: "blocked" })).toMatchObject({ status: "forbidden" });
+  const race = await Promise.all(["blue", "green"].map(color => a.revise(s, { ...base, op: color, parts: [part(color)] })));
+  expect(race.filter(reply => reply.ok)).toHaveLength(1);
+  expect(race.find(reply => !reply.ok)).toMatchObject({ status: "conflict" });
+  const second = ok(race.find(reply => reply.ok)!);
+  expect(second.revision.parts).not.toEqual(first.revision.parts);
+  await f.reopen();
+  const reopened = f.service.artifacts;
+  expect((await reopened.read(reader, "fold", expectedRev, "shade", { from: 0, to: 8 })).text).toBe("abc🌕xyz");
+  expect((await reopened.diff(s, "fold", expectedRev, second.revision.rev, {})).items).toMatchObject([{ key: "shade" }]);
+  const page = await reopened.history(s, "fold", { limit: 1 });
+  expect(page.items[0]?.rev).toBe(expectedRev);
+  expect((await reopened.history(s, "fold", { limit: 1, cursor: page.next })).items[0]?.rev).toBe(second.revision.rev);
+  expect((await reopened.list(reader, {})).items).toHaveLength(1);
+  ok(await reopened.share(s, { ...base, op: "remove", expectedRev: second.revision.rev, aclRev: share.revision.aclRev, recipient: "visitor", rights: [] }));
+  expect((await reopened.read(reader, "fold", expectedRev, "shade", request)).unavailable).toBe("forbidden");
+  expect((await reopened.list(reader, {})).items).toHaveLength(0);
+});
+
+test("pending selection, binding, actual lock, stale role and amendment keep earlier evidence", async () => {
+  const f = await fixture(false);
+  const { artifacts: a, contracts: c } = f.service;
+  expect(await f.check()).toBe("unresolved");
+  const pending = await f.choose("pick");
+  expect(await f.check()).toBe("missing");
+  const { revision } = ok(await a.create(s, create));
+  const base = { ...create, expectedRev: revision.rev };
+  const artifact = artifactRef(revision);
+  const attached = ok(await a.bind(s, { ...base, op: "attach", bindingRev: pending,
+    selection: { ...f.selection, state: "bound", use: "start", artifact } }));
+  f.state.bindingRev = attached.affected[0]!.rev;
+  expect(await f.check()).toBe("unlocked");
+  expect((await c.bindings(s, work, { at: pending })).items[0]?.state).toBe("pending");
+  expect(await a.lock(s, { ...base, op: "wrong", parts: [], role: "maker" })).toMatchObject({ status: "stale" });
+  const locked = ok(await a.lock(s, { ...base, op: "lock", parts: revision.parts, role: "maker" }));
+  expect(await f.check()).toBe("satisfied");
+  f.state.role = false;
+  expect(await f.check()).toBe("forbidden");
+  f.state.role = true;
+  expect(await a.revise(s, { ...base, op: "revise", parts: [part("grey")] })).toMatchObject({ status: "conflict" });
+  const amend = { ...base, op: "amend", lock: locked.attestation.ref, parts: [part("red")] as [ReturnType<typeof part>], reasonRef: ref("reason") };
+  expect(await a.amend(s, { ...amend, lock: ref("missing") })).toMatchObject({ status: "stale" });
+  const changed = ok(await a.amend(s, amend));
+  expect(await f.check()).toBe("stale");
+  expect((await a.attestations(s, artifact, {})).items).toEqual([locked.attestation]);
+  expect(await c.rebind(s, "bad", f.state.bindingRev, f.declared(artifactRef(changed.revision)))).toMatchObject({ status: "stale" });
+  await f.choose("next", artifactRef(changed.revision));
+  expect(await f.check()).toBe("unlocked");
+  f.entry.source.hash = "changed";
+  expect(await f.check()).toBe("changed_definition");
+});
+
+test("decline, approval and newer pinned revision are independent", async () => {
+  const f = await fixture(false, { ...data, uses: [{ ...data.uses[0]!, require: "approved", signer: "judge", fresh: "pinned" }] });
+  const a = f.service.artifacts;
+  const { revision } = ok(await a.create(s, create));
+  const base = { ...create, expectedRev: revision.rev, role: "judge" };
+  await f.choose("pick", artifactRef(revision));
+  expect(await f.check()).toBe("approval_needed");
+  expect(ok(await a.sign(s, { ...base, op: "decline", decision: "decline" })).attestation.kind).toBe("decline");
+  expect(await f.check()).toBe("approval_needed");
+  expect(ok(await a.sign(s, { ...base, op: "approve", decision: "approve" })).attestation.kind).toBe("approval");
+  ok(await a.revise(s, { ...base, op: "next", parts: [part("two")] }));
+  expect(await f.check()).toBe("satisfied");
+  expect((await a.attestations(s, artifactRef(revision), {})).items.map(a => a.kind)).toEqual(["decline", "approval"]);
+});
+
+test("explicit empty requires proof and cannot be inferred from absence", async () => {
+  const f = await fixture(false, { ...data, uses: [] });
+  const c = f.service.contracts;
+  expect((await c.bindings(s, work, {})).bindingRev).toBeNull();
+  const empty = { ...f.selection, comparison: ref("none"), state: "empty" as const };
+  expect(await c.rebind(s, "bad", null, { ...empty, proof: ref("no") })).toMatchObject({ ok: false });
+  f.state.bindingRev = ok(await c.rebind(s, "ok", null, { ...empty, proof: ref("empty") })).bindingRev;
+  expect(await f.check()).toBe("satisfied");
+});
+
+test("the same Pi transaction writes and locks the real window, refusing cycles and wrong revisions", async () => {
+  const d = { storage: "window" as const, version: 1, parts: [
+    { key: "segment", repeat: "sNN", min: 1, type: "record" as const, fields: { label: "text" as const, parent: "part?" as const } },
+  ] };
+  const f = await fixture(false, { version: 1, definitions: { board: d },
+    uses: [{ ...data.uses[0]!, window: "board", definition: "board@1" }] });
+  const def = definitionRef(f.selection.workflow, "board", d);
+  f.auth.definition = r => same(r, def) ? d : undefined;
+  async function snapshot(id: string) {
+    const held = await f.options.hold(s);
+    try { return (await held.seat.harness.snapshot(windowDoc, id, held.seat.own))!; }
+    finally { held.release(); }
+  }
+  f.auth.windows = {
+    async write(tx, id, _, changes) {
+      const doc = await tx.doc(windowDoc, id, null);
+      doc.rev = crypto.randomUUID();
+      for (const change of changes) doc.body[change.key] = change.value;
+      const window = { ...ref(id), rev: doc.rev };
+      return { window, parts: Object.keys(doc.body).map(part => ({ ...window, part })) };
+    },
+    async lock(tx, window, _, proof) {
+      const doc = await tx.doc(windowDoc, window.id, null);
+      if (doc.rev !== window.rev) return false;
+      doc.lock = proof.digest;
+      return true;
+    },
+    async valid(window, _, lock, tx) {
+      const doc = tx ? await tx.doc(windowDoc, window.id, null) : await snapshot(window.id);
+      return doc.rev === window.rev && doc.lock === (lock?.digest ?? "");
+    },
+    identified: (w, n) => w.id === n, pin: async () => false,
+    async value(p, tx) { return (tx ? await tx.doc(windowDoc, p.id, null) : await snapshot(p.id)).body[p.part!]!; },
+    async slice() { throw new Error("unexpected"); },
+  };
+  const a = f.service.artifacts;
+  const one = { key: "s01", value: { label: "x" }, sources: [] };
+  const base = { ...create, artifact: "board", definition: def, parts: [one] };
+  expect(await a.create(s, { ...base, parts: [{ ...one, value: { ...one.value, parent: "s01" } }] })).toMatchObject({ ok: false });
+  const { revision } = ok(await a.create(s, base));
+  await f.choose("pick", artifactRef(revision));
+  expect(await f.check()).toBe("unlocked");
+  const lock = ok(await a.lock(s, { ...base, op: "lock", expectedRev: revision.rev, role: "maker", parts: revision.parts }));
+  expect(await f.check()).toBe("satisfied");
+  const held = await f.options.hold(s);
+  try {
+    expect((await held.seat.harness.snapshot(windowDoc, "board", held.seat.own))?.lock).toBe(lock.attestation.digest);
+    await held.seat.harness.commit(async tx => { (await tx.doc(windowDoc, "board", null)).rev = "changed"; }, held.seat.own);
+  } finally { held.release(); }
+  expect(await f.check()).toBe("stale");
+});
+
+test("no release before selection or a required lock, and invalidation after prepare holds publication", async () => {
+  const f = await fixture(true, { ...data, uses: [{ ...data.uses[0]!, when: { field: "count", op: "gte", value: 2 } }] });
+  const { artifacts: a, commits } = f.service;
+  const text = " 🌕";
+  const partRef = { ...ref("reply"), digest: createHash("sha256").update(text).digest("hex") };
+  const intent: EffectIntent = { op: "release", index: 1, kind: "automatic", actor: s.principal, origin: work, basis, target: partRef.id, argsDigest: hash([partRef, 1]) };
+  const receipt: Receipt & { state: "committed" } = { op: intent.op, index: 1, state: "committed", changes: [], prior: [],
+    resultRefs: [partRef], seq: "1", attempt: work.attempt };
+  const prepare = () => commits.preEmission(s, intent, partRef, 1);
+  expect((await prepare()).prepared).toBe(false);
+  const { revision } = ok(await a.create(s, create));
+  const base = { ...create, expectedRev: revision.rev };
+  await f.choose("pick", artifactRef(revision));
+  f.state.count = 1;
+  expect(await f.check()).toBe("satisfied");
+  f.state.count = 2;
+  expect((await prepare()).prepared).toBe(false);
+  const locked = ok(await a.lock(s, { ...base, op: "lock", parts: revision.parts, role: "maker" }));
+  const p = await prepare();
+  if (!p.prepared) throw new Error(JSON.stringify(p));
+  f.state.held = false;
+  await expect(commits.accept(s, p.fence, receipt, partRef, 1)).rejects.toThrow();
+  await f.reopen();
+  expect((await f.service.commits.recover(s, intent.op, 1))?.state).toBe("unresolved");
+  const amend = { ...base, op: "amend", lock: locked.attestation.ref, parts: [part("red")] as [ReturnType<typeof part>], reasonRef: ref("reason") };
+  expect(await f.service.artifacts.amend(s, amend)).toMatchObject({ status: "conflict" });
+  expect(await f.service.commits.emit(s, intent.op, 1, partRef, 1, text, {})).toBe("refused");
+  expect(await f.service.commits.emit(s, intent.op, 1, partRef, 1, text, {
+    async accepted() { throw new Error("unexpected"); },
+  })).toBe("uncertain");
+  f.state.held = true;
+  await f.service.commits.accept(s, p.fence, receipt, partRef, 1);
+  await f.reopen();
+  const placed: string[] = [];
+  const sink = { accepted: async (_: unknown, __: unknown, delta: string) => { placed.push(delta); return "placed" as const; } };
+  await expect(f.service.commits.emit(s, intent.op, 1, partRef, 1, "other", sink)).rejects.toThrow();
+  expect(placed).toEqual([]);
+  expect(await f.service.commits.emit(s, intent.op, 1, partRef, 1, text, sink)).toBe("placed");
+  expect(placed).toEqual([text]);
+  ok(await f.service.artifacts.amend(s, amend));
+  expect(await f.check()).toBe("stale");
+});
+
+test("a deferred host effect stays fenced through timeout until the peer records an exact decision", async () => {
+  const f = await fixture(false);
+  const { artifacts: a } = f.service;
+  const { revision } = ok(await a.create(s, create));
+  const base = { ...create, expectedRev: revision.rev };
+  await f.choose("pick", artifactRef(revision));
+  ok(await a.lock(s, { ...base, op: "lock", parts: revision.parts, role: "maker" }));
+  f.state.local = false;
+  const intent = { op: "later", index: 2, kind: "deferred", actor: s.principal, origin: work, basis, target: "note", argsDigest: "digest" };
+  const p = await f.internal.prepare(s, intent, "release");
+  if (!p.prepared) throw new Error(JSON.stringify(p));
+  const abort = { state: "aborted" as const, cause: "cancelled", fence: p.fence.id };
+  await expect(f.internal.finish(s, "later", 2, abort)).rejects.toThrow();
+  expect(await f.internal.decision(s, "later", 2)).toMatchObject({ state: "unresolved" });
+  const share = { ...base, op: "share", aclRev: revision.aclRev, recipient: "visitor", rights: [] };
+  expect(await a.share(s, share)).toMatchObject({ status: "conflict" });
+  f.peer.set("later", abort);
+  expect(await f.service.commits.recover(s, "later", 2)).toEqual(abort);
+  ok(await a.share(s, share));
+});
+
+test("an unproved legacy gap is unknown and an existing Pi writer rolls back the receipt with its own effect", async () => {
+  const f = await fixture(false);
+  f.auth.absent = () => "unknown";
+  expect((await f.service.contracts.bindings(s, work, {})).unavailable).toBe("unknown");
+  expect(await f.service.contracts.rebind(s, "pick", null, f.declared())).toMatchObject({ status: "unresolved" });
+  const held = await f.options.hold(s);
+  try {
+    await expect(held.seat.harness.commit(async tx => {
+      const api = f.service.inTransaction({ scope: s, seat: held.seat, tx, auth: f.auth });
+      ok(await api.create(s, create));
+      throw new Error("interrupt");
+    }, held.seat.own)).rejects.toThrow("interrupt");
+  } finally { held.release(); }
+  expect((await f.service.artifacts.list(s, {})).items).toEqual([]);
+  const { revision } = ok(await f.service.artifacts.create(s, create));
+  f.auth.definition = () => undefined;
+  expect(await f.service.definitionAt(s, create.artifact, revision.rev)).toEqual(schema);
+});
+
+test("a standalone document needs no workflow, and pagination never changes the reader or crosses an ACL epoch", async () => {
+  const f = await fixture(false);
+  f.auth.workflow = () => undefined;
+  const a = f.service.artifacts;
+  const revision = ok(await a.create(s, create)).revision;
+  const shared = ok(await a.share(s, { ...create, expectedRev: revision.rev, op: "share", aclRev: revision.aclRev, recipient: "visitor", rights: ["read"] }));
+  ok(await a.create(s, { ...create, artifact: "other", op: "second" }));
+  const first = await a.list(reader, { scan: 1 });
+  expect(first).toMatchObject({ more: true, through: "1" });
+  expect((await a.list(reader, { scan: 1, cursor: first.next })).items).toHaveLength(0);
+  expect((await a.list(reader, { scan: 1, cursor: first.next + "x" })).unavailable).toBe("stale");
+  expect((await a.list(s, { scan: 1, cursor: first.next })).unavailable).toBe("stale");
+  expect((await a.list(s, { bytes: 1 })).unavailable).toBe("overloaded");
+  expect((await a.read(s, "fold", revision.rev, "shade", { from: 0, to: 8, signal: AbortSignal.abort() })).unavailable).toBe("cancelled");
+  ok(await a.share(s, { ...create, expectedRev: revision.rev, op: "remove", aclRev: shared.revision.aclRev, recipient: "visitor", rights: [] }));
+  expect((await a.list(reader, { scan: 1, cursor: first.next })).unavailable).toBe("stale");
+  f.service.commits.close();
+  expect(await a.create(s, { ...create, artifact: "third", op: "third" })).toMatchObject({ ok: false });
+});

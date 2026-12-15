@@ -20,7 +20,7 @@ import { obj } from "@earendil-works/pi-schema";
 import { copyInto, openSeatDatabase } from "../../src/durable/sqlite";
 
 import { Rearm, reconcileGeneration } from "../../src/durable/recovery";
-import { type RetryDelay, retryNow } from "../../src/durable/retry";
+import { generationPin, type RetryDelay, retryNow } from "../../src/durable/retry";
 
 const Go = defineSignal({ name: "test.go", version: 1, schema: obj({}) });
 
@@ -130,6 +130,8 @@ describe("the current generation's retry delay", () => {
       const delay = await delayOf(c, 1);
       const press = (change: Partial<RetryDelay> = {}, state: "owned" | "held" | "unknown" = "owned") =>
         harness.commit(tx => retryNow(tx, harness, { ...delay, ...change }, () => state), context);
+      const pin = () => harness.commit(tx => generationPin(tx, root.id), context);
+      expect(await pin()).toEqual({ phase: "retry", ...delay });
       const before = await harness.getTask(delay.taskId, context);
       expect(before?.state).toMatchObject({ status: "sleeping", until: delay.at, checkpoint: { phase: "retry", attempt: 1, until: delay.at } });
       expect(delay.at - delay.from).toBe(60_000);
@@ -153,6 +155,7 @@ describe("the current generation's retry delay", () => {
 
       expect(await Promise.all([press(), press()])).toEqual(["now", null]);
       const next = await delayOf(c, 2);
+      expect(await pin()).toEqual({ phase: "retry", ...next });
       expect(next.taskId).toBe(delay.taskId);
       expect(next.at - next.from).toBe(60_000);
       expect(await press()).toBeNull();
@@ -160,6 +163,7 @@ describe("the current generation's retry delay", () => {
       expect(calls).toBe(2);
       await root.abort(context);
       expect((await submitted.wait(context)).status).toBe("unanswered");
+      expect(await pin()).toBeUndefined();
       expect(await press(next)).toBeNull();
       expect(calls).toBe(2);
     } finally {

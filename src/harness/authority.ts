@@ -82,26 +82,46 @@ function complete(lease: AuthorityLease) {
 
 function denied(): never { throw new Error("forbidden"); }
 
+/** A legacy environment has none of the paired ports. A partial installation
+ * cannot silently fall through to legacy dispatch. */
+export function participating(env: Environment) {
+  const { authority, evidence, owner, work, contracts, trace, approvals } = env;
+  if ([authority, evidence, owner, work, contracts, trace.record, trace.stream].every(p => p === undefined)) return false;
+  if (!env.durable || env.durable.readOnly || ![
+    authority?.acquire, authority?.inventory, evidence?.resolve, evidence?.validate, evidence?.publish,
+    owner?.authorize, work?.authorize, work?.resolveRecipient, work?.checkBasis, work?.record,
+    contracts?.connect, contracts?.prepare, contracts?.decision, contracts?.finish, contracts?.registry,
+    approvals?.permission, approvals?.asked, approvals?.settled, trace.record, trace.stream,
+  ].every(method => typeof method === "function")) denied();
+  return true;
+}
+
 /** Internal adapters are per operation. Never expose one on Harness or
  * retain it as the active caller of a shared service. */
-export async function withAuthority<T>(env: Environment, scope: TrustedScope, use: AuthorityUse,
+export async function withAuthority<T>(env: Environment, scope: TrustedScope, expected: AuthorityUse | ((use: AuthorityUse) => boolean),
   run: (binding: Binding) => Promise<T>): Promise<T> {
   if (!env.authority || !env.durable || env.durable.readOnly || env.id !== scope.host || !Object.hasOwn(scope, "chat") ||
     !env.evidence || !env.owner || !env.work || !env.approvals || !env.contracts || !env.trace.record || !env.trace.stream) denied();
-  const identity = digest([scope, use]);
-  const lease = await env.authority.acquire();
+  const identity = digest(scope);
+  const requested = typeof expected === "function" ? undefined : digest(expected);
+  const { authority, durable, evidence } = env;
+  const lease = await authority.acquire();
   if (!lease) denied();
   const holds = new Set<HeldSeat>();
   let live = true;
   try {
+    const use = structuredClone(lease.use);
+    if (typeof expected === "function" && !expected(structuredClone(use))) denied();
     const stamp = () => digest([lease.scope, lease.use, lease.root, lease.store, lease.actor, lease.checkpoint, lease.basis,
       lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits, lease.catalog ?? null,
       lease.catalog ? Object.hasOwn(lease.catalog.scope, "chat") : false]);
     const snapshot = stamp();
     const current = () => {
       try {
-        return live && lease.current() && sameScope(lease.scope, scope) && same(lease.use, use) &&
-          identity === digest([lease.scope, lease.use]) && stamp() === snapshot;
+        return live && env.authority === authority && env.durable === durable && !durable.readOnly && env.evidence === evidence &&
+          lease.current() && sameScope(lease.scope, scope) && same(lease.use, use) &&
+          identity === digest(lease.scope) && stamp() === snapshot &&
+          (typeof expected === "function" || requested === digest(expected) && same(use, expected));
       } catch { return false; }
     };
     if (!current() || !complete(lease)) denied();

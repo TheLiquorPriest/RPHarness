@@ -556,8 +556,8 @@ test("pausing an assignment updates every live piece and the private reporter st
 test("uncertain admission uses the original key and an interrupted checkpoint can still settle after resume", async () => {
   const f = await fixture();
   const admit = f.host.admit;
-  f.host.admit = async (tx, dispatch) => {
-    await admit(tx, dispatch);
+  f.host.admit = async (tx, dispatch, supervisor) => {
+    await admit(tx, dispatch, supervisor);
     return "unknown";
   };
   const request = start("uncertain");

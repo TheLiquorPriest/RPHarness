@@ -14,6 +14,8 @@ import {
   type SettledSubmissionRecord,
   type Cursor,
   type TaskId,
+  type SubmissionId,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import type { AgentRef } from "../contract";
 import { renderTemplate } from "../files/template";
@@ -331,4 +333,24 @@ async function finish([task, runtime, context]: Invocation, text: string, stoppe
     if (last !== undefined) await tx.signal(last.taskId, HEARD_SIGNAL, `heard:${last.seq}`, {});
     return { status: "terminal", outcome: aborted ? { status: "aborted" } : { status: "completed", result: null } };
   }, context);
+}
+
+/** Re-read the exact Pi receipt at the reporter's writer cut. A notification
+ * wakes the reporter but supplies neither authority nor answer text. */
+export async function workOutcome(tx: Tx,
+  link: { conversation: ConversationId; request: string; id: SubmissionId;
+    task: TaskId; key: string }) {
+  const submission = await tx.submissionByRequest(link.conversation, link.request);
+  if (submission?.type !== "input" || submission.id !== link.id || submission.notify?.taskId !== link.task ||
+      submission.notify.key !== link.key || submission.conversationId !== link.conversation) return;
+  if (submission.status === "unanswered") return { state: submission.reason === "aborted" ? "interrupted" as const
+    : "failed" as const, cause: submission.reason };
+  if (submission.status !== "done") return;
+  const doc = await tx.doc(HELPER_OUTCOME, link.conversation);
+  const status = doc.requestId === link.request && doc.outcome?.["status"];
+  if (status === "failed" || status === "limit" || status === "stopped")
+    return { state: status === "stopped" ? "interrupted" as const : "failed" as const, cause: status };
+  const entry = await tx.entry(submission.answer);
+  if (!entry || entry.conversationId !== link.conversation || entry.model?.[0]?.role !== "assistant") return;
+  return { state: "completed" as const, answer: submission.answer, text: assistantTextOf(entry) };
 }

@@ -1,6 +1,7 @@
 // §5.1. Select current owners under the Pi transaction. An address selects
 // roots only. Only an explicit ownership edge can add a descendant to Stop.
 import type { AgentRef, ApprovalTarget, Control, HeldTarget, JobQuestionTarget, JobTarget, LiveCommand, OwnerCandidate, RunScope } from "../../contract";
+import type { GenerationPin } from "../../durable/retry";
 import type { HoldSelector } from "../../jobs/hold";
 import { digest } from "./identity";
 
@@ -26,6 +27,10 @@ export interface ControlHead extends Omit<Control, "op" | "expectedRev"> {
   rev: string;
   target: string;
   members: readonly LiveMember[];
+  /** Independent mapping of the observed revision and opaque attempt. */
+  pi?: GenerationPin;
+  /** Only the standing checkpoint owner can prove exhaustion. */
+  exhausted?: { checkpoint: string };
   job?: JobTarget | JobQuestionTarget;
   approval?: ApprovalTarget;
   items?: readonly HeldTarget[];

@@ -1,7 +1,8 @@
 // §5.delegation. Pi owns the durable handoff, outbox, signals and deadlines.
 // Each phase performs at most one destination admission, in its own Pi commit.
-import { defineTask, defineSignal, type Tx, type NextTaskState } from "@earendil-works/pi-durable";
+import { defineTask, SubmissionSettled, type TaskId, defineSignal, type Tx, type NextTaskState } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
+import { HEARD_SIGNAL } from "../durable/said";
 import type { Seat } from "../durable/seat";
 import type { Ref, TrustedScope } from "../contract/evidence";
 import type { Interruption, WorkChange, WorkEvent, WorkMessage, WorkRef } from "../contract/work";
@@ -11,76 +12,108 @@ import { clear, edges, progress, Refusal } from "./waits";
 
 export const joined = defineSignal({ name: "rph.work-join", version: 1, schema: obj({ rev: str() }) });
 const changed = defineSignal({ name: "rph.work-clock", version: 1, schema: obj({}) });
-type Checkpoint = { phase: "run"; step: number };
+type Checkpoint = { phase: "run"; step: number; reporting?: boolean };
 type Next = NextTaskState<Checkpoint, null>;
 const done: Next = { status: "terminal", outcome: { status: "completed", result: null } };
 
-export class Runtime {
-  readonly installed = new WeakSet<Seat>();
-  constructor(readonly host: WorkHost) {}
+export interface Phase {
+  assignment: string;
+  key: string;
+  task: TaskId;
+  packet?: Job;
+  reporting: boolean;
+}
 
-  install(seat: Seat) {
-    if (this.installed.has(seat)) return;
-    seat.addTasks([this.task]);
-    seat.harness.resume();
-    this.installed.add(seat);
-  }
+interface Execution {
+  engine: Runtime;
+  // Admission and this task's transition to a reporter share one Pi commit.
+  admitted?(): { report: boolean; listeners: { task: TaskId; seq: number }[] } | undefined;
+  finish?(tx: Tx): Promise<void>;
+}
 
-  readonly task = defineTask<{ assignment: string; key: string; alarm: boolean }, Checkpoint, null>({
+export function workTask(retryMs: number, bind: (phase: Phase, run: (execution: Execution) => Promise<void>) => Promise<void>) {
+  return defineTask<{ assignment: string; key: string; alarm: boolean }, Checkpoint, null>({
     name: "rph.work", version: 1, initial: () => ({ phase: "run", step: 0 }),
     phases: {
       run: async (task, runtime, context) => {
         const { assignment, key, alarm } = task.input;
-        const checkpoint: Checkpoint = { phase: "run", step: task.state.checkpoint.step + 1 };
-        const retry = (): Next => ({ status: "sleeping", until: runtime.now() + this.host.limits.retryMs, checkpoint });
+        const checkpoint: Checkpoint = { ...task.state.checkpoint, step: task.state.checkpoint.step + 1 };
+        const retry = (): Next => ({ status: "sleeping", until: runtime.now() + retryMs, checkpoint });
         try {
-          if (alarm) {
-            await runtime.commit(async tx => {
-              const state = await heads.get(tx, assignment);
-              if (!state || state.task !== task.id) return done;
-              if (state.due !== undefined && state.due > runtime.now()) {
-                return { status: "sleeping", checkpoint, until: state.due, signals: [changed.key(key)] };
+          const job = alarm ? undefined : await runtime.snapshot(packets.token, digest([key]), context);
+          if (!alarm && !job?.data) throw new Error("work_packet");
+          const packet = job?.data ? decode<Job>(job.data) : undefined;
+          if (packet && "scope" in packet && !trusted(packet.scope)) throw new Error("work_scope");
+          const phase = { assignment, key, packet, task: task.id, reporting: !!checkpoint.reporting };
+          await bind(phase, async ({ engine, admitted, finish }) => {
+            const { host } = engine;
+            if (packet?.type === "record") {
+              const { event, scope } = packet;
+              const ack = await host.port.record(scope, event);
+              if (!["recorded", "duplicate"].includes(ack.status) || ack.id !== event.id || ack.generation !== event.generation ||
+                ack.sourceStore !== event.sourceStore || ack.seq !== event.seq) {
+                await runtime.commit(() => retry(), context);
+                return;
               }
-              delete state.task;
-              delete state.due;
-              delete state.wake;
-              await this.tick(tx, state, runtime.now());
+            }
+            const advance = async (tx: Tx): Promise<Next> => {
+              if (!packet) {
+                const state = await heads.get(tx, assignment);
+                if (!state || state.task !== task.id) return done;
+                if (state.due !== undefined && state.due > runtime.now()) {
+                  return { status: "sleeping", checkpoint, until: state.due, signals: [changed.key(key)] };
+                }
+                delete state.task;
+                delete state.due;
+                delete state.wake;
+                await engine.tick(tx, state, runtime.now());
+                return done;
+              }
+              if (phase.reporting) {
+                if (!finish) throw new Error("work_reporter");
+                if (packet.type === "dispatch") {
+                  const state = await heads.get(tx, assignment);
+                  const { executor } = packet.dispatch;
+                  const slot = state && locate(state, executor.work.piece);
+                  if (state && slot?.view.state === "paused" && same(slot.placement?.executor, executor)) {
+                    const wake = id();
+                    (state.held ??= []).push({ task: task.id, key: wake, piece: slot.view.id });
+                    await engine.save(tx, state);
+                    return { status: "sleeping", checkpoint, signals: [changed.key(wake)] };
+                  }
+                }
+                await finish(tx);
+              } else if (packet.type === "poke") await tx.signal(packet.task, packet.heard ? HEARD_SIGNAL : changed, packet.key, {});
+              else if (packet.type !== "record") {
+                const state = await heads.get(tx, assignment);
+                if (!state) throw new Error("work_assignment");
+                state.held = state.held?.filter(h => h.task !== task.id);
+                const result = await engine.consume(tx, state, packet);
+                if (result !== true) {
+                  const wake = id();
+                  const piece = packet.type === "notice" ? packet.notice.event.work.piece : packet.dispatch.executor.work.piece;
+                  (state.held ??= []).push({ task: task.id, key: wake, piece,
+                    notice: packet.type === "notice" ? packet.notice.id : undefined, capacity: result === "capacity" });
+                  await engine.save(tx, state);
+                  return { status: "sleeping", checkpoint, signals: [changed.key(wake)] };
+                }
+                const receipt = admitted?.();
+                for (const listener of receipt?.listeners ?? []) await engine.enqueue(tx, state,
+                  { type: "poke", heard: true, task: listener.task, key: `heard:${listener.seq}` });
+                if (receipt?.report) return { status: "sleeping", checkpoint: { ...checkpoint, reporting: true },
+                  signals: [SubmissionSettled.key(key)] };
+              }
+              await tx.retireDoc(packets.token, digest([key]));
               return done;
+            };
+            await runtime.commit(async tx => {
+              host.writer?.check();
+              if (host.writer && (await clocks.get(tx))?.store !== host.writer.store) throw new Error("work_store");
+              const next = await advance(tx);
+              host.writer?.check();
+              return next;
             }, context);
-            return;
-          }
-          const job = await runtime.snapshot(packets.token, digest([key]), context);
-          if (!job?.data) throw new Error("work_packet");
-          const packet = decode<Job>(job.data);
-          if ("scope" in packet && !trusted(packet.scope)) throw new Error("work_scope");
-          if (packet.type === "record") {
-            const { event, scope } = packet;
-            const ack = await this.host.port.record(scope, event);
-            if (!["recorded", "duplicate"].includes(ack.status) || ack.id !== event.id || ack.generation !== event.generation ||
-              ack.sourceStore !== event.sourceStore || ack.seq !== event.seq) {
-              await runtime.commit(() => retry(), context);
-              return;
-            }
-          }
-          await runtime.commit(async tx => {
-            if (packet.type === "poke") await tx.signal(packet.task, changed, packet.key, {});
-            else if (packet.type !== "record") {
-              const state = await heads.get(tx, assignment);
-              if (!state) throw new Error("work_assignment");
-              state.held = state.held?.filter(h => h.task !== task.id);
-              const result = await this.consume(tx, state, packet);
-              if (result !== true) {
-                const wake = id();
-                const piece = packet.type === "notice" ? packet.notice.event.work.piece : packet.dispatch.executor.work.piece;
-                (state.held ??= []).push({ task: task.id, key: wake, piece,
-                  notice: packet.type === "notice" ? packet.notice.id : undefined, capacity: result === "capacity" });
-                await this.save(tx, state);
-                return { status: "sleeping", checkpoint, signals: [changed.key(wake)] };
-              }
-            }
-            await tx.retireDoc(packets.token, digest([key]));
-            return done;
-          }, context);
+          });
         } catch (error) {
           if (runtime.signal.aborted) throw error;
           runtime.report(error);
@@ -92,6 +125,21 @@ export class Runtime {
       await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
     }
   });
+}
+
+export class Runtime {
+  readonly installed = new WeakSet<Seat>();
+  readonly task: ReturnType<typeof workTask>;
+  constructor(readonly host: WorkHost) {
+    this.task = workTask(host.limits.retryMs, (_, run) => run({ engine: this }));
+  }
+
+  install(seat: Seat) {
+    if (this.installed.has(seat)) return;
+    seat.addTasks([this.task]);
+    seat.harness.resume();
+    this.installed.add(seat);
+  }
 
   async enqueue(tx: Tx, state: State, job?: Job) {
     let conversationId = await owners.get(tx, state.source);
@@ -143,11 +191,18 @@ export class Runtime {
     if (!await versions.get(tx, summary.assignment, summary.rev)) {
       await versions.put(tx, view, summary.assignment, summary.rev);
     }
+    this.host.writer?.check();
   }
 
   // Called under the queue writer or a restored generation's custody fence.
   // An unchanged dependency cut neither advances work nor wakes a model.
   async recheck(tx: Tx, state: State, only?: string) {
+    if (!only) for (const hold of state.held ?? []) {
+      if (!hold.piece || hold.notice) continue;
+      const slot = locate(state, hold.piece);
+      if (slot?.view.state === "queued" && !await this.valid(state, slot))
+        await this.wake(tx, state, h => h.task === hold.task);
+    }
     for (const item of [...state.joins]) {
       if (only && item.join.id !== only) continue;
       const { join, scope, caller } = item;
@@ -342,7 +397,7 @@ export class Runtime {
     const active = state.slots.filter(s => ["waiting", "running"].includes(s.view.state)).length;
     const valid = await this.valid(state, slot);
     if (valid && active >= (slot.limits.budgetLimit.atOnce ?? Infinity)) return "capacity" as const;
-    const result = valid ? await this.host.admit(tx, { ...dispatch(slot), input: { ...await inputOf(tx, slot), ...slot.limits } }) : "refused";
+    const result = valid ? await this.host.admit(tx, { ...dispatch(slot), input: { ...await inputOf(tx, slot), ...slot.limits } }, slot.owner) : "refused";
     if (result === "held") return false;
     if (result === "admitted") slot.started ??= this.host.now();
     slot.view.state = result === "admitted" ? "running" : "interrupted";

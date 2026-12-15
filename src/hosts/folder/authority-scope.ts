@@ -139,7 +139,7 @@ export function checkScope(input: FolderEnrollment, site: Site) {
     case "summary": case "detail": check(reference(access.target, space) && (access.field === undefined || named(access.field))); break;
     case "command": check(named(access.action) && named(access.op) && reference(access.target, space)); break;
     case "artifact":
-      check(reference(access.target, space) && ["list", "read", "attestations", "history", "diff", "create", "revise", "lock", "amend",
+      check(reference(access.target, space) && ["definitionAt", "list", "read", "attestations", "history", "diff", "create", "revise", "lock", "amend",
         "sign", "share", "bind", "resolve", "bindings", "check", "rebind"].includes(access.action));
       break;
     case "evidence":

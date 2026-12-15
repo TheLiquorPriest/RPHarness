@@ -124,6 +124,17 @@ export class LiveHub implements LiveApi {
         if (key.kind !== "run" && key.kind !== "job") return true;
         const view = this.#runs.get(key.id);
         return !view || (view.scope.user === scope.user && view.scope.chat === scope.chat && view.generation === key.generation);
+      },
+      ({ scope, trace, runner }) => {
+        const { run } = trace;
+        const lifetime = this.#inactive.get(run);
+        const generation = scope.generation;
+        return () => {
+          const view = this.#runs.get(run);
+          return !!lifetime && this.#inactive.get(run) === lifetime && !lifetime.has(runner.agent.id)
+            && view?.generation === generation && view.scope.user === trace.scope.user
+            && view.scope.chat === trace.scope.chat && view.scope.session === trace.scope.session;
+        };
       });
     this.#log = options.log;
     // Legacy store keys have no branch or incarnation proof. Leave those

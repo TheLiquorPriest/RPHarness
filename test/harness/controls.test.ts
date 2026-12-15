@@ -4,17 +4,21 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { Control, OwnerCommand, OwnerScope, PlayerAsk, WaitRecord } from "../../src/contract";
 import { Seats } from "../../src/durable/seats";
 import { LiveHub } from "../../src/harness/live";
-import { endRunOn, finishEffect, useRetry, useRunOn } from "../../src/harness/controls/commands";
+import { endRunOn, finishEffect, useRetry } from "../../src/harness/controls/commands";
 import { digest, family } from "../../src/harness/controls/identity";
 import type { ControlHooks, ControlPorts } from "../../src/harness/controls/ports";
 import type { ControlHead, LiveMember } from "../../src/harness/controls/targets";
 import { endedWait, fromRunWait, fromWaitView, putWait, readProjection, readWait } from "../../src/harness/controls/waits";
 import { turnHold } from "../../src/jobs/hold";
-import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { generationPin } from "../../src/durable/retry";
+import type { ControlEvent } from "../../src/contract/trace";
+import { RunTrace } from "../../src/loop/trace";
+import { FakeClock, gate, rigAgent, said, scriptedModel, tool, TraceRecorder, user, type Answer } from "../loop/support";
+import { callTerms, DEFAULT_SETTINGS } from "../../src/harness/settings";
 
 const log = { debug() {}, warn() {}, info() {}, error() {} };
 const root = { user: "reader", chat: "harbour", session: "story" };
@@ -92,7 +96,6 @@ function fixture(dir?: string) {
       doc.text = command.text;
       return { state: "effective", value: true };
     },
-    retry: async () => ({ state: "effective", value: "now" }),
     resolveModel: async ({ command }, prior) => command.on.model === "absent" ? undefined
       : { connection: "local", model: "first", effort: "low", ...prior, ...command.on },
   };
@@ -213,64 +216,53 @@ test("Stop uses live ownership, not another stretch of a reused session or an in
   expect(actions).toBe(1);
 });
 
-test("runOn is pending until applied, reauthorized, isolated and durable across a restart", async () => {
+test("runOn is pending until the original submission is claimed again on reopened SQLite", async () => {
   const dir = await folder();
-  const first = fixture(dir);
-  const choice = { kind: "runOn", run, agent: agent.id, on: { effort: "high" } } as const;
-  Object.assign(first.head, { run, target: agent.id });
-  const press = first.permit(choice, { ...control, run });
-  expect(await first.hub.runOn(root.user, run, agent.id, choice.on, press, scope)).toBe(true);
-  expect((await first.hub.receipt(scope, press.op))?.state).toBe("pending");
+  const first = await seated(fixture(dir), [failed]);
+  const pi = await first.parked(1);
+  const apply = first.press("change", change);
+  expect(await first.hub.runOn(root.user, run, agent.id, change.on, apply, scope)).toBe(true);
+  expect((await first.hub.receipt(scope, apply.op))?.state).toBe("pending");
+  first.held.release();
   await first.seats.close();
-  const next = fixture(dir);
-  next.permit(choice, press);
-  Object.assign(next.head, { run, target: agent.id });
-  const seen: boolean[] = [];
-  const use = (user = agent.id) => next.commit((tx) => useRunOn(tx, scope, run, user, next.ports, async ({ on }, initial) => {
-    seen.push(initial);
-    return on.model === "first" && on.effort === "high";
-  }, 70));
-  expect(await use("other")).toBe(false);
-  next.state.allowed = false;
-  await expect(use()).rejects.toThrow("control_lost");
-  next.state.allowed = true;
-  next.state.closing = true;
-  await expect(use()).rejects.toThrow("control_lost");
-  next.state.closing = false;
-  next.head.rev = "changed";
-  await expect(use()).rejects.toThrow("control_lost");
-  next.head.rev = "v";
-  const resolve = next.ports.resolveModel;
-  next.ports.resolveModel = async () => ({ connection: "changed", model: "first", effort: "high" });
-  await expect(use()).rejects.toThrow("control_lost");
-  next.ports.resolveModel = resolve;
-  expect((await next.hub.receipt(scope, press.op))?.state).toBe("pending");
-  expect(await use()).toBe(true);
-  expect(await use()).toBe(true);
-  expect(seen).toEqual([true, false]);
-  expect((await next.hub.receipt(scope, press.op))?.effectiveAt).toBe(70);
-  await next.commit((tx) => endRunOn(tx, scope, run, agent.id, 72));
-  expect(await use()).toBe(false);
+  await first.work.done;
+  const f = fixture(dir);
+  f.permit(change, apply);
+  const next = await seated(f, [ok], true);
+  try {
+    await next.clock.idle();
+    expect(await next.parked(1)).toEqual(pi);
+    expect(next.scripted.requests).toHaveLength(0);
+    expect((await next.hub.command(scope, next.press("release", retry), retry)).value).toBe("now");
+    expect(await next.work.done).toMatchObject({ status: "done" });
+    expect(next.scripted.requests.map(r => r.model)).toEqual(["second"]);
+    expect((await next.hub.receipt(scope, apply.op))?.state).toBe("effective");
+    await next.commit(tx => endRunOn(tx, scope, run, agent.id, 72));
+    expect((await next.hub.receipt(scope, apply.op))?.state).toBe("effective");
+  } finally { await next.finish(); }
 });
 
 test("a pending retry joins its original event and never reruns on read or duplicate", async () => {
   const { hub, head, permit, ports, hooks, commit } = fixture();
-  Object.assign(head, { run, target: agent.id });
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, target: agent.id });
   const retry = { kind: "retry", run, agent: agent.id } as const;
-  const press = permit(retry, { ...control, run });
+  const press = permit(retry, { ...control, run, sessionIncarnation: "i", attempt: "last" });
   let calls = 0;
-  ports.retry = async () => { calls++; return { state: "pending", event: "try" }; };
+  ports.again = async () => { calls++; return { state: "pending", event: "try" }; };
   expect(await hub.retry(root.user, run, agent.id, press, scope)).toBeNull();
   const candidate = (await hooks.pending(scope, press.op))!;
   if (candidate.variant.kind !== "retry") throw new Error("retry");
   const exact = { ...candidate, variant: candidate.variant };
-  expect(await commit((tx) => finishEffect(tx, exact, "wrong", { state: "effective", value: "now" }, 55))).toBe(false);
+  expect(await commit((tx) => finishEffect(tx, exact, "wrong", { state: "effective", value: "again" }, 55))).toBe(false);
+  head.exhausted = { checkpoint: "different" };
+  expect(await commit(tx => useRetry(tx, exact, "try", ports, async () => { throw new Error("retarget"); }, 55))).toBe(false);
+  head.exhausted = { checkpoint: "done" };
   expect(await commit((tx) => useRetry(tx, exact, "try", ports, async (current) => {
     expect(current()).toBe(true);
-    return "now";
+    return "again";
   }, 56))).toBe(true);
   expect(await commit((tx) => useRetry(tx, exact, "try", ports, async () => "again", 57))).toBe(false);
-  expect(await hub.retry(root.user, run, agent.id, press, scope)).toBe("now");
+  expect(await hub.retry(root.user, run, agent.id, press, scope)).toBe("again");
   expect(calls).toBe(1);
 });
 
@@ -459,31 +451,33 @@ test("the private standing adapter binds repeated scope and incarnation and pers
 });
 
 test("unavailable model choices preserve the pending decision and only the selected choice can take effect", async () => {
-  const { hub, head, commit, permit, ports } = fixture();
-  Object.assign(head, { run, target: agent.id });
-  const select = async (model: string) => {
-    const command = { kind: "runOn", agent: agent.id, run, on: { model } } as const;
-    return hub.command(scope, permit(command, { ...control, run, op: model }), command);
-  };
-  expect((await select("first")).receipt.state).toBe("pending");
-  expect((await select("absent")).receipt.reason).toBe("unsupported");
-  expect((await hub.receipt(scope, "first"))?.state).toBe("pending");
-  expect((await select("next")).receipt.state).toBe("pending");
-  expect((await hub.receipt(scope, "first"))?.reason).toBe("superseded");
-  await commit((tx) => endRunOn(tx, scope, run, agent.id, 70));
-  expect((await hub.receipt(scope, "next"))?.reason).toBe("ended");
-  expect(await commit((tx) => useRunOn(tx, scope, run, agent.id, ports, async () => true, 72))).toBe(false);
+  const x = await seated(fixture(), [failed]);
+  try {
+    await x.parked(1);
+    const select = async (model: string) => {
+      const command = { kind: "runOn", agent: agent.id, run, on: { model } } as const;
+      return x.hub.command(scope, x.permit(command, { ...control, run, op: model, attempt: x.head.attempt }), command);
+    };
+    expect((await select("first")).receipt.state).toBe("pending");
+    expect((await select("absent")).receipt.reason).toBe("unsupported");
+    expect((await x.hub.receipt(scope, "first"))?.state).toBe("pending");
+    expect((await select("next")).receipt.state).toBe("pending");
+    expect((await x.hub.receipt(scope, "first"))?.reason).toBe("superseded");
+    await x.commit(tx => endRunOn(tx, scope, run, agent.id, 70));
+    expect((await x.hub.receipt(scope, "next"))?.reason).toBe("ended");
+    expect(x.events).toEqual([]);
+  } finally { await x.finish(); }
 });
 
 test("a chatless press uses its explicit root and cannot replay an operation from another space", async () => {
   const { hub, head, ports, seats, permit } = fixture();
-  Object.assign(head, { run, members: [], target: agent.id });
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, members: [], target: agent.id });
   const owner = { ...scope, chat: undefined, path: { ...scope.path, space: "standalone" } };
   const variant = { kind: "retry", agent: agent.id, run } as const;
-  const press = permit(variant, { ...control, run }, owner);
+  const press = permit(variant, { ...control, run, sessionIncarnation: "i", attempt: "last" }, owner);
   ports.access = async (s) => Object.hasOwn(s, "chat") && s.chat === undefined && s.path.space === owner.path.space;
   ports.seat = async (s) => seats.hold({ user: s.user, session: s.path.space }, seats.latest);
-  ports.retry = async () => ({ state: "effective", value: "again" });
+  ports.again = async () => ({ state: "effective", value: "again" });
   expect(await hub.retry(root.user, run, agent.id, press, owner)).toBe("again");
   expect((await hub.receipt(owner, press.op))?.state).toBe("effective");
   expect(await hub.receipt(scope, press.op)).toBeUndefined();
@@ -544,14 +538,14 @@ test("revocation in the final head read blocks the destination", async () => {
   const { hub, head, ports, permit, state } = fixture();
   let reads = 0;
   let calls = 0;
-  Object.assign(head, { run, target: agent.id });
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, target: agent.id });
   ports.head = async () => {
     if (++reads === 2) state.allowed = false;
     return head;
   };
-  ports.retry = async () => { calls++; return { state: "effective", value: "now" }; };
+  ports.again = async () => { calls++; return { state: "effective", value: "again" }; };
   const retry = { kind: "retry", run, agent: agent.id } as const;
-  const result = await hub.command(scope, permit(retry, { ...control, run }), retry);
+  const result = await hub.command(scope, permit(retry, { ...control, run, sessionIncarnation: "i", attempt: "last" }), retry);
   expect(calls).toBe(0);
   expect(result.receipt.state).toBe("refused");
 });
@@ -670,16 +664,16 @@ test("the run generation, job lifetime, tagged turn and lane are distinct across
 
 test("authority lost during a conditional write rolls back the Pi destination and its receipt", async () => {
   const { hub, ports, permit, head, seat, state } = fixture();
-  Object.assign(head, { run, target: agent.id });
-  ports.retry = async ({ tx, current }) => {
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, target: agent.id });
+  ports.again = async ({ tx, current }) => {
     const doc = await tx.doc(EFFECT, "retry", null);
     expect(current()).toBe(true);
     doc.effect = true;
     state.writing = false;
-    return { state: "effective", value: "now" };
+    return { state: "effective", value: "again" };
   };
   const retry = { kind: "retry", run, agent: agent.id } as const;
-  const press = permit(retry, { ...control, run });
+  const press = permit(retry, { ...control, run, sessionIncarnation: "i", attempt: "last" });
   expect((await hub.command(scope, press, retry)).receipt.state).toBe("refused");
   expect(await hub.receipt(scope, press.op)).toBeUndefined();
   const held = await seat();
@@ -692,10 +686,10 @@ test("authority lost during a conditional write rolls back the Pi destination an
 
 test("a revoked, closed or stale pending retry cannot run, but a proved terminal result is recoverable", async () => {
   const { hub, ports, permit, head, state, hooks, commit } = fixture();
-  Object.assign(head, { run, target: agent.id });
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, target: agent.id });
   const retry = { kind: "retry", run, agent: agent.id } as const;
-  const press = permit(retry, { ...control, run });
-  ports.retry = async () => ({ state: "pending", event: "pending" });
+  const press = permit(retry, { ...control, run, sessionIncarnation: "i", attempt: "last" });
+  ports.again = async () => ({ state: "pending", event: "pending" });
   await hub.command(scope, press, retry);
   const original = (await hooks.pending(scope, press.op))!;
   if (original.variant.kind !== "retry") throw new Error("retry");
@@ -820,12 +814,12 @@ test("a delayed question publication cannot resurrect an answer even across an a
 
 test("receipt loss during replay exposes no recorded value and cannot repeat the effect", async () => {
   const { hub, permit, ports, head } = fixture();
-  Object.assign(head, { run, target: agent.id });
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, target: agent.id });
   let calls = 0;
-  ports.retry = async () => { calls++; return { state: "effective", value: "now" }; };
+  ports.again = async () => { calls++; return { state: "effective", value: "again" }; };
   const retry = { kind: "retry", run, agent: agent.id } as const;
-  const press = permit(retry, { ...control, run });
-  expect((await hub.command(scope, press, retry)).value).toBe("now");
+  const press = permit(retry, { ...control, run, sessionIncarnation: "i", attempt: "last" });
+  expect((await hub.command(scope, press, retry)).value).toBe("again");
   const access = ports.access;
   let receipt = 0;
   ports.access = async (s, mode) => mode === "receipt" ? ++receipt < 2 : access(s, mode);
@@ -945,10 +939,10 @@ test("future arrivals inherit lane and session holds only within the admitted li
 
 test("an uncertain destination can report a proved outcome without authorizing a second attempt", async () => {
   const { hub, permit, hooks, ports, commit, head, state } = fixture();
-  Object.assign(head, { run, target: agent.id });
+  Object.assign(head, { run, sessionIncarnation: "i", attempt: "last", exhausted: { checkpoint: "done" }, target: agent.id });
   const retry = { kind: "retry", run, agent: agent.id } as const;
-  const press = permit(retry, { ...control, run });
-  ports.retry = async () => ({ state: "uncertain", event: "attempt" });
+  const press = permit(retry, { ...control, run, sessionIncarnation: "i", attempt: "last" });
+  ports.again = async () => ({ state: "uncertain", event: "attempt" });
   expect((await hub.command(scope, press, retry)).receipt.state).toBe("uncertain");
   const pending = (await hooks.pending(scope, press.op))!;
   if (pending.variant.kind !== "retry") throw new Error("retry");
@@ -956,6 +950,314 @@ test("an uncertain destination can report a proved outcome without authorizing a
   expect(await commit((tx) => useRetry(tx, c, "attempt", ports, async () => { throw new Error("repeated"); }, 52))).toBe(false);
   state.closing = true;
   state.allowed = false;
-  expect(await commit((tx) => finishEffect(tx, c, "attempt", { state: "effective", value: "now" }, 53))).toBe(true);
+  expect(await commit((tx) => finishEffect(tx, c, "attempt", { state: "effective", value: "again" }, 53))).toBe(true);
   expect(await hub.receipt(scope, press.op)).toMatchObject({ state: "effective", effectiveAt: 53 });
+});
+
+const failed = { pieces: [], end: "cut" } as const;
+const ok = { pieces: [{ text: "42" }] };
+const retry = { kind: "retry", agent: agent.id, run } as const;
+const change = { kind: "runOn", agent: agent.id, run, on: { model: "second", effort: "high" } } as const;
+
+async function seated(f: ReturnType<typeof fixture>, answers: readonly Answer[], resume = false, calls?: number,
+  alternate?: { answers: Answer[]; tools?: ReturnType<typeof tool>[]; current(): boolean; before?(call: number): Promise<void> }) {
+  const held = await f.seat();
+  const { seat } = held;
+  const conversation = await seat.conversation(agent.id, seat.own);
+  const loop = await seat.loop(conversation, { fresh: !resume }, seat.own, () => ({ run, what: "turn", agent, scope: root }));
+  const clock = new FakeClock();
+  const recorder = new TraceRecorder();
+  const trace = new RunTrace(recorder, root, run, clock, f.hub.hold(run));
+  const terms = callTerms({ ...DEFAULT_SETTINGS, model: { ...DEFAULT_SETTINGS.model, retries: 1, retryWait: 60_000, retryMost: 60_000 } });
+  const other = scriptedModel(alternate?.answers ?? [], { clock, id: "second", provider: "balance" });
+  const rig = await rigAgent(agent, answers, {
+    trace, clock, recorder, loop, terms, tools: alternate?.tools, limits: { calls }, connection: "local", settings: () => ({ effort: "low" }),
+    ...(alternate?.before ? { evidence: {
+      async begin({ call }) {
+        await alternate.before!(call);
+        return { async check() {}, async payload() {}, async transport() {}, async response() {}, async repeat() { throw new Error("repeat"); } };
+      },
+      async admit() { throw new Error("tool"); },
+    } } : {}),
+  });
+  const events: ControlEvent[] = [];
+  const activations: string[] = [];
+  const detach = f.hooks.actor({
+    seat, runner: rig.runner, trace, scope, event: e => events.push(e),
+    resolve: on => alternate && on.connection === "other" ? {
+      route: { model: other.model, thinkingLevel: on.effort, connection: "other", streamFn: other.streamFn },
+      current: alternate.current,
+    } : on.connection === "local" ? {
+      route: { model: { ...rig.scripted.model, id: on.model }, thinkingLevel: on.effort, connection: on.connection,
+        streamFn: (...args) => { activations.push(on.model); return rig.scripted.streamFn(...args); } },
+      current: () => true,
+    } : undefined,
+  });
+  const work = rig.runner.start(resume ? { resume: true } : { messages: [user("1")] });
+  async function parked(attempt: number) {
+    const watch = (await seat.harness.watchDoc(LiveDoc, conversation, seat.own))!;
+    const seen = Promise.withResolvers<void>();
+    const read = (live: typeof watch.value) => {
+      if (live.generation?.retry && live.generation.attempt === attempt) seen.resolve();
+    };
+    try {
+      read(watch.value);
+      watch.start(async call => { if (call.kind === "value") read(call.value); });
+      await Promise.race([seen.promise, work.done.then(outcome => { throw new Error(JSON.stringify(outcome)); })]);
+    } finally {
+      await watch.stop();
+    }
+    const pi = await f.commit(tx => generationPin(tx, conversation));
+    expect(pi).toMatchObject({ phase: "retry", attempt, conversationId: conversation });
+    Object.assign(f.head, { target: agent.id, run, attempt: "try-" + attempt, pi });
+    return pi!;
+  }
+  const press = (op: string, variant: typeof retry | typeof change) =>
+    f.permit(variant, { ...control, run, attempt: f.head.attempt!, op });
+  async function finish() {
+    work.stop();
+    await work.done;
+    detach();
+    held.release();
+  }
+  return { ...f, ...rig, other, activations, events, conversation, work, parked, press, finish, held };
+}
+
+for (const storage of ["memory", "sqlite"]) {
+  test(`LiveHub releases one real seated retry and selects the next request on ${storage}`, async () => {
+    const x = await seated(fixture(storage === "memory" ? undefined : await folder()), [failed, ok]);
+    try {
+      const pi = await x.parked(1);
+      const apply = x.press("change", change);
+      expect((await x.hub.command(scope, apply, change)).receipt.state).toBe("pending");
+      expect(x.activations).toEqual([]);
+      x.hub.holds.add(run, "owner");
+      expect((await x.hub.command(scope, x.press("held", retry), retry)).value).toBeNull();
+      x.hub.holds.drop(run, "owner");
+      x.head.pi = { ...pi, attempt: 2 };
+      expect((await x.hub.command(scope, x.press("old", retry), retry)).value).toBeNull();
+      x.head.pi = pi;
+      const press = x.press("release", retry);
+      const second = x.press("second", retry);
+      const [a, b, duplicate] = await Promise.all([press, second, press].map(c => x.hub.command(scope, c, retry)));
+      expect(a?.value).toBe("now");
+      expect(duplicate).toEqual(a);
+      expect(b?.value).toBeNull();
+      expect(await x.work.done).toMatchObject({ status: "done" });
+      expect(x.scripted.requests.map(r => r.model)).toEqual(["model-of-a", "second"]);
+      expect(x.scripted.requests[1]!.options).toMatchObject({ reasoning: "high" });
+      expect(x.events).toEqual([{ kind: "tried_again", call: 2, how: "now" },
+        { kind: "runs_on", call: 2, connection: "local", model: "second", effort: "high" }]);
+      expect((await x.hub.receipt(scope, apply.op))?.state).toBe("effective");
+    } finally { await x.finish(); }
+  });
+}
+
+test("the exact Pi release rolls back with the receipt when the grant is lost in the writer", async () => {
+  const x = await seated(fixture(), [failed, ok]);
+  try {
+    const pi = await x.parked(1);
+    const harness = x.held.seat.harness;
+    const interrupt = harness.interruptGenerationRetry.bind(harness);
+    const press = x.press("release", retry);
+    harness.interruptGenerationRetry = async (...args) => {
+      const staged = await interrupt(...args);
+      expect(staged).toBe(true);
+      x.state.allowed = false;
+      return staged;
+    };
+    try {
+      expect((await x.hub.command(scope, press, retry)).value).toBeNull();
+    } finally {
+      harness.interruptGenerationRetry = interrupt;
+      x.state.allowed = true;
+    }
+    expect(await x.hub.receipt(scope, press.op)).toBeUndefined();
+    expect(await x.commit(tx => generationPin(tx, x.conversation))).toEqual(pi);
+    expect(x.scripted.requests).toHaveLength(1);
+    expect(x.events).toEqual([]);
+    expect((await x.hub.command(scope, press, retry)).value).toBe("now");
+    expect((await x.work.done).status).toBe("done");
+    expect(x.events).toEqual([{ kind: "tried_again", call: 2, how: "now" }]);
+  } finally { await x.finish(); }
+});
+
+test("an override admitted after the request cut leaves that call alone and survives later retries", async () => {
+  const writing = gate();
+  const x = await seated(fixture(), [{ pieces: [{ hold: writing }], end: "cut" }, failed, ok]);
+  try {
+    await x.scripted.received(1);
+    const pi = await x.commit(tx => generationPin(tx, x.conversation));
+    expect(pi?.phase).toBe("request");
+    Object.assign(x.head, { target: agent.id, run, pi, attempt: "active" });
+    const choiceHead = structuredClone(x.head);
+    const choose = x.press("change", change);
+    x.ports.head = async (_tx, c) => c.variant.kind === "runOn" ? choiceHead : x.head;
+    x.ports.current = (c, observed) => digest(observed) === digest(c.variant.kind === "runOn" ? choiceHead : x.head);
+    expect((await x.hub.command(scope, choose, change)).receipt.state).toBe("pending");
+    expect((await x.hub.command(scope, x.press("early", retry), retry)).value).toBeNull();
+    expect(x.activations).toEqual([]);
+    expect(x.events).toEqual([]);
+    writing.open();
+    await x.parked(1);
+    expect((await x.hub.command(scope, x.press("one", retry), retry)).value).toBe("now");
+    // Only one retry is configured. The previous route's failure no longer
+    // consumes it when the new model's first request fails.
+    await x.parked(2);
+    expect((await x.hub.receipt(scope, choose.op))?.state).toBe("effective");
+    expect((await x.hub.command(scope, x.press("two", retry), retry)).value).toBe("now");
+    expect((await x.work.done).status).toBe("done");
+    expect(x.scripted.requests.map(r => r.model)).toEqual(["model-of-a", "second", "second"]);
+    expect(x.events.map(e => e.kind)).toEqual(["tried_again", "runs_on", "tried_again"]);
+  } finally { writing.open(); await x.finish(); }
+});
+
+for (const loss of ["grant", "closure", "revision", "activation", "model"]) {
+  test(`a delayed Run On loses its ${loss} before the actual request`, async () => {
+    const x = await seated(fixture(), [failed, ok]);
+    const wait = gate();
+    const blocked = gate();
+    try {
+      await x.parked(1);
+      const apply = x.press("change", change);
+      expect((await x.hub.command(scope, apply, change)).receipt.state).toBe("pending");
+      const resolve = x.ports.resolveModel!;
+      x.ports.resolveModel = async (...args) => {
+        blocked.open();
+        await wait.opened;
+        if (loss === "model") return undefined;
+        return resolve(...args);
+      };
+      expect((await x.hub.command(scope, x.press("release", retry), retry)).value).toBe("now");
+      await Promise.race([blocked.opened, x.work.done.then(() => { throw new Error("early_exit"); })]);
+      if (loss === "grant") x.state.allowed = false;
+      if (loss === "closure") x.state.closing = true;
+      if (loss === "revision") x.head.rev = "new";
+      if (loss === "activation") x.activation.abort();
+      wait.open();
+      await x.work.done;
+      expect(x.events).toEqual([]);
+      expect(x.scripted.requests).toHaveLength(1);
+      expect(x.activations).toEqual([]);
+      expect((await x.hub.receipt(scope, apply.op))?.state).toBe("pending");
+    } finally { wait.open(); await x.finish(); }
+  });
+}
+
+test("an exhausted call budget confirms neither control at the request gate", async () => {
+  const x = await seated(fixture(), [failed, ok], false, 1);
+  try {
+    await x.parked(1);
+    const choose = x.press("change", change);
+    expect((await x.hub.command(scope, choose, change)).receipt.state).toBe("pending");
+    expect((await x.hub.command(scope, x.press("release", retry), retry)).value).toBe("now");
+    expect((await x.work.done).status).toBe("limit");
+    expect(x.scripted.requests).toHaveLength(1);
+    expect(x.events).toEqual([]);
+    expect((await x.hub.receipt(scope, choose.op))?.state).toBe("pending");
+  } finally { await x.finish(); }
+});
+
+const switchTo = { ...change, on: { ...change.on, connection: "other" } };
+
+test("an in-flight stream keeps its route and only the next call uses the selected connection", async () => {
+  const writing = gate();
+  const x = await seated(fixture(), [{ pieces: [{ hold: writing }], end: "cut" }], false, undefined,
+    { answers: [ok], current: () => true });
+  try {
+    await x.scripted.received(1);
+    const pi = await x.commit(tx => generationPin(tx, x.conversation));
+    Object.assign(x.head, { target: agent.id, run, pi, attempt: "active" });
+    const previous = x.runner.requestRoute(x.trace)!;
+    expect(previous.activate(false, () => true, () => { throw new Error("in_flight"); })).toBe(false);
+    const observed = structuredClone(x.head);
+    x.ports.head = async (_tx, c) => c.variant.kind === "runOn" ? observed : x.head;
+    x.ports.current = (c, read) => digest(read) === digest(c.variant.kind === "runOn" ? observed : x.head);
+    const select = x.press("select", switchTo);
+    expect((await x.hub.command(scope, select, switchTo)).receipt.state).toBe("pending");
+    expect(x.other.requests).toHaveLength(0);
+    expect(x.events).toEqual([]);
+    writing.open();
+    await x.parked(1);
+    expect(previous.activate(false, () => true, () => { throw new Error("stale"); })).toBe(false);
+    expect((await x.hub.command(scope, x.press("release", retry), retry)).value).toBe("now");
+    expect(await x.work.done).toMatchObject({ status: "done", usage: { calls: 2 } });
+    expect(x.scripted.requests.map(r => r.model)).toEqual(["model-of-a"]);
+    expect(x.other.requests).toHaveLength(1);
+    expect(x.other.requests[0]).toMatchObject({ model: "second", options: { reasoning: "high" } });
+    expect(x.recorder.of("call_started").map(({ event }) => [event.connection, event.model])).toEqual([
+      ["local", "model-of-a"], ["other", "second"],
+    ]);
+    expect(x.events).toEqual([{ kind: "tried_again", call: 2, how: "now" }, { kind: "runs_on", call: 2, ...switchTo.on }]);
+    expect((await x.hub.receipt(scope, select.op))?.state).toBe("effective");
+  } finally { writing.open(); await x.finish(); }
+});
+
+test("an unsupported selection and a route retired while request evidence is pending never reach either stream", async () => {
+  const blocked = gate();
+  const resume = gate();
+  let valid = true;
+  const x = await seated(fixture(), [failed], false, undefined, {
+    answers: [ok], current: () => valid, async before(call) {
+      if (call === 2) { blocked.open(); await resume.opened; }
+    },
+  });
+  try {
+    await x.parked(1);
+    valid = false;
+    expect((await x.hub.command(scope, x.press("bad", switchTo), switchTo)).receipt.reason).toBe("unsupported");
+    valid = true;
+    const select = x.press("select", switchTo);
+    expect((await x.hub.command(scope, select, switchTo)).receipt.state).toBe("pending");
+    expect((await x.hub.command(scope, x.press("release", retry), retry)).value).toBe("now");
+    await Promise.race([blocked.opened, x.work.done.then(() => { throw new Error("early_exit"); })]);
+    expect(x.events).toEqual([]);
+    valid = false;
+    resume.open();
+    await x.work.done;
+    expect(x.scripted.requests).toHaveLength(1);
+    expect(x.other.requests).toHaveLength(0);
+    expect(x.events).toEqual([]);
+    expect((await x.hub.receipt(scope, select.op))?.state).toBe("pending");
+  } finally { resume.open(); await x.finish(); }
+});
+
+test("a reused hub run and an old seated actor cannot be joined by a late press", async () => {
+  const x = await seated(fixture(), [failed, ok]);
+  try {
+    const pi = await x.parked(1);
+    const release = x.press("release", retry);
+    const select = x.press("select", change);
+    const entered = gate();
+    const resume = gate();
+    x.ports.head = async () => { entered.open(); await resume.opened; return x.head; };
+    const command = x.hub.command(scope, release, retry);
+    await entered.opened;
+    x.hub.ended(run);
+    x.hub.started(view);
+    resume.open();
+    expect((await command).value).toBeNull();
+    expect((await x.hub.command(scope, select, change)).receipt.state).toBe("refused");
+    expect(await x.commit(tx => generationPin(tx, x.conversation))).toEqual(pi);
+    expect(x.scripted.requests).toHaveLength(1);
+    expect(x.events).toEqual([]);
+  } finally { await x.finish(); }
+});
+
+test("the next request after a tool round stays on the same placed submission", async () => {
+  const writing = gate();
+  const x = await seated(fixture(), [{ pieces: [{ hold: writing }, { call: "check" }] }], false, undefined,
+    { answers: [ok], current: () => true, tools: [tool("check", async () => said("1"))] });
+  try {
+    await x.scripted.received(1);
+    const pi = await x.commit(tx => generationPin(tx, x.conversation));
+    Object.assign(x.head, { target: agent.id, run, pi, attempt: "active" });
+    const select = x.press("select", switchTo);
+    expect((await x.hub.command(scope, select, switchTo)).receipt.state).toBe("pending");
+    writing.open();
+    expect(await x.work.done).toMatchObject({ status: "done" });
+    expect(x.scripted.requests).toHaveLength(1);
+    expect(x.other.requests.map(r => r.model)).toEqual(["second"]);
+    expect(x.events).toEqual([{ kind: "runs_on", call: 2, ...switchTo.on }]);
+  } finally { writing.open(); await x.finish(); }
 });

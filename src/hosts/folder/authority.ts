@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, randomBytes } from "node:crypto";
 import type {
-  AuthorityUse, HostUserScope, OwnerCandidate, OwnerScope, StockTraceRecord, StreamPiece,
+  AuthorityPort, AuthorityUse, HostUserScope, OwnerCandidate, OwnerScope, StockTraceRecord, StreamPiece,
   TrustedScope, WorkEvent, WorkLimits,
 } from "../../contract";
 import { commandDigest, digest, named, reference, same, sameScope } from "../../harness/authority";
@@ -31,6 +31,15 @@ function within(request: WorkLimits, maximum: WorkLimits) {
 type Request = Operation & { enrollment?: FolderEnrollment };
 type Registration = { proof: string; revoked: boolean; generation: string; retired: string[] };
 
+// Private to the two construction sites. Neither the controller nor the
+// original operation records cross this seam.
+const install = Symbol();
+type Attach = (receipt: NonNullable<FolderAuthorityOptions["receipt"]>,
+  recover: (scope: TrustedScope, op: string, index: number) => Promise<unknown>) => { ready: Promise<void>; close(): void };
+export function folderWriter(port: AuthorityPort) {
+  return (port as AuthorityPort & { [install]?: Attach })[install];
+}
+
 export function attachAuthority(host: FolderHost, site: Site, appender: Appender, options: FolderAuthorityOptions) {
   check(options.key instanceof Uint8Array && options.key.length >= 32);
   const secret = Uint8Array.from(options.key);
@@ -43,6 +52,8 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
   let pending = 0;
   let scanning = false;
   let barred = false;
+  let startup: Promise<void> | undefined;
+  let receipt = options.receipt;
   const shutdown = new AsyncLocalStorage<{ scope: HostUserScope; current(): boolean }>();
   const open = () => !closed && !!host.durable && !host.durable.readOnly;
   function operation(s: TrustedScope) {
@@ -52,11 +63,13 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
   }
   const fences = participant(records, operation, open, facts => storeFor(site, host, facts.scope, facts.root));
   async function admitted<T>(fn: () => Promise<T>, mode?: "recover") {
+    if (!mode && startup) await startup;
     check(open() && !barred && !writing && (!scanning || mode === "recover"));
     ++pending;
     try { return await fn(); } finally { --pending; }
   }
   async function mutate<T>(fn: () => Promise<T>) {
+    if (startup) await startup;
     check(open() && !barred && !pending && !active.size);
     ++writing;
     try { return await fn(); } finally { --writing; }
@@ -95,10 +108,10 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
         const entry = await fences.inspect(user, key, store);
         if (!entry) continue;
         const ctx = recovery(entry);
-        const { receipt } = options;
         // Older attachments rely on the inventory provider to verify Pi
         // confirmation. Without a receipt, startup must include every candidate.
-        const settled = receipt ? await execute(ctx, () => fences.settled(ctx, entry, receipt)) :
+        const read = receipt;
+        const settled = read ? await execute(ctx, () => fences.settled(ctx, entry, read)) :
           store === undefined && !!(entry.refusal || (entry.decision && entry.decision.state !== "unresolved"));
         const { op, index } = entry.use.intent;
         if (!settled) batch.push({ op, index });
@@ -204,6 +217,7 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
         return run(access, () => call(structuredClone(scope)), { event });
       },
       async barrier(observe) {
+        if (startup) await startup;
         check(!barred && !pending && !writing && !active.size && !input.agent && valid());
         barred = true;
         let pin: Pin | undefined;
@@ -302,6 +316,34 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
       return barrier.current() ? "ready" : "stale";
     },
   };
+  const attach: Attach = (read, recover) => {
+    check(open() && !startup && !pending && !active.size && !writing && !barred);
+    receipt = read;
+    startup = (async () => {
+      for (const user of site.users) {
+        // Discovery has no caller to supply a bound. Read one signed record
+        // at a time, then use the original producer's bound for that store.
+        const seen = new Set<string>();
+        for await (const keys of receiptKeys(site, user, 1)) {
+          for (const key of keys) {
+            const entry = await fences.inspect(user, key);
+            check(entry);
+            const { store, limits } = entry.facts;
+            if (seen.has(store)) continue;
+            seen.add(store);
+            for await (const batch of controller.pending(user, store, limits.scan)) {
+              for (const { op, index } of batch) {
+                try { await controller.recover(user, store, op, index, s => recover(s, op, index)); }
+                catch { /* Undecided or unreachable. The original still blocks the barrier. */ }
+              }
+            }
+          }
+        }
+      }
+    })();
+    return { ready: startup, close: controller.disconnect };
+  };
+  Object.defineProperty(host.authority, install, { value: attach });
   host.owner = {
     async authorize(candidate, phase) {
       try {

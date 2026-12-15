@@ -143,14 +143,15 @@ test("what the player said to an agent at work is told as his; an answer of noth
 
 test("a tool of the player's own that ran out of time, answered too much or not JSON, failed by its code or its address's status, or sends a secret that is not set says so", async () => {
   const part = await lines();
-  expect(part.line("timed_out", { tool: "tides", seconds: 30 })).toBe("tides did not answer within 30 seconds, so it was stopped. It may have done its work, or not.");
+  expect(part.line("timed_out", { tool: "tides", seconds: 30 })).toBe("The wait for tides ended after 30 seconds without an answer. Check what took effect and use any result already recorded. Repeat a change only if you can verify that it never took effect. If the outcome is uncertain, report that and leave the change pending.");
   expect(part.line("answer_cut", { tool: "tides", bytes: 65536 })).toBe("tides answered with more than 65536 bytes, the most that is read, so its answer was not read.");
   expect(part.line("not_json", { tool: "tides", said: "<html>" })).toBe("tides answered with something that is not JSON: <html>");
   expect(part.line("command_exit", { tool: "tides", code: 2, said: "no such file" })).toBe("tides failed: its command ended with code 2. It said: no such file");
   expect(part.line("http_status", { tool: "tides", status: 503 })).toBe("tides failed: its address answered 503.");
   expect(part.line("secret_unset", { tool: "tides", secret: "tides-key", header: "Authorization" })).toBe("tides was not run: the secret tides-key it sends as Authorization is not set. The player sets it on the Connections page.");
   expect(part.line("server_failed", { tool: "tides_now", server: "tides" })).toBe("tides_now was not run: its server tides could not be started or reached.");
-  expect(part.line("server_stopped", { tool: "tides_now", server: "tides" })).toBe("tides_now did not finish: its server tides stopped during the call. It is started again at the next call.");
+  expect(part.line("server_stopped", { tool: "tides_now", server: "tides" })).toBe("The server tides stopped during the call to tides_now. A new call will start the server again. Check what took effect and use any result already recorded. Repeat a change only if you can verify that it never took effect. If the outcome is uncertain, report that and leave the change pending.");
+  expect(part.line("server_silent", { tool: "tides_now", seconds: 30 })).toBe("The server for tides_now sent no answer or progress for 30 seconds. Check what took effect and use any result already recorded. Repeat a change only if you can verify that it never took effect. If the outcome is uncertain, report that and leave the change pending.");
 });
 
 test("a resource an answer only names is said with the tool that reads it where its server offers resources, and with its address and no way to read it where it offers none", async () => {
@@ -170,7 +171,7 @@ test("a call a spent limit kept from starting says it did not run, apart from on
   const never = part.line("not_started", { tool: "file_write" }) ?? "";
   expect(never).toBe("file_write did not run: a limit was already spent when it was called, so it never started.");
   expect(never).not.toMatch(/may have done|work/i);
-  expect(part.line("unfinished", { tool: "file_write" })).toContain("It may have done its work, or not.");
+  expect(part.line("unfinished", { tool: "file_write" })).toBe("file_write was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.");
   expect(part.line("rule_unasked", { tool: "lookup" })).toBe("A rule on what lookup answered could not be asked. The answer stands as it is.");
   expect(part.line("not_kept", { tool: "lookup" })).toBe("The whole of lookup's answer could not be kept, so no file holds what was left out.");
   // "never started" is the fact itself, so the check is for words that ask.
@@ -242,11 +243,17 @@ test("each line of the job tools is there, in plain words that say what became o
     ["cancel_ended", { id: "j-1", state: "done" }, "Job j-1 had ended already: it is done."],
     ["not_yours", { id: "j-4" }, "Job j-4 was started by the player, and the player stops it."],
     ["carried_on", { limit: "calls", calls: 10, time: 300 }, "You stopped at your limit on calls, and you have been given more. Calls: 10 more. Time: 300 more seconds. Go on from where you stood."],
-    ["resumed", {}, "Your work was cut off by a restart, and the player has resumed it. Go on from your last call. A call you were told did not finish may have done its work or not: check before you do it again."],
+    ["resumed", {}, "Your work was cut off by a restart, and the player has resumed it. Go on from your last call. A missing answer leaves the outcome uncertain. Check what took effect and reuse any result you find. Repeat a change only when you can verify that it never took effect."],
     ["resumed_after", {}, "Your work on this job was cut off and now goes on from where it stood. Everything above is your own work as you left it; nothing in it is done twice."],
+    ["resumed_after", { cutOff: true }, "Your work on this job was cut off and now goes on from where it stood. Everything above is your own work as you left it; nothing in it is done twice. A call that was under way when the work was cut off is answered as cut off. Its answer may have been lost after the work took effect. Check what the call changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain."],
   ];
   for (const [name, fields, said] of rows) expect({ name, said: part.line(name, fields) }).toEqual({ name, said });
-  for (const name of part.names) expect({ name, asks: ASKS.test(part.line(name, { agent: "mapper", id: "j-1", state: "done", brief: "x", report: "x", ref: "x", job: "j-1", value: 1, max: 1, count: 1 }) ?? "") }).toEqual({ name, asks: false });
+  // In the exact restart text above, “never took effect” describes the outcome to verify.
+  const terms = new RegExp(ASKS, "gi");
+  for (const name of part.names) {
+    const line = part.line(name, { agent: "mapper", id: "j-1", state: "done", brief: "x", report: "x", ref: "x", job: "j-1", value: 1, max: 1, count: 1 }) ?? "";
+    expect({ name, matches: line.match(terms) ?? [] }).toEqual({ name, matches: name === "resumed" ? ["never"] : [] });
+  }
   expect([...part.names].sort()).toEqual([...new Set(rows.map(([name]) => name))].sort());
 });
 

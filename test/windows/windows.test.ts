@@ -482,6 +482,7 @@ async function stock(disk: boolean) {
     },
     visible: r => r.space === "bay" && (state.visible || r.id !== "leaf"),
     references: () => [], owns: () => state.writable, current: () => state.current,
+    pin: () => state.writable, pinOwner: () => hash(trusted),
     proof: (_, window, proof, parts) => proof.role === "maker" && proof.digest === hash([window, parts]) && proof.by === "gm",
   };
   const options: WindowWriter = {
@@ -558,6 +559,25 @@ test("the real content, lock and pin join one Pi writer and survive SQLite reope
   const { window, parts } = await f.make();
   expect(bridge.identified(window, "former")).toBe(true);
   expect(bridge.identified(window, "other")).toBe(false);
+  expect(await bridge.current(window)).toBe(true);
+  expect(await bridge.current({ ...window, digest: "other" })).toBe(false);
+  const withdrawing = windowBridge({ ...f.options, async hold(s) {
+    const held = await f.options.hold(s);
+    return { ...held, release() { held.release(); f.state.current = false; } };
+  } }, trusted, f.auth, code => new Error(code));
+  expect(await withdrawing.current(window)).toBe(false);
+  f.state.current = true;
+  f.state.visible = false;
+  expect(await bridge.current(window)).toBe(false);
+  f.state.visible = true;
+  await expect(write(async tx => {
+    const staged = await bridge.write(tx, "work", window, [{ key: "part", value: "new", sources: [] }]);
+    expect(await bridge.valid(window, parts, undefined, tx)).toBe(true);
+    expect(await bridge.current(window, tx)).toBe(false);
+    expect(await bridge.current(staged.window, tx)).toBe(true);
+    throw new Error("rollback");
+  })).rejects.toThrow("rollback");
+  expect(await bridge.current(window)).toBe(true);
   const lock = ref("work", "attestation");
   lock.digest = hash([window, parts]);
   const proof: Attestation = { ref: lock, scope: trusted.path, by: trusted.principal, role: "maker",
@@ -566,6 +586,13 @@ test("the real content, lock and pin join one Pi writer and survive SQLite reope
   await expect(write(tx => bridge.lock(tx, window, [...parts].reverse(), proof))).rejects.toThrow();
   expect(await write(tx => bridge.lock(tx, window, parts, proof))).toBe(true);
   const locked = await f.head();
+  expect(await bridge.current(window)).toBe(true);
+  const { pin, pinOwner } = f.auth;
+  let checks = 0;
+  f.auth.pin = () => ++checks === 1;
+  await expect(write(tx => bridge.pin(tx, window, "hold", true))).rejects.toThrow();
+  expect(checks).toBe(2);
+  f.auth.pin = pin;
   expect((await pages.page(trusted, t.name, window.rev, "locks", {})).items).toEqual([]);
   expect((await pages.page(trusted, "former", locked, "locks", {})).items).toHaveLength(1);
   expect(await write(tx => bridge.pin(tx, window, "hold", true))).toBe(true);
@@ -577,6 +604,16 @@ test("the real content, lock and pin join one Pi writer and survive SQLite reope
   expect(await bridge.valid(window, parts, { ...proof, kind: "approval" })).toBe(false);
   await expect(revise("held", ref("why"))).rejects.toThrow();
   await expect(write(tx => bridge.pin(tx, window, "wrong", false))).rejects.toThrow();
+  f.auth.pinOwner = () => "different";
+  await expect(write(tx => bridge.pin(tx, window, "hold", false))).rejects.toThrow();
+  f.auth.pinOwner = pinOwner;
+  checks = 0;
+  f.auth.pin = () => ++checks === 1;
+  await expect(write(tx => bridge.pin(tx, window, "hold", false))).rejects.toThrow();
+  expect(checks).toBe(2);
+  f.auth.pin = pin;
+  await f.reopen();
+  await expect(revise("held", ref("why"))).rejects.toThrow();
   expect(await write(tx => bridge.pin(tx, window, "hold", false))).toBe(true);
   await expect(revise("no reason")).rejects.toThrow();
   await expect(commitWindow(f.options, trusted, f.say(locked, "line"))).rejects.toThrow();
@@ -584,6 +621,7 @@ test("the real content, lock and pin join one Pi writer and survive SQLite reope
   expect(race.filter(r => r.status === "fulfilled")).toHaveLength(1);
   const amended = await f.head();
   expect(amended).not.toBe(locked);
+  expect(await bridge.current(window)).toBe(false);
   expect(await bridge.valid(window, parts, proof)).toBe(true);
   const history = await pages.page(trusted, t.name, amended, "history", {});
   expect(history.items.at(-1)).toMatchObject({ version: 2, reasonRef: ref("why") });

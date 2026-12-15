@@ -131,7 +131,7 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
       if (binding.lease.use.kind === "recover") {
         const denied = () => { throw new Refusal("forbidden"); };
         return { ...bridge, write: denied, lock: denied, value: denied, slice: denied, valid: async () => false,
-          visible: () => false, identified: () => false };
+          current: async () => false, visible: () => false, identified: () => false };
       }
       return { ...bridge, visible(ref) {
         if (!["window", "window-part", "window-speech"].includes(ref.kind)) return false;

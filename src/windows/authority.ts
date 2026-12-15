@@ -2,6 +2,7 @@
 // operation. Names and old names are selectors in that directory only.
 import type { Tx } from "@earendil-works/pi-durable";
 import { expand, matches } from "../artifacts/declarations";
+import { fenceId } from "../artifacts/fences";
 import type { Attestation, Definition, Field, JsonValue, Ref, WindowRow } from "../contract";
 import { reference, sameScope, type Binding } from "../harness/authority";
 import type { WindowMember } from "./api";
@@ -56,7 +57,8 @@ export function windowAuthority(binding: Binding, facts: WindowFacts, open: () =
     check(remaining >= 0 && bytes(source) <= limits.documentBytes, "overloaded");
     const entry = structuredClone(source);
     const { target: t, members } = entry;
-    check(t.id && t.membership && t.access && !ids.has(t.id) && members.filter(m => m.as === "owner").length === 1 &&
+    const releaseOnly = !members.length && entry.rights.length === 1 && entry.rights[0] === "release";
+    check(t.id && t.membership && t.access && !ids.has(t.id) && (releaseOnly || members.filter(m => m.as === "owner").length === 1) &&
       new Set(members.map(m => m.who)).size === members.length, "forbidden");
     for (const name of [t.name, ...entry.aliases]) {
       check(isWindowName(name) && !names.has(name), "forbidden");
@@ -79,10 +81,11 @@ export function windowAuthority(binding: Binding, facts: WindowFacts, open: () =
     const entry = directory(t);
     if (!entry.rights.includes(right)) return false;
     const role = agent && entry.members.find(m => m.who === memberOf(agent))?.as;
+    if (use.kind === "recover") return right === "release";
     if (right === "read") return !agent || !!role || entry.members.some(m => m.as === "reader" && m.who === "*");
     if (t.state !== "active" || t.life === "turn" && !scope.turn) return false;
     if (right === "project") return use.kind === "evidence" && use.action === "publish";
-    if (right === "release") return use.kind === "effect" || use.kind === "recover";
+    if (right === "release") return use.kind === "effect";
     if (right === "pin") return use.kind === "effect";
     if (!facts.writable(t, right)) return false;
     if (use.kind === "command") return use.action === "tell" && right === "say" && !agent;
@@ -107,6 +110,12 @@ export function windowAuthority(binding: Binding, facts: WindowFacts, open: () =
     },
     allows: (t, right, field) => allowed(t, right) && (!field || facts.field(t, field)) && current(),
     pin: (t, ref, fence, held) => current() && !!facts.pin?.(t, ref, fence, held),
+    pinOwner(fence) {
+      check(current() && (use.kind === "recover" || use.kind === "effect" &&
+        fence === fenceId(scope, use.intent, use.action, use.bindingRev)), "forbidden");
+      const { op, index } = use.kind === "recover" ? use : use.intent;
+      return hash([scope, lease.store, lease.root, op, index]);
+    },
     visible: ref => current() && reference(ref, scope.path.space) && facts.visible(ref),
     references(t, key, value) {
       const d = directory(t).definition?.schema;

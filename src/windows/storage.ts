@@ -33,7 +33,8 @@ export interface WindowAuthority {
   // Revalidate the producer's attestation against the role, definition and exact artifact.
   proof(target: Target, content: Ref, proof: Attestation, parts: Ref[]): boolean;
   matches?(target: Target, members: Index): boolean;
-  pin?(target: Target, ref: Ref, fence: string, held: boolean): boolean;
+  pin(target: Target, ref: Ref, fence: string, held: boolean): boolean;
+  pinOwner(fence: string): string;
   owns(tx: Tx): boolean;
   current(): boolean;
 }
@@ -70,7 +71,7 @@ export type Cut = {
   scope: ScopeRef; membership: string; previous?: Ref; origin?: Ref; n: number;
   sections: Record<Section, Index>;
 };
-export type Head = { cut: Cut; pin?: { fence: string; window: Ref }; retired?: true };
+export type Head = { cut: Cut; pin?: { fence: string; window: Ref; head: Ref; owner: string }; retired?: true };
 
 export function cutDigest(namespace: string, cut: Cut) {
   const ref = { ...cut.ref, digest: "" };

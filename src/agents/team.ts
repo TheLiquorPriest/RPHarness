@@ -173,6 +173,7 @@ export interface KeptLoop {
 
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
+  evidence?: import("../harness/stock-evidence").RunnerEvidence;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log" | "names">;
   /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
   watches?: Watches;
@@ -2181,6 +2182,7 @@ export class Team implements TeamWork {
     const netClose = sizes?.compactAtCloseTokens;
     const runner = new AgentRunner({
       ...options,
+      evidence: this.#d.evidence?.(options, loop),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       ...(stand !== undefined && typeof netWork === "number" && netWork > 0 ? { net: { work: netWork, plan: planNet } } : {}),
@@ -2478,6 +2480,7 @@ export class Team implements TeamWork {
     const conversation = loop.conversation;
     const runner = new AgentRunner({
       ...options,
+      evidence: this.#d.evidence?.(options, loop),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       loop,
@@ -4825,6 +4828,7 @@ export class Team implements TeamWork {
     const conv = h.conversation as ConversationId;
     const runner = new AgentRunner({
       ...options,
+      evidence: this.#d.evidence?.(options, resumed.loop),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       loop: resumed.loop,

@@ -1,9 +1,17 @@
 // §4.88, §5.delivery and §5.recovery. Invented inputs on the real Pi seat fixtures.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { defineSignal, type TaskId } from "@earendil-works/pi-durable";
+import { obj, str } from "@earendil-works/pi-schema";
+import type { AuthorityLease, AuthorityUse, Environment, Join, Receipt } from "../../src/contract";
+import { common } from "../../src/evidence/operations";
+import { createStockEvidence, stockRunner, type EvidenceProducer } from "../../src/harness/stock-evidence";
+import { workTools, type Handle, type WorkToolDeps } from "../../src/tools/work";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectRequest, requestLaid } from "../../src/durable/context";
+import { SAID_SIGNAL } from "../../src/durable/said";
 import { Seat } from "../../src/durable/seat";
 import { memorySeat } from "../../src/testing/rig/seat";
 import { createEvidence } from "../../src/evidence/service";
@@ -19,8 +27,12 @@ import type { HostTool, ToolAdmission } from "../../src/contract/tools";
 import { createFacts, rightState } from "../../src/files";
 import { TurnGate } from "../../src/harness/gate";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { createHarness } from "../../src/harness";
+import { rigModels } from "../../src/testing/rig";
+import { request, stage, WatchedSink } from "../harness/support";
 import { RunTrace } from "../../src/loop/trace";
 import { Registry } from "../../src/tools/registry";
+import { rig as modelRig, anthropicStream, anthropicTurn, eventStream, USER } from "../model/support";
 import { FakeClock, scope, user, rigAgent, tool, said, TraceRecorder } from "../loop/support";
 import { bench, ctxOf, SCOPE } from "../tools/search/support";
 
@@ -881,5 +893,450 @@ test("lost paired replies, negative prepares, verification refusal and rollback 
     for (const i of calls) await recoverTool(service, actor, hooks, i.op);
     expect([...decisions.values()].map(d => d.state)).toEqual(["aborted", "aborted", "aborted", "aborted", "committed"]);
     expect([plans, executions, replayed]).toEqual([6, 2, 0]);
+  } finally { await rig.close(); }
+});
+
+const agent = { id: "caller", definition: "caller" };
+const chatless = { ...actor, chat: undefined, turn: undefined };
+const record = { kind: "evidence", action: "record", target: source } as const;
+const unused = (): never => { throw new Error("unused"); };
+
+function stockFixture(seat: Seat) {
+  const { host, service, holds } = fixture(seat);
+  const context = new AsyncLocalStorage<AuthorityUse>();
+  const settings = {
+    current: true, confirmed: false, checkpoint: "original", actor: agent.id, root: chatless.session,
+    basis: { ...basis, sources: [] } as Basis, leases: 0, decision: undefined as FenceDecision | undefined,
+    taskOp: "", dispatch: true,
+  };
+  const authority = {
+    inventory: () => "unavailable" as const,
+    async acquire(): Promise<AuthorityLease | undefined> {
+      const use = context.getStore();
+      if (!use) return;
+      settings.leases++;
+      let active = true;
+      return {
+        scope: chatless, use, agent, run: "run-1", root: settings.root, actor: settings.actor, basis: settings.basis,
+        origin: work, checkpoint: settings.checkpoint, cursorKey: host.cursorKey, store: "local",
+        current: () => active && (use.kind === "recover" || settings.current),
+        held: () => active, confirmed: () => active && settings.confirmed,
+        release() { if (active) settings.leases--; active = false; },
+        limits: { ...host.limits(chatless), nodes: 1024, graph: 1024, depth: 32, preview: 256, documentBytes: 65536,
+          pieces: 8, observers: 8, inputBytes: 4096, retryMs: 10, minCheckMs: 1, maxCheckMs: 100 },
+      };
+    },
+  };
+  const env = {
+    id: actor.host, authority, evidence: host.port, owner: {}, work: {}, approvals: {}, durable: {},
+    trace: { record: unused, stream: unused }, clock: { now: () => 1 }, contracts: { decision: async () => settings.decision },
+  } as unknown as Environment;
+  const plans: string[] = [];
+  const calls: ToolAdmission[] = [];
+  const tools: ReturnType<EvidenceProducer["tools"]> = {
+    async plan({ tool, args }, op) {
+      settings.taskOp = op;
+      plans.push(tool.name);
+      return { work, basis: settings.basis, approvals: [], units: tool.carrier ? [] :
+        [{ target: source, action: "change", kind: "write", resolved: args }] };
+    },
+    async dispatch(_, admission) { calls.push(admission); return settings.dispatch; },
+    async reconcile() { return settings.decision ?? unused(); },
+    async aborted() { return true; },
+    replay: unused,
+  };
+  const producer: EvidenceProducer = {
+    enter(_, __, run) { return context.run(record, () => run(chatless, source)); },
+    effect(_, use, run) { return context.run(use, run); },
+    recovery(source, run) {
+      const use = "task" in source ? { kind: "recover" as const, op: settings.taskOp, index: 0 } :
+        { kind: "recover" as const, op: source.op, index: source.index };
+      return context.run(use, () => run(chatless, use));
+    },
+    target: () => source, proofs: () => host, tools: () => tools,
+    withdrawn: () => [],
+    async request(_, __, request) { return { parts: [], request: String(request.call) }; },
+  };
+  const stock = createStockEvidence({
+    env, producer, settings: () => DEFAULT_SETTINGS.durable,
+    seats: { async hold(owner) {
+      expect(owner).toEqual({ session: chatless.session, user: chatless.user, chat: undefined });
+      return host.hold(chatless);
+    } },
+  });
+  const clock = new FakeClock();
+  const trace = new RunTrace(new TraceRecorder(), chatless, "run-1", clock);
+  return { env, context, producer, tools, service, stock, calls, plans, settings, trace, clock, holds };
+}
+
+test("the stock mount holds a chatless root only for its authenticated action and refuses partial assembly", async () => {
+  const rig = await memorySeat();
+  try {
+    const { env, stock, context, holds, settings, trace } = stockFixture(rig.seat);
+    const request = { from: 0, to: text.length };
+    const read = () => stock.api.range(chatless, source, "body", request);
+    expect((await read()).unavailable).toBe("forbidden");
+    await context.run(record, () => stock.record(chatless, source, a => a.service.commit(chatless, w => w.field(source, "body", text))));
+    expect((await context.run(record, read)).unavailable).toBe("forbidden");
+    const use = { ...record, action: "range" as const };
+    expect((await context.run(use, read)).text).toBe(text);
+    expect((await context.run({ ...use, target: ref("other") }, read)).unavailable).toBe("forbidden");
+    const other = ref("rolled-back");
+    await expect(context.run(record, () => stock.record(chatless, source, a => a.service.commit(chatless, async w => {
+      await w.field(other, "body", text);
+      settings.current = false;
+    })))).rejects.toThrow("forbidden");
+    expect((await context.run(use, read)).unavailable).toBe("forbidden");
+    settings.current = true;
+    const after = await context.run({ ...use, target: other }, () => stock.api.range(chatless, other, "body", request));
+    expect(after.text).toBeUndefined();
+    const loop = await rig.loop();
+    const denied = stockRunner(env, undefined, () => rig.seat)!({ agent, session: chatless.session, trace }, loop);
+    await expect(denied.begin({ messages: [], call: 1, fallback: false })).rejects.toThrow("forbidden");
+    expect(holds()).toBe(0);
+    expect(settings.leases).toBe(0);
+  } finally { await rig.close(); }
+});
+
+test("SQLite recovery imports only an authenticated, identical destination decision for the original remote intent", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mirror-"));
+  const open = () => Seat.open({ file: join(dir, "fixture.db"), restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: unused });
+  let seat = await open();
+  try {
+    const conversation = await seat.conversation(agent.id, seat.own);
+    const task = 42 as TaskId;
+    const invocation = key(chatless, conversation, task);
+    const target = { action: "change", target: source, bindingRev: "policy", local: false };
+    const fence = { ...common(chatless, intent, target), pinned: [source] };
+    const { op } = intent;
+    const admission = { invocation, scope: chatless, op, work, basis, approvals: [], intents: [intent], fences: [] };
+    const previous = fixture(seat);
+    await previous.service.commit(chatless, async w => {
+      await w.invocation({ admission, phase: "reserved", started: 0, targets: [target],
+        fact: { task, conversation, identity: key(invocation), call: "call", tool: "update", argsDigest: key({}) } });
+      await w.prepare(op, 0);
+      await w.prepare(op, 0, fence);
+      await w.dispatch(op);
+    });
+    await seat.close();
+    seat = await open();
+    const { stock, settings, service, tools, holds, plans } = stockFixture(seat);
+    settings.current = false;
+    settings.taskOp = op;
+    const recover = () => stock.recoverTask({ agent, session: chatless.session, run: "run-1", scope: chatless, conversation }, task);
+    const receipt = { ...outcome, op, index: 0, attempt: work.attempt, seq: "1" } satisfies Receipt;
+    const decision = { state: "committed", fence: fence.id, receipt } as const;
+    settings.decision = decision;
+    await expect(recover()).rejects.toThrow("unresolved");
+    settings.confirmed = true;
+    tools.reconcile = async () => decision;
+    settings.decision = { ...decision, fence: "other" };
+    await expect(recover()).rejects.toThrow("unresolved");
+    tools.reconcile = async () => settings.decision!;
+    for (const bad of [{ seq: "00" as Receipt["seq"] }, { attempt: "later" }, { op: "other" }, { index: 1 },
+      { resultRefs: [], changes: [] }, { destinationRef: { ...source, rev: "other" } }]) {
+      settings.decision = { ...decision, receipt: { ...receipt, ...bad } };
+      await expect(recover()).rejects.toThrow();
+      expect((await service.recover(chatless, op, w => w.recoveryReceipt(intent))).state).toBe("pending");
+    }
+    settings.decision = decision;
+    await expect(service.recover(chatless, op, w => w.importDecision({ ...intent, argsDigest: "other" }, fence.id, receipt))).rejects.toThrow();
+    await recover();
+    await recover();
+    expect(await service.recover(chatless, op, w => w.recoveryReceipt(intent))).toEqual(receipt);
+    expect((await service.recover(chatless, op, w => w.operation(op)))?.phase).toBe("closed");
+    expect(plans).toBeEmpty();
+    expect(holds()).toBe(0);
+    expect(settings.leases).toBe(0);
+  } finally {
+    await seat.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("stock Pi work_wait resumes the original keyed join under a nested carrier without another write", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  const { seat } = rig;
+  try {
+    const { env, stock, calls, plans, service, settings, trace, clock, holds } = stockFixture(seat);
+    const loop = await rig.loop(agent.id);
+    const joined = defineSignal({ name: "fixture.wait", version: 1, schema: obj({ rev: str() }) });
+    const admissions: ToolAdmission[] = [];
+    let handle: Handle | undefined, writes = 0, reads = 0;
+    const deps: WorkToolDeps = {
+      host: actor.host, texts: new Map(), joined, limits: { rows: 4, scan: 64, bytes: 8192, inputBytes: 1024 },
+      words: async () => key => key, refusal: () => undefined,
+      async bind(call) {
+        const { admission, task } = call;
+        admissions.push(admission);
+        const join: Join = { assignment: work.assignment, rev: "r", id: "wait", checkpoint: admission.invocation,
+          generation: actor.generation, detail: source, caller: work, state: "waiting", selector: "any",
+          watermark: "2", ready: 0, pending: 1 };
+        return {
+          authorize: async () => ({ kind: "supervise", waiter: { task: task!, checkpoint: admission.invocation } }),
+          seal(v) { handle = v; return "proof"; }, open: k => k === "proof" ? handle : undefined,
+          inspect: unused, steer: unused, answer: unused, transfer: unused, cut: unused,
+          service: {
+            work: { read: async () => ({ unavailable: "unknown" }), list: unused, events: unused, check: unused, details: unused, result: unused },
+            messageDetail: unused, pieceDetail: unused,
+            inTransaction: tx => ({ writes: {
+              cancel: unused, subscribe: unused, unsubscribe: unused, steer: unused, answer: unused,
+              transfer: unused, retry: unused, resume: unused, detach: unused,
+              async join() {
+                writes++;
+                const writer = service.transaction(chatless, tx);
+                const intent = admission.intents[0]!;
+                const prior = await writer.reserve(intent);
+                const receipt = await writer.finish(intent, prior.receipt.seq, outcome);
+                await tx.signal(task!, joined, join.id, { rev: "next" });
+                return { ok: true, join, receipt };
+              },
+            } }),
+            async continuation() {
+              if (!reads++) return join;
+              return { ...join, rev: "next", state: "interrupted", interrupt: "urgent" };
+            },
+          },
+        };
+      },
+    };
+    const wait = new Registry(workTools(deps), []).hold(["work_wait"]).tools[0]!;
+    let carry: LoopTool["run"];
+    const carrier = tool("tool_use", async (a, c) => carry(a, c), { carrier: true });
+    const evidence = stockRunner(env, stock, () => seat)!({ agent, session: chatless.session, trace }, loop);
+    const { runner } = await rigAgent(agent, [
+      { pieces: [{ call: carrier.name, id: "nested", args: {} }] }, { pieces: [{ text: "Done." }] },
+    ], { loop, trace, clock, tools: [carrier, wait], evidence });
+    carry = (_, ctx) => runner.runAs(wait, { assignment: work.assignment, rev: "r", kind: "any" }, ctx);
+    expect((await clock.settle(runner.start({ messages: [user("Start.")] }).done)).status).toBe("done");
+    expect(plans).toEqual(["tool_use", "work_wait"]);
+    expect(admissions).toHaveLength(2);
+    expect(admissions[0]).toEqual(admissions[1]);
+    expect(admissions[0]!.parent).toBe(calls[0]!.invocation);
+    expect(calls.map(c => c.op)).toEqual([calls[0]!.op, settings.taskOp, settings.taskOp, calls[0]!.op]);
+    expect(writes).toBe(1);
+    expect(reads).toBe(2);
+    expect((await service.recover(chatless, settings.taskOp, w => w.operation(settings.taskOp)))?.phase).toBe("closed");
+    expect(settings.leases).toBe(0);
+    expect(holds()).toBe(0);
+  } finally { await rig.close(); }
+});
+
+test("a stock request proves the Pi entry and exact SDK body and rechecks the producer before fetch", async () => {
+  const models = modelRig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "Done." }))) });
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  try {
+    const { seat } = rig;
+    const { env, stock, producer, service, settings, trace, clock, context, holds } = stockFixture(seat);
+    const saved = await models.layer.api.save(USER, { name: "Fixture", provider: "anthropic", auth: "key",
+      model: "claude-sonnet-4-5" }, "fixture-only");
+    const model = await models.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    settings.basis = basis;
+    const span = { from: 0, to: text.length };
+    const material = { source, mode: "required" as const, unit: "utf16" as const, size: text.length };
+    for (const mode of ["exact", "unbound", "revoked", "changed", "downgrade", "material"]) {
+      const loop = await rig.loop(mode);
+      const evidence = stockRunner(env, stock, () => seat)!({ agent, session: chatless.session, trace }, loop);
+      producer.request = async (_, caller, __, projection) => {
+        const message = projection.messages.findIndex(m => m.role === "user");
+        const position = projection.sources[message];
+        if (!position || !("entry" in position)) return unused();
+        await service.commit(chatless, w => w.part(caller.conversation, position.entry, "body", material, text));
+        return { request: mode, parts: mode === "unbound" ? [] : [{
+          id: "leaf", material: mode === "downgrade" ? { ...material, mode: "reference" } : material,
+          position: { message, block: 0, entry: position.entry, span, part: "body", digest: source.digest, form: "whole" },
+          wire: { path: ["messages", 0, "content"], span },
+        }] };
+      };
+      const { runner } = await rigAgent(agent, [], {
+        loop, trace, clock, evidence, model: model.model,
+        streamFn: (m, c, given) => model.streamFn(m, c, {
+          ...given, onPayload: payload => {
+            if (mode === "revoked") settings.current = false;
+            if (mode === "changed") settings.checkpoint = "other";
+            if (mode === "material") env.evidence!.resolve = async () => ({ status: "resolved", sources: [{ ...material, requiredBy: ref("new") }] });
+            return payload;
+          },
+        }),
+      });
+      const result = await runner.start({ messages: [user(text)] }).done;
+      settings.current = true;
+      settings.checkpoint = "original";
+      const query = { work, recipient: agent.id, request: mode };
+      const page = await context.run({ ...record, action: "coverage" }, () => stock.api.coverage(chatless, query));
+      if (mode === "exact") {
+        expect(page.items.map(item => item.status)).toEqual(["offered", "admitted", "request-visible", "transport", "response"]);
+        expect(page.items.at(-1)!.span).toEqual({ ...span, part: "body", digest: source.digest });
+        expect(result.status).toBe("done");
+      } else {
+        expect(page.items.some(item => item.sentSeq || item.responseSeq)).toBeFalse();
+        expect(result.status).not.toBe("done");
+      }
+      expect(models.sent).toHaveLength(1);
+      expect(settings.leases).toBe(0);
+      expect(holds()).toBe(0);
+    }
+  } finally { await rig.close(); await models.done(); }
+});
+
+test("a fabricated coordinator refusal cannot close a reservation and a changed dispatch grant runs no tool", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  try {
+    const { seat } = rig;
+    const { stock, env, settings, trace, clock, tools, service, holds } = stockFixture(seat);
+    const loop = await rig.loop();
+    const evidence = stockRunner(env, stock, () => seat)!({ agent, session: chatless.session, trace }, loop);
+    const planned: string[] = [];
+    let runs = 0;
+    const update = tool("update", async () => { runs++; return said(""); }, { tier: "write" });
+    tools.plan = async ({ args }, op) => {
+      planned.push(op);
+      return { work, basis: settings.basis, approvals: [], units: [{ target: source, kind: "write", resolved: args,
+        action: "change", ...(planned.length === 1 && { bindingRev: "v", local: false }) }] };
+    };
+    tools.prepare = async (scope, i, action) => {
+      settings.decision = { state: "unresolved", fence: common(scope, i, { action, bindingRev: "v", target: source }).id };
+      return { prepared: false, checks: [] };
+    };
+    tools.refused = async () => false;
+    settings.dispatch = false;
+    const { runner } = await rigAgent(agent, [
+      { pieces: [{ call: update.name, id: "first", args: {} }] },
+      { pieces: [{ call: update.name, id: "second", args: {} }] },
+      { pieces: [{ text: "Done." }] },
+    ], { loop, tools: [update], evidence, trace, clock });
+    await clock.settle(runner.start({ messages: [user("Start.")] }).done);
+    expect(planned).toHaveLength(2);
+    const state = (op: string) => service.recover(chatless, op, w => w.operation(op));
+    expect((await state(planned[0]!))?.phase).toBe("cancelling");
+    expect((await state(planned[0]!))?.negative).toBeUndefined();
+    expect((await state(planned[1]!))?.phase).toBe("closed");
+    expect(runs).toBe(0);
+    settings.decision = { fence: settings.decision!.fence, state: "aborted", cause: "cancelled" };
+    await stock.recover(chatless, planned[0]!);
+    expect((await state(planned[0]!))?.phase).toBe("closed");
+    expect(settings.leases).toBe(0);
+    expect(holds()).toBe(0);
+  } finally { await rig.close(); }
+});
+
+test("a partial stock configuration fails before a real harness turn can dispatch a bare request", async () => {
+  const setup = await stage({ answers: [{ pieces: [{ text: "Done." }] }] });
+  try {
+    await setup.harness.close();
+    const env = { ...setup.env, authority: { inventory: () => "unavailable" as const, acquire: async () => undefined } };
+    let selected = 0;
+    const harness = createHarness(env, { models: {
+      agentModel: async () => { selected++; return setup.model.agentModel("off"); },
+      models: () => rigModels([setup.model]), ended() {},
+    } });
+    try {
+      const req = request("t1", { lead: "lead" });
+      await setup.host.givePrompt(req.scope, { messages: req.prompt });
+      const result = await harness.answer(req, new WatchedSink(setup.clock), new AbortController().signal);
+      expect(selected).toBeGreaterThan(0);
+      expect(result.status).not.toBe("released");
+      expect(setup.model.requests).toHaveLength(0);
+    } finally { await harness.close(); }
+  } finally { await setup.close(); }
+});
+
+test("the stock dispatch rechecks the held fence and binds the reported receipt to the actual coordinator decision", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  const { seat } = rig;
+  try {
+    const { stock, env, settings, trace, clock, tools, producer, service, holds } = stockFixture(seat);
+    const loop = await rig.loop();
+    const evidence = stockRunner(env, stock, () => seat)!({ agent, session: chatless.session, trace }, loop);
+    const target = { action: "change", target: source, bindingRev: "policy", local: false };
+    const checks: string[] = [];
+    const prior = env.authority!.acquire;
+    env.authority!.acquire = async () => {
+      const lease = await prior();
+      if (lease) lease.held = fence => {
+        checks.push(fence.id);
+        return checks.length !== 2;
+      };
+      return lease;
+    };
+    tools.plan = async (_, op) => {
+      settings.taskOp = op;
+      return { work, basis: settings.basis, approvals: [], units: [{ ...target, kind: "change", resolved: {} }] };
+    };
+    tools.prepare = async (scope, i, action) => {
+      const fence = { ...common(scope, i, target), pinned: [ref("private")] };
+      settings.decision = { state: "aborted", cause: "cancelled", fence: fence.id };
+      return { prepared: true, fence, checks: [{ action, bindingRev: target.bindingRev, work, expected: [source],
+        source, owner: null, fixers: [], missing: [], status: "satisfied", checkedAt: 1 }] };
+    };
+    const runs: string[] = [], seen: Receipt[] = [];
+    producer.result = async (_, __, result) => { seen.push(...result.receipts ?? []); };
+    const update = tool("update", async (_, ctx) => {
+      runs.push(ctx.callId);
+      const { op, fences } = ctx.admission!;
+      const receipt = { ...outcome, op, index: 0, attempt: work.attempt, seq: "8" } satisfies Receipt;
+      settings.decision = { state: "committed", fence: fences[0]!.id, receipt };
+      settings.confirmed = true;
+      return { ...said(""), receipts: [receipt] };
+    }, { tier: "write" });
+    const { runner } = await rigAgent(agent, [
+      { pieces: [{ call: update.name, id: "revoked", args: {} }] },
+      { pieces: [{ call: update.name, id: "current", args: {} }] },
+      { pieces: [{ text: "Done." }] },
+    ], { loop, tools: [update], evidence, trace, clock });
+    expect((await clock.settle(runner.start({ messages: [user("Start.")] }).done)).status).toBe("done");
+    expect(checks).toEqual([checks[0]!, checks[0]!, checks[2]!, checks[2]!]);
+    expect(checks[0]).not.toBe(checks[2]);
+    expect(runs).toEqual(["current"]);
+    const op = settings.taskOp;
+    const row = await service.recover(chatless, op, w => w.operation(op));
+    expect(row?.phase).toBe("closed");
+    expect(seen).toEqual([await service.recover(chatless, op, w => w.recoveryReceipt(row!.admission.intents[0]!))]);
+    expect(holds()).toBe(0);
+    expect(settings.leases).toBe(0);
+  } finally { await rig.close(); }
+});
+
+test("an effectful say wakes only for the same Pi checkpoint, caller and signal", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  const { seat } = rig;
+  try {
+    const { stock, env, settings, trace, clock, service, plans } = stockFixture(seat);
+    const loop = await rig.loop();
+    const evidence = stockRunner(env, stock, () => seat)!({ agent, session: chatless.session, trace }, loop);
+    const resumed: string[] = [], written: string[] = [];
+    const say: LoopTool = {
+      ...tool("say", unused, { replay: "safe" }),
+      async run(_, ctx) {
+        const { api, context } = ctx.pi!;
+        const admission = ctx.admission!;
+        if (api.wake) {
+          resumed.push(ctx.callId);
+          return said("");
+        }
+        written.push(ctx.callId);
+        const signal = ctx.callId === "wrong" ? "other" : "said";
+        await api.commit(async tx => {
+          const writer = service.transaction(chatless, tx);
+          const intent = admission.intents[0]!;
+          const prior = await writer.reserve(intent);
+          await writer.finish(intent, prior.receipt.seq, outcome);
+          await tx.signal(api.taskId, SAID_SIGNAL, signal, { kind: "off", why: "left" });
+        }, context);
+        const checkpoint = { rphSay: 1, tool: "say", callerKey: "caller", to: "reader", waitingOn: [], reports: [],
+          callId: ctx.callId, caller: { ...agent, id: ctx.callId === "forged" ? "different" : agent.id } };
+        return { content: [], park: { kind: "sleep", signals: [SAID_SIGNAL.key(signal)], checkpoint } };
+      },
+    };
+    const ids = ["correct", "wrong", "forged"];
+    const { runner } = await rigAgent(agent, [
+      ...ids.map(id => ({ pieces: [{ call: say.name, id, args: {} }] })), { pieces: [{ text: "Done." }] },
+    ], { loop, tools: [say], evidence, trace, clock });
+    await clock.settle(runner.start({ messages: [user("Start.")] }).done);
+    expect(plans).toEqual(["say", "say", "say"]);
+    expect(written).toEqual(ids);
+    expect(resumed).toEqual(["correct"]);
+    expect((await service.recover(chatless, settings.taskOp, w => w.operation(settings.taskOp)))?.phase).toBe("closed");
+    expect(settings.leases).toBe(0);
   } finally { await rig.close(); }
 });

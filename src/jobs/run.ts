@@ -8,6 +8,7 @@
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
+import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, StorePort, ToolCtx, Usage } from "../contract";
@@ -71,6 +72,7 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 
 /** What every job's run shares: the harness's. */
 export interface JobCore {
+  evidence?: StockEvidence;
   env: Environment;
   ids(): string;
   models: ModelSource;
@@ -668,6 +670,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     stretches: ownShared.stretches,
   };
   const teamDeps: TeamDeps = {
+    evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
     env,
     ...(core.watches !== undefined ? { watches: core.watches } : {}),
     // A dropped agent's pictures do not go with the reply of the turn this run is tagged with, where it is open.

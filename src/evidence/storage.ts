@@ -38,6 +38,8 @@ export interface EvidenceHost {
     | { note: SourceNote; reader: string; origin: NoteOrigin }
     | { cut: ReleaseCut }
     | { intent: EffectIntent; receipt: Receipt }, tx?: Tx): boolean;
+  // A recovery lease authenticates one exact remote decision and destination.
+  committed?(scope: TrustedScope, intent: EffectIntent, fence: Fence, receipt: Receipt): boolean;
   // The local coordinator must persist its decision inside the effect's Pi transaction.
   decide?(scope: TrustedScope, fence: Fence, decision: Extract<FenceDecision, { state: "committed" }>, tx: Tx): Promise<void>;
   // Newest first. Each step is an authenticated reader incarnation and a visible attempt.

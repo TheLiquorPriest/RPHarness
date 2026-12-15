@@ -468,6 +468,13 @@ export class EvidenceTransaction {
     return admission;
   }
 
+  async park(op: string, identity: string, parked: NonNullable<Operation["parked"]>) {
+    const row = await this.operation(op);
+    check(row?.phase === "dispatched" && row.fact.identity === identity);
+    this.#record(parked);
+    await this.#docs.put(effect, key(this.#store, "operation", op), { ...row, parked }, true);
+  }
+
   async recovering(op: string) {
     const row = await this.operation(op);
     check(row, "unknown");
@@ -493,6 +500,47 @@ export class EvidenceTransaction {
     return found.receipt;
   }
 
+  // Remote sequences are in the coordinator's store, independent of Pi's
+  // reservation sequence. Never use this path for a local write or a new intent.
+  async importDecision(intent: EffectIntent, fenceId: string, receipt: Receipt) {
+    bounded(receipt, this.host.limits(this.scope).bytes);
+    const { op, index } = intent;
+    const row = await this.operation(op);
+    const fence = row?.admission.fences.find(f => f.index === index);
+    check(row?.phase === "dispatched" && row.targets[index]?.local === false &&
+      key(row.admission.intents[index]) === key(intent) && fence && fence.id === fenceId);
+    matchFence(row, fence);
+    const id = key(this.#store, "intent", op, index);
+    const found = await this.#docs.read<Effect>(effect, id);
+    check(found && key(found.intent, found.target) === key(intent, row.targets[index]!.target) &&
+      await this.#docs.read(effect, key(id, "owner")) === key(this.scope) && receipt.state === "committed");
+    check(this.host.committed?.(this.scope, intent, fence, receipt), "unresolved");
+    if (found.receipt.state === "committed") {
+      check(key(found.receipt) === key(receipt));
+      return;
+    }
+    check(found.receipt.state === "pending");
+    matchReceipt(intent, found.target, receipt, found.receipt, true);
+    await this.#docs.put(effect, key(id, found.receipt.seq), found);
+    await this.#docs.put(effect, id, { ...found, receipt }, true);
+    check(this.host.committed?.(this.scope, intent, fence, receipt), "unresolved");
+  }
+
+  async abortUnit(row: Operation, intent: EffectIntent) {
+    const { op, index } = intent;
+    const current = await this.operation(op);
+    check(current && key(current) === key(row) && key(intent) === key(row.admission.intents[index]));
+    const id = key(this.#store, "intent", op, index);
+    const found = await this.#docs.read<Effect>(effect, id);
+    check(found && key(found.intent) === key(intent));
+    if (["refused", "conflict", "declined"].includes(found.receipt.state)) return;
+    check(["pending", "staged", "uncertain"].includes(found.receipt.state));
+    const receipt: Receipt = { ...found.receipt, state: "refused", seq: await this.#next(), cause: "aborted" };
+    await this.#docs.put(effect, key(id, found.receipt.seq), found);
+    await this.#docs.put(effect, id, { ...found, receipt }, true);
+    this.#allow({ action: "recover", op });
+  }
+
   async closeOperation(row: Operation, answers: readonly (Receipt | "aborted")[]) {
     const { op, intents } = row.admission;
     const current = await this.operation(op);
@@ -503,11 +551,7 @@ export class EvidenceTransaction {
       const answer = answers[intent.index];
       check(found && key(found.intent) === key(intent) && answer);
       if (answer === "aborted") {
-        if (["refused", "conflict", "declined"].includes(found.receipt.state)) continue;
-        check(["pending", "staged", "uncertain"].includes(found.receipt.state));
-        const receipt: Receipt = { ...found.receipt, state: "refused", seq: await this.#next(), cause: "aborted" };
-        await this.#docs.put(effect, key(id, found.receipt.seq), found);
-        await this.#docs.put(effect, id, { ...found, receipt }, true);
+        check(["refused", "conflict", "declined"].includes(found.receipt.state));
       } else {
         // Reconciliation acknowledges the owning commit. It cannot mint a result.
         check(row.phase === "dispatched" && key(answer) === key(found.receipt) &&
@@ -559,7 +603,7 @@ export class EvidenceTransaction {
     const operation = await this.operation(intent.op);
     const fence = operation?.admission.fences.find(f => f.index === intent.index);
     if (operation) {
-      check(operation.phase === "dispatched" && key(operation.admission.intents[intent.index]) === key(intent));
+      check(operation.phase === "dispatched" && operation.targets[intent.index]?.local !== false && key(operation.admission.intents[intent.index]) === key(intent));
       await this.verify({ scope: this.scope.path, reads: [], contracts: [],
         sources: [...operation.admission.approvals, ...intent.consentRef ? [intent.consentRef] : []] });
     }

@@ -789,9 +789,10 @@ describe("the room a reply is given, fitted to the request as the harness counts
 
 test("the final Pi payload and the mock fetch are separate evidence stages", async () => {
   const events: string[] = [];
+  let serialized: string | undefined;
   const evidence: import("../../src/evidence/request").WireEvidence = {
-    async check() { events.push("check"); },
-    async payload(body) { events.push("payload"); expect(body).toMatchObject({ max_tokens: 3000 }); },
+    async check(body) { events.push("check"); expect(body === serialized).toBeTrue(); },
+    async payload(body) { serialized = JSON.stringify(body); events.push("payload"); expect(body).toMatchObject({ max_tokens: 3000 }); },
     async transport(body) { events.push("transport"); expect(JSON.parse(String(body))).toMatchObject({ max_tokens: 3000 }); },
     async response() { events.push("response"); },
     async repeat() { throw new Error("unexpected"); },
@@ -840,4 +841,34 @@ test("Pi cannot retry or downgrade after evidence checkpoint loss", async () => 
   expect(factsOn(answer)?.unmade).toBeUndefined();
   expect(retries).toBe(0);
   expect(r.sent).toHaveLength(1);
+});
+
+test("a lost SDK response after dispatch is uncertain and cannot trigger a second attempt", async () => {
+  for (const stage of ["fetch", "response"]) {
+    const cancelled = Promise.withResolvers<void>();
+    const made = rig({ script: () => {
+      if (stage === "fetch") throw new Error("503");
+      return new Response(new ReadableStream({ cancel() { cancelled.resolve(); } }), { headers: { "content-type": "text/event-stream" } });
+    } });
+    r = made;
+    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5", { retries: 2 }), ANTHROPIC_KEY);
+    const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null });
+    const events: string[] = [];
+    const evidence = {
+      async check() { events.push("checked"); },
+      async payload() { events.push("payload"); },
+      async transport() { events.push("transport"); },
+      async response() { events.push("response"); throw new Error("interrupted"); },
+      async repeat() { events.push("repeat"); throw new Error("duplicate"); },
+    };
+    const answer = await call(agent, ASK, { maxTokens: 3000, ...{ evidence } });
+    expect(answer.diagnostics).toContainEqual(expect.objectContaining({ type: "rph.evidence", details: { state: "uncertain" } }));
+    expect(factsOn(answer)?.unreached).toBeUndefined();
+    expect(factsOn(answer)?.unmade).toBeUndefined();
+    expect(events).toEqual(["payload", "checked", "transport", ...(stage === "response" ? ["response"] : [])]);
+    expect(made.sent).toHaveLength(1);
+    if (stage === "response") await cancelled.promise;
+    await made.done();
+    r = undefined;
+  }
 });

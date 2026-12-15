@@ -47,7 +47,7 @@ export interface WireEvidence {
   repeat(): Promise<WireEvidence>;
 }
 
-export type BeginRequest = (input: { call: number; messages: readonly Message[]; fallback: boolean }) =>
+export type BeginRequest = (input: { loop?: import("../loop/types").AgentWork; call: number; messages: readonly Message[]; fallback: boolean }) =>
   Promise<WireEvidence>;
 
 function textAt(message: Message, at: number): string | undefined {
@@ -74,7 +74,8 @@ function wireText(payload: unknown, binding: RequestPart) {
 }
 
 export function requestHooks(service: ReturnType<typeof createEvidence>, scope: TrustedScope,
-  planFor: (input: Parameters<BeginRequest>[0]) => Promise<RequestPlan>): BeginRequest {
+  planFor: (input: Parameters<BeginRequest>[0]) => Promise<RequestPlan>,
+  live: (run: (active: ReturnType<typeof createEvidence>) => Promise<void>) => Promise<void> = run => run(service)): BeginRequest {
   return async (input) => {
     const plan = await planFor(input);
     const { bytes, scan } = service.limits(scope);
@@ -97,7 +98,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
       check(key(systems(input.messages)) === key(systems(projected.messages)), "stale");
     }
     const conversation = String(plan.conversation);
-    const guard = async (preflight = false) => {
+    const guard = (preflight = false) => live(async service => {
       await service.authorizeSources(scope, recipient, refs);
       await service.verify(scope, basis, async (tx, writer) => {
         await checkView(tx, plan.conversation, projected.view);
@@ -107,7 +108,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
         }
       });
       check(service.authorized(scope, refs), "forbidden");
-    };
+    });
     await guard();
     let remaining = bytes;
     check(new Set(parts.map((part) => part.id)).size === parts.length);
@@ -144,7 +145,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
       let prepared = new Set<number>();
       let sent = new Set<number>();
       async function record(status: Delivery["status"], proved: Set<number>) {
-        await service.commit(scope, async (writer) => {
+        await live(service => service.commit(scope, async (writer) => {
           if (status === "request-visible") {
             await writer.verify(basis);
             await writer.claim(work, request, recipient, plan.conversation, projected.view);
@@ -175,7 +176,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
               ...(known ? { size: value.length, unit: "utf16", span: { ...span, part: position.part, digest: digest(value) } } : {}),
             });
           }
-        });
+        }));
       }
       await record("request-visible", new Set(anchors.keys()));
       required(new Set(anchors.flatMap((value, i) => value === undefined ? [] : [i])));

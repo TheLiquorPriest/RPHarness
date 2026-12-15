@@ -70,6 +70,62 @@ if (process.env.SEAT_CHILD !== undefined) {
   const SCOUT = definition("scout", { model: "scout-model", tools: [] }, "Fixture scout: you look once.");
   const LEDGE = "The far ledge is twenty feet off, wet basalt.\n";
 
+  for (const replace of [false, true]) test(replace
+    ? "a released hold cannot wake a replacement loop which never claimed the input"
+    : "an owner hold replaced before the gate wakes keeps the wait and makes exactly one request after release", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const first = gate();
+    const next = gate();
+    const armed = gate();
+    const rearmed = gate();
+    let until: ReturnType<typeof gate> | undefined = first;
+    let wait: string | undefined;
+    seat = await Seat.open({ file: join(dir, "seat.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000,
+      report() {}, runs: async entries => { wait = entries[0]?.wait?.on; return true; },
+      recovery: {
+        check: () => until ? "held" : "owned",
+        until: () => {
+          (until === first ? armed : rearmed).open();
+          return until?.opened;
+        },
+        report() {},
+      },
+    });
+    const conversation = await seat.conversation("lead-1", seat.own);
+    const loop = await seat.loop(conversation, { fresh: true }, seat.own, () => ({
+      run: "r", what: "turn", scope: { user: "u", chat: CHAT, session: "s", turn: "t" },
+      agent: { id: "lead-1", definition: "lead" },
+    }));
+    const rig = await rigAgent({ id: "lead-1", definition: "lead" }, [{ pieces: [{ text: "Fixture reply" }] }], { loop });
+    const work = rig.runner.start({ messages: [user("Fixture input")] });
+    await armed.opened;
+    until = next;
+    first.open();
+    await rearmed.opened;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(wait).toBe("hold");
+    expect(rig.scripted.requests).toHaveLength(0);
+    if (replace) {
+      const another = await rigAgent({ id: "lead-1", definition: "lead" }, [], {
+        loop: await seat.loop(conversation, { fresh: false }, seat.own),
+      });
+      until = undefined;
+      next.open();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(wait).toBe("hold");
+      expect(another.scripted.requests).toHaveLength(0);
+      expect(rig.scripted.requests).toHaveLength(0);
+      work.stop();
+      expect(await work.done).toMatchObject({ status: "stopped" });
+      return;
+    }
+    until = undefined;
+    next.open();
+    expect(await work.done).toMatchObject({ status: "done", text: "Fixture reply" });
+    expect(rig.scripted.requests).toHaveLength(1);
+    expect(wait).toBeUndefined();
+  });
+
   test("a turn runs on a seat: a call through the gate, an instance on a conversation its call owns, a fork of the lead's conversation whose first request is the lead's last, and each request by part", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
     seat = await open(join(dir, "sessions", "s1", "rph.sqlite"));

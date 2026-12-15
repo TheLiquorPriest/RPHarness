@@ -477,6 +477,11 @@ export interface LoadedTools {
  * tools, which may also end their agent's work with a question.
  */
 export interface LoopTool {
+  admission?: import("../contract/tools").HostTool["admission"];
+  tier?: import("../contract/tools").ToolTier;
+  from?: "rph" | "host" | "owner";
+  right?: string;
+  switchable?: import("../contract/switches").Switchable;
   name: string;
   description: string;
   /** Its description for an agent whose model loads the tools `tool_search` finds, where its file says something else then (`ToolText.describedWith`). */
@@ -695,6 +700,8 @@ export interface CallPass {
  * runs (or was refused, or would have run) under.
  */
 export interface GateBefore {
+  /** A writer's live authority check, valid only for this pass and these effective arguments. */
+  recheck?(args: JsonValue, ctx: LoopToolCtx): Promise<boolean>;
   refuse?: LoopToolResult;
   refused?: CallRefusal;
   hold?: Fired;

@@ -130,6 +130,7 @@ export interface HostToolFixture {
   replay?: "safe";
   /** The permission key in `permissions.yml` this tool exercises (`HostTool.right`). */
   right?: string;
+  rightStates?: HostTool["rightStates"];
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -375,16 +376,17 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const dataSchemas = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.dataSchema !== undefined ? [[name, tool.dataSchema] as const] : [])));
   // Nor of whether a call a restart cut off may simply run again, which is the tool's code's to say.
   const replays = new Set(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.replay === "safe" ? [name] : [])));
-  // Nor of the permission key in `permissions.yml` a tool exercises, which is the tool's code's to say.
-  const rights = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.right !== undefined ? [[name, tool.right] as const] : [])));
+  // Only host code supplies the permission key and any restricted states it can enforce.
+  const rights = new Map(Object.entries(options.tools ?? {}).flatMap(([name, { right, rightStates }]) =>
+    right === undefined ? [] : [[name, { right, ...(rightStates !== undefined ? { rightStates } : {}) }] as const],
+  ));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
         const given = lanes.get(tool.name);
         const dataSchema = dataSchemas.get(tool.name);
-        const right = rights.get(tool.name);
-        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}), ...(replays.has(tool.name) ? { replay: "safe" as const } : {}), ...(right !== undefined ? { right } : {}) };
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}), ...(replays.has(tool.name) ? { replay: "safe" as const } : {}), ...rights.get(tool.name) };
       }),
   };
   const env: Environment = {

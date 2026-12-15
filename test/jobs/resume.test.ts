@@ -26,13 +26,14 @@ test("a job stopped at its call limit, given more calls, carries on from its las
   }));
   const ended = (count: number) => s.trace.seen(() => s.trace.of("job").filter((record) => record.event.job.state === "done").length >= count);
 
-  const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells.", limits: { calls: 1 } }));
+  const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells.", memberIds: ["bell-id"], limits: { calls: 1 } }));
   await ended(1);
   const stopped = await s.harness.jobs.get(USER, job.id);
   expect(stopped?.limit?.limit).toBe("calls");
 
   const carried = jobOf(await s.harness.jobs.carryOn(USER, job.id, { calls: 2 }));
   expect(carried.id).toBe(job.id);
+  expect(carried.memberIds).toEqual(["bell-id"]);
   await ended(2);
 
   const done = await s.harness.jobs.get(USER, job.id);
@@ -60,14 +61,14 @@ test("a job that failed is offered with its points, and goes on at another effor
     files: { ".agents/keeper.md": KEEPER },
     answers: [{ pieces: [{ call: "todo", args: { items: [{ text: "count the bells", done: false }] }, id: "c-1" }] }, REFUSED, { pieces: [{ text: "Seven bells." }] }],
   }));
-  const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells." }));
+  const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells.", memberIds: ["bell-id"] }));
   await ended(s, "failed");
 
   expect(await s.harness.jobs.resumable(USER, job.id)).toEqual({ points: [{ call: 1, at: expect.any(Number), tools: ["todo"] }], whole: WHOLE });
   expect(await s.harness.jobs.resume(USER, job.id, { from: 9 })).toEqual({ refused: "point", id: job.id, call: 9 });
   expect(await s.harness.jobs.resume(USER, job.id, { connection: "kit-no-such-connection" })).toEqual({ refused: "connection", connection: "kit-no-such-connection" });
 
-  expect(jobOf(await s.harness.jobs.resume(USER, job.id, { effort: "low" })).id).toBe(job.id);
+  expect(jobOf(await s.harness.jobs.resume(USER, job.id, { effort: "low" }))).toMatchObject({ id: job.id, memberIds: ["bell-id"] });
   await ended(s, "done");
   expect(await s.harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", report: "Seven bells." });
   expect(s.trace.of("tool_started").filter(({ event }) => event.callId === "c-1")).toHaveLength(1);

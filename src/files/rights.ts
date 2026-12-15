@@ -1,7 +1,7 @@
 // Rights evaluation and unsectioned-run detection (`4.01-definitions.md`, sections 4, 5 and 8.2):
 // maps a tool's declared `right` (`permissions.yml` key) to whether it is open to an agent's
 // scenario-resolved definition and what state it resolves to (`"yes"`, `"own"`, `"perceive"`,
-// `"write"`, `"lent"`, `"own-table"`, `"reply"`).
+// `"write"`, `"lent"`, `"own-table"`, `"reply"`, `"merge"`).
 
 import type { AgentWay, RunAs } from "../contract/index";
 import type { AgentDefinition } from "./api";
@@ -36,6 +36,8 @@ export interface RightTool {
   readonly name: string;
   readonly family: string;
   readonly right?: string;
+  readonly from?: "rph" | "host" | "owner";
+  readonly rightStates?: readonly string[];
   readonly reading?: true;
 }
 
@@ -141,13 +143,17 @@ export function rightState(
     }
     const v = definition.keys.key("permissions", right)?.value;
     if (right === "records.cast") return v === "yes" || v === "own" || v === "perceive" ? v : undefined;
+    if (right === "records.world" && v === "merge") {
+      const tool = options.tool;
+      return tool?.from === "host" && tool.right === right && tool.rightStates?.includes(v) ? v : undefined;
+    }
     return v === "yes" ? "yes" : undefined;
   }
 
   // Fallback for any custom/future right key on a folder definition.
   if (definition.form === "folder") {
     const v = definition.keys.key("permissions", right)?.value;
-    return typeof v === "string" && v !== "no" ? v : undefined;
+    return typeof v === "string" && v !== "no" && v !== "merge" ? v : undefined;
   }
   return options.tool !== undefined && definition.tools.includes(options.tool.name) ? "yes" : undefined;
 }

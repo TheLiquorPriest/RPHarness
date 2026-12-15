@@ -1,5 +1,5 @@
 // The contract between RPH and its host (Appendix A): what a host implements, and what RPH offers
-// it. Types only. A host imports this; `createHarness` from `rp-harness`; the one module of pure
+// it. Types and the packaging identity. A host imports this; `createHarness` from `rp-harness`; the one module of pure
 // helpers, `rp-harness/helpers` (`src/helpers.ts`), which holds the list of settings RPH reads, the
 // merge of levels it reads them by, the one check of a setting's value, and the reader of a
 // definition's header with its list of fields; and nothing else.
@@ -29,3 +29,4 @@ export type * from "./tools";
 export type * from "./trace";
 export type * from "./turn";
 export type * from "./watches";
+export { buildIdentity, type BuildIdentity, type BuildProvenance } from "./identity";

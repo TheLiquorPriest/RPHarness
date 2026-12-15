@@ -7,9 +7,15 @@
 // re-running completed helpers and without leaking any Pi internal diagnostic strings to any model.
 // Every name and text is invented.
 import { expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { InboxDoc, type TaskId } from "@earendil-works/pi-durable";
+import { HELPER_REPORTER } from "../../src/durable/helpers";
+import { Seat } from "../../src/durable/seat";
+import { Activity, SeatActivity } from "../../src/durable/activity";
+import type { RecoveryResult } from "../../src/durable/recovery";
 import type { TraceRecord } from "../../src/contract";
 import { type Answer, type RecordedRequest, type Reply } from "../../src/testing/rig";
 import { CHARACTER, CHAT, type HostToolFixture, request, type Stage, stageAt, textOf } from "../harness/support";
@@ -147,6 +153,88 @@ async function child(name: Case, dir: string): Promise<void> {
 if (process.env.HELPERS_CHILD !== undefined) {
   await child(process.env.HELPERS_CASE as Case, process.env.HELPERS_CHILD);
 } else {
+  test("only the owned sleeper with a proved settlement wakes, and the same task number in another store stays asleep", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rph-helper-proof-"));
+    const ledger = new Activity("fixture", () => "ready");
+    const scope = { host: "fixture", user: "reader", principal: "reader", generation: "1",
+      grant: { space: "fixture", id: "grant", kind: "grant", rev: "1", digest: "d" } };
+    const results: RecoveryResult[] = [];
+    let access: "held" | "owned" | "unknown" = "held";
+    const open = (file: string, readOnly = false) => Seat.open({
+      file: join(dir, file), readOnly, restartLimit: 5, progressMs: 100, persistWithinMs: 100,
+      activity: new SeatActivity(ledger, scope.user), report() {},
+      recovery: { check: () => access, report: (_, result) => results.push(result) },
+    });
+    const seed = async (file: string, saved: boolean) => {
+      const seat = await open(file);
+      try {
+        const callerConversation = await seat.conversation("starter", seat.own);
+        const caller = (await seat.harness.conversation(callerConversation, seat.own))!;
+        const slept = Promise.withResolvers<TaskId>();
+        const watch = seat.harness.observeCommits({
+          advance: ({ changes }) => {
+            for (const change of changes) if (change.type === "task" && change.value.kind === "rph.helper" &&
+              change.value.state.status === "sleeping") slept.resolve(change.value.id);
+          }, end() {},
+        });
+        const { reporter, child } = await caller.commit(async tx => {
+          const reporter = await tx.createTask(HELPER_REPORTER, {
+            callerConversation, callerKey: "starter", caller: { id: "starter", definition: "starter" },
+            session: "s", turn: "t", callId: "lantern", tool: "task", parent: { agent: "starter", run: "r", call: "lantern" },
+            agent: { id: "scribe", definition: "scribe" }, helperSession: "h", level: 1, kept: false, task: "fixture",
+            operation: "task", signalKey: "helper:0", requestId: "fixture", answerLine: "", failedTemplate: "", wakeStarter: false,
+          }, { ownership: { kind: "conversation" }, background: true, abandonOnRestart: false });
+          const child = await tx.createConversation({ ownership: { kind: "task", taskId: reporter } });
+          return { reporter, child };
+        }, seat.own);
+        seat.harness.resume();
+        expect(await slept.promise).toBe(reporter);
+        watch.detach();
+        if (saved) {
+          await seat.harness.commit(async tx => {
+            const answer = await tx.appendEntry(child.id, { kind: "pi.assistant", model: [fauxAssistantMessage("Fixture lamp lit.")] });
+            await tx.createSubmission({ conversationId: child.id, type: "continue", status: "done", answer: answer.id, requestId: "fixture" });
+          }, seat.own);
+        } else {
+          await seat.give(child.id, { role: "user", content: "Fixture", timestamp: 1 }, seat.own);
+        }
+        expect(ledger.snapshot(scope).state).toBe("idle");
+        return { callerConversation, reporter };
+      } finally { await seat.close(); }
+    };
+    try {
+      await expect(open("missing.sqlite", true)).rejects.toThrow();
+      expect(ledger.snapshot(scope).state).toBe("idle");
+      const a = await seed("one.sqlite", true);
+      const b = await seed("two.sqlite", false);
+      expect(a.reporter).toBe(b.reporter);
+      for (const readOnly of [true, false]) {
+        const seat = await open("one.sqlite", readOnly);
+        try {
+          expect((await seat.harness.getTask(a.reporter, seat.own))?.state.status).toBe("sleeping");
+          expect(ledger.snapshot(scope).state).toBe("idle");
+          expect(results).toEqual(readOnly ? [] : ["held"]);
+        } finally { await seat.close(); }
+      }
+      access = "owned";
+      for (let i = 0; i < 2; i++) {
+        const seat = await open("one.sqlite");
+        try {
+          expect((await seat.harness.waitForTask(a.reporter, seat.own)).state.outcome.status).toBe("completed");
+          const inbox = await seat.harness.snapshot(InboxDoc, a.callerConversation, seat.own);
+          expect(inbox?.items).toHaveLength(1);
+          expect(JSON.stringify(inbox?.items)).toContain("Fixture lamp lit.");
+        } finally { await seat.close(); }
+      }
+      expect(results).toEqual(["held", "saved"]);
+      const other = await open("two.sqlite");
+      try {
+        expect(results.at(-1)).toBe("pending");
+        expect((await other.harness.getTask(b.reporter, other.own))?.state.status).toBe("sleeping");
+      } finally { await other.close(); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   async function crashed(name: Case): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), `rph-helpers-${name}-`));
     const proc = Bun.spawn([process.execPath, import.meta.path], {

@@ -9,10 +9,27 @@
 import type { Scope, SharedWindowView } from "../contract/index";
 import { readMoves } from "../files/moved";
 import { readDraft } from "../reply/draft";
+import { readShared } from "./shared";
+import { check, WindowError } from "./storage";
 import type { WindowReaderDeps } from "./api";
 import { AS_WRITTEN, insideOf, isCarryableTurnWindow, isWindowName, load, REPLY, standing, viewOf } from "./kept";
 
 export function windowReader(deps: WindowReaderDeps): (scope: Scope, name: string) => Promise<SharedWindowView | undefined> {
+  if (deps.stock) {
+    const stock = deps.stock;
+    const legacy = windowReader({ ...deps, stock: undefined });
+    return async (scope, name) => {
+      try {
+        const s = stock.scope(scope);
+        check(s.user === scope.user && s.chat === scope.chat && s.session === scope.session &&
+          s.turn === scope.turn && s.path.turn === scope.turn, "forbidden");
+        return await readShared(stock.options, s, name, (_, canonical) => legacy(scope, canonical));
+      } catch (e) {
+        if (e instanceof WindowError) return;
+        throw e;
+      }
+    };
+  }
   return async (scope, asked) => {
     const moves = await readMoves(deps.files, scope);
     const name = moves.window(asked);

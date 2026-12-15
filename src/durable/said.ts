@@ -289,7 +289,12 @@ export interface ParkedListenCheckpoint {
 }
 
 export function isParkedListenCheckpoint(value: unknown): value is ParkedListenCheckpoint {
-  return isObject(value) && value["rphListen"] === 1 && typeof value["callerKey"] === "string" && typeof value["seq"] === "number" && Array.isArray(value["from"]) && Array.isArray(value["until"]);
+  const strings = (a: unknown) => Array.isArray(a) && a.every(v => typeof v === "string");
+  return isObject(value) && value["rphListen"] === 1 && typeof value["callerKey"] === "string" &&
+    typeof value["callId"] === "string" && isObject(value["caller"]) && typeof value["caller"]["id"] === "string" &&
+    typeof value["seq"] === "number" && Number.isSafeInteger(value["seq"]) && value["seq"] >= 0 &&
+    strings(value["from"]) && strings(value["until"]) && strings(value["windows"]) && strings(value["unfound"]) &&
+    (value["untilHelpers"] === undefined || strings(value["untilHelpers"]));
 }
 
 /** Pi keeps a signal sent before sleep. Arm the next key before polling so a change between poll and park is not lost. */

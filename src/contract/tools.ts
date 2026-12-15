@@ -113,7 +113,7 @@ export interface ToolCtx {
   permissions?: Readonly<Record<string, CallPermission>>;
   /** The name of the shared window whose line woke this piece of work, where one did; absent otherwise. */
   wakingWindow?: string;
-  /** For a tool that declares `right`: the caller's resolved state of that right in `permissions.yml` (e.g. `"yes"`, `"own"`, `"perceive"`, `"write"`, `"lent"`, `"own-table"`). */
+  /** For a tool that declares `right`: the caller's resolved state of that right in `permissions.yml` (e.g. `"yes"`, `"merge"`, `"own"`, `"perceive"`, `"write"`, `"lent"`, `"own-table"`). */
   right?: string;
 }
 
@@ -152,6 +152,12 @@ export interface HostTool {
    * refused by `tool_use`; when open, its resolved state is handed to `run` on `ToolCtx.right`.
    */
   right?: string;
+  /**
+   * Restricted states this host implementation enforces. Only `"merge"` on `"records.world"`
+   * needs this opt-in. Under that state, `run` must reject any call containing a non-merge
+   * operation before making changes. Existing grants, including `"yes"`, are unaffected.
+   */
+  rightStates?: readonly string[];
   /**
    * Its answer is something it read (a record, an entry, a search's hits), not the report of what it
    * did. RPH adds two arguments to its schema and takes them out before it runs: `whole`, for the

@@ -42,6 +42,9 @@ amended: You amended the locked part {{part}} of {{window}} as its owner: its ve
 write_nothing: Nothing was written to {{part}} of {{window}}: give text for the whole part, or old and new for a passage of it.
 no_shared: There are no shared windows here.
 shared_no_window: There is no shared window named {{window}} here. A name is words of letters, digits, - and _, joined by / for a window inside another; a window whose life is the turn needs a turn.
+shared_stale: The change you asked for no longer fits {{window}}. Check how it stands before deciding what to do.
+shared_unavailable: I could not verify the change you asked for in {{window}}. Check the window before trying again.
+shared_committed_unavailable: Your change to {{window}} is saved. I cannot show you the result here. Do not repeat the change.
 shared_exists: A shared window named {{window}} is there already.
 shared_not_member: You are not a member of {{window}}.
 shared_not_writer: You read {{window}}; its owner and its writers write in it.

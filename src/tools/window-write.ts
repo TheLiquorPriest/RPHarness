@@ -54,11 +54,16 @@ export function windowWriteTool(deps: WindowWriteDeps): OwnTool {
       const change: PartEdit | undefined = whole !== undefined ? { text: whole } : old !== undefined ? { old, new: text(given, "new") ?? "", all: given["all"] === true } : undefined;
       if (change === undefined) return answer(words("write_nothing", { window, part }), true);
       const reason = text(given, "reason")?.trim();
-      const got = await deps.shared.write(ctx.agent, window, part, change, reason === "" ? undefined : reason);
-      if (!("ok" in got)) return answer(got.refused === "released" ? deps.notices("second_reply") : got.refused === "part_out" ? deps.notices("part_out", { part }) : refusedLine(got, words), true);
-      const newest = got.ok.parts.find((one) => one.name === part)?.versions.at(-1);
+      const rooms = deps.shared.forCall ? deps.shared.forCall(ctx.admission) : deps.shared;
+      const got = await rooms.write(ctx.agent, window, part, change, reason === "" ? undefined : reason);
+      const evidence = got.receipt ? { receipts: [got.receipt] } : {};
+      const newest = "ok" in got ? got.ok.parts.find((one) => one.name === part)?.versions.at(-1) : undefined;
+      if (!newest && got.receipt?.state === "committed") {
+        return { ...answer(words("shared_committed_unavailable", { window })), ...evidence };
+      }
+      if (!("ok" in got)) return { ...answer(got.refused === "released" ? deps.notices("second_reply") : got.refused === "part_out" ? deps.notices("part_out", { part }) : refusedLine(got, words), true), ...evidence };
       const line = newest?.reason !== undefined ? "amended" : "text" in change ? "wrote" : "edited";
-      return answer(words(line, { window, part, version: newest?.version ?? 0, ...(newest?.reason !== undefined ? { reason: newest.reason } : {}), ...(newest !== undefined ? { length: newest.text.length } : {}) }));
+      return { ...answer(words(line, { window, part, version: newest?.version ?? 0, ...(newest?.reason !== undefined ? { reason: newest.reason } : {}), ...(newest !== undefined ? { length: newest.text.length } : {}) })), ...evidence };
     },
   };
 }

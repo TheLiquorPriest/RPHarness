@@ -47,7 +47,12 @@ async function staged(ran: unknown[], asks: { id: string; tool?: string }[]): Pr
     config: "durable:\n  resumeJobs: true\n",
     files: { ".agents/keeper.md": KEEPER },
     tools: {
-      ledger_open: { tier: "write", lane: "engine", family: "money", description: "Fixture: opens a ledger.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async (args: unknown) => (ran.push(args), said("Ledger opened.")) },
+      ledger_open: {
+        tier: "write", lane: "engine", family: "money", description: "Fixture: opens a ledger.",
+        right: "records.world", rightStates: ["merge"],
+        parameters: { properties: { holder: { type: "string" } }, required: ["holder"] },
+        run: async (args, ctx) => (ran.push({ args, right: ctx.right }), said("Ledger opened.")),
+      },
       seal_stamp: { tier: "write", lane: "engine", family: "money", description: "Fixture: stamps a seal.", parameters: { properties: { mark: { type: "string" } }, required: ["mark"] }, run: async (args: unknown) => (ran.push(args), said("Seal stamped.")) },
     },
     answers: Array.from({ length: 30 }, () => route),
@@ -79,7 +84,7 @@ for (const first of ["another session's turn", "the job itself"] as const) {
     expect(await harness.approvals?.answer?.(USER, asks[0]!.id, { go: true })).toEqual({ answered: true });
     await wait(() => ran.length > 0);
     await wait(() => resultsOf(s)["own-1"] !== undefined);
-    expect(ran).toEqual([{ holder: "Mira" }]);
+    expect(ran).toEqual([{ args: { holder: "Mira" }, right: "yes" }]);
     expect(resultsOf(s)["own-1"]).toContain("Ledger opened.");
     // The other session was offered nothing a search loaded for the job.
     if (first === "another session's turn") expect(resultsOf(s)["own-s3"]).toContain("You hold no tool named ledger_open");
@@ -105,7 +110,7 @@ test("two jobs of two sessions, each parked on a call of a different tool its ag
   for (const id of ids) expect(await harness.approvals?.answer?.(USER, id, { go: true })).toEqual({ answered: true });
   await wait(() => ran.length > 1);
   await wait(() => resultsOf(s)["own-1"] !== undefined && resultsOf(s)["own-2"] !== undefined);
-  expect(ran).toEqual(expect.arrayContaining([{ holder: "Mira" }, { mark: "Osk" }]));
+  expect(ran).toEqual(expect.arrayContaining([{ args: { holder: "Mira" }, right: "yes" }, { mark: "Osk" }]));
   expect(ran).toHaveLength(2);
   expect(resultsOf(s)["own-1"]).toContain("Ledger opened.");
   expect(resultsOf(s)["own-2"]).toContain("Seal stamped.");

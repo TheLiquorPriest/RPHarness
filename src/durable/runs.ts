@@ -42,6 +42,9 @@ export type HeldBy = (user: string, entry: RunEntry) => Promise<boolean>;
 
 /** The databases' lists of what is at work or waits on them, in the host's store: each owner given is read as its database's (its chat's, or its own of no chat). */
 export class RunRecords {
+  activity?: import("./activity").Activity;
+  // An observer cannot infer interruption from its own lack of a local seat.
+  interrupted?: (owner: SeatOwner, run: string) => boolean;
   readonly #store: StorePort;
   readonly #log: Log;
   /** Where each database is, to know a list whose database the host has removed. */
@@ -68,8 +71,11 @@ export class RunRecords {
   }
 
   /** `work` on the root session's list, after every write of it before. */
-  #chained<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const done = (this.#chains.get(key) ?? Promise.resolve()).then(work);
+  #chained<T>(owner: SeatOwner, key: string, work: () => Promise<T>): Promise<T> {
+    if (this.#port?.readOnly) return Promise.reject(new Error("read-only"));
+    const finish = this.activity?.begin(owner.user, "pendingWrites");
+    key = JSON.stringify([owner.user, key]);
+    const done = (this.#chains.get(key) ?? Promise.resolve()).then(work).finally(finish);
     const settled = done.then(
       () => undefined,
       () => undefined,
@@ -98,7 +104,7 @@ export class RunRecords {
 
   /** Writes a list, none at work or waiting removing it: whether the store kept it. A refusal is logged once, until a list is kept again. */
   async #write(owner: SeatOwner, key: string, all: readonly RunEntry[]): Promise<boolean> {
-    const stopped = this.#stops.get(key);
+    const stopped = this.#stops.get(JSON.stringify([owner.user, key]));
     const entries = stopped === undefined ? all : all.filter((entry) => !stopped.has(entry.run));
     try {
       const value = JSON.parse(JSON.stringify(await this.#overlaid(owner.user, entries))) as JsonValue;
@@ -108,6 +114,7 @@ export class RunRecords {
       return true;
     } catch (error) {
       if (!this.#failing.has(key)) this.#log.warn("What is at work or waiting in a database could not be written to the host's store; until that database is next opened, a read of what waits may not show it.", { session: owner.session, error: error instanceof Error ? error.message : String(error) });
+      this.activity?.uncertain(owner.user);
       this.#failing.add(key);
       return false;
     }
@@ -116,19 +123,19 @@ export class RunRecords {
   /** Keeps the list of the database of `owner`'s seat as it stands now, after any write of it before: none at work or waiting removes it. Answers whether the store kept it; one it refused is logged, and is the seat's to write again. */
   keep(owner: SeatOwner, entries: readonly RunEntry[]): Promise<boolean> {
     const key = runsKey(owner);
-    return this.#chained(key, () => this.#write(owner, key, entries));
+    return this.#chained(owner, key, () => this.#write(owner, key, entries));
   }
 
   /** Lets go of the list of the database of `owner`'s seat, which the host has removed: nothing of it waits. */
   forget(owner: SeatOwner): Promise<boolean> {
     const key = runsKey(owner);
-    return this.#chained(key, () => this.#write(owner, key, []));
+    return this.#chained(owner, key, () => this.#write(owner, key, []));
   }
 
   /** The owner's holds changed on the database of `owner`'s seat: its list is written again with them laid over it, settled once kept. */
   async holdsChanged(owner: SeatOwner): Promise<void> {
     const key = runsKey(owner);
-    await this.#chained(key, async () => {
+    await this.#chained(owner, key, async () => {
       const kept = await this.#store.get({ user: owner.user }, key);
       if (Array.isArray(kept) && kept.length > 0) await this.#write(owner, key, kept as unknown as RunEntry[]);
     });
@@ -140,18 +147,19 @@ export class RunRecords {
    * take it up, and listed as waiting no more. Settles once kept; one the store refuses is logged.
    */
   stopAtOpen(owner: SeatOwner, conversation: number, run: string): Promise<boolean> {
-    if (this.#closed) return Promise.resolve(false);
+    if (this.#closed || this.#port?.readOnly) return Promise.resolve(false);
     const key = runsKey(owner);
-    const stopped = this.#stops.get(key) ?? new Set<string>();
+    const stopKey = JSON.stringify([owner.user, key]);
+    const stopped = this.#stops.get(stopKey) ?? new Set<string>();
     stopped.add(run);
-    this.#stops.set(key, stopped);
-    return this.#chained(key, async () => {
+    this.#stops.set(stopKey, stopped);
+    return this.#chained(owner, key, async () => {
       try {
         const kept = stopsIn(await this.#store.get({ user: owner.user }, stopsKey(owner)));
         if (!kept.some((one) => one.run === run)) await this.#store.set({ user: owner.user }, stopsKey(owner), [...kept, { conversation, run }]);
       } catch (error) {
         stopped.delete(run);
-        if (stopped.size === 0 && this.#stops.get(key) === stopped) this.#stops.delete(key);
+        if (stopped.size === 0 && this.#stops.get(stopKey) === stopped) this.#stops.delete(stopKey);
         this.#log.warn("The owner's stop of a run left at a close could not be written to the host's store; the next start may take that run up.", { session: owner.session, conversation, error: error instanceof Error ? error.message : String(error) });
         return false;
       }
@@ -163,7 +171,7 @@ export class RunRecords {
 
   /** The runs the owner stopped while a close left them, of the database of `owner`'s seat, by their conversations: what its open ends first, each only while its conversation's run is that run. */
   async stopsOf(owner: SeatOwner): Promise<ReadonlyMap<number, ReadonlySet<string>>> {
-    await this.#chains.get(runsKey(owner));
+    await this.#chains.get(JSON.stringify([owner.user, runsKey(owner)]));
     const stops = new Map<number, Set<string>>();
     for (const { conversation, run } of stopsIn(await this.#store.get({ user: owner.user }, stopsKey(owner)))) stops.set(conversation, (stops.get(conversation) ?? new Set<string>()).add(run));
     return stops;
@@ -171,8 +179,8 @@ export class RunRecords {
 
   /** The stops of the database of `owner`'s seat were ended at its open: let go. */
   clearStops(owner: SeatOwner): Promise<void> {
-    this.#stops.delete(runsKey(owner));
-    return this.#chained(runsKey(owner), async () => {
+    this.#stops.delete(JSON.stringify([owner.user, runsKey(owner)]));
+    return this.#chained(owner, runsKey(owner), async () => {
       await this.#store.delete({ user: owner.user }, stopsKey(owner)).catch((error: unknown) => this.#log.warn("The record of the owner's stop of a run could not be cleared from the host's store after the run was ended; it is cleared at a later open.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
     });
   }
@@ -195,8 +203,11 @@ export class RunRecords {
    * is let go: nothing of it waits.
    */
   async waiting(user: string, chat: string | undefined, open: (owner: SeatOwner) => boolean): Promise<WaitView[]> {
-    await Promise.all(this.#chains.values());
     const prefix = chat === undefined ? `${RUNS}/` : `${RUNS}/${chatSegment(chat)}/`;
+    await Promise.all([...this.#chains].flatMap(([id, settled]) => {
+      const [account, key] = JSON.parse(id) as [string, string];
+      return account === user && key.startsWith(prefix) ? [settled] : [];
+    }));
     const out: WaitView[] = [];
     // A run is listed once: a job whose agent stands has its own session's stretch as its work.
     const listed = new Set<string>();
@@ -207,11 +218,12 @@ export class RunRecords {
       if (!Array.isArray(kept)) continue;
       const here = open(owner);
       if (!here && this.#port !== undefined && !existsSync(await placeOf(this.#port, owner))) {
-        await this.forget(owner);
+        if (!this.#port.readOnly) await this.forget(owner);
         continue;
       }
       for (const entry of kept as unknown as RunEntry[]) {
-        const wait = waitOf(entry, here);
+        const interrupted = !here && (this.interrupted?.(owner, entry.run) ?? !this.#port?.readOnly);
+        const wait = waitOf(entry, !interrupted);
         if (wait === undefined || listed.has(entry.run)) continue;
         listed.add(entry.run);
         out.push({ run: entry.run, scope: entry.scope, what: entry.what, agent: entry.agent, wait, since: entry.since });

@@ -641,7 +641,12 @@ export class SeatWork implements AgentWork {
 
   /** One run of its conversation, Pi's, for a stretch of work: `messages` written first where given, else a run on the context as it is. */
   async run(messages?: Message[], submit?: HelperSubmit): Promise<void> {
-    await this.#run(messages, submit);
+    const checkpoint = this.#seat.activity?.begin("uncheckpointed");
+    try {
+      await this.#run(messages, submit, checkpoint);
+    } finally {
+      checkpoint?.();
+    }
   }
 
   /** A message for it while it works: Pi's input, which steers the run under way at its next boundary (where none is under way, it waits for the next run), stored at once so that a crash before a request carries it does not lose it. */
@@ -711,7 +716,7 @@ export class SeatWork implements AgentWork {
   }
 
   /** One run of its conversation: what it starts with joined first (`join`), then a run on the context as it is; a run already under way (after a reopen) is waited for instead. Every try of every call of it is inside it. */
-  async #run(given: Message[] | undefined, submit?: HelperSubmit): Promise<void> {
+  async #run(given: Message[] | undefined, submit?: HelperSubmit, checkpoint?: () => void): Promise<void> {
     let messages = given;
     // A run taken up whose calls still work (one a restart left waiting on the owner's word) is told what it starts with at its next request, after those calls' answers, as a steer is.
     if (messages !== undefined && messages.length > 0 && (await this.#seat.callsUnderWay(this.conversation, this.#seat.own)).size > 0) {
@@ -729,7 +734,7 @@ export class SeatWork implements AgentWork {
     this.#emit({ type: "agent_start" });
     let thrown: { error: unknown } | undefined;
     try {
-      await this.#seat.run(this, messages, submit);
+      await this.#seat.run(this, messages, submit, checkpoint);
     } catch (error) {
       thrown = { error };
     } finally {

@@ -4,6 +4,8 @@
 // Outside calls (§16) need a switched-on transport or restricted Pi Durable Shell.
 
 import type { Shell } from "@earendil-works/pi-durable/env";
+import type { AuthorityPort } from "./authority";
+export type * from "./authority";
 import type { ContractsPort } from "./contracts";
 import type { OwnerCandidate } from "./controls";
 import type { EvidencePort, Id, TrustedRunScope } from "./evidence";
@@ -57,6 +59,7 @@ export interface OwnerPort {
 }
 
 export interface Environment {
+  authority?: AuthorityPort;
   owner?: OwnerPort;
   work?: WorkPort;
   evidence?: EvidencePort;

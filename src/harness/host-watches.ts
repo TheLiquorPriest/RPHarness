@@ -23,6 +23,8 @@ import type {
   WatchSubscription,
   WatchesApi,
 } from "../contract";
+import { traceReads } from "../durable/trace-index";
+import type { ReadHost } from "../durable/read-index";
 import type { Seat } from "../durable/seat";
 import type { SeatOwner, Seats } from "../durable/seats";
 import type { TraceRecorder } from "../durable/trace";
@@ -96,6 +98,7 @@ function decodeCursor(cursor: string | undefined): { pi?: Cursor; bound?: number
 }
 
 export interface HostWatchesDeps {
+  reads?: ReadHost;
   seats: Seats;
   trace: TraceRecorder;
   hub: LiveHub;
@@ -111,7 +114,12 @@ export class HostWatches implements WatchesApi {
   readonly #active = new Set<WatchSubscription>();
   #closed = false;
 
+  readonly runHeads?: WatchesApi["runHeads"];
+  readonly tracePage?: WatchesApi["tracePage"];
+  readonly streamRange?: WatchesApi["streamRange"];
+
   constructor(deps: HostWatchesDeps) {
+    if (deps.reads) Object.assign(this, traceReads(deps.reads));
     this.#seats = deps.seats;
     this.#trace = deps.trace;
     this.#hub = deps.hub;

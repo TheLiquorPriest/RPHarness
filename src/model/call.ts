@@ -63,6 +63,7 @@
 
 import { createHash } from "node:crypto";
 
+import type { WireEvidence } from "../evidence/request";
 import type { StreamFn } from "./source";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
@@ -217,6 +218,7 @@ export interface FailedTry {
 
 /** What a call asks of its model beyond its messages. */
 export interface CallAsk {
+  evidence?: WireEvidence;
   /** The room its answer is asked to keep within, its reasoning included; absent: the model's longest reply. */
   maxTokens?: number;
   /** The level the model is asked to think at; absent: not at all, or the provider's own default where the shape leaves it to the provider. */
@@ -669,6 +671,7 @@ function silenceWatch(deps: CallDeps, ms: number | undefined, first: number | un
 
 /** What a call's latest request met: the status its server answered with, that no server was reached, or a redirect refused. */
 interface Wire {
+  evidence?: "blocked" | "uncertain";
   status?: number;
   unreached?: boolean;
   /** The server answered with a redirect, which is never followed: the call wasn't made. */
@@ -725,13 +728,32 @@ function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEven
  * With `now`, it notes the wait a failed response asked for too, where pi-ai hands its headers over to
  * no hook (Google's API).
  */
-export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
+export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number, evidence?: WireEvidence): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
+    const bodySent = init?.body;
+    if (evidence) {
+      if (wire.evidence) throw new Error(wire.evidence);
+      try { await evidence.check(bodySent); }
+      catch (error) { wire.evidence = "blocked"; throw error; }
+    }
+    let pending: Promise<Response>;
     try {
-      response = await fetch(input, { ...init, redirect: "error" });
+      pending = fetch(input, { ...init, redirect: "error" });
+      if (evidence) {
+        void pending.catch(() => undefined);
+        try { await evidence.transport(bodySent); }
+        catch (error) {
+          // Fetch already owns this attempt. Dispose even a late response and
+          // never turn a failed checkpoint into a provider retry.
+          wire.evidence = "uncertain";
+          void pending.then(result => result.body?.cancel()).catch(() => undefined);
+          throw error;
+        }
+      }
+      response = await pending;
     } catch (error) {
-      // A redirect refused or a stop is no server out of reach.
+      if (wire.evidence) throw error;
       const said = error instanceof Error ? `${error.name} ${error.message} ${"code" in error ? String(error.code) : ""}` : String(error);
       const redirected = REDIRECT_REFUSED.test(said);
       if (redirected) wire.redirected = true;
@@ -830,7 +852,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(statusOf(wire, ending) !== undefined ? { status: statusOf(wire, ending) } : {}),
       ...(wire.unreached === true ? { unreached: true } : {}),
       ...(quiet.signal.aborted ? { silent: true } : {}),
-      ...(!sending || wire.redirected === true ? { unmade: true } : {}),
+      ...(!sending || wire.redirected === true || wire.evidence === "blocked" ? { unmade: true } : {}),
       ...(wire.asked !== undefined ? { asked: wire.asked } : {}),
       ...(connection.retries !== undefined ? { retries: connection.retries } : {}),
       ...(stop !== undefined ? { stop } : {}),
@@ -840,7 +862,13 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     };
   };
   /** An answer that ends in a failure carries what the layer knew of it (`FACTS`, `withFacts`), by which its run sorts it and decides whether to make it again: kept with the answer wherever it is kept, so a decision read later from the record of a run's tries reads it too. */
-  const withItsFacts = (ending: AssistantMessage): AssistantMessage => (ending.stopReason === "error" ? withFacts(ending, factsOf(ending), deps.now()) : ending);
+  const withItsFacts = (ending: AssistantMessage): AssistantMessage => {
+    if (ending.stopReason !== "error") return ending;
+    if (wire.evidence) ending = { ...ending, errorMessage: "", diagnostics: [
+      { type: "rph.evidence", timestamp: deps.now(), details: { state: wire.evidence } },
+    ] };
+    return withFacts(ending, factsOf(ending), deps.now());
+  };
   try {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Its run is told the call is priced, where anybody knows the model's price: the cost pi-ai reckons of it is then a cost, not a nothing.
@@ -984,16 +1012,30 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     };
     const deferred = ask.deferred !== undefined && ask.deferred !== false && supportsDeferred(deps.pi, kind) ? ask.deferred : undefined;
     // The SDK owns transport on Bedrock. Strip any inherited fetch too, including on a warm read.
-    const transport = (given: SimpleStreamOptions, trace: Wire, alive: () => void): SimpleStreamOptions => {
+    let evidence = ask.evidence;
+    let prepared = false;
+    const transport = (given: SimpleStreamOptions, trace: Wire, alive: () => void, observe = () => evidence): SimpleStreamOptions => {
       const { fetch: _fetch, ...options } = given;
       if (Object.hasOwn(NO_FETCH, model.api)) return options;
-      return { ...options, fetch: callFetch(deps.fetch, trace, alive, model.api === "google-generative-ai" ? deps.now : undefined) };
+      const clock = model.api === "google-generative-ai" ? deps.now : undefined;
+      const fetch = callFetch(deps.fetch, trace, alive, clock);
+      if (!observe()) return { ...options, fetch };
+      const observed: typeof fetch = Object.assign(
+        (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+          callFetch(deps.fetch, trace, alive, clock, observe())(input, init),
+        { preconnect: fetch.preconnect },
+      );
+      return { ...options, fetch: observed };
     };
     const options: SimpleStreamOptions = {
       ...transport(ask.carried, wire, watching.alive),
       ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
-      onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
+      onResponse: responseHook(wire, deps.now, async (response, model) => {
+        try { await evidence?.response(); }
+        catch (error) { wire.evidence = "uncertain"; throw error; }
+        await ask.carried.onResponse?.(response, model);
+      }),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
       ...budget,
@@ -1018,6 +1060,14 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       // The caller sees the request as it is sent, after the changes, and may replace it; the cache's marks are fitted last. What it asks of the provider's cache is told to the agent's run as it goes, and a warm read of it is set.
       onPayload: async (payload, sent) => {
         const going = await shaped(payload, sent, changes);
+        if (evidence) {
+          try {
+            if (prepared) evidence = await evidence.repeat();
+            await evidence.payload(going);
+            if (Object.hasOwn(NO_FETCH, model.api)) await evidence.check();
+            prepared = true;
+          } catch (error) { wire.evidence = "blocked"; throw error; }
+        }
         const { soonest, ...asks } = cacheAsked(ask.cacheRetention, going, sentTo, options);
         ask.heard?.(asks);
         if (soonest !== undefined && deferred === undefined) warmed(soonest);
@@ -1050,7 +1100,21 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           let used: number | undefined;
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
-            const answer = await deps.request(sentTo, { messages }, { ...transport(reading, {}, () => undefined), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
+            const warmEvidence = await ask.evidence?.repeat();
+            const answer = await deps.request(sentTo, { messages }, {
+              ...transport(reading, {}, () => undefined, () => warmEvidence),
+              onResponse: async (response, model) => {
+                await warmEvidence?.response();
+                await ask.carried.onResponse?.(response, model);
+              },
+              onProviderStreamEvent: ask.carried.onProviderStreamEvent,
+              onPayload: async (payload, sent) => {
+                const going = await shaped(payload, sent, { ...changes, uncapped: false });
+                await warmEvidence?.payload(going);
+                if (Object.hasOwn(NO_FETCH, model.api)) await warmEvidence?.check();
+                return going;
+              },
+            }).result();
             const { input, cacheRead, cacheWrite, output } = answer.usage;
             if (input + cacheRead + cacheWrite + output > 0) used = input + cacheRead + cacheWrite + output;
             return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer), await secrets(), settings) } : answer;
@@ -1185,7 +1249,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       delete wire.redirected;
       delete wire.category;
       const failed = await attempt();
-      if (failed === undefined) return undefined;
+      if (failed === undefined || wire.evidence) return failed;
       // The try ended: the wait for its answer to begin ends with it, so nothing waits on a request no longer out; the next try starts its own.
       watching.stop();
       // A provider that refuses native tools is sent the same call at once with them as text, and its model is offered them so until the set time has passed.
@@ -1235,7 +1299,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ended,
       {
         decide: (_failed, attempt) => {
-          if (last === undefined || ended.aborted) return undefined;
+          if (last === undefined || ended.aborted || wire.evidence) return undefined;
           const tried = attempt - 1;
           const { broke, retries } = brokeOf(last);
           const wait = retried(again, broke, tried, retries) ? retryWait(again, tried, broke.asked) : undefined;
@@ -1341,7 +1405,7 @@ export interface Given {
 }
 
 /** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */
-export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings, now: () => Promise<ModelSettings>): CallAsk {
+export function askOf(options: SimpleStreamOptions & LayerOptions & { evidence?: WireEvidence }, choice: UserChoice, shape: CallShape, settings: ModelSettings, now: () => Promise<ModelSettings>): CallAsk {
   const { identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload } = options;
   const carried = Object.fromEntries(Object.entries({ identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload }).filter(([, v]) => v !== undefined)) as CallAsk["carried"];
   return {
@@ -1364,6 +1428,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
         : {}),
     ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
+    ...(options.evidence ? { evidence: options.evidence } : {}),
   };
 }
 

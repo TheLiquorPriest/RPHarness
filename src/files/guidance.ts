@@ -153,6 +153,26 @@ interface Shared {
   memo: Map<string, Promise<unknown>>;
 }
 
+/** §5.contracts. Use the same winner, switches and parser as workflow(), but
+ * keep the identity of a broken override. Never consult a prior watch stamp. */
+export async function workflowFiles(files: FilesPort, scope: Scope | UserScope, scan: number, visible: (file: FileRef) => boolean) {
+  const tree = new Tree(files, scope);
+  const guidance = new TreeGuidance(files, scope, {}, { tree, problems: [], memo: new Map() });
+  const listing = await tree.found("workflows");
+  const config = await tree.config();
+  if (tree.problems.length || listing.size > scan) throw new Error("unresolved");
+  const rows: Pick<Found<Workflow>, "ref" | "replaces" | "item">[] = [];
+  for (const name of [...listing.keys()].sort()) {
+    const refs = listing.get(name)!;
+    const ref = refs[refs.length - 1]!;
+    if (config.off.has(itemKey("workflows", name)) || !visible(ref)) continue;
+    const replaces = refs.slice(0, -1).filter(visible).map(({ level, path }) => ({ level, path }));
+    const item = await guidance.workflow(name);
+    rows.push({ ref, replaces, ...(item && item.source.level === ref.level && { item: { ...item, replaces } }) });
+  }
+  return rows;
+}
+
 /** A name as its file is listed, split: the definition it is its own file of, if it is one (`<definition>/<name>`), and the name. */
 function listedOf(listed: string): { definition?: string; name: string } {
   const slash = listed.indexOf("/");

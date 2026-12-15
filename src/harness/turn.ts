@@ -1154,6 +1154,7 @@ export class Turn {
           ...(this.#conversation !== undefined ? { conversationId: this.#conversation } : {}),
         });
       },
+      runAs: (agent) => (agent.id === this.#lead.id || this.#team?.definitionOf(agent.id) === agent.definition ? this.#runOf(agent) : undefined),
       resolveRight: async (agent, tool) => {
         if (tool.right === undefined) return undefined;
         const def = await guidance.definition(agent.definition, this.#runOf(agent));

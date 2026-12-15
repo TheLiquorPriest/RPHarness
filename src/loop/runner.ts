@@ -38,6 +38,8 @@
 // arguments cut short by the length limit, a call its hook blocked, a tool or the gate that threw),
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
+import type { ToolAdmission } from "../contract/tools";
+import { privateTool, toolProjection } from "./private-tools";
 import type { StreamFn } from "../model/source";
 import type { AgentEvent, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision } from "./types";
 import { calculateCost } from "@earendil-works/pi-ai/models";
@@ -165,6 +167,15 @@ export interface RunnerTexts {
 }
 
 export interface RunnerOptions {
+  /** Private Pi hooks. No scope or operation is accepted from tool arguments. */
+  evidence?: {
+    begin: import("../evidence/request").BeginRequest;
+    admit: import("../evidence/tools").Admit;
+    privateTool?(name: string): boolean;
+    reader?: import("../evidence/reader").SelectReader;
+    edit?(request: { messages: readonly Message[]; spans: readonly RequestSpan[]; from: number; to: number }): Promise<void>;
+    result?(call: GateCall, result: ToolResult, visible: readonly ToolContent[], admission: ToolAdmission): Promise<void>;
+  };
   agent: AgentRef;
   /** The run it works in; every agent of the run shares it. */
   trace: RunTrace;
@@ -459,6 +470,8 @@ interface Stint {
   readonly lanes: Map<string, CallPermission[]>;
   /** For a call of a tool declaring `right`: the caller's resolved state of that right, by call id: given the tool (`ToolCtx.right`). */
   readonly rights: Map<string, string>;
+  /** A host write consumes its gate pass once. A Pi execution wake has no new pass. */
+  readonly writers: Map<string, { tool: LoopTool; recheck?: GateBefore["recheck"] }>;
   /** Why each call that never ran did not, by call id, for the record of its end (C1's note). */
   readonly refusals: Map<string, CallRefusal>;
   /** Calls pi answered in its own words, reworded by the runner and waiting to be held to the bound before the next request (`#finishTurn`), by call id. */
@@ -506,6 +519,8 @@ interface Stint {
   readonly reminders: StreamFired[];
   /** A carrier's calls (`tool_use`) as they began, by call id: its own arguments, traced only if it carries no tool. */
   readonly carried: Map<string, { args: JsonValue }>;
+  readonly hidden: Set<string>;
+  readonly admissions: Map<string, ToolAdmission>;
   /** The tool each carrier's call ran as itself (`runAs`), by the carrier's call id. */
   readonly ranAs: Map<string, string>;
   /** Questions put to the judging model about its messages, still unanswered. */
@@ -922,6 +937,7 @@ export class AgentRunner {
       permissions: new Map(),
       lanes: new Map(),
       rights: new Map(),
+      writers: new Map(),
       refusals: new Map(),
       reworded: new Map(),
       abortedCalls: new Set(),
@@ -939,6 +955,8 @@ export class AgentRunner {
       finished: new Set(),
       reminders: [],
       carried: new Map(),
+      hidden: new Set(),
+      admissions: new Map(),
       ranAs: new Map(),
       judging: new Set(),
       judged: [],
@@ -1502,7 +1520,8 @@ export class AgentRunner {
           throw new Error(room.refused(start));
         }
       }
-      return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
+      // SeatWork lays Pi's active context after this hook. Prefill goes through laid().after once.
+      return { model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
       if (!(error instanceof ProviderRefused) && stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
@@ -1581,7 +1600,7 @@ export class AgentRunner {
     };
     const spans = await untilAborted(Promise.resolve(point.check(request)), stint.stopped.signal);
     if (spans === undefined || spans.length === 0 || stint.halt !== undefined) return false;
-    this.#apply(stint, spans, messages, from, to);
+    await this.#apply(stint, spans, messages, from, to);
     return true;
   }
 
@@ -1595,7 +1614,7 @@ export class AgentRunner {
    * the request, crosses from the fixed context into the agent's own work, overlaps another, or parts
    * a tool call from its result puts nothing in place: the work fails on it.
    */
-  #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly Message[], from: number, to: number): void {
+  async #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly Message[], from: number, to: number): Promise<void> {
     // From the end of the request back: of two that begin together (an empty fixed context's span, and one of the work after it), the one that reaches further first.
     const ordered = [...spans].sort((a, b) => b.from - a.from || b.to - a.to);
     let end = messages.length;
@@ -1606,6 +1625,7 @@ export class AgentRunner {
       if (span.to > to && partsCall(messages, span.from, span.to)) throw new Error(`The run's point gave a span that parts a tool call from its result: ${where}.`);
       end = span.from;
     }
+    if (this.#o.evidence?.edit) await this.#o.evidence.edit({ messages, spans: ordered, from, to });
     const work = this.#pi.state.messages.slice();
     // What a span puts in place that the request did not hold stands for the agent's older work, unless whoever made it marked it otherwise.
     const held = new Set<Message>(messages);
@@ -1640,7 +1660,7 @@ export class AgentRunner {
     if (last === undefined) return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
     const stop = last.rawStopReason ?? facts.stop;
-    if (last.stopReason !== "error") return undefined;
+    if (last.stopReason !== "error" || last.diagnostics?.some(d => d.type === "rph.evidence")) return undefined;
     return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }, this.#o.terms.retry), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
 
@@ -1941,7 +1961,7 @@ export class AgentRunner {
     };
     const rescued = await untilAborted(point.rescue(request), stint.stopped.signal);
     if (rescued === undefined || rescued.spans.length === 0 || stint.halt !== undefined) return undefined;
-    this.#apply(stint, rescued.spans, messages, from, to);
+    await this.#apply(stint, rescued.spans, messages, from, to);
     return { fits: rescued.fits };
   }
 
@@ -2333,7 +2353,17 @@ export class AgentRunner {
         // The call is fitted at this agent's ratio, as every count of its own is: read once the layer has said which connection carries it, so a stand-in's call is fitted at the stand-in's.
         ratio: () => this.#ratio(),
       };
-      source = Promise.resolve(this.#on.streamFn(model, context, layered));
+      const evidence = this.#o.evidence;
+      source = evidence
+        ? evidence.begin({ messages: context.messages, call: callNo, fallback: isFallback }).catch(error => {
+            stint.failure = "stale";
+            throw error;
+          }).then((wire) => {
+            signal?.throwIfAborted();
+            const observed = { ...layered, evidence: wire };
+            return this.#on.streamFn(model, context, observed);
+          })
+        : Promise.resolve(this.#on.streamFn(model, context, layered));
     } catch (error) {
       source = Promise.reject(error);
     }
@@ -2786,7 +2816,13 @@ export class AgentRunner {
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
     if (this.#carriers.has(name)) return undefined;
-    const call: GateCall = { agent: this.agent, callId: id, tool: name, args, ...(pass !== undefined ? { pass } : {}) };
+    const nested = this.#found.get(id);
+    const tool = nested?.tool.name === name ? nested.tool : this.#own.get(name);
+    // Preview a protected write with precisely what reaches the host, including a
+    // found tool's omitted arguments and the harness's own argument stripping.
+    const effective = tool?.tier === "write" && tool.right === "records.world" && args !== null && typeof args === "object" && !Array.isArray(args)
+      ? handedOnly(tool, args).args : args;
+    const call: GateCall = { agent: this.agent, callId: id, tool: name, args: effective, ...(pass !== undefined ? { pass } : {}) };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
     let before: GateBefore | undefined;
@@ -2822,10 +2858,17 @@ export class AgentRunner {
       return this.#blocked(stint, call, { content: [{ type: "text", text: before.hold.text.trimEnd() }] }, script !== undefined ? [] : reminded);
     }
     if (before.remind.length > 0) stint.argued.set(id, before.remind);
-    // A hook's change of the arguments holds where they still fit the tool's own schema; else the call runs as the model wrote it.
-    const tool = this.#own.get(name);
+    if (tool?.from === "host" && tool.tier === "write") stint.writers.set(id, { tool, recheck: before.recheck });
+    // Only a hook change that fits the schema takes effect. A protected write
+    // still has to match the approved arguments after Pi's final validation.
     const fitted = before.args === undefined || tool === undefined ? undefined : check(tool.parameters, before.args);
-    return fitted !== undefined && "args" in fitted && typeof fitted.args === "object" && fitted.args !== null && !Array.isArray(fitted.args) ? { args: fitted.args } : undefined;
+    if (!fitted || !("args" in fitted) || typeof fitted.args !== "object" || fitted.args === null || Array.isArray(fitted.args)) return;
+    if (nested?.tool.name === name) {
+      const handed = handedOnly(nested.tool, fitted.args);
+      this.#found.set(id, { ...nested, args: fitted.args, leftOut: handed.leftOut });
+      return { args: handed.args };
+    }
+    return { args: fitted.args };
   }
 
   /**
@@ -3046,6 +3089,9 @@ export class AgentRunner {
     }
     // A write that ran without failing breaks the row of the same call, kept before the engine records the call as done.
     if (!carrier && ran.error !== true) await this.#wrote(id, name);
+    const admission = stint.admissions.get(id);
+    stint.admissions.delete(id);
+    if (admission && taken) await this.#o.evidence?.result?.(call, ran, carrier ? [] : taken.read, admission);
     if (taken === undefined || stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
     stint.results.set(id, taken.kept);
     stint.read.set(id, taken.read);
@@ -3056,7 +3102,8 @@ export class AgentRunner {
     const carriedCall = carrier ? stint.carried.get(id) : undefined;
     const namedCall = carriedCall !== undefined ? foundOf(carriedCall.args) : undefined;
     const recordedTool = ranAs ?? (taken.kept.refused !== undefined ? namedCall?.name : undefined);
-    const recorded = {
+    const hidden = this.#hidden(stint, id, recordedTool ?? name);
+    const recorded = hidden ? (recordedTool ? { tool: recordedTool, via: "tool_use" as const } : {}) : {
       ...(keptText !== readText ? { text: keptText } : {}),
       ...(taken.kept.reports !== undefined && taken.kept.reports.length > 0 ? { reports: [...taken.kept.reports] } : {}),
       ...(taken.kept.kept !== undefined ? { file: taken.kept.kept } : {}),
@@ -3065,7 +3112,7 @@ export class AgentRunner {
     };
     const answer: CallAnswer = {
       content: taken.read,
-      ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}),
+      ...(!hidden && taken.kept.details !== undefined ? { details: taken.kept.details } : {}),
       ...(Object.keys(recorded).length > 0 ? { recorded } : {}),
       isError: taken.kept.error === true,
       terminate: false,
@@ -3117,6 +3164,9 @@ export class AgentRunner {
     if (reminders.length > 0) stint.unclean.add(id);
     for (const fired of reminders) this.#ruled(stint, call, fired, "remind");
     this.#noted(stint, script, reminders.map((fired) => fired.text.trimEnd()));
+    const admission = stint.admissions.get(id);
+    stint.admissions.delete(id);
+    if (admission) await this.#o.evidence?.result?.(call, ran, [], admission);
     stint.results.set(id, after.result);
     stint.read.set(id, after.result.content);
     return { content: after.result.content, ...(after.result.details !== undefined ? { details: after.result.details } : {}), isError: after.result.error === true, terminate: false };
@@ -3300,8 +3350,11 @@ export class AgentRunner {
 
   /** The answer to the question the agent stopped on becomes that call's result, at the time it came. */
   #answer(call: string, text: string): void {
-    const at = this.#clock.now();
-    this.#pi.state.messages = this.#pi.state.messages.map((message) => (message.role === "toolResult" && message.toolCallId === call ? { ...message, content: [{ type: "text", text }], timestamp: at } : message));
+    const messages = this.#pi.state.messages;
+    const index = messages.findLastIndex((message) => message.role === "toolResult" && message.toolCallId === call);
+    const result = messages[index];
+    if (result?.role !== "toolResult") return;
+    this.#pi.state.messages = messages.with(index, { ...result, content: [{ type: "text", text }], timestamp: this.#clock.now() });
   }
 
   /**
@@ -3337,7 +3390,7 @@ export class AgentRunner {
       signal: signal ?? new AbortController().signal,
       onUpdate: (partial) => {
         if (answered || stint.halt !== undefined) return;
-        this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial });
+        this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial: ownPart(partial) });
       },
       // A model call the tool makes (a picture) is held to the limits on calls and tokens as the agent's own calls are, and counted where they are: in its budgets and in what its run spent.
       spend: {
@@ -3361,14 +3414,17 @@ export class AgentRunner {
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);
     if (lanes !== undefined) ctx.permissions = Object.fromEntries(lanes.map((one) => [one.lane, one]));
-    const right = stint.rights.get(callId);
+    const right = tool.right !== undefined ? stint.rights.get(callId) : undefined;
     if (right !== undefined) ctx.right = right;
     // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
     const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
     let readerPark: ToolPark | undefined;
     if (reader !== undefined) {
       ctx.reader = async (question, sources) => {
-        const res = await reader(ctx, question, sources);
+        const select = this.#o.evidence?.reader;
+        if (this.#o.evidence && !select) throw new Error("forbidden");
+        const selected = select ? await select(question, sources, ctx.signal) : sources;
+        const res = await reader(ctx, question, selected);
         if (res.park !== undefined) readerPark = res.park;
         return res;
       };
@@ -3387,7 +3443,7 @@ export class AgentRunner {
     }
     try {
       // The engine waits on a tool until it settles; a stop does not.
-      const done = await untilAborted(this.#run(tool, args, ctx), signal);
+      const done = await untilAborted(this.#run(stint, tool, args, ctx), signal);
       answered = true;
       if (done === undefined) {
         stint.abortedCalls.add(callId);
@@ -3437,6 +3493,7 @@ export class AgentRunner {
     const checked = check(tool.parameters, named.args);
     if ("misfits" in checked) return;
     const sent = typeof checked.args === "object" && checked.args !== null && !Array.isArray(checked.args) ? checked.args : {};
+    if (privateTool(name, tool)) stint.hidden.add(id);
     this.#found.set(id, { tool, args: sent, leftOut: handedOnly(tool, sent).leftOut });
     stint.ranAs.set(id, name);
   }
@@ -3460,6 +3517,7 @@ export class AgentRunner {
     const carried = stint?.carried.get(callId);
     if (stint === undefined || carried === undefined || stint.last === undefined || stint.halt !== undefined) return { content: [] };
     // Run again once its found tool's call ended, it is that same call: it began once.
+    if (privateTool(tool.name, tool)) stint.hidden.add(callId);
     if (!stint.ranAs.has(callId)) this.#emit(stint, { kind: "tool_started", callId, tool: tool.name, args, via: "tool_use" });
     stint.ranAs.set(callId, tool.name);
     const checked = check(tool.parameters, args);
@@ -3493,8 +3551,38 @@ export class AgentRunner {
   }
 
   /** Runs the tool; one that throws is answered with the runner's text for it, the error's own words kept in the call's details, for the trace alone. */
-  async #run(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
+  async #run(stint: Stint, tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
     try {
+      // After queueing and Pi's final validation, authorize only the original effect.
+      // Do not rerun hooks or reuse a pass after a writer parks or restarts.
+      const writer = tool.tier === "write" ? stint.writers.get(ctx.callId) : undefined;
+      const refused = (): LoopToolResult => {
+        if (tool.right) stint.refusals.set(ctx.callId, { by: "right", right: tool.right });
+        const line = this.#o.texts.notFound?.({ tool: tool.name });
+        return { content: line === undefined ? [] : [{ type: "text", text: line }], error: true };
+      };
+      if (tool.tier === "write" && (tool.from === "host" || tool.right === "records.world")) {
+        stint.writers.delete(ctx.callId);
+        if (writer?.tool !== tool || (tool.right === "records.world" && (!writer.recheck || !ctx.right))) return refused();
+        if (writer.recheck && !await writer.recheck(args, ctx).catch(() => false)) return refused();
+        ctx.signal.throwIfAborted();
+      }
+      if (tool.admission || this.#o.evidence) {
+        const decision = await this.#o.evidence?.admit({ tool, args, ctx, permission: stint.permissions.get(ctx.callId) });
+        if (!decision) throw new Error("forbidden");
+        stint.admissions.set(ctx.callId, decision.admission);
+        let answer: LoopToolResult | undefined;
+        try {
+          if (writer?.recheck && !await writer.recheck(args, ctx).catch(() => false)) return refused();
+          if (decision.replay) return decision.replay;
+          ctx.signal.throwIfAborted();
+          answer = await tool.run(args, { ...ctx, admission: decision.admission });
+          return answer;
+        } finally {
+          // Pi wakes the same task after its nested call settles.
+          if (!decision.replay && answer?.parked === undefined && answer?.park === undefined) await decision.settle?.();
+        }
+      }
       return await tool.run(args, ctx);
     } catch (error) {
       return this.#failed(tool.name, error);
@@ -3512,8 +3600,22 @@ export class AgentRunner {
     this.#emit(stint, { kind: "rule_fired", firing: { callId: call.callId, tool: call.tool, ...fired.firing, agent: this.agent, action } });
   }
 
+  #hidden(stint: Stint, id: string, name: string): boolean {
+    return stint.hidden.has(id) || privateTool(name, this.#own.get(name)) || this.#scripts.has(id) ||
+      this.#o.evidence?.privateTool?.(name) === true;
+  }
+
   #emit(stint: Stint, event: TraceEvent): void {
-    this.#o.trace.event(this.agent, stint.parent, event);
+    const safe = toolProjection(event, (id, name, original) => {
+      if (!this.#carriers.has(name)) {
+        if (stint.carried.has(id) && !this.#own.has(name) && !stint.ranAs.has(id)) return true;
+        return this.#hidden(stint, id, name);
+      }
+      const args = original ?? stint.carried.get(id)?.args;
+      const named = args === undefined ? undefined : foundOf(args);
+      return !named || !this.#own.has(named.name) || this.#hidden(stint, id, named.name);
+    });
+    this.#o.trace.event(this.agent, stint.parent, safe);
   }
 
   /** A call made for this agent beside its runs (a classifier's answer to a question about what it wrote) spent `usage`: kept with its conversation's spend, where its seat keeps one, under the model it was asked of. */
@@ -3579,8 +3681,9 @@ function isClean(result: ToolResult): boolean {
 /** A call's answer as the trace keeps it: what only RPH's own tools add to an answer (a question, why it never ran, what it spent in pi's report, which its own records carry) stays out. */
 function ownPart(result: LoopToolResult): ToolResult {
   // A program's data is no part of the record: it goes to Pi beside the words, and no page shows it.
-  const { ask: _ask, refused: _refused, usage: _usage, data: _data, ...rest } = result;
-  return rest;
+  const { content, error, reports, marks, details, kept, notKept } = result;
+  return { content, ...(error ? { error } : {}), ...(reports ? { reports } : {}), ...(marks ? { marks } : {}),
+    ...(details !== undefined ? { details } : {}), ...(kept !== undefined ? { kept } : {}), ...(notKept ? { notKept } : {}) };
 }
 
 /** The tool a carrier's call names (`tool_use`'s `name` and `args`), as itself: undefined where it names none. */

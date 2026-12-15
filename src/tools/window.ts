@@ -13,7 +13,7 @@
 // Shared windows (release 1.2.2's design, section 6) are rooms it opens into its own window (`open`,
 // `close`) and, as their owner, makes, locks and changes the members of (`make`, `lock`, `members`);
 // what one call asks of them is done first, in that order, then what it asks of its own window.
-import type { AgentRef, JsonObject, JsonValue } from "../contract";
+import type { AgentRef, JsonObject, JsonValue, Receipt } from "../contract";
 import type { LoadedTools } from "../loop/types";
 import type { Asked, LedgerRow, Window, WindowAsk } from "../loop/window";
 import type { SharedWindows, WindowAnswer, WindowLife, WindowMember } from "../windows/api";
@@ -89,7 +89,7 @@ async function removed(whos: readonly string[], agent: AgentRef, window: string,
 }
 
 /** What one call asks of shared windows, done in order: each answer's line, and whether any was refused. */
-async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: AgentRef, window: Window | undefined, shared: SharedWindows | undefined, member: WindowToolDeps["member"], words: Words): Promise<{ lines: string[]; refused: boolean; asked: boolean }> {
+async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: AgentRef, window: Window | undefined, shared: SharedWindows | undefined, member: WindowToolDeps["member"], words: Words, receipts: Receipt[]): Promise<{ lines: string[]; refused: boolean; asked: boolean }> {
   const make = given["make"] === undefined || given["make"] === null ? undefined : fieldsOf(given["make"]);
   const members = given["members"] === undefined || given["members"] === null ? undefined : fieldsOf(given["members"]);
   const lock = given["lock"] === undefined || given["lock"] === null ? undefined : fieldsOf(given["lock"]);
@@ -102,6 +102,7 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
   if (shared === undefined) return { lines: [words("no_shared") ?? ""].filter((line) => line !== ""), refused: true, asked };
   /** An answer's line: what it did (`done`, with the fields it says), or why it was refused. */
   const said = (got: WindowAnswer, done: string, fields: JsonObject): void => {
+    if (got.receipt) receipts.push(got.receipt);
     if ("ok" in got) lines.push(words(done, fields));
     else {
       refused = true;
@@ -144,7 +145,9 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
       lines.push(words("no_window"));
       break;
     }
-    const got = await window.open(name);
+    const admitted = await shared.reopen?.(agent, name);
+    if (admitted?.receipt && "ok" in admitted) receipts.push(admitted.receipt);
+    const got = admitted && "refused" in admitted ? admitted : await window.open(name);
     const role = "ok" in got ? shared.role(agent, name) : undefined;
     said(got, "opened", "ok" in got ? { window: name, life: got.ok.life, [got.ok.life]: true, parts: got.ok.parts.length, said: got.ok.conversation.length, ...(role !== undefined ? { role, [role]: true } : {}) } : {});
   }
@@ -339,7 +342,10 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       };
       const window = deps.of(ctx.agent);
       const given = fieldsOf(args);
-      const shared = await sharedAsked(given, ctx.agent, window, deps.shared, deps.member, words);
+      const rooms = deps.shared?.forCall ? deps.shared.forCall(ctx.admission) : deps.shared;
+      const receipts: Receipt[] = [];
+      const shared = await sharedAsked(given, ctx.agent, window, rooms, deps.member, words, receipts);
+      const evidence = receipts.length ? { receipts } : {};
       const handoff = given["handoff"] === undefined || given["handoff"] === null ? undefined : fieldsOf(given["handoff"]);
       // A loaded tool (`tool:<name>`) is let go of and brought back by its agent's hand on its tools, every other thing by its window.
       const letGo = names(given["let_go"]);
@@ -351,8 +357,8 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
         ...(handoff !== undefined ? { handoff: { note: text(handoff, "note") ?? "", keep: names(handoff["keep"]).map((item) => item.name) } } : {}),
       };
       const own = asked.letGo.length > 0 || asked.bringBack.length > 0 || asked.handoff !== undefined;
-      if (shared.asked && !own && toolAsks.length === 0) return { ...answer(shared.lines.join("\n"), shared.refused), data: { lines: told } };
-      if (window === undefined) return answer([...shared.lines, words("no_window")].filter((line) => line !== undefined && line !== "").join("\n"), true);
+      if (shared.asked && !own && toolAsks.length === 0) return { ...answer(shared.lines.join("\n"), shared.refused), ...evidence, data: { lines: told } };
+      if (window === undefined) return { ...evidence, ...answer([...shared.lines, words("no_window")].filter((line) => line !== undefined && line !== "").join("\n"), true) };
       if (!own && toolAsks.length === 0) {
         const { rows, tokens, underWay } = window.ledger();
         const tools = ctx.loads?.list() ?? [];
@@ -372,7 +378,7 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       const loaded = (ctx.loads?.list() ?? []).flatMap((tool) => (tool.offered ? [`${TOOL}${tool.name}`] : []));
       // A handoff asked is its engine's own: the message its agent's work goes on from, in place of its whole context from this round's end.
       const handed = outcome?.handoff !== undefined ? window.handedText() : undefined;
-      return { ...answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made)), data: { lines: told }, ...(handed !== undefined ? { handoff: handed } : {}) };
+      return { ...answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made)), ...evidence, data: { lines: told }, ...(handed !== undefined ? { handoff: handed } : {}) };
     },
   };
 }

@@ -22,6 +22,7 @@
 // its own changes.
 import type { AgentRef, Clock, FilesPort, JsonObject, Log, Places, Scope, SharedWindowView, TraceEvent } from "../contract/index";
 import type { Moves } from "../files/moved";
+import { sharedWindows } from "./shared";
 import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft, readReleased } from "../reply/draft";
 import type { LineOf } from "../standing/api";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
@@ -770,6 +771,7 @@ class Moving implements SharedWindows {
  * name is read as the new.
  */
 export function openWindows(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>): SharedWindows {
+  if (deps.stock) return sharedWindows(deps.stock, layout);
   const opened = new Opened(deps, layout);
   return deps.moves === undefined || deps.moves.none ? opened : new Moving(opened, deps.moves);
 }

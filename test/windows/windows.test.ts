@@ -5,15 +5,27 @@
 // a host, every version whole; the turn's reply draft as the window `reply`; a window a call or a host
 // names by a name that moved; and a window kept before a name moved, whose members written by the old
 // name are the new one. Every text is invented.
-import { expect, test } from "bun:test";
-import type { AgentRef, SharedWindowView } from "../../src/contract";
+import { afterEach, expect, test } from "bun:test";
+import type { AgentRef, Attestation, Ref, SharedWindowView, ToolAdmission, ToolCtx, TrustedChatScope } from "../../src/contract";
 import { movesOf } from "../../src/files/moved";
 import { ReplyDraft } from "../../src/reply/draft";
 import { carryTurnWindows, openWindows, windowReader } from "../../src/windows";
 import { RunTrace } from "../../src/loop";
 import { FakeClock, TraceRecorder } from "../loop/support";
 import type { WindowAnswer } from "../../src/windows/api";
-import { AUTHOR, folder, GM, lineOf, MARA, PLACES, ROOK, SCOUT, SESSION, windows } from "./support";
+import { AUTHOR, folder, GM, lineOf, MARA, PLACES, QUIET, ROOK, SCOUT, SESSION, windows } from "./support";
+import type { Tx } from "@earendil-works/pi-durable";
+import { Seats } from "../../src/durable/seats";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { bench, scope as base } from "../files/support";
+import { access, hash, type Target, type WindowAuthority, WindowError } from "../../src/windows/storage";
+import { windowBridge } from "../../src/windows/commit";
+import { commitWindow, type Command, type WindowWriter } from "../../src/windows/actions";
+import { windowPages } from "../../src/windows/pages";
+import { projectWindow } from "../../src/windows/project";
+import { carryShared, windowCut } from "../../src/windows/carry";
+import { windowWriteTool } from "../../src/tools/window-write";
+import { windowTool } from "../../src/tools/window";
 
 function ok(answer: WindowAnswer | { hear: string[] }): SharedWindowView {
   if (!("ok" in answer)) throw new Error(`refused: ${JSON.stringify(answer)}`);
@@ -438,4 +450,322 @@ test("1.2.2.4.12: carryTurnWindows carries scene-life campfire windows alongside
   const carriedCampfireAt = await read(scope2b, "campfire");
   expect(carriedCampfireAt?.parts[0]?.versions.map((v) => v.text)).toEqual(["Pre-reply embers."]);
   expect(carriedCampfireAt?.conversation.map((c) => c.text)).toEqual(["Pre-reply campfire line."]);
+});
+
+
+// §5.contracts and §5.3. Invented windows use the same held Pi seat as the
+// artifact service. The disposable host supplies authority and the projection disk.
+
+const dispose: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const done of dispose.splice(0).reverse()) await done(); });
+const ref = (id: string, kind = "source"): Ref => ({ space: "bay", kind, id, rev: "one", digest: hash(id) });
+const trusted: TrustedChatScope = { ...base, host: "local", principal: "gm", grant: ref("seat"),
+  generation: "first", path: { space: "bay", branch: "main", epoch: "one", turn: base.turn } };
+
+async function stock(disk: boolean) {
+  const b = await bench();
+  dispose.push(b.close);
+  const settings = DEFAULT_SETTINGS.durable;
+  const open = () => new Seats(disk ? b.host.durable : undefined, b.host.log, settings);
+  let seats = open();
+  dispose.push(() => seats.close());
+  const t: Target = { id: "room", artifact: "work", name: "hall/map", life: "turn", state: "active",
+    membership: "first", access: "first" };
+  const state = { writable: true, visible: true, current: true, admitted: true, rows: 0, settles: 0 };
+  const auth: WindowAuthority = {
+    initial: target => ({ children: [target.name + "/key"], members: [{ who: "@gm", as: "owner" }, { who: "@guest", as: "reader" }] }),
+    resolve: a => ("name" in a ? [t.name, "former"].includes(a.name) : "id" in a ? a.id === t.id : a.artifact === t.artifact) ? t : undefined,
+    allows(_, right, row) {
+      if (row && "section" in row) state.rows++;
+      return right === "read" || state.writable;
+    },
+    visible: r => r.space === "bay" && (state.visible || r.id !== "leaf"),
+    references: () => [], owns: () => state.writable, current: () => state.current,
+    proof: (_, window, proof, parts) => proof.role === "maker" && proof.digest === hash([window, parts]) && proof.by === "gm",
+  };
+  const options: WindowWriter = {
+    now: () => 30, cursorKey: new Uint8Array([5, 13]),
+    limits: () => ({ nodes: 1024, rows: 8, documentBytes: 65536, bytes: 4096, scan: 12, chunk: 4 }),
+    hold: () => seats.hold(base, settings), withAuthority: (_, __, run) => run(auth),
+    authorize: async (_, __, cmd) => state.admitted && cmd.op !== "bare",
+    settle: async () => { state.settles++; return true; },
+  };
+  const bridge = windowBridge(options, trusted, auth, code => new WindowError(code === "unresolved" ? "unknown" : code));
+  const write = <T>(apply: (tx: Tx) => Promise<T>) => access(options, trusted, "write", db => apply(db.tx!));
+  const changes = [{ key: "title", value: "abc🌗xyz", sources: [ref("leaf")] },
+    { key: "path", value: { z: 2, a: true }, sources: [] }];
+  const make = () => write(tx => bridge.write(tx, "work", undefined, changes));
+  const pages = windowPages(options);
+  const head = async () => {
+    const h = await pages.head(trusted, t.name);
+    if ("unavailable" in h) throw new Error(h.unavailable);
+    return h.revision;
+  };
+  const say = (expected: string, op: string): Command => ({
+    op, expected, index: 0, sources: [], action: { kind: "say", name: "former", by: GM, text: op },
+  });
+  return { auth, bridge, options, t, pages, state, make, write, head, say, files: b.host.files,
+    async reopen() {
+      expect(seats.live(base)).toBe(false);
+      await seats.close();
+      seats = open();
+    },
+  };
+}
+
+test("the real content, lock and pin join one Pi writer and survive SQLite reopen with exact history", async () => {
+  const f = await stock(true);
+  const { bridge, write, t, pages } = f;
+  const { window, parts } = await f.make();
+  expect(bridge.identified(window, "former")).toBe(true);
+  expect(bridge.identified(window, "other")).toBe(false);
+  const lock = ref("work", "attestation");
+  lock.digest = hash([window, parts]);
+  const proof: Attestation = { ref: lock, scope: trusted.path, by: trusted.principal, role: "maker",
+    at: 40, op: "seal", index: 0, artifact: ref("work", "artifact"), definition: ref("guide"), kind: "lock", digest: lock.digest };
+  await expect(write(tx => bridge.lock(tx, window, parts, { ...proof, kind: "approval" }))).rejects.toThrow();
+  await expect(write(tx => bridge.lock(tx, window, [...parts].reverse(), proof))).rejects.toThrow();
+  expect(await write(tx => bridge.lock(tx, window, parts, proof))).toBe(true);
+  const locked = await f.head();
+  expect((await pages.page(trusted, t.name, window.rev, "locks", {})).items).toEqual([]);
+  expect((await pages.page(trusted, "former", locked, "locks", {})).items).toHaveLength(1);
+  expect(await write(tx => bridge.pin(tx, window, "hold", true))).toBe(true);
+  await f.reopen();
+  const revise = (v: string, reason?: Ref) => write(tx => bridge.write(tx, "work", window,
+    [{ key: "title", value: v, sources: [] }], reason));
+  expect(await bridge.valid(window, parts, proof)).toBe(true);
+  expect(await bridge.valid(window, parts, { ...proof, by: "guest" })).toBe(false);
+  expect(await bridge.valid(window, parts, { ...proof, kind: "approval" })).toBe(false);
+  await expect(revise("held", ref("why"))).rejects.toThrow();
+  await expect(write(tx => bridge.pin(tx, window, "wrong", false))).rejects.toThrow();
+  expect(await write(tx => bridge.pin(tx, window, "hold", false))).toBe(true);
+  await expect(revise("no reason")).rejects.toThrow();
+  await expect(commitWindow(f.options, trusted, f.say(locked, "line"))).rejects.toThrow();
+  const race = await Promise.allSettled(["sun", "fog"].map(v => revise(v, ref("why"))));
+  expect(race.filter(r => r.status === "fulfilled")).toHaveLength(1);
+  const amended = await f.head();
+  expect(amended).not.toBe(locked);
+  expect(await bridge.valid(window, parts, proof)).toBe(true);
+  const history = await pages.page(trusted, t.name, amended, "history", {});
+  expect(history.items.at(-1)).toMatchObject({ version: 2, reasonRef: ref("why") });
+  expect((await pages.page(trusted, t.name, locked, "history", {})).items).toHaveLength(2);
+  expect(await bridge.value(parts[0]!)).toBe("abc🌗xyz");
+  expect(await bridge.slice(parts[1]!, 0, 16)).toBe('{"a":true,"z":2}');
+  await expect(bridge.value({ ...parts[0]!, digest: "changed" })).rejects.toThrow();
+  f.state.visible = false;
+  expect((await pages.page(trusted, t.name, locked, "history", {})).items).toHaveLength(1);
+  await expect(bridge.value(parts[0]!)).rejects.toThrow();
+  expect(await pages.range(trusted, parts[0]!, "text", { from: 0, to: 4 })).toMatchObject({ unavailable: "forbidden" });
+});
+
+test("aborted Pi writes publish nothing and torn immutable publication resumes without repeating files", async () => {
+  const f = await stock(true);
+  await expect(f.write(async tx => {
+    await f.bridge.write(tx, "work", undefined, [{ key: "title", value: "lost", sources: [] }]);
+    throw new Error("rollback");
+  })).rejects.toThrow("rollback");
+  expect(await f.pages.head(trusted, "former")).toMatchObject({ unavailable: "unknown" });
+  await f.make();
+  let writes = 0;
+  const dest = { ...f.files, write: async (...args: Parameters<typeof f.files.write>) => {
+    writes++;
+    const result = await f.files.write(...args);
+    if (writes === 1 || writes === 3) throw new Error("lost");
+    return result;
+  } };
+  const publish = () => projectWindow(f.options, trusted, "former", dest);
+  await expect(publish()).rejects.toThrow("lost");
+  await f.reopen();
+  await expect(publish()).rejects.toThrow("lost");
+  expect((await publish()).revision.rev).toBe(await f.head());
+  await publish();
+  expect(writes).toBe(3);
+});
+
+test("memory seat seeks sparse rows and authenticates range, revision, reader, scope and cancellation", async () => {
+  const f = await stock(false);
+  const { window, parts } = await f.make();
+  const { pages, t } = f;
+  const first = await pages.page(trusted, "former", window.rev, "members", { limit: 1 });
+  expect(first.items).toEqual([{ section: "members", who: "@gm", as: "owner" }]);
+  expect(first.more).toBe(true);
+  const next = { limit: 1, cursor: first.next };
+  expect((await pages.page(trusted, "former", window.rev, "members", next)).items).toHaveLength(1);
+  for (const s of [{ ...trusted, grant: ref("new") }, { ...trusted, generation: "later" }, { ...trusted, principal: "other" }]) {
+    expect((await pages.page(s, "former", window.rev, "members", next)).unavailable).toBe("stale");
+  }
+  expect((await pages.page(trusted, "former", window.rev, "parts", next)).unavailable).toBe("stale");
+  expect((await pages.page(trusted, "former", window.rev, "members", { ...next, cursor: first.next + "x" })).unavailable).toBe("stale");
+  expect((await pages.page(trusted, "former", window.rev, "members", { ...next, at: "other" })).unavailable).toBe("stale");
+  const part = parts[0]!;
+  const range = { from: 0, to: 8, scan: 1 };
+  const one = await pages.range(trusted, part, "text", range);
+  expect(one).toMatchObject({ text: "abc🌗", next: 5 });
+  const two = { ...range, from: one.next!, cursor: one.cursor };
+  expect((await pages.range(trusted, part, "text", two)).text).toBe("xyz");
+  expect((await pages.range(trusted, part, "text", { ...two, from: 2 })).unavailable).toBe("stale");
+  expect(await pages.head({ ...trusted, path: { ...trusted.path, branch: "fork" } }, t.name)).toMatchObject({ unavailable: "unknown" });
+  const controller = new AbortController();
+  controller.abort();
+  expect((await pages.page(trusted, t.name, window.rev, "parts", { signal: controller.signal })).unavailable).toBe("cancelled");
+  let rev = window.rev;
+  for (let i = 0; i < 128; i++) {
+    const cmd = f.say(rev, "entry" + i);
+    const saved = await commitWindow(f.options, trusted, cmd);
+    if (i === 0) {
+      expect(await commitWindow(f.options, trusted, cmd)).toMatchObject({ line: "l1", replay: true });
+      await expect(commitWindow(f.options, trusted, { ...cmd, action: { ...cmd.action, name: "hall/map" } })).rejects.toThrow();
+    }
+    rev = saved.cut.ref.rev;
+  }
+  expect(f.state.settles).toBe(128);
+  f.state.rows = 0;
+  const page = await pages.page(trusted, t.name, rev, "speech", { agent: "other", scan: 3, after: "118" });
+  expect(page).toMatchObject({ items: [], high: "128", through: "121", more: true });
+  expect(f.state.rows).toBe(0);
+  expect((await pages.page(trusted, t.name, rev, "speech", { scan: 3, after: "125" })).items).toHaveLength(3);
+  expect(f.state.rows).toBe(6);
+  expect((await pages.page(trusted, t.name, rev, "parts", { bytes: 1 })).unavailable).toBe("overloaded");
+  f.state.writable = false;
+  await expect(commitWindow(f.options, trusted, f.say(rev, "denied"))).rejects.toThrow();
+  expect(await f.head()).toBe(rev);
+});
+
+
+test("a live window, aliases, nested calls and a bare edit all reach the same Pi head", async () => {
+  const f = await stock(false);
+  const { window, parts } = await f.make();
+  const { trace } = windows(folder(), "t1", () => ["t1"]);
+  const work = { assignment: "batch", attempt: "start" };
+  const basis = { scope: trusted.path, reads: [], sources: [], contracts: [] };
+  const admission: ToolAdmission = {
+    scope: trusted, work, basis, invocation: "child", parent: "parent", op: "set", approvals: [], fences: [],
+    intents: [{ op: "set", index: 0, actor: trusted.principal, target: f.t.id, kind: "write",
+      argsDigest: hash("new"), origin: work, basis }],
+  };
+  f.options.authorize = async (_, __, cmd) => cmd.admission?.parent === "parent" && cmd.action.kind === "write" &&
+    cmd.action.part === "title" && "text" in cmd.action.change && cmd.action.change.text === "new";
+  f.options.artifact = async ({ tx }, t, cmd) => {
+    if (cmd.action.kind !== "write" || !("text" in cmd.action.change)) throw new Error("invalid");
+    const result = await f.bridge.write(tx, t.artifact!, window, [{ key: cmd.action.part, value: cmd.action.change.text, sources: [] }]);
+    return result.window;
+  };
+  const shared = openWindows({ files: f.files, scope: base, places: async () => PLACES("t1"), trace, line: lineOf(() => ["t1"]),
+    log: QUIET, track: () => {}, stock: {
+      writer: f.options, reader: () => trusted, role: () => "owner", writes: async () => [f.t.name],
+      ownsMember: async () => false, reply() { throw new Error("draft"); }, settled: async () => {},
+      legacy: async () => { throw new Error("legacy"); },
+      checkpoint: async (_, a) => a ? { scope: trusted, command: { op: a.op, index: 0, expected: window.rev, sources: [] } } : undefined,
+    } });
+  expect(ok(await shared.read(GM, "former")).parts[0]!.versions[0]!.text).toBe("abc🌗xyz");
+  expect(await shared.write(GM, "former", "title", { text: "new" })).toMatchObject({ refused: "not_writer" });
+  const words = async () => (key: string) => key;
+  const writer = windowWriteTool({ words, notices: key => key, shared, text: undefined });
+  const controls = windowTool({ words, shared, of: () => undefined, weights: () => ({ cached: 1, write: 1 }), text: undefined });
+  const ctx: ToolCtx = { scope: base, admission, agent: GM, signal: new AbortController().signal,
+    callId: "call", run: "run", onUpdate() {} };
+  for (const key of ["make", "members", "lock"]) {
+    expect((await controls.run({ [key]: { name: "former" } }, ctx)).error).toBe(true);
+  }
+  const request = { window: "former", part: "title", text: "new" };
+  expect((await writer.run(request, { ...ctx, admission: undefined })).error).toBe(true);
+  expect((await writer.run(request, { ...ctx, admission: { ...admission, parent: "other" } })).error).toBe(true);
+  expect(await f.head()).toBe(window.rev);
+  const result = await writer.run(request, ctx);
+  expect(result.error).not.toBe(true);
+  expect(result.receipts?.[0]).toMatchObject({ state: "committed", op: "set" });
+  expect((await writer.run(request, ctx)).receipts).toEqual(result.receipts);
+  expect(f.state.settles).toBe(1);
+  expect(await f.bridge.value(parts[0]!)).toBe("abc🌗xyz");
+  expect(ok(await shared.read(GM, f.t.name)).parts[0]!.versions.map(v => v.text)).toEqual(["abc🌗xyz", "new"]);
+  expect(await shared.since("former", 1)).toMatchObject([{ part: "title", text: "new" }]);
+  expect(await shared.say(GM, "former", "hi")).toHaveProperty("refused");
+  expect(await shared.reopen!(GM, "former")).toHaveProperty("refused");
+  f.t.opening = "inspect";
+  expect(ok(await shared.reopen!(GM, "former")).name).toBe(f.t.name);
+  expect(f.state.settles).toBe(1);
+  f.t.state = "legacy";
+  delete f.t.artifact;
+  expect(await shared.read(GM, "former")).toHaveProperty("refused");
+});
+
+test("a complete release carries the exact branch prefix with fresh membership and no later speech", async () => {
+  const f = await stock(true);
+  const { options: o, t, auth } = f;
+  t.name = "play/bay";
+  delete t.artifact;
+  const cmd: Command = { index: 0, expected: null, op: "start", sources: [], action: { kind: "make", by: GM, name: t.name,
+    made: { life: "turn", members: [{ who: "@guest", as: "reader" }], parts: [{ name: "tide", text: "high" }] } } };
+  const first = await commitWindow(o, trusted, cmd);
+  const saved = await commitWindow(o, trusted, f.say(first.cut.ref.rev, "early"));
+  const mark = await access(o, trusted, "write", db =>
+    windowCut(o, { scope: trusted, tx: db.tx!, seat: db.seat!, auth }, [t.name]));
+  await commitWindow(o, trusted, f.say(saved.cut.ref.rev, "late"));
+  const page = await f.pages.page(trusted, t.name, saved.cut.ref.rev, "parts", {});
+  const parts = page.items.flatMap(row => row.section === "parts" ? [row.detail] : []);
+  expect(mark).toEqual({ windows: [saved.cut.ref], parts });
+  const fork = { ...trusted, turn: "t2", path: { ...trusted.path, branch: "fork", turn: "t2" } };
+  const target: Target = { ...t, id: "new-room", membership: "other" };
+  const branch: WindowAuthority = { ...auth, resolve: () => target,
+    initial: () => ({ members: [{ who: "@gm", as: "owner" }], children: [] }) };
+  const destination = { ...o, withAuthority: async <T>(_s: unknown, _m: unknown, run: (a: WindowAuthority) => Promise<T>) => run(branch) };
+  const cut = { state: "complete" as const, completion: "done", scope: trusted.path, prepare: "one", lead: "gm",
+    sessions: [], high: "2" as const, windows: [saved.cut.ref], parts };
+  const carry = (selected: Ref[]) => access(destination, fork, "write", db =>
+    carryShared(o, { seat: db.seat!, tx: db.tx!, scope: fork, auth: branch }, saved.cut.ref,
+      { from: trusted, source: auth, options: { cut: { ...cut, parts: selected } }, op: "carry", index: 0,
+        authorize: async () => true, settle: async () => true }));
+  await expect(carry([])).rejects.toThrow();
+  const result = await carry(parts);
+  expect(await carry(parts)).toEqual(result);
+  await f.reopen();
+  const pages = windowPages(destination);
+  expect((await pages.page(fork, t.name, result.rev, "speech", {})).items).toHaveLength(1);
+  expect((await pages.page(fork, t.name, result.rev, "members", {})).items).toEqual([{ section: "members", who: "@gm", as: "owner" }]);
+  expect((await pages.page(fork, t.name, saved.cut.ref.rev, "parts", {})).unavailable).toBe("stale");
+  expect((await pages.range(fork, parts[0]!, "text", { from: 0, to: 4 })).unavailable).toBe("forbidden");
+  expect(await carryTurnWindows(f.files, { ...base, turn: "t1" }, fork, { cut })).toMatchObject({ unavailable: "unknown" });
+});
+
+test("legacy whole reads survive without inventing a cut or widening a failed Pi read", async () => {
+  const f = await stock(false);
+  const files = folder();
+  const { shared } = windows(files, "t1", () => ["t1"]);
+  ok(await shared.make(GM, f.t.name, { life: "turn", parts: [{ name: "title", text: "past" }] }));
+  f.t.state = "legacy";
+  delete f.t.artifact;
+  const read = windowReader({ stock: { options: f.options, scope: () => trusted },
+    files: files.files, line: () => lineOf(() => ["t1"]), places: async () => PLACES("t1") });
+  expect((await read(base, f.t.name))?.parts[0]?.versions[0]?.text).toBe("past");
+  expect(await f.pages.head(trusted, f.t.name)).toEqual({ unavailable: "unknown" });
+  f.t.state = "unknown";
+  expect(await read(base, f.t.name)).toBeUndefined();
+  expect(await read({ ...base, user: "other" }, f.t.name)).toBeUndefined();
+});
+
+test("membership, move, reopening and retirement cannot pass an independent pin or stale head", async () => {
+  const f = await stock(false);
+  const { window } = await f.make();
+  const { options: o, bridge, t } = f;
+  const members: Command = { op: "members", expected: window.rev, index: 0, sources: [],
+    action: { kind: "members", by: GM, name: "former", change: { remove: ["@guest"] } } };
+  const move: Command = { ...members, op: "rename", action: { kind: "move", by: GM, name: "former", to: "new" } };
+  const reopen: Command = { ...members, op: "again", action: { kind: "reopen", by: GM, name: "former" } };
+  const retire: Command = { ...members, op: "end", action: { kind: "retire", by: GM, name: "former" } };
+  const cursor = (await f.pages.page(trusted, t.name, window.rev, "members", { limit: 1 })).next!;
+  await f.write(tx => bridge.pin(tx, window, "hold", true));
+  for (const cmd of [members, move, reopen, retire, f.say(window.rev, "say")]) {
+    await expect(commitWindow(o, trusted, cmd)).rejects.toThrow();
+  }
+  await f.write(tx => bridge.pin(tx, window, "hold", false));
+  const changed = await commitWindow(o, trusted, members);
+  t.membership = changed.cut.membership;
+  expect((await f.pages.page(trusted, t.name, window.rev, "members", { limit: 1, cursor })).unavailable).toBe("stale");
+  await expect(commitWindow(o, trusted, reopen)).rejects.toThrow();
+  const moved = await commitWindow(o, trusted, { ...move, expected: changed.cut.ref.rev });
+  t.name = moved.cut.name;
+  expect(await f.head()).toBe(moved.cut.ref.rev);
+  const ended = await commitWindow(o, trusted, { ...retire, expected: moved.cut.ref.rev });
+  await expect(commitWindow(o, trusted, { ...reopen, expected: ended.cut.ref.rev })).rejects.toThrow();
+  expect(await f.pages.head(trusted, "former")).toMatchObject({ unavailable: "removed" });
 });

@@ -9,7 +9,7 @@ import type { JsonValue, PlayerAsk, Receipt, TraceEvent, TrustedRunScope } from 
 import { saidDraft, SAID_REPORTER, SAID_UPDATE, type SaidReporterInput } from "../durable/said";
 import type { AgentDefinition } from "../files/api";
 import { permittedNames, speakPermission } from "../files/definitions";
-import type { LoopToolCtx, LoopToolResult } from "../loop/types";
+import type { LoopTool, LoopToolCtx, LoopToolResult } from "../loop/types";
 import type { ParkedSayPlan } from "../standing/api";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "../tools/kit";
 import { filled, namesOf, type SayCall, type TeamWork, yesNo } from "./tools";
@@ -81,7 +81,17 @@ export interface PlayerCaller {
 
 type Speech = Pick<TeamWork, "say" | "named"> & {
   withSpeech?(ctx: LoopToolCtx, run: () => Promise<LoopToolResult>): Promise<LoopToolResult>;
+  playerRight?(ctx: LoopToolCtx): Promise<string | undefined>;
   player?(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> };
+
+// Resolve only the built-in handler's own Team, never a name supplied by a host.
+const speakers = new WeakMap<LoopTool["run"], NonNullable<Speech["playerRight"]>>();
+export function playerSpeaker(tool: LoopTool, args: JsonValue) {
+  if (tool.name === "say" && tool.from === "rph" && tool.tier === "read" && tool.right === "speak" &&
+      (text(fieldsOf(args), "to") ?? "").trim() === PLAYER && yesNo(fieldsOf(args), "wait") === true) {
+    return speakers.get(tool.run);
+  }
+}
 
 async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<LoopToolResult> {
   const pi = ctx.pi;
@@ -174,7 +184,7 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
 
 export function sayTool(work: Speech, own: ToolText | undefined): OwnTool {
   const names = { type: "array", items: { type: "string" } };
-  return {
+  const tool: OwnTool = {
     name: "say",
     // It says words to whom its `to` names, as it finds them (a session by its name or the host's id for it, or a shared window): calls of one answer to the same one take effect in the answer's order.
     touches: (args, agent, callId) => {
@@ -224,6 +234,8 @@ export function sayTool(work: Speech, own: ToolText | undefined): OwnTool {
       return work.withSpeech?.(ctx, invoke) ?? invoke();
     },
   };
+  if (work.playerRight) speakers.set(tool.run, work.playerRight.bind(work));
+  return tool;
 }
 
 /** Pi compares a keyed child task's entire input on replay. Keep the order

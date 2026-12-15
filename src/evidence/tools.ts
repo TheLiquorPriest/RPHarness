@@ -2,6 +2,8 @@
 // calls. Memoize the operation before reserving its units on the same Pi mutation line.
 import { SubmissionSettled } from "@earendil-works/pi-durable";
 import { isParkedSayCheckpoint, SAID_SIGNAL } from "../durable/said";
+import { playerContinuation } from "../agents/player";
+import { isPlayerCheckpoint, PLAYER_SIGNAL, playerSpeaker } from "../agents/say";
 import { parkedWork } from "../tools/work/write";
 import type { Basis, EffectIntent, Receipt, Ref, TrustedRunScope, TrustedScope } from "../contract/evidence";
 import type { ActionId, Check, Fence, FenceDecision } from "../contract/contracts";
@@ -139,6 +141,38 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
       // Only Pi's own keyed continuation may re-enter a parked tool. A
       // generic host writer cannot become resumable by copying a tool name.
       const { wake, checkpoint } = api;
+      if (host.custody && host.producer && playerSpeaker(tool, args)) {
+        check(prior.phase === "dispatched" && ctx.right === "yes", "forbidden");
+        bounded([checkpoint, wake], bytes);
+        const { fact, parked, targets } = prior;
+        const [intent] = admission.intents;
+        const [target] = targets;
+        check(fact.custody === host.custody && fact.tool === "say" && fact.task === api.taskId &&
+          fact.call === api.callId && fact.conversation === api.conversationId && admission.op === op &&
+          intent && intent.op === op && admission.intents.length === 1 && !admission.fences.length &&
+          target?.action === "say" && !target.bindingRev && target.local !== false, "forbidden");
+        await api.commit(async tx => {
+          const original = await playerContinuation(tx, ctx, scope, op);
+          check(original, "forbidden");
+          const { id } = original.checkpoint;
+          if (parked) check(!("task" in parked) && parked.checkpoint === key(original.checkpoint) &&
+            parked.signals.length === 1 && parked.signals[0] === key(PLAYER_SIGNAL.name, id) &&
+            parked.timer === (original.expires !== undefined), "forbidden");
+          if (wake) {
+            check(parked && isPlayerCheckpoint(checkpoint) && key(checkpoint) === key(original.checkpoint) &&
+              (wake.reason === "signal" ? wake.signal === PLAYER_SIGNAL.name && wake.key === id :
+                wake.reason === "time" && original.expires !== undefined && api.now() >= original.expires), "forbidden");
+          } else check(checkpoint === undefined, "forbidden");
+          const w = service.transaction(scope, tx);
+          check(key(await w.operation(op)) === key(prior), "stale");
+          await w.verify({ scope: scope.path, reads: [], contracts: [],
+            sources: [scope.grant, ...admission.approvals, ...(intent.consentRef ? [intent.consentRef] : [])] });
+          check(key(await w.replayReceipt(intent)) === key(original.receipt), "stale");
+        }, context);
+        await service.verify(scope, admission.basis);
+        ctx.signal.throwIfAborted();
+        return { admission, park, settle };
+      }
       if (wake && prior.phase === "dispatched") {
         bounded([checkpoint, wake], bytes);
         const saved = prior.parked;

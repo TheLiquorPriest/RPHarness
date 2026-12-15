@@ -6,6 +6,7 @@ import type {
 } from "../contract";
 import type { Seat } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
+import { playerSpeaker } from "../agents/say";
 import { SeatWork } from "../durable/work";
 import { projectRequest } from "../durable/context";
 import type { RunnerOptions } from "../loop/runner";
@@ -328,6 +329,16 @@ export function createStockEvidence(deps: {
           return enter<Awaited<ReturnType<Hooks["admit"]>>>(stage, async ({ service, binding, seat }, stamp) => {
             const { scope, origin, basis, store } = binding.lease;
             bounded([call.args, call.gateArgs, call.permission, ctx.permissions], binding.lease.limits.inputBytes);
+            // A restored Pi execute pass has no in-memory gate rights. Resolve
+            // speak from this Team again before comparing the original identity.
+            const speaker = producer.authenticate && playerSpeaker(tool, call.args);
+            if (speaker && ctx.right === undefined && ctx.pi) {
+              const { api } = ctx.pi;
+              check(await service.taskOperation(scope, api.conversationId, api.taskId), "forbidden");
+              const right = await speaker(ctx);
+              check(right === "yes" && binding.current(), "forbidden");
+              ctx.right = right;
+            }
             const original = identity();
             const tools = producer.tools(binding, seat);
             let targets: Target[] = [];

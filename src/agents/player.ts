@@ -1,7 +1,7 @@
 // §5.1. Pi owns tool replay, sleep, timers and signals. The existing control
 // wait owns the question and its CAS. This document binds the exact producing
 // invocation to its trace receipt and the owner's committed answer.
-import { ConversationIdle, type ConversationId, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { ConversationIdle, type ConversationId, type TaskId, type ToolTaskCheckpoint, type Tx } from "@earendil-works/pi-durable";
 import type { AgentRef, Receipt, RunView, TrustedRunScope, TrustedScope, WorkRef } from "../contract";
 import type { ControlEvent } from "../contract/trace";
 import type { DeliveryWriter } from "../standing/api";
@@ -10,7 +10,7 @@ import type { Seat } from "../durable/seat";
 import { digest, execution, family, named, validScope } from "../harness/controls/identity";
 import type { ControlHooks, ControlPorts } from "../harness/controls/ports";
 import { endedWait, openQuestion, putWait, readWait, type WaitState } from "../harness/controls/waits";
-import type { LoopToolCtx, LoopToolResult } from "../loop/types";
+import type { LoopOptions, LoopToolCtx, LoopToolResult, PiCall } from "../loop/types";
 import { isPlayerCheckpoint, PLAYER_SIGNAL, type PlayerCheckpoint, type PlayerDelivery, type PlayerResult } from "./say";
 
 const SPOKEN = family("rph.speech-binding");
@@ -113,7 +113,7 @@ function receiptOf(receipt: Receipt, op: string, scope: TrustedScope) {
   return receipt;
 }
 
-function key(scope: TrustedScope, task: TaskId) {
+export function playerQuestionId(scope: TrustedScope, task: TaskId) {
   return digest([execution(scope), "player", task]);
 }
 
@@ -124,7 +124,10 @@ function matches(cp: PlayerCheckpoint, proof: SpeechProof, id: string, rev: stri
 }
 
 async function live(tx: Tx, proof: SpeechProof, id: string, rev: string, op: string) {
-  const task = await tx.task(proof.task);
+  return matchesTask(await tx.task(proof.task), proof, id, rev, op);
+}
+
+function matchesTask(task: Awaited<ReturnType<Tx["task"]>>, proof: SpeechProof, id: string, rev: string, op: string) {
   if (!task || task.kind !== "pi.tool" || task.conversationId !== proof.conversation || task.abortRequested ||
       task.state.status === "terminal" || task.state.status === "completing") return false;
   const input = task.input as { kind?: string; callId?: string; call?: { id: string } };
@@ -134,6 +137,51 @@ async function live(tx: Tx, proof: SpeechProof, id: string, rev: string, op: str
   const cp = intent.checkpoint;
   if (cp === undefined) return intent.phase === "execute";
   return isPlayerCheckpoint(cp) && matches(cp, proof, id, rev, op);
+}
+
+// Pi may restore execute before either park was written. Only an existing
+// delivery on this writer can bridge that gap. The checkpoint is a locator.
+async function originalQuestion(tx: Tx, api: PiCall["api"], caller: Pick<LoopToolCtx, "agent" | "run" | "callId" | "scope">) {
+  const task = await tx.task(api.taskId);
+  if (task?.kind !== "pi.tool" || task.state.status !== "running" || api.callId !== caller.callId) return;
+  const intent = task.state.checkpoint as ToolTaskCheckpoint | undefined;
+  if (intent?.phase !== "execute" || intent.replay !== "safe" || (intent.tool ?? "say") !== "say" ||
+      typeof intent.arguments.to !== "string" || intent.arguments.to.trim() !== "@player" ||
+      typeof intent.arguments.text !== "string" || intent.arguments.wait !== true) return;
+  const op = task.memos?.["rph.effect.op"];
+  const id = task.memos?.["rph.player.question"] ?? (isPlayerCheckpoint(api.checkpoint) ? api.checkpoint.id : undefined);
+  if (!named(id) || !/^[a-f0-9]{64}$/.test(id) || !named(op) || !named(task.memos?.["rph.effect.identity"])) return;
+  const saved = read((await tx.doc(DELIVERY, id, null)).delivery);
+  if (!saved?.wait || saved.receipt.state !== "committed" || saved.receipt.op !== op) return;
+  const { proof, rev, decision } = saved;
+  const { scope } = proof;
+  if (proof.task !== api.taskId || proof.conversation !== api.conversationId || proof.call !== caller.callId ||
+      proof.run !== caller.run || digest(proof.agent) !== digest(caller.agent) || id !== playerQuestionId(scope, api.taskId) ||
+      scope.user !== caller.scope.user || scope.chat !== caller.scope.chat || scope.session !== caller.scope.session ||
+      scope.turn !== caller.scope.turn || proof.op !== op || !named(proof.participant) || !named(proof.binding) ||
+      proof.target !== "@player" || !proof.waits || proof.content !== digest(intent.arguments.text) ||
+      rev !== digest([id, proof]) || !matchesTask(task, proof, id, rev, op) ||
+      task.memos?.["rph.player.actor"] !== digest([op, scope, caller.agent, proof.participant])) return;
+  if (decision && (decision.kind !== "player_answered" || decision.call !== caller.callId ||
+      !named(decision.op) || typeof decision.text !== "string")) return;
+  return { id, op, saved, binding: proof.binding };
+}
+
+// Only the start event is already accounted for. This grants no right to run.
+export function playerStarted(pi: PiCall, stamp: NonNullable<LoopOptions["stamp"]>, callId: string) {
+  return pi.api.commit(async tx => !!await originalQuestion(tx, pi.api, { ...stamp, callId }), pi.context);
+}
+
+export async function playerContinuation(tx: Tx, ctx: LoopToolCtx, scope: TrustedRunScope, op: string) {
+  const original = ctx.pi && await originalQuestion(tx, ctx.pi.api, ctx);
+  if (!original || original.op !== op || digest(original.saved.proof.scope) !== digest(scope)) return;
+  const { id, saved, binding } = original;
+  const { proof, rev } = saved;
+  const checkpoint: PlayerCheckpoint = {
+    rphPlayer: 1, id, rev, op, binding, attached: digest(proof.attachments.map(a => a.name)),
+    generation: scope.generation, run: proof.run, agent: proof.agent.id, call: proof.call,
+  };
+  return { checkpoint, receipt: saved.receipt, expires: saved.expires };
 }
 
 export function createSpeech(ports: SpeechPorts) {
@@ -151,7 +199,7 @@ export function createSpeech(ports: SpeechPorts) {
     const open = await openQuestion(tx, scope, id);
     if (!open || open.ask.rev !== rev) return;
     const saved = read((await tx.doc(DELIVERY, id, null)).delivery);
-    if (!saved || saved.rev !== rev || saved.decision || id !== key(scope, saved.proof.task) ||
+    if (!saved || saved.rev !== rev || saved.decision || id !== playerQuestionId(scope, saved.proof.task) ||
         (outcome === "expired" && (saved.expires === undefined || ports.now() < saved.expires))) return;
     if ((ports.owner && !actor) || (actor && (!valid(actor) || !belongs(actor, saved.proof, saved.proof.task)))) return;
     const state = endedWait(open.record, outcome, ports.now());
@@ -170,7 +218,7 @@ export function createSpeech(ports: SpeechPorts) {
     if (!saved?.wait || saved.decision || saved.rev !== ask.rev || control.expectedRev !== ask.rev ||
         command.question !== ask.id || command.call !== ask.call || command.agent !== ask.agent.id || command.run !== ask.run) return refused;
     const { proof } = saved;
-    if (ask.id !== key(scope, proof.task) || execution(scope) !== execution(proof.scope) ||
+    if (ask.id !== playerQuestionId(scope, proof.task) || execution(scope) !== execution(proof.scope) ||
         proof.call !== ask.call || proof.run !== ask.run || digest(proof.agent) !== digest(ask.agent) ||
         !await live(tx, proof, ask.id, ask.rev, saved.receipt.op)) return refused;
     if (ports.owner && (proof.content !== digest(ask.text) || proof.waits !== true ||
@@ -192,7 +240,7 @@ export function createSpeech(ports: SpeechPorts) {
 
   async function deliver(tx: Tx, actor: SpeechActor, proof: SpeechProof, delivery: PlayerDelivery): Promise<PlayerResult> {
     const { scope, task, run, agent, call } = proof;
-    const id = key(scope, task);
+    const id = playerQuestionId(scope, task);
     const rev = digest([id, proof]);
     const { event, op, question } = delivery;
     const doc = await tx.doc(DELIVERY, id, null);
@@ -252,7 +300,7 @@ export function createSpeech(ports: SpeechPorts) {
 
   async function project(actor: SpeechActor, task: TaskId) {
     const { scope, seat } = actor;
-    const id = key(scope, task);
+    const id = playerQuestionId(scope, task);
     if (!valid(actor)) return;
     const saved = read((await seat.harness.snapshot(DELIVERY, id, seat.own))?.delivery);
     if (!saved?.wait || !belongs(actor, saved.proof, task)) return;
@@ -265,7 +313,7 @@ export function createSpeech(ports: SpeechPorts) {
 
   async function recover(task: TaskId, cp: PlayerCheckpoint, outcome?: "stopped" | "withdrawn" | "ended") {
     const actor = await ports.recover(task, cp);
-    if (!actor || !valid(actor) || cp.id !== key(actor.scope, task) || cp.run !== actor.run ||
+    if (!actor || !valid(actor) || cp.id !== playerQuestionId(actor.scope, task) || cp.run !== actor.run ||
         cp.agent !== actor.agent.id || cp.generation !== actor.scope.generation) return;
     const { seat, scope } = actor;
     const validBinding = await seat.harness.commit(async tx => {
@@ -443,7 +491,7 @@ export function createSpeech(ports: SpeechPorts) {
     const pin = () => receiving() && grant?.() === true;
     if (!pin()) return;
     await ports.sent?.(tx, sending);
-    if (!pin()) return;
+    if (!pin()) throw new Error("speech_revoked");
     if (source.wait && waiting.stretch) sender.peer = plainJson({ ...proof, stretch: waiting.stretch });
     return pin;
   };

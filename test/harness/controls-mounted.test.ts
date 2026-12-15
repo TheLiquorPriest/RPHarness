@@ -1,4 +1,5 @@
 // Independent owner observations over the public factory and real Pi writer.
+import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { LEAD_FILE } from "../lead-file";
 import type { ProducerPort } from "../../src/contract/producer";
@@ -9,6 +10,9 @@ import type {
   AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
   OwnerScope, PageRequest, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
+import { PLAYER_SIGNAL } from "../../src/agents/say";
+import { Team } from "../../src/agents/team";
+import { EvidenceTransaction } from "../../src/evidence/transaction";
 import { Seat } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
 import { beginControls, createLiveHub, endControls, runnerControls, stockControls } from "../../src/harness/stock-controls";
@@ -50,16 +54,23 @@ async function mounted(answers: Answer[], enabled = true, speech = false) {
     allowed: true, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
     observed: undefined as LiveObservation | undefined, read: undefined as (() => Promise<string | undefined>) | undefined,
     member: undefined as LiveSelection | undefined, use: undefined as AuthorityUse | undefined, lost: false,
+    expires: undefined as number | undefined, revoked: false, incarnation: "first", confirmed: true,
     before: undefined as (() => Promise<void>) | undefined,
   };
   const opened = Promise.withResolvers<Seat>();
+  const reopened = Promise.withResolvers<Seat>();
+  let firstOpen = true;
   let conversation: string | undefined;
   if (job) {
     const open = Seat.open.bind(Seat);
     const observer = spyOn(Seat, "open").mockImplementation(options => open({ ...options, onAgentConversation(info) {
       if (info.scope.session === session) conversation = String(info.conversation);
       options.onAgentConversation?.(info);
-    } }).then(seat => { opened.resolve(seat); return seat; }));
+    } }).then(seat => {
+      (firstOpen ? opened : reopened).resolve(seat);
+      firstOpen = false;
+      return seat;
+    }));
     onTestFinished(() => { observer.mockRestore(); });
   }
   const basis = { scope: scope.path, sources: [], contracts: [], reads: [] };
@@ -73,7 +84,7 @@ async function mounted(answers: Answer[], enabled = true, speech = false) {
     capture: () => run => context.run(record, run),
     record: () => ({ session, role: "job", parts: [], withdrawn: [] }),
     async authorize(call) {
-      if (call.name === "todo" && !speech) return { approvals: [], units: [] };
+      if (call.name === "todo" && (!speech || call.from === "rph")) return { approvals: [], units: [] };
       if (!speech || call.name !== "say" || call.from !== "rph") return;
       admitted.add(call.op);
       return { approvals: [], units: [{ kind: "say", action: "say", target: destination, resolved: call.args }] };
@@ -85,8 +96,8 @@ async function mounted(answers: Answer[], enabled = true, speech = false) {
         const member = state.member;
         if (!member || member.run !== run || member.agent.id !== agent || call !== "question" || !admitted.has(op)) return;
         return { scope, member, scan: 50, what: "job", root: session, store: "book", checkpoint: "cut", work: work(member),
-          basis, record: ref, destination, current: () => member === state.member && !state.lost,
-          approve: material => material.target === "@player" && material.content === digest("Q") && !material.attachments.length };
+          basis, record: ref, destination, expires: state.expires, current: () => member === state.member && !state.lost,
+          approve: material => !state.revoked && material.target === "@player" && material.content === digest("Q") && !material.attachments.length };
       },
     },
   };
@@ -105,7 +116,7 @@ async function mounted(answers: Answer[], enabled = true, speech = false) {
         pieces: 10, observers: 10, graph: 5, inputBytes: 8192, minCheckMs: 1, maxCheckMs: 10, retryMs: 5 },
       current: () => !released && !at.signal.aborted && generation === state.generation && (producer || state.allowed),
       release() { expect(released).toBe(false); released = true; state.leases--; },
-      held: () => false, confirmed: (intent, receipt) => speech && admitted.has(intent.op) && receipt.op === intent.op &&
+      held: () => false, confirmed: (intent, receipt) => speech && state.confirmed && admitted.has(intent.op) && receipt.op === intent.op &&
         receipt.state === "committed" && digest(receipt.destinationRef) === digest(destination),
     };
   };
@@ -136,7 +147,7 @@ async function mounted(answers: Answer[], enabled = true, speech = false) {
         actor(run, agent) {
           if (agent.definition !== "lead") return;
           const member: LiveSelection = { id: "lead", run, agent, kind: agent.job ? "job" : "stretch",
-            ...(agent.job && { job: agent.job }), scope: { user, chat, session }, generation: scope.generation, incarnation: "first" };
+            ...(agent.job && { job: agent.job }), scope: { user, chat, session }, generation: scope.generation, incarnation: state.incarnation };
           state.member = member;
           return {
             member, lease: lease({ kind: "evidence", action: "record", target: ref }, true),
@@ -192,13 +203,13 @@ async function mounted(answers: Answer[], enabled = true, speech = false) {
       control, owner: owner(op),
     };
   }
-  function waits(signal?: AbortSignal) {
+  function waits(signal?: AbortSignal, other = h) {
     const { branch } = scope.path;
     state.use = { kind: "summary", target: { ...ref, kind: "waits", id: branch, rev: scope.generation,
       digest: digest(["waits", branch, scope.generation, null, null]) } };
-    return h.live.waitRecords!(scope, { signal });
+    return other.live.waitRecords!(scope, { signal });
   }
-  return { s, h, env, state, start, press, open, opened, waits, envTrace, first, second, scope };
+  return { s, h, env, state, start, press, open, opened, reopened, waits, envTrace, first, second, scope };
 }
 
 test("a mounted owner's exact retry uses the newly approved stream once and the receipt survives reopen", async () => {
@@ -556,31 +567,107 @@ test("the stock job speaker commits the approved player delivery on the enrolled
   } finally { await x.h.close(); }
 });
 
-for (const disposition of ["reopen", "cancel", "lost-reply"] as const)
-test(`the stock job speaker settles the original player question on ${disposition}`, async () => {
+test("losing the speaker after finish rolls back its receipt and question", async () => {
   const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q", wait: true } }] }, reply], true, true);
+  const finish = EvidenceTransaction.prototype.finish;
+  const revoke = spyOn(EvidenceTransaction.prototype, "finish").mockImplementation(async function (this: EvidenceTransaction, ...args) {
+    const receipt = await finish.apply(this, args);
+    x.state.lost = true;
+    return receipt;
+  });
+  const reads = spyOn(EvidenceTransaction.prototype, "recoveryReceipt");
+  try {
+    await x.start();
+    expect(x.state.lost).toBe(true);
+    x.state.lost = false;
+    expect((await x.waits()).items).toHaveLength(0);
+    expect(x.s.trace.of("spoke")).toHaveLength(0);
+    const receipts = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<EvidenceTransaction["recoveryReceipt"]>));
+    expect(receipts.length).toBeGreaterThan(1);
+    expect(receipts.every(r => r.state === "pending")).toBe(true);
+  } finally { revoke.mockRestore(); reads.mockRestore(); await x.h.close(); }
+});
+
+for (const disposition of ["live", "reopen", "cancel", "lost-reply", "opening", "repark", "revoked", "changed-right",
+  "stale-actor", "unconfirmed", "wrong-signal", "unbacked", "expiry"] as const)
+test(`the stock job speaker settles the original player question on ${disposition}`, async () => {
+  const follow: Answer[] = disposition === "repark" ? [{ pieces: [{ call: "todo", id: "other", args: { items: [] } }] }] : [];
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q", wait: true } }] }, ...follow, reply], true, true);
   const { h, s, state, scope } = x;
   let reopened: typeof h | undefined;
+  if (disposition === "expiry") state.expires = s.clock.now() + 500;
+  const opening = Promise.withResolvers<import("@earendil-works/pi-durable").TaskId>();
+  const interrupted = disposition === "opening" || disposition === "repark";
+  const finish = spyOn(EvidenceTransaction.prototype, "finish");
+  const replay = spyOn(EvidenceTransaction.prototype, "replayReceipt");
+  onTestFinished(() => { finish.mockRestore(); replay.mockRestore(); });
+  if (interrupted) {
+    const player = Team.prototype.player;
+    const cut = spyOn(Team.prototype, "player").mockImplementation(async function (this: Team, ctx) {
+      const caller = await player.call(this, ctx);
+      if (!caller) return;
+      cut.mockRestore();
+      const project = caller.projected;
+      caller.projected = async task => {
+        await project?.(task);
+        opening.resolve(task);
+        if (!ctx.signal.aborted) await new Promise<void>(resolve => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
+      };
+      return caller;
+    });
+    onTestFinished(() => cut.mockRestore());
+  }
   try {
     const done = x.start();
     await Promise.race([s.trace.seen(r => r.event.kind === "spoke"), done.then(job => { throw Error(JSON.stringify(job)); })]);
     const seat = await x.opened.promise;
     const [wait] = (await x.waits()).items;
     expect(wait).toMatchObject({ reason: { on: "player", call: "question" }, work: { assignment: "task" } });
-    const asleep = Promise.withResolvers<void>();
+    const asleep = Promise.withResolvers<import("@earendil-works/pi-durable").TaskId>();
     const parked = (graph: import("@earendil-works/pi-durable").TaskGraph) => {
-      if (Object.values(graph.tasks).some(t => t.kind === "pi.tool" &&
-        t.state.status === "sleeping" && t.state.signals?.some(signal => signal.key === wait!.id))) asleep.resolve();
+      const task = Object.values(graph.tasks).find(t => t.kind === "pi.tool" &&
+        t.state.status === "sleeping" && t.state.signals?.some(signal => signal.key === wait!.id));
+      if (task) asleep.resolve(task.id);
     };
-    const observe = await seat.harness.observeTaskGraph({
-      advance(value) { if (value.kind === "value") parked(value.value); },
-      end() {},
-    }, seat.own);
-    parked(observe.value);
-    try { await Promise.race([asleep.promise, done.then(() => { throw Error("ended"); })]); }
-    finally { observe.detach(); }
+    async function sleeping(seat: Seat) {
+      const observe = await seat.harness.observeTaskGraph({
+        advance(value) { if (value.kind === "value") parked(value.value); },
+        end() {},
+      }, seat.own);
+      parked(observe.value);
+      try { return await Promise.race([asleep.promise, done.then(() => { throw Error("ended"); })]); }
+      finally { observe.detach(); }
+    }
+    const task = interrupted ? await opening.promise : await sleeping(seat);
+    if (interrupted) {
+      const current = await seat.harness.commit(tx => tx.task(task), seat.own);
+      expect(current?.state.checkpoint).toMatchObject({ phase: "execute" });
+      expect(current?.state.checkpoint).not.toHaveProperty("checkpoint");
+    }
     const { agent, run } = state.member!;
     const command = { kind: "answer", run, agent: agent.id, call: "question", question: wait!.id, text: "" } as const;
+    if (disposition === "expiry" || disposition === "wrong-signal" || disposition === "unbacked") {
+      if (disposition === "expiry") s.clock.advance(500);
+      else await seat.harness.signal(task, PLAYER_SIGNAL, wait!.id, {
+        id: wait!.id, rev: disposition === "unbacked" ? wait!.rev : "wrong",
+      }, seat.own);
+      await done;
+      expect(x.envTrace.filter(r => r.event.kind === "player_answered")).toHaveLength(0);
+      expect((await x.waits()).items[0]?.ended).toBeDefined();
+      expect((await x.press("stale", command, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("refused");
+      expect(s.trace.of("spoke")).toHaveLength(1);
+      return;
+    }
+    if (disposition === "live") {
+      await seat.harness.signal(task, PLAYER_SIGNAL, "other", { id: wait!.id, rev: wait!.rev }, seat.own);
+      expect((await seat.harness.commit(tx => tx.task(task), seat.own))?.state.status).toBe("sleeping");
+      expect((await x.press("yes", { ...command, text: "result" }, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("effective");
+      await done;
+      expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))
+        .toEqual([{ kind: "player_answered", call: "question", text: "result" }]);
+      expect(s.trace.of("tool_ended")).toMatchObject([{ event: { clean: true } }]);
+      return;
+    }
     if (disposition === "cancel") {
       await h.jobs!.cancel(scope.user, run);
       await done;
@@ -590,6 +677,11 @@ test(`the stock job speaker settles the original player question on ${dispositio
     }
     await h.close();
     reopened = x.open();
+    if (disposition === "repark") {
+      expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("running");
+      expect(await sleeping(await x.reopened.promise)).toBe(task);
+      expect(s.trace.of("spoke")).toHaveLength(1);
+    }
     const press = (op: string) => x.press(op, command, scope.path.attempt, wait!.rev, reopened);
     state.lost = true;
     expect((await press("lost").send()).receipt.state).toBe("refused");
@@ -597,6 +689,7 @@ test(`the stock job speaker settles the original player question on ${dispositio
     const replaced = press("replaced");
     state.observed!.members = [{ ...state.member!, incarnation: "second" }];
     expect((await replaced.send()).receipt.state).toBe("refused");
+    expect((await x.press("stale", command, scope.path.attempt, "old", reopened).send()).receipt.state).toBe("refused");
     const original = press("original");
     if (disposition === "lost-reply") {
       const authorize = x.env.owner!.authorize;
@@ -613,6 +706,33 @@ test(`the stock job speaker settles the original player question on ${dispositio
     } else expect((await original.send()).receipt.state).toBe("effective");
     expect((await original.send()).receipt.state).toBe("effective");
     expect((await press("duplicate").send()).receipt.state).toBe("refused");
+    state.revoked = disposition === "revoked";
+    if (disposition === "changed-right") {
+      const file = join(s.dir, "files", "defaults", ".agents", "lead.md");
+      await Bun.write(file, (await Bun.file(file).text()).replace('speaks: ["@player"]', "speaks: []"));
+    }
+    if (disposition === "stale-actor") state.incarnation = "second";
+    if (disposition === "unconfirmed") state.confirmed = false;
+    const denied = state.revoked || disposition === "changed-right" || disposition === "stale-actor" || !state.confirmed;
+    if (disposition !== "repark") expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("running");
+    await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "interrupted"].includes(r.event.job.state));
+    expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("done");
+    expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))
+      .toEqual(denied ? [] : [{ kind: "player_answered", call: "question", text: "" }]);
+    const calls = disposition === "repark" ? ["question", "other"] : ["question"];
+    expect(s.trace.of("tool_started").map(t => t.event.callId)).toEqual(calls);
+    expect(s.trace.of("tool_ended").map(t => [t.event.callId, t.event.clean])).toEqual(calls.map(id => [id, !denied]));
+    expect(x.first.requests).toHaveLength(calls.length + 1);
     expect(s.trace.of("spoke")).toHaveLength(1);
+    expect(finish).toHaveBeenCalledTimes(1);
+    if (!denied) {
+      const receipt = await finish.mock.results[0]!.value;
+      // Each continuation verifies the receipt, then the final producer result verifies it again.
+      expect(replay).toHaveBeenCalledTimes(disposition === "repark" ? 3 : 2);
+      for (const result of replay.mock.results) expect(await result.value).toEqual(receipt);
+    }
+    const ended = (await x.waits(undefined, reopened)).items;
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.ended).toBeDefined();
   } finally { await h.close(); await reopened?.close(); }
 });

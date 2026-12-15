@@ -32,7 +32,7 @@
 // whoever woke it, and waits.
 import { runnerControls } from "../harness/stock-controls";
 import { createHash } from "node:crypto";
-import type { Speech, SpeechProof } from "./player";
+import { playerQuestionId, type Speech, type SpeechProof } from "./player";
 import { admitSayTargets, registerSayTargets, isPlayerCheckpoint, type PlayerCheckpoint, type PlayerCaller } from "./say";
 import { digest, execution } from "../harness/controls/identity";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
@@ -43,7 +43,7 @@ import { same } from "../work/records";
 import type { AttachWork, Placement } from "../work/team";
 import { outsideCall } from "../durable/seat";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, DefinitionKeySource, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Receipt, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
-import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, speakPermission, startPermission } from "../files";
+import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, rightState, speakPermission, startPermission } from "../files";
 import { noteGeneralRun, type RecordGeneralRun } from "../harness/general-runs";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { listOnce } from "../files/template";
@@ -2843,6 +2843,11 @@ export class Team implements TeamWork {
     return this.#d.speech?.enter?.(ctx, run) ?? run();
   }
 
+  async playerRight(ctx: LoopToolCtx) {
+    const speaker = await this.#d.guidance.definition(ctx.agent.definition, this.runOf(ctx.agent.id));
+    return speaker && rightState(speaker, "speak");
+  }
+
   /** The player's private question service runs on this exact Pi tool task. */
   async player(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> {
     const { speech, guidance } = this.#d;
@@ -2866,6 +2871,10 @@ export class Team implements TeamWork {
     // A crash can leave the opening commit without a park checkpoint.
     const owner = digest(actor.participant ? [op, scope, agent, actor.participant] : [op, scope, agent]);
     if (await api.memo("rph.player.actor", owner, ctx.pi.context) !== owner) return withdraw();
+    if (actor.participant && actor.op) {
+      const id = playerQuestionId(scope, api.taskId);
+      if (await api.memo("rph.player.question", id, ctx.pi.context) !== id) return withdraw();
+    }
     let attachments: SpeechProof["attachments"] = [];
     return {
       scope, op, speaker, reserved: !conflict && moves.definition("player") === "player" && !moves.formerly("player").length,

@@ -13,7 +13,7 @@ import { admitSayTargets, registerSayTargets, PLAYER_SIGNAL, type PlayerCaller, 
 import { loadGuidance } from "../../src/files";
 import { PlaceLine } from "../../src/loop/line";
 import type { LoopToolCtx } from "../../src/loop/types";
-import { digest } from "../../src/harness/controls/identity";
+import { digest, family } from "../../src/harness/controls/identity";
 import { createSpeech, type SpeechProof } from "../../src/agents/player";
 import { SAID_REPORTER, SAID_UPDATE } from "../../src/durable/said";
 import type { Receipt } from "../../src/contract";
@@ -341,7 +341,8 @@ for (const authority of ["current", "revoked", "missing"] as const) test(`the se
 
 for (const mode of ["reopened", "listen", "revoked"] as const) test(`a reverse wait requires both enrolled peers on the writer (${mode})`, async () => {
   dir = await mkdtemp(join(tmpdir(), "rph-reverse-"));
-  const grant = { sender: true, receiver: true, revision: "m1" };
+  const grant = { sender: true, receiver: true, revision: "m1", loseOnSend: false };
+  const sentRecord = family("test.reverse-sent");
   const speech = createSpeech({
     actor: async ctx => ({
       seat: seat!, run: ctx.run, agent: ctx.agent, what: "turn", current: () => true, scan: 32, checkpoint: ctx.agent.id,
@@ -349,6 +350,12 @@ for (const mode of ["reopened", "listen", "revoked"] as const) test(`a reverse w
         path: { space: "s", branch: "b", epoch: "e", turn: ctx.scope.turn },
         grant: { space: "s", kind: "speak", id: "a", rev: "1", digest: "d" } },
     }),
+    async sent(tx) {
+      if (grant.loseOnSend) {
+        (await tx.doc(sentRecord, "send", null)).committed = true;
+        grant.receiver = false;
+      }
+    },
     check: async (_tx, proof) => () => (proof.agent.key === "gm" ? grant.receiver : grant.sender) &&
       (proof.listening || proof.membershipRev === grant.revision) &&
       (!proof.terminal || proof.terminal.to === "watch" && proof.terminal.content === digest("result")),
@@ -386,6 +393,11 @@ for (const mode of ["reopened", "listen", "revoked"] as const) test(`a reverse w
         grant.revision = "m1";
         answered.push(await send({ ...match, words: "substitute" }));
         answered.push(await send({ ...match, producer: undefined }));
+        grant.loseOnSend = true;
+        await expect(send(match)).rejects.toThrow("speech_revoked");
+        expect((await seat!.harness.snapshot(sentRecord, "send", seat!.own))?.committed).toBeUndefined();
+        grant.loseOnSend = false;
+        grant.receiver = true;
         let pins = 0;
         answered.push(await send({ ...match, pinned: key => ++pins === 1 && writer.pinned(key) }));
         answered.push(await send(match));

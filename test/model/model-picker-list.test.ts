@@ -4,6 +4,7 @@
 // and embedding model discovery with offline defaults. All network calls are local mocks.
 
 import { afterEach, describe, expect, test } from "bun:test";
+import type { ModelChoice } from "../../src/contract";
 import { builtInProviders } from "../../src/model/kinds";
 import { failed, json, type Rig, rig, USER } from "./support";
 
@@ -35,7 +36,7 @@ describe("connection lookup by id, name, and default", () => {
     const byDefault = await r.layer.api.models(USER, "default");
     const byNull = await r.layer.api.models(USER, null);
 
-    const reported = { id: "harbour-local", name: "harbour-local", maxReply: 901, maxReplySource: "provider" };
+    const reported = { id: "harbour-local", name: "harbour-local", maxReply: 901, maxReplySource: "provider" } satisfies ModelChoice;
     expect(byId).toEqual([reported]);
     expect(byName).toEqual(byId);
     expect(byLower).toEqual(byId);
@@ -47,7 +48,7 @@ describe("connection lookup by id, name, and default", () => {
     expect(limByName.contextWindow).toEqual({ tokens: 32_768, from: "connection" });
     expect(limByDefault.contextWindow).toEqual({ tokens: 32_768, from: "connection" });
     await r.layer.api.save(USER, { id: saved.id, name: "Harbour Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-local", limits: { "harbour-local": { maxTokens: 123 } } });
-    const overridden = { ...reported, maxReply: 123, maxReplySource: "override" };
+    const overridden = { ...reported, maxReply: 123, maxReplySource: "override" } satisfies ModelChoice;
     expect(await r.layer.api.models(USER, saved.id)).toEqual([overridden]);
   });
 
@@ -213,7 +214,7 @@ describe("ModelPreviewAsk and secret-to-place safety", () => {
 
     // Keyless preview fetches models and attaches borrowed Pi efforts where known.
     const preview = await r.layer.api.models(USER, { provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1" });
-    const borrowed = { id: "gpt-4.1", name: "gpt-4.1", efforts: ["off"] as const, maxReply: 32_768, maxReplySource: "catalog" };
+    const borrowed = { id: "gpt-4.1", name: "gpt-4.1", efforts: ["off"] as const, maxReply: 32_768, maxReplySource: "catalog" } satisfies ModelChoice;
     expect(preview).toEqual([
       { id: "served-custom", name: "served-custom" },
       borrowed,

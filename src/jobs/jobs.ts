@@ -1416,7 +1416,7 @@ export class Jobs implements JobsApi, JobsWork {
             ...(view.limits !== undefined ? { limits: view.limits } : {}),
             ...(view.owed === true ? { owed: true as const } : {}),
             goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(through !== undefined ? { through } : {}), ...(view.more !== undefined ? { more: view.more } : {}) },
-            resumeStanding: { runKey },
+            resumeStanding: { key: view.key, runKey },
           },
         );
         if (!("run" in prepared)) {

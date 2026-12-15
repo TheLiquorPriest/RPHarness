@@ -178,7 +178,7 @@ import { emptyUsage } from "../../src/loop";
 import { appendStream, appendTraces, parkRun, traceDetail, traceReads } from "../../src/durable/trace-index";
 import { beginTalk, matchesTalkStop, TalkIndex, talkReads } from "../../src/durable/talk-index";
 import { talkEntries } from "../../src/harness/talk";
-import { aliasField, get, key, Read, type ReadHost, writeField } from "../../src/durable/read-index";
+import { aliasField, get, key, Read, type ReadHost, source, writeField } from "../../src/durable/read-index";
 import type { TrustedRunScope } from "../../src/contract";
 
 test("scoped Pi pages pin the cut, seek past filtered gaps and retain independent stream offsets on reopen", async () => {
@@ -249,7 +249,10 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     const execution = "talk-current";
     const view = { session: scope.session, chat: scope.chat, opened: 100, last: 101, state: "open" as const, agent: "a", first: "🙂".repeat(24) };
     await seat.harness.commit(tx => beginTalk(tx, scope, view, limits, execution), seat.own);
-    const recorder = new TraceRecorder({ seats, store: host.store, log: host.log, project: record => {
+    let allowed = true;
+    const recorder = new TraceRecorder({ seats, store: host.store, log: host.log,
+      writable: (issuer, current) => allowed && issuer === scope && current === seat,
+      project: record => {
       const { event, ...common } = record;
       if (event.kind === "run_started" || event.kind === "run_ended") return { scope, limits, record: { ...common, path, generation: "g", event } };
     } });
@@ -274,6 +277,10 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     }
     recorder.record({ ...start, seq: 3, event: { kind: "run_ended", outcome: { status: "stopped", released: false, usage: emptyUsage() } } });
     await recorder.flush(owner);
+    recorder.stream(scope, { ...piece, text: "revoked", textAt: 0, attempt: 4 }, limits);
+    allowed = false;
+    await recorder.flush(owner);
+    expect((await watches.streamRange(target, "a", 1, 4, "text", 0, 7)).unavailable).toBe("unknown");
     recorder.close();
     const ended = await parked.head(scope);
     if ("view" in ended) expect(ended.stoppable).toBeUndefined();
@@ -360,6 +367,10 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
   expect((await watches.streamRange(target, "a", 1, 1, "text", 0, 11)).text).toBe("hello world");
   expect((await watches.streamRange(target, "a", 1, 1, "thinking", 0, 4)).text).toBe("wait");
   expect((await watches.streamRange(target, "a", 1, 2, "text", 0, 2)).unavailable).toBe("unknown");
+  const descending = await talks.heads(owner.user, { scope, chat: owner.chat }, {});
+  expect(descending.more).toBe(true);
+  const forward = { cursor: descending.next };
+  expect((await new Read(read, scope, forward).page(key("heads", source(scope)), forward)).unavailable).toBe("stale");
   const seen = new Set<string>();
   let cursor: string | undefined;
   do {

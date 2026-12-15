@@ -34,7 +34,7 @@ function lifecycle(event: StockTraceRecord["event"]): TraceLifecycle | undefined
 
 export async function appendStream(tx: Tx, scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits, signal?: AbortSignal): Promise<void> {
   if (charge(piece, capacity(limits), signal) < 0) throw new RangeError("stream-budget");
-  if (!matches(scope, piece) || !piece.agent || ![piece.call, piece.attempt, piece.fromSeq, piece.toSeq].every(n => Number.isSafeInteger(n) && n >= 0)
+  if (!matches(scope, piece) || !identifier(piece.agent) || ![piece.call, piece.attempt, piece.fromSeq, piece.toSeq].every(n => Number.isSafeInteger(n) && n >= 0)
     || piece.fromSeq > piece.toSeq || (piece.text === undefined && piece.thinking === undefined)) throw new Error("stream-scope");
   const name = traceKey({ scope, run: piece.run, generation: piece.generation });
   for (const field of ["text", "thinking"] as const) {
@@ -198,7 +198,7 @@ export function traceDetail(host: ReadHost, target: Target, ref: Ref, field: str
   return new Read(host, target.scope, request, 0, { run: target.run, generation: target.generation }).range(key(traceKey(target), ref.id, ref.rev, field), field, ref.rev, request.from, request.to, {
     generation: target.generation,
     ...(![target.scope.session, target.run, target.generation, ref.id, ref.rev].every(identifier) ||
-      ref.kind !== "trace" || ref.part !== undefined || ref.digest !== ref.rev || ref.space !== target.scope.path.space ||
+      ref.kind !== "trace" || ref.part !== undefined || ref.digest !== ref.rev || ref.space !== target.scope.path?.space ||
       !["event", "text", "thinking", "arguments", "result"].includes(field) ? { invalid: "forbidden" } : {}),
   });
 }

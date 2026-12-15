@@ -8,7 +8,7 @@ import { defineDocFamily, type ConversationId, type JsonObject } from "@earendil
 import type { AgentRef, JsonValue, Log, RunScope, StorePort, TraceRecord, TraceWatchFilter } from "../contract";
 import { isRecord } from "../contract/json";
 import type { StreamPiece, TrustedRunScope } from "../contract";
-import { capacity, charge, type ReadLimits } from "./read-index";
+import { capacity, charge, key, type ReadLimits } from "./read-index";
 import { appendStream, appendTraces, matches, type TraceInput } from "./trace-index";
 import type { Seat } from "./seat";
 import type { SeatOwner, Seats } from "./seats";
@@ -94,7 +94,7 @@ export const TRACE_TURN = defineDocFamily<JsonObject, null>({
   checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
 
-type PendingItem = { cost?: number; written?: () => void } & (
+type PendingItem = { binding?: string; cost?: number; written?: () => void } & (
   | { kind: "stream"; run: string; scope: TrustedRunScope; piece: StreamPiece; limits: ReadLimits }
   | { kind: "record"; record: TraceRecord; order: number; indexed?: TraceInput }
   | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number });
@@ -328,7 +328,10 @@ export class TraceRecorder {
   readonly #writable?: (scope: TrustedRunScope, seat: Seat) => boolean;
   readonly #project?: (record: TraceRecord) => TraceInput | undefined;
 
-  constructor(deps: { seats: Seats; store: StorePort; log: Log; writable?: (scope: TrustedRunScope, seat: Seat) => boolean; project?: (record: TraceRecord) => TraceInput | undefined }) {
+  constructor(deps: { seats: Seats; store: StorePort; log: Log } & (
+    | { project?: undefined; writable?: (scope: TrustedRunScope, seat: Seat) => boolean }
+    | { project(record: TraceRecord): TraceInput | undefined; writable(scope: TrustedRunScope, seat: Seat): boolean }
+  )) {
     this.#project = deps.project;
     this.#writable = deps.writable;
     this.#seats = deps.seats;
@@ -361,9 +364,10 @@ export class TraceRecorder {
   /** Records one `TraceRecord` synchronously into the seat's queue and schedules a durable commit. */
   record(record: TraceRecord): void {
     const owner = seatOwnerOf(record.scope);
-    this.#rememberOwner(record.scope.user, record.run, owner);
-    if (this.#seats.readOnly || this.#closed) return;
-    const queue = this.#queue(owner);
+    if (this.#seats.readOnly || this.#closed) {
+      this.#rememberOwner(record.scope.user, record.run, owner);
+      return;
+    }
     const recovery = this.#recovering.get(JSON.stringify([queueKey(owner), record.run]));
     if (recovery) {
       recovery.high = Math.max(record.seq, recovery.high + 1);
@@ -381,21 +385,26 @@ export class TraceRecorder {
       cost = max - Math.min(charge(record, max), charge(projection, max));
       if (cost > max) throw new RangeError("trace-budget");
     }
-    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "record",
-      record: indexed ? plain(record) : record, order: ++this.#nextOrder, indexed: indexed && { ...indexed, limits: { ...indexed.limits }, record: plain(indexed.record) }, cost });
+    const admitted = indexed && { ...indexed, limits: { ...indexed.limits }, record: plain(indexed.record) };
+    const queue = this.#queue(owner);
+    this.#rememberOwner(record.scope.user, record.run, owner);
+    queue.pending.push({ kind: "record", record: admitted ? plain(record) : record, order: ++this.#nextOrder,
+      indexed: admitted, cost, binding: admitted && key(admitted.scope),
+      written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites") });
     this.#schedule(queue);
   }
 
   /** Same queue as the run's events, with the producer identity supplied independently. */
   stream(scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits): void {
     if (this.#seats.readOnly || this.#closed || this.#seats.ended) throw new Error("trace-closed");
+    if (!this.#writable) throw new Error("trace-authority");
     if (!matches(scope, piece)) throw new Error("stream-scope");
     const max = capacity(limits);
     const cost = max - charge(piece, max);
     if (cost > max) throw new RangeError("stream-budget");
     const queue = this.#queue(seatOwnerOf(scope));
-    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "stream",
-      run: piece.run, scope, piece: plain(piece), limits: { ...limits }, cost });
+    queue.pending.push({ kind: "stream", run: piece.run, scope, binding: key(scope), piece: plain(piece),
+      limits: { ...limits }, cost, written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites") });
     this.#schedule(queue);
   }
 
@@ -863,11 +872,14 @@ export class TraceRecorder {
         noteTurn(item.scope.turn, item.run);
       }
     }
+    const verify = (item: PendingItem) => {
+      const scope = item.kind === "stream" ? item.scope : item.kind === "record" ? item.indexed?.scope : undefined;
+      if (scope && (seat.readOnly || !this.#writable?.(scope, seat) || item.binding !== key(scope))) throw new Error("trace-authority");
+    };
     try {
       await seat.harness.commit(async (tx) => {
         for (const item of batch) {
-          const scope = item.kind === "stream" ? item.scope : item.kind === "record" ? item.indexed?.scope : undefined;
-          if (scope && (seat.readOnly || this.#writable?.(scope, seat) === false)) throw new Error("trace-authority");
+          verify(item);
           if (item.kind === "stream") await appendStream(tx, item.scope, item.piece, item.limits, seat.own.abortSignal);
         }
         await appendTraces(tx, batch.flatMap(item => item.kind === "record" && item.indexed ? [item.indexed] : []), seat.own.abortSignal);
@@ -932,12 +944,7 @@ export class TraceRecorder {
           if (turnDoc.runs === undefined) turnDoc.runs = [];
           for (const run of runs) if (!turnDoc.runs.includes(run)) turnDoc.runs.push(run);
         }
-        if (this.#writable) {
-          for (const item of batch) {
-            const scope = item.kind === "stream" ? item.scope : item.kind === "record" ? item.indexed?.scope : undefined;
-            if (scope && !this.#writable(scope, seat)) throw new Error("trace-authority");
-          }
-        }
+        for (const item of batch) verify(item);
       }, seat.own);
     } catch (error) {
       this.#seats.activity?.uncertain(queue.owner.user);

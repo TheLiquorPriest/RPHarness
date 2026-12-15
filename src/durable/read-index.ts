@@ -33,7 +33,7 @@ export function digest(value: unknown): string {
 }
 
 export function source(scope: TrustedScope): string {
-  const { space, branch, epoch, reality, scene, input, turn, attempt, take } = scope.path;
+  const { space, branch, epoch, reality, scene, input, turn, attempt, take } = scope.path ?? {};
   return digest([scope.host, scope.user, scope.chat, space, branch, epoch, reality, scene, input, turn, attempt, take]);
 }
 
@@ -270,12 +270,13 @@ export class Read {
   } = {}): Promise<Page<T, P>> {
     const { scope, host } = this;
     const base = {
-      scope: scope.path, generation: options.generation ?? scope.generation, epoch: scope.path.epoch,
+      scope: scope.path, generation: options.generation ?? scope.generation, epoch: scope.path?.epoch,
       asOf: "", oldest: null, high: null, through: null, items: [] as T[], gaps: [] as Page<T, P>["gaps"],
       ...(options.run ? { run: options.run } : {}),
     };
     const fail = (unavailable: Unavailable): Page<T, P> => ({ ...base, more: false, unavailable });
     if (options.invalid) return Promise.resolve(fail(options.invalid));
+    if (!trusted(scope)) return Promise.resolve(fail("forbidden"));
     const limit = Math.min(host.limits(scope).rows, request.limit ?? host.limits(scope).rows);
     if (!Number.isSafeInteger(limit) || limit <= 0 || (request.seqs?.length ?? 0) > host.limits(scope).scan) return Promise.resolve(fail("overloaded"));
     const { cursor, signal, ...rest } = request;
@@ -315,7 +316,8 @@ export class Read {
       // Charge the largest envelope once. AES-GCM has fixed overhead, and
       // positions never exceed the maximum slot length for numeric pages.
       through = root.last;
-      const overhead = size(result(true)) - size(convert(root.last)) - result(true).next!.length;
+      const envelope = result(true);
+      const overhead = size(envelope) - size(convert(root.last)) - envelope.next!.length;
       const tokenBytes = size({ root, pos: "" }) + 28;
       through = undefined;
       const excluded = (lo: string | undefined, hi: string) =>
@@ -383,7 +385,7 @@ export class Read {
 
   range(id: string, field: string, revision: string | undefined, from: number, to: number, extra: { generation?: string; invalid?: Unavailable } = {}): Promise<ReadRange> {
     const { host, scope, budget } = this;
-    const base = { generation: extra.generation ?? scope.generation, scope: scope.path, epoch: scope.path.epoch, revision: revision ?? "", field, from, to: from };
+    const base = { generation: extra.generation ?? scope.generation, scope: scope.path, epoch: scope.path?.epoch, revision: revision ?? "", field, from, to: from };
     const fail = (unavailable: Unavailable): ReadRange => ({ ...base, missing: [], unavailable });
     if (extra.invalid) return Promise.resolve(fail(extra.invalid));
     if (![from, to].every(n => Number.isSafeInteger(n) && n >= 0) || to < from) return Promise.resolve(fail("unavailable"));

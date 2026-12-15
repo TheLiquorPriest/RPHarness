@@ -951,7 +951,6 @@ export class Seats {
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, undefined, false),
         ...this.#questionsOf(owner),
-        ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
         recovery: this.recovery?.(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
@@ -969,6 +968,7 @@ export class Seats {
           if (owner.chat !== undefined) this.#log.warn("pi durable reported a failure in a chat's seat in memory.", { chat: owner.chat, session: owner.session, kind: report.kind, error });
           else this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error });
         },
+        ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
       });
       open = opening;
       this.#memory.set(key, open);
@@ -1067,7 +1067,6 @@ export class Seats {
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, file, readOnly),
         ...this.#questionsOf(owner),
-        ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
         recovery: this.recovery?.(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
@@ -1114,6 +1113,7 @@ export class Seats {
             this.#drop(file, opening);
           }
         },
+        ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
       }))).then(async (seat) => {
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
         const chat = owner.chat;

@@ -127,6 +127,25 @@ describe("beforeTurn", () => {
     await harness.close(context);
   });
 
+  test("a timed sleep is never a take-up, even with a matching signal", async () => {
+    const registry = createRegistry();
+    registry.install(defineExtension({ name: "deadline", hooks: [hook(GenerationTask, {
+      beforeTurn: (_turn, api) => ({ sleep: { until: api.now() + 60_000, signals: [Go.key("go")] } }),
+    })] }));
+    const { harness, root, requests } = await chat(registry);
+    try {
+      const submitted = await root.submit({ type: "input", content: "fixture" }, context);
+      await settle();
+      const task = (await harness.snapshot(LiveDoc, root.id, context))!.run!.taskId;
+      const result = await harness.commit(tx => reconcileGeneration(tx,
+        { kind: "generation", task, conversation: root.id }, submitted.id, Go.name, "go",
+        () => "owned", () => tx.signal(task, Go, "go", {})), context);
+      expect(result).toBe("pending");
+      expect((await harness.getTask(task, context))?.state.status).toBe("sleeping");
+      expect(requests).toHaveLength(0);
+    } finally { await harness.close(context); }
+  });
+
   test("asks its gates again at the Harness's next open, so the gates installed then decide", async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-turn-gate-"));
     try {

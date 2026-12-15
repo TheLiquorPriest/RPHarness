@@ -50,6 +50,10 @@ test("shutdown sees all seats of an authenticated user, durable receipts, concur
   await expect(refused.hold(OWNER, SETTINGS)).rejects.toThrow("fixture");
   expect(activity.snapshot(scope).state).toBe("idle");
   const seats = new Seats(undefined, LOG, SETTINGS, undefined, { activity });
+  seats.recovery = () => { throw new Error("fixture"); };
+  await expect(seats.hold(OWNER, SETTINGS)).rejects.toThrow("fixture");
+  expect(activity.snapshot(scope).state).toBe("idle");
+  seats.recovery = undefined;
   const opening = seats.hold(OWNER, SETTINGS);
   expect(activity.snapshot(scope).state).toBe("unknown");
   const a = await opening;

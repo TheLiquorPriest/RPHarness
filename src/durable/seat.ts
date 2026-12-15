@@ -545,7 +545,9 @@ export class Seat {
   #recovery?: Recovery;
   #authority(key: RecoveryKey): ReturnType<Recovery["check"]> {
     if (this.#readOnly || this.#closing || this.own.abortSignal?.aborted) return "unknown";
-    return this.#recovery?.check(key) ?? "owned";
+    if (!this.#recovery) return "owned";
+    try { return this.#recovery.check(key) ?? "unknown"; }
+    catch { return "unknown"; }
   }
   #reportRecovery(key: RecoveryKey, result: RecoveryResult) {
     if (result === "unknown") this.activity?.uncertain();
@@ -4100,11 +4102,12 @@ export class Seat {
               const runKey = live?.run?.inputs[0];
               const task = api.taskId;
               const loop = this.#loops.get(conversation);
-              const taken = loop && runKey !== undefined && live?.run?.taskId === task && this.#owns(loop, runKey);
-              const rearm = new Rearm();
-              const allowed = taken && this.#permission({ task, conversation, kind: "generation" }, loop, runKey,
-                rearm, () => this.#takeUp(loop, runKey, task, rearm));
-              if (allowed !== "owned") {
+              const guard = () => {
+                const taken = loop && runKey !== undefined && live?.run?.taskId === task && this.#owns(loop, runKey);
+                const rearm = new Rearm();
+                const allowed = taken && this.#permission({ task, conversation, kind: "generation" }, loop, runKey,
+                  rearm, () => this.#takeUp(loop, runKey, task, rearm));
+                if (allowed === "owned") return;
                 const signal = allowed === "held" ? HOLD : TAKEN_UP;
                 const gate = `${this.#openId}:${conversation}:${++this.#holds}`;
                 if (runKey !== undefined && live?.run?.taskId === task) {
@@ -4117,11 +4120,15 @@ export class Seat {
                   for (const listener of [...this.#unclaimedListeners]) queueMicrotask(() => outsideCall(() => listener(conversation, runKey)));
                 }
                 return { sleep: { signals: [signal.key(gate)] } };
-              }
+              };
+              const sleep = guard();
+              if (sleep) return sleep;
               this.#arms.delete(conversation);
               this.#parks.delete(conversation);
-              this.#unheld(conversation);
-              if (turn.poll === true) return undefined;
+              if (turn.poll === true) {
+                this.#unheld(conversation);
+                return undefined;
+              }
               // Held at the child's concurrency gate (`limits.turn.agentsAtOnce` / `limits.chat.agentsAtOnce`): parks on `PLACE` until a place is granted.
               const place = loop?.placeAt?.();
               if (place !== undefined) {
@@ -4136,7 +4143,12 @@ export class Seat {
               }
               // The runner's steps before the request, and what they put in place written to the record: the gate waits for Pi to place it, and passes when asked again.
               const wrote = loop !== undefined ? await awaitWithContext(loop.gate(), hookContext) : false;
-              return wrote ? { sleep: { until: api.now() } } : undefined;
+              if (wrote) return { sleep: { until: api.now() } };
+              // The runner can have yielded to a newly held owner during gate().
+              const late = guard();
+              if (late) return late;
+              this.#unheld(conversation);
+              return undefined;
             },
             deferredPolicy: async (_info, api) => this.#loops.get(api.conversationId)?.deferredPolicy(),
             onDeferredFallback: async ({ waitedMs, reason }, api) => this.#loops.get(api.conversationId)?.deferredFallback({ waitedMs, reason }),

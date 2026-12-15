@@ -9,6 +9,7 @@ import type {
 import { commandDigest, digest, named, reference, same, sameScope } from "../../harness/authority";
 import { journal, type Operation, participant } from "./authority-fences";
 import { receiptKeys } from "./authority-receipts";
+import { attachWork, type WorkRequest } from "./authority-work";
 import {
   check, databases, destination, type FolderAuthorityOptions, type FolderController, type FolderEnrollment,
   type FolderGrant, type Pin, snapshot, storeFor,
@@ -28,7 +29,7 @@ function within(request: WorkLimits, maximum: WorkLimits) {
     });
 }
 
-type Request = Operation & { enrollment?: FolderEnrollment };
+type Request = Operation & { enrollment?: FolderEnrollment; workEdge?: WorkRequest };
 type Registration = { proof: string; revoked: boolean; generation: string; retired: string[] };
 
 // Private to the two construction sites. Neither the controller nor the
@@ -362,6 +363,16 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
   const { permission, asked, settled } = host.approvals!;
   host.approvals = { permission, asked, settled };
   attachPorts(host, site, appender, operation, records, () => context.getStore());
+  attachWork(controller, {
+    host, site, records, options, admitted, execute, open, operation,
+    async registered(input, proof, store) {
+      const key = "authority/grants/" + digest([store, input.grant]);
+      const entry = await records.read<Registration>(input.user, key);
+      check(entry);
+      return !entry.revoked && entry.proof === proof && entry.generation === input.generation && !revoked.has(proof);
+    },
+    valid: proof => open() && !revoked.has(proof),
+  });
   options.connect(controller);
 }
 
@@ -387,16 +398,21 @@ function attachPorts(host: FolderHost, site: Site, appender: Appender, operation
     async resolve(scope, refs, recipient) {
       try {
         const ctx = operation(scope);
-        check(ctx.use.kind !== "recover" && refs.length <= ctx.facts.limits.scan && recipient === ctx.facts.actor && await ctx.refresh());
+        check(ctx.use.kind !== "recover" && refs.length <= ctx.facts.limits.scan && await ctx.refresh());
+        if (ctx.workEdge) check(ctx.workEdge.permitted && ctx.workEdge.kind === "material" &&
+          ctx.workEdge.recipient === recipient && same(ctx.workEdge.refs, refs));
+        else check(recipient === ctx.facts.actor);
         const sources = refs.map(ref => ctx.materials.find(m => same(m.source, ref)));
         if (sources.some(m => !m)) return { status: "missing" };
+        if (ctx.workEdge) ctx.workEdge.resolved = true;
         return { status: "resolved", sources: structuredClone(sources.map(m => m!)) };
       } catch { return { status: "forbidden" }; }
     },
     async validate(scope, basis) {
       try {
         const ctx = operation(scope);
-        check(ctx.use.kind !== "recover" && await ctx.refresh() && same(basis, ctx.facts.basis) && sameScope(scope, ctx.facts.scope));
+        check(ctx.use.kind !== "recover" && (!ctx.workEdge || ctx.workEdge.permitted && ctx.workEdge.kind === "basis") &&
+          await ctx.refresh() && same(basis, ctx.facts.basis) && sameScope(scope, ctx.facts.scope));
         return { status: "current" };
       } catch { return { status: "forbidden", cause: "forbidden" }; }
     },
@@ -410,6 +426,12 @@ function attachPorts(host: FolderHost, site: Site, appender: Appender, operation
     async authorize(scope, edge, action, limits) {
       try {
         const ctx = operation(scope);
+        if (ctx.workEdge) {
+          const pin = ctx.workEdge;
+          check(pin.permitted && pin.kind === "authorize" && pin.action === action && same(pin.edge, edge) &&
+            within(limits, pin.limits) && await ctx.refresh());
+          return { allowed: true, grant: structuredClone(pin.grant), limits: structuredClone(limits) };
+        }
         const grant = ctx.enrollment?.delegation;
         check(grant && await ctx.refresh() && ctx.use.kind === "work" && ctx.use.action === action &&
           ctx.use.target.id === edge.target && same(edge.origin, ctx.facts.origin) && same(edge.basis, ctx.facts.basis) &&
@@ -421,6 +443,11 @@ function attachPorts(host: FolderHost, site: Site, appender: Appender, operation
     async resolveRecipient(scope, ref) {
       try {
         const ctx = operation(scope);
+        if (ctx.workEdge) {
+          const pin = ctx.workEdge;
+          check(pin.permitted && pin.kind === "recipient" && pin.recipient === ref && named(pin.generation) && await ctx.refresh());
+          return { resolved: true, recipient: ref, generation: pin.generation, agent: structuredClone(pin.agent) };
+        }
         const grant = ctx.enrollment?.delegation;
         check(ctx.use.kind === "work" && grant && await ctx.refresh());
         if (ref === ctx.facts.actor) {

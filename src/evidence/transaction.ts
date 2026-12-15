@@ -67,9 +67,12 @@ export async function requestGeneration(tx: Tx, conversation: ConversationId) {
 // Only a separately authenticated child can be both recipient and principal.
 // The returned guard belongs to this one packet and its held writer.
 export interface DeliveryHost extends EvidenceHost {
+  // Resolve the independent member outside Pi. The writer uses the
+  // resulting registration only under this operation's held authority.
+  prepareChild?(generation?: { conversation: number; task: number }): Promise<string>;
   placement?(tx: Tx, budget: Budget, conversation: ConversationId,
     generation: Awaited<ReturnType<typeof requestGeneration>>): Promise<string | undefined>;
-  child?(work: WorkRef, row: Delivery, claim: RequestClaim, budget: Budget, tx?: Tx): Promise<() => boolean>;
+  child?(work: WorkRef, row: Delivery, claim: RequestClaim, read: Read, tx?: Tx): Promise<() => boolean>;
 }
 
 // Only the immutable status row belongs to an event. The rolling delivery
@@ -94,7 +97,7 @@ export async function packetOf(read: Read, host: DeliveryHost, scope: TrustedSco
   read.budget.consume(packet);
   if (row.recipient !== scope.principal) return { packet };
   check(host.child && claim.placement, "forbidden");
-  const current = await host.child(event.work, row, claim, read.budget, tx);
+  const current = await host.child(event.work, row, claim, read, tx);
   check(current(), "forbidden");
   return { packet, current };
 }

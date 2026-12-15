@@ -38,8 +38,8 @@ type Stage =
 
 export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker, child?: ChildPin) => Hooks;
 
-type Active = { binding: Binding; seat: Seat; service: Service };
-type Proofs = Pick<DeliveryHost, "placement" | "child" | "allows" | "current" | "lineage" | "confirms" | "decide">;
+type Active = { binding: Binding; seat: Seat; service: Service; prepareChild?: DeliveryHost["prepareChild"] };
+type Proofs = Pick<DeliveryHost, "prepareChild" | "placement" | "child" | "allows" | "current" | "lineage" | "confirms" | "decide">;
 type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
   // The owning coordinator must attest an exact durable negative. An empty
   // checks list or a failed peer call is never proof of refusal.
@@ -58,7 +58,7 @@ export interface EvidenceProducer {
   effect<T>(scope: TrustedRunScope, use: Effect, run: () => Promise<T>): Promise<T>;
   recovery<T>(source: { caller: Caller; task: TaskId } | { scope: TrustedRunScope; op: string; index: number },
     run: (scope: TrustedRunScope, use: Recovery) => Promise<T>): Promise<T>;
-  proofs(binding: Binding, seat: Seat): Proofs;
+  proofs(binding: Binding, seat: Seat, launch?: ChildPin): Proofs;
   tools(binding: Binding, seat: Seat): Tools;
   // For a separately held Talk or window, prove ownership of this exact loop.
   owns?(binding: Binding, caller: Caller, loop: WorkMaker, seat: Seat): boolean | Promise<boolean>;
@@ -93,13 +93,13 @@ export function createStockEvidence(deps: {
   const { env, producer, seats } = deps;
 
   async function bound<T>(scope: TrustedScope, use: Recording | Effect | Recovery,
-    run: (active: Active) => Promise<T>, signal?: AbortSignal) {
+    run: (active: Active) => Promise<T>, signal?: AbortSignal, launch?: ChildPin) {
     return withAuthority(env, scope, use, async binding => {
       const { lease } = binding;
       const held = await binding.hold(seats, await deps.settings(lease.scope), signal);
       const { seat } = held;
       const current = (s: TrustedScope) => binding.current() && sameScope(s, lease.scope) && !seat.closing;
-      const proofs = producer.proofs(binding, seat);
+      const proofs = producer.proofs(binding, seat, launch);
       const service = createEvidence({
         port: env.evidence!, cursorKey: lease.cursorKey, now: () => env.clock.now(),
         limits: () => lease.limits, store: () => lease.store,
@@ -109,8 +109,9 @@ export function createStockEvidence(deps: {
           return { seat, release() {}, async letGo() {}, close: async () => { throw new Error("forbidden"); } };
         },
         custody: producer.custody?.(lease),
+        prepareChild: proofs.prepareChild,
         placement: proofs.placement,
-        child: proofs.child,
+        child: lease.agent?.parent && env.evidence?.connectOutbox ? proofs.child : undefined,
         allows(s, access) {
           if (!current(s)) return false;
           if (use.kind === "recover" && (access.action !== "recover" || access.op !== use.op)) return false;
@@ -137,7 +138,7 @@ export function createStockEvidence(deps: {
           check(current(s), "forbidden");
         },
       });
-      const result = await run({ binding, seat, service });
+      const result = await run({ binding, seat, service, prepareChild: proofs.prepareChild });
       check(current(scope), "forbidden");
       return result;
     });
@@ -261,7 +262,7 @@ export function createStockEvidence(deps: {
             lease.run === caller.run && lease.actor === caller.agent.id && scope.user === user && scope.turn === turn &&
             scope.session === session && scope.chat === chat && owned && a.binding.current(), "forbidden");
           return run(a, identity);
-        })));
+        }, undefined, stage.kind === "request" ? child : undefined)));
       }
 
       const cancel = (task: TaskId) => captured(() => recoverTask(caller, task));

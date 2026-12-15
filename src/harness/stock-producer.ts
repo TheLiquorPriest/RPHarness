@@ -7,7 +7,7 @@ import type { ProducerCall, ProducerPart } from "../contract/producer";
 import { get, key as indexKey, source } from "../durable/read-index";
 import { attempts, decode, digest as workDigest } from "../work/records";
 import { ownedInput } from "../work/pi";
-import { bounded, check, key, type Budget } from "../evidence/storage";
+import { bounded, check, effect, key, type Budget } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
 import type { ProtectedCall } from "../evidence/tools";
 import { refsOf, requestGeneration } from "../evidence/transaction";
@@ -135,7 +135,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       return await seat.find(name, seat.own) === caller.conversation &&
         await get(seat, indexKey("talk-admission", source(scope), run)) === lease.checkpoint && current();
     },
-    async authenticate({ binding, seat, service }, caller, stage) {
+    async authenticate({ binding, seat, service, prepareChild }, caller, stage) {
       const { lease } = binding;
       const work = assignment(lease);
       const record = request(lease);
@@ -143,7 +143,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       check(record.session === caller.session && record.role === caller.role &&
         (work.conversation === String(conversation) || !work.conversation && work.talk === lease.scope.session &&
           lease.use.kind === "evidence" && lease.use.target.kind === "talk"), "forbidden");
-      return seat.harness.commit(async tx => {
+      const identity = await seat.harness.commit(async tx => {
         const generation = await requestGeneration(tx, conversation);
         if (stage.kind === "tool") {
           const { api } = stage.call.ctx.pi!;
@@ -156,9 +156,20 @@ export function stockProducer(env: Environment, closing: () => boolean,
           const op = task.memos?.["rph.effect.op"];
           if (named(op)) await destination?.(binding, seat).inspect?.(tx, service.transaction(lease.scope, tx), op);
         }
+        let sponsored = false;
+        if (outbox && stage.kind === "request" && lease.agent?.parent && lease.actor === lease.scope.principal) {
+          const row = await tx.submission(generation.input);
+          sponsored = row?.type === "input" && !!row.requestId && await ownedInput(tx, conversation, row.requestId, generation.input);
+        }
         check(binding.current(), "forbidden");
-        return key(custody(lease), record, conversation, generation.task, generation.input);
+        return { stamp: key(custody(lease), record, conversation, generation.task, generation.input), sponsored,
+          task: generation.task };
       }, seat.own);
+      // Launch predates the saved notification. Only sponsored input can
+      // require an executor registration before the child starts running.
+      if (!identity.sponsored) return identity.stamp;
+      check(prepareChild, "forbidden");
+      return key(identity.stamp, await prepareChild({ conversation, task: identity.task }));
     },
     effect(scope, use, run) {
       check(port?.effect && ready(), "forbidden");
@@ -199,7 +210,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         return structuredClone(lease.use.target);
       });
     },
-    proofs(binding, seat) {
+    proofs(binding, seat, launch) {
       const local = destination?.(binding, seat);
       const { lease } = binding;
       const { use, origin, scope, actor, basis } = lease;
@@ -221,13 +232,34 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const installed = () => live() && env.work === workPort && workPort?.assignments === assignments &&
         assignments?.member === member && authority.seat === observe && env.evidence?.connectOutbox === outbox;
 
-      async function enrollment(budget: Budget, conversation: number) {
-        check(installed() && member && assignments, "forbidden");
-        budget.visit();
+      // A binding lives for a single operation. Resolve external membership
+      // before entering Pi and keep its issuer live through the writer.
+      let prepared: AssignmentMember | undefined;
+      let owner: ReturnType<NonNullable<typeof observe>>;
+      let generationOwned: (() => boolean) | undefined;
+      async function prepareChild(generation?: { conversation: number; task: number }) {
+        check(outbox && lease.agent?.parent && lease.agent.id === actor && actor === scope.principal && use.kind === "evidence" &&
+          (generation ? record && (record.role === "task" || record.role === "sub") :
+            use.action === "publish" || use.action === "coverage") &&
+          installed() && assignments && member && observe, "forbidden");
         const result = await member.call(assignments, actor);
-        check(result && installed(), "forbidden");
-        budget.consume(result);
-        const route = structuredClone(result);
+        check(installed() && result, "forbidden");
+        bounded(result, lease.limits.bytes);
+        check(!prepared || same(prepared, result), "forbidden");
+        prepared = structuredClone(result);
+        owner = observe.call(authority, { user: scope.user, chat: scope.chat, session: lease.root });
+        if (generation) {
+          generationOwned = () => owner?.check({ kind: "generation", ...generation }) === "owned";
+          check(generationOwned(), "forbidden");
+        }
+        return key(prepared);
+      }
+
+      function enrollment(budget: Budget, conversation: number) {
+        budget.visit();
+        const route = prepared;
+        check(route && installed(), "forbidden");
+        budget.consume(route);
         const { parent, supervisor, scope: executor, expires } = route;
         const { agent, run } = lease;
         const target = { ...supervisor, session: executor.session, principal: actor, grant: executor.grant };
@@ -248,8 +280,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         return route;
       }
 
-      const launch = (role: string, session: string, task: number, input: number) =>
-        key("launch", custody(lease), role, session, task, input);
+      const initial = (pin: unknown, task: number, input: number) => key("launch", pin, task, input);
 
       async function savedMember(route: AssignmentMember, budget: Budget, tx?: Tx) {
         budget.visit();
@@ -267,17 +298,33 @@ export function stockProducer(env: Environment, closing: () => boolean,
       }
 
       return {
+        prepareChild,
         async placement(tx, budget, conversation, { task, input }) {
           if (!outbox || !lease.agent?.parent || !record || record.role !== "task" && record.role !== "sub") return;
           budget.visit();
           const placed = await tx.submission(input);
-          if (placed?.type !== "input" || placed.status !== "placed" || placed.conversationId !== conversation) return;
-          if (!placed.notify) return launch(record.role, record.session, task, input);
+          if (placed?.status !== "placed" || placed.conversationId !== conversation || !placed.notify) return;
           budget.visit();
           const reporter = await tx.task(placed.notify.taskId);
           if (!reporter || reporter.abortRequested) return;
-          if (reporter.kind !== "rph.work") return launch(record.role, record.session, task, input);
-          check(placed.requestId && reporter.state.status !== "terminal" &&
+          if (placed.type === "continue" && reporter.kind === "pi.tool") {
+            if (!launch?.kept) return;
+            const tool = reporter.input as ToolTaskInput;
+            const call = launch.role === "task" ? "task" : "delegate";
+            const index = /^helper:(0|[1-9]\d*)$/.exec(placed.notify.key)?.[1];
+            budget.visit();
+            const saved = await seat.workMember(tx, launch.parent as ConversationId, actor);
+            budget.consume(saved?.child ?? null);
+            check(installed() && saved?.child && same(saved.child, launch) && launch.custody === custody(lease) &&
+              reporter.state.status !== "terminal" && reporter.state.status !== "completing" &&
+              launch.conversation === conversation && launch.role === record.role && launch.session === record.session &&
+              reporter.conversationId === launch.parent && placed.notify.taskId === launch.task &&
+              (tool.kind === "model" ? tool.callId : tool.call.id) === launch.call && index !== undefined &&
+              placed.requestId === [call, launch.task, launch.call, index].join(":"), "forbidden");
+            return initial(launch, task, input);
+          }
+          if (reporter.kind !== "rph.work") return;
+          check(placed.type === "input" && placed.requestId && reporter.state.status !== "terminal" &&
             reporter.state.status !== "completing", "forbidden");
           budget.visit();
           const row = await tx.doc(attempts.token, workDigest([placed.requestId]), null);
@@ -285,11 +332,12 @@ export function stockProducer(env: Environment, closing: () => boolean,
           budget.consume(row.data);
           const attempt = decode<ExecutorScope>(row.data);
           const { executor, submission, work, ...subject } = attempt;
-          const route = await enrollment(budget, conversation);
+          const route = enrollment(budget, conversation);
           const saved = await savedMember(route, budget, tx);
           budget.visit(2);
           const reporterInput = { assignment: work.assignment, key: placed.notify.key, alarm: false };
-          check(saved.operation === record.role && same(reporter.input, reporterInput) &&
+          check((launch ? !!saved.child && same(saved.child, launch) : saved.child === undefined) &&
+            saved.operation === record.role && same(reporter.input, reporterInput) &&
             await ownedInput(tx, conversation, placed.requestId, input) && seat.workTeams?.accepts(conversation, input, task) &&
             executor === actor && submission === placed.requestId && sameScope(subject, route.scope) &&
             work.session === record.session && record.session === route.scope.session && work.conversation === String(conversation) &&
@@ -298,38 +346,45 @@ export function stockProducer(env: Environment, closing: () => boolean,
             route.expires > env.clock.now() && installed(), "forbidden");
           return key(custody(lease), route, saved.identity, task, input);
         },
-        async child(origin, delivery, { conversation, task, input, placement }, budget, tx) {
+        async child(origin, delivery, { conversation, task, input, placement }, read, tx) {
+          const { budget } = read;
           // A child has three separate identities: the sponsoring run, its
           // saved executor route and its own independently issued producer.
           const work = assignment(lease);
-          const { agent, run, root } = lease;
+          const { agent, run } = lease;
           const { user, chat, session, turn } = scope;
           check(installed() && member && assignments && observe && agent && named(agent.parent) && agent.parent !== actor &&
             actor === scope.principal && actor === delivery.recipient && same(origin, work) && !work.talk &&
             work.conversation === delivery.conversation && work.conversation === String(conversation), "forbidden");
-          const owner = observe.call(authority, { user, chat, session: root });
-          const owned = () => installed() && owner?.check({ kind: "generation", conversation, task }) === "owned";
+          if (!tx) await prepareChild();
+          const held = owner;
+          const owned = () => installed() && held?.check({ kind: "generation", conversation, task }) === "owned";
           check(owned(), "forbidden");
-          const route = await enrollment(budget, conversation);
+          const route = enrollment(budget, conversation);
           const { parent, supervisor, scope: executor, expires } = route;
           const current = () => owned() && env.clock.now() < expires;
           check(current(), "forbidden");
           const { identity, operation, caller, child } = await savedMember(route, budget, tx);
-          const initial = placement === launch(operation, executor.session, task, input);
-          if (!initial) check(placement === key(custody(lease), route, identity, task, input), "forbidden");
-          // The initial launch precedes any sponsored placement. It must have
-          // the Team's independently bound launch pin on the original parent.
-          if (initial || child !== undefined) check(same(supervisor.path, scope.path) &&
-            child && typeof child === "object" && !Array.isArray(child) && child.call === caller.call &&
-            child.parent === parent && child.conversation === conversation && child.run === run && child.role === operation &&
-            child.kept === true && child.fork === !!identity.fork && child.session === executor.session && same(child.agent, agent) &&
-            same(child.scope, { user, chat, session, turn }) && child.custody === custody(lease) &&
-            Number.isSafeInteger(child.task) && Number(child.task) > 0 && Number.isSafeInteger(child.slot) &&
-            Number(child.slot) >= 0, "forbidden");
+          if (!child || placement !== initial(child, task, input)) {
+            check(placement === key(custody(lease), route, identity, task, input), "forbidden");
+          }
+          if (child !== undefined) {
+            check(child && typeof child === "object" && !Array.isArray(child) && child.call === caller.call &&
+              child.parent === parent && child.conversation === conversation && child.run === run && child.role === operation &&
+              child.kept === true && child.fork === !!identity.fork && child.session === executor.session && same(child.agent, agent) &&
+              same(child.scope, { user, chat, session, turn }) && child.custody === custody(lease) &&
+              Number.isSafeInteger(child.task) && Number(child.task) > 0 && Number.isSafeInteger(child.slot) &&
+              Number(child.slot) >= 0, "forbidden");
+            // Only the actual parent invocation can supply the omitted
+            // attempt on a supervisor root. No other path or grant may move.
+            const row = await read<{ invocation: string }>(effect, key(lease.store, "invocation", parent, child.task));
+            check(row?.invocation === key({ ...supervisor, path: scope.path }, parent, child.task), "forbidden");
+          }
           return current;
         },
         allows(_, access) {
-          if (!live()) return false;
+          if (!live() || (prepared && (!installed() || prepared.expires <= env.clock.now())) ||
+            (generationOwned && !generationOwned())) return false;
           if (use.kind === "recover") return access.action === "recover" && access.op === use.op;
           if (use.kind === "effect") return access.action === "recover" ? access.op === use.intent.op :
             access.action === "effect" || access.action === "receipt" ? same(access.intent, use.intent) :

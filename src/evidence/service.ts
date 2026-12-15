@@ -103,9 +103,9 @@ export function createEvidence(host: DeliveryHost) {
           if (!permitted() || item.recipient !== recipient || request !== undefined && item.request !== request) return null;
           if (host.custody && recipient === scope.principal) {
             const claim = await claimOf(read, host, scope, work, item);
-            if (claim.placement) {
-              check(host.child, "forbidden");
-              const current = await host.child(work, item, claim, read.budget);
+            if (host.child || claim.placement) {
+              check(host.child && claim.placement, "forbidden");
+              const current = await host.child(work, item, claim, read);
               check(current(), "forbidden");
               custody.push(current);
             }
@@ -269,6 +269,8 @@ export function createEvidence(host: DeliveryHost) {
       const reply = await host.port.publish(scope, structuredClone(event));
       bounded(reply, limits(scope).bytes);
       const ack = structuredClone(reply);
+      check(allowed(), "forbidden");
+      if (verified?.current) await host.prepareChild?.();
       check(allowed(), "forbidden");
       await seat.harness.commit(async tx => {
         check(allowed(), "forbidden");

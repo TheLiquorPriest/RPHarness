@@ -7,6 +7,9 @@ import { type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, type ConversationId, type JsonObject } from "@earendil-works/pi-durable";
 import type { AgentRef, JsonValue, Log, RunScope, StorePort, TraceRecord, TraceWatchFilter } from "../contract";
 import { isRecord } from "../contract/json";
+import type { StreamPiece, TrustedRunScope } from "../contract";
+import type { ReadLimits } from "./read-index";
+import { appendStream, appendTraces, type TraceInput } from "./trace-index";
 import type { Seat } from "./seat";
 import type { SeatOwner, Seats } from "./seats";
 
@@ -90,7 +93,8 @@ export const TRACE_TURN = defineDocFamily<JsonObject, null>({
 });
 
 type PendingItem =
-  | { kind: "record"; record: TraceRecord; order: number }
+  | { kind: "stream"; run: string; scope: TrustedRunScope; piece: StreamPiece; limits: ReadLimits }
+  | { kind: "record"; record: TraceRecord; order: number; indexed?: TraceInput }
   | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number };
 
 interface SeatQueue {
@@ -311,7 +315,10 @@ export class TraceRecorder {
   #nextOrder = 0;
   #closed = false;
 
-  constructor(deps: { seats: Seats; store: StorePort; log: Log }) {
+  readonly #project?: (record: TraceRecord) => TraceInput | undefined;
+
+  constructor(deps: { seats: Seats; store: StorePort; log: Log; project?: (record: TraceRecord) => TraceInput | undefined }) {
+    this.#project = deps.project;
     this.#seats = deps.seats;
     this.#store = deps.store;
     this.#log = deps.log;
@@ -323,7 +330,15 @@ export class TraceRecorder {
     this.#rememberOwner(record.scope.user, record.run, owner);
     if (this.#seats.readOnly || this.#closed) return;
     const queue = this.#queue(owner);
-    queue.pending.push({ kind: "record", record, order: ++this.#nextOrder });
+    queue.pending.push({ kind: "record", record, order: ++this.#nextOrder, indexed: this.#project?.(record) });
+    this.#schedule(queue);
+  }
+
+  /** Same queue as the run's events, with the producer identity supplied independently. */
+  stream(scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits): void {
+    if (this.#seats.readOnly || this.#closed || this.#seats.ended) throw new Error("trace-closed");
+    const queue = this.#queue(seatOwnerOf(scope));
+    queue.pending.push({ kind: "stream", run: piece.run, scope, piece, limits });
     this.#schedule(queue);
   }
 
@@ -727,6 +742,7 @@ export class TraceRecorder {
       set.add(run);
     };
     for (const item of batch) {
+      if (item.kind === "stream") continue;
       if (item.kind === "record") {
         const { record, order } = item;
         let group = byRun.get(record.run);
@@ -757,6 +773,10 @@ export class TraceRecorder {
     }
     try {
       await seat.harness.commit(async (tx) => {
+        for (const item of batch) {
+          if (item.kind === "stream") await appendStream(tx, item.scope, item.piece, item.limits);
+        }
+        await appendTraces(tx, batch.flatMap(item => item.kind === "record" && item.indexed ? [item.indexed] : []));
         for (const [run, group] of byRun) {
           const doc = (await tx.doc(TRACE_RUN, run, null)) as unknown as StoredRunTrace;
           doc.v = 1;

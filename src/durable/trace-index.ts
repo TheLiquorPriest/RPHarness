@@ -1,0 +1,175 @@
+// §5.3. Project authenticated records in the Pi Durable trace commit. The .21
+// chunk and inline representations have no generation proof of their own.
+import type { Tx } from "@earendil-works/pi-durable";
+import type {
+  Ref, RunHead, StockTraceRecord, StreamPiece, Target, TraceLifecycle, TraceSummary,
+  TrustedRunScope, WatchesApi,
+} from "../contract";
+import { current, digest, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, size, source, updateTree, writeField } from "./read-index";
+import { noteRun } from "./talk-index";
+
+function runKey(scope: TrustedRunScope, run: string): string {
+  return key("runs", source(scope), scope.session, scope.turn, run);
+}
+function traceKey(target: Target): string {
+  return key("trace", runKey(target.scope, target.run), target.generation);
+}
+function matches(scope: TrustedRunScope, record: StockTraceRecord | StreamPiece): boolean {
+  return !!record.run && !!scope.session && scope.session === record.scope.session && scope.turn === record.scope.turn
+    && scope.user === record.scope.user && scope.chat === record.scope.chat && !!scope.generation
+    && scope.generation === record.generation && source(scope) === source({ ...scope, path: record.path });
+}
+
+function lifecycle(event: StockTraceRecord["event"]): TraceLifecycle | undefined {
+  switch (event.kind) {
+    case "run_started": return { kind: event.kind, run: event.run };
+    case "resumed": return "run" in event
+      ? { kind: event.kind, run: event.run, after: event.after, previousRun: event.previousRun }
+      : { kind: event.kind, call: event.call };
+    case "paused": return { kind: event.kind, call: event.call };
+    case "agent_ended": return { kind: event.kind, status: event.status };
+    case "run_ended": return { kind: event.kind, status: event.outcome.status, released: event.outcome.released };
+  }
+}
+
+export async function appendStream(tx: Tx, scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits): Promise<void> {
+  if (!matches(scope, piece) || !piece.agent || ![piece.call, piece.attempt, piece.fromSeq, piece.toSeq].every(n => Number.isSafeInteger(n) && n >= 0)
+    || piece.fromSeq > piece.toSeq || (piece.text === undefined && piece.thinking === undefined)) throw new Error("stream-scope");
+  const name = traceKey({ scope, run: piece.run, generation: piece.generation });
+  for (const field of ["text", "thinking"] as const) {
+    const text = piece[field];
+    const at = field === "text" ? piece.textAt : piece.thinkingAt;
+    if (text === undefined && at === undefined) continue;
+    if (typeof text !== "string" || at === undefined) throw new Error("stream-offset");
+    await writeField(tx, key(name, piece.agent, piece.call, piece.attempt, field), text, limits.chunk, at, false);
+  }
+}
+
+interface Head extends RunHead { pos: string; talk?: boolean; terminal?: number; start?: number }
+export interface TraceInput { scope: TrustedRunScope; record: StockTraceRecord; limits: ReadLimits }
+
+export async function appendTraces(tx: Tx, records: readonly TraceInput[]): Promise<void> {
+  const trees = new Map<string, Map<string, string>>();
+  const insert = (name: string, pos: string, id: string) => {
+    let rows = trees.get(name);
+    if (!rows) trees.set(name, rows = new Map());
+    rows.set(pos, id);
+  };
+  for (const { scope, record, limits } of records) {
+    const { run, seq, agent, at, event, attempt, generation } = record;
+    if (!matches(scope, record) || seq < 1) throw new Error("trace-scope");
+    const positionKey = position(seq);
+    const name = traceKey({ scope, run, generation });
+    const byRun = runKey(scope, run);
+    const rev = digest(record);
+    const marker = key(name, seq);
+    const known = await current<string>(tx, marker);
+    if (known) {
+      if (known !== rev) throw new Error("trace-conflict");
+      continue;
+    }
+    const id = key(marker, rev);
+    const detail: Ref = { space: scope.path.space, kind: "trace", id, rev, digest: rev };
+    const truncated: { field: string; size: number; ref: Ref }[] = [];
+    const data = "call" in event && typeof event.call === "number" ? { call: event.call } : {};
+    const summary = {
+      run, seq, at, agent, attempt, ...data, lifecycle: lifecycle(event), detail, truncated,
+      ...(event.kind === "call_ended" ? { usage: event.usage, gist: preview(event.text, limits.preview) } : {}),
+    };
+    let row: TraceSummary;
+    switch (event.kind) {
+      case "tool_started":
+      case "tool_update":
+        row = { ...summary, kind: event.kind, invocation: event.invocation, callId: event.callId };
+        break;
+      case "tool_ended":
+        row = { ...summary, kind: event.kind, invocation: event.invocation, callId: event.callId, result: event.resultRef };
+        break;
+      default:
+        row = { ...summary, kind: event.kind };
+    }
+    const fields: Record<string, string> = { event: JSON.stringify(event) };
+    if (event.kind === "call_ended") {
+      fields.text = event.text;
+      if (event.thinking !== undefined) fields.thinking = event.thinking;
+      if (agent && attempt !== undefined) {
+        for (const field of ["text", "thinking"] as const) {
+          const text = event[field];
+          if (text !== undefined) await writeField(tx, key(name, agent.id, event.call, attempt, field), text, limits.chunk);
+        }
+      }
+    } else if (event.kind === "tool_started") fields.arguments = JSON.stringify(event.args);
+    else if (event.kind === "tool_ended") fields.result = JSON.stringify(event.result);
+    for (const [field, text] of Object.entries(fields)) {
+      await writeField(tx, key(name, id, rev, field), text, limits.chunk);
+      truncated.push({ field, size: text.length, ref: detail });
+    }
+    await put(tx, marker, rev);
+    await put(tx, id, row);
+    insert(name, positionKey, id);
+    const headKey = key(name, "head");
+    let head = await current<Head>(tx, headKey);
+    if (!head) {
+      const counter = key(byRun, "count");
+      const ordinal = (await current<number>(tx, counter) ?? 0) + 1;
+      await put(tx, counter, ordinal);
+      head = { run, generation, pos: position(ordinal), state: "unknown", high: null, rev };
+    }
+    if (event.kind === "run_started" || (event.kind === "resumed" && "run" in event)) {
+      head.talk = event.run === "talk";
+      head.start = seq;
+      if (!head.terminal) head.state = "active";
+    } else if (event.kind === "run_ended") {
+      head.terminal = seq;
+      head.state = "ended";
+    }
+    head.high = Math.max(head.high ?? 0, seq);
+    head.rev = rev;
+    await put(tx, headKey, head);
+    const headId = key(headKey, rev);
+    await put(tx, headId, { run, generation, state: head.state, high: head.high, rev });
+    insert(byRun, head.pos, headId);
+    if (head.talk) await noteRun(tx, scope, head);
+  }
+  for (const [name, edits] of trees) await updateTree(tx, name, edits);
+}
+
+export function traceReads(host: ReadHost): Required<Pick<WatchesApi, "runHeads" | "tracePage" | "streamRange">> {
+  return {
+    runHeads: (scope, run, request) => new Read(host, scope, request).page<RunHead>(runKey(scope, run), request, {
+      ...(!scope.session || !run ? { invalid: "forbidden" } : {}),
+    }),
+    tracePage: async (target, request) => {
+      const { scope, run, generation } = target;
+      const page = await new Read(host, scope, request).page<TraceSummary, number>(traceKey(target), request, {
+        numeric: true, run, generation,
+        ...(!scope.session || !run || !generation ? { invalid: "forbidden" } : {}),
+        select(row) {
+          if ((request.agent !== undefined && row.agent?.id !== request.agent) || (request.seqs && !request.seqs.includes(row.seq))) return;
+          const copy = plain(row);
+          if (request.fields === "none") {
+            delete copy.detail;
+            delete copy.truncated;
+            delete copy.gist;
+          }
+          return copy;
+        },
+      });
+      return { ...page, run, generation };
+    },
+    streamRange: async (target, agent, call, attempt, field, from, to, budget = {}) => {
+      const { scope, run, generation } = target;
+      const range = await new Read(host, scope, budget, size({ run, agent, call, attempt }) - 1).range(key(traceKey(target), agent, call, attempt, field), field, undefined, from, to, {
+        generation, ...(!run || !generation || !scope.session || !agent || ![call, attempt].every(n => Number.isSafeInteger(n) && n >= 0) ? { invalid: "forbidden" } : {}),
+      });
+      return { ...range, run, generation, agent, call, attempt, field };
+    },
+  };
+}
+
+export function traceDetail(host: ReadHost, target: Target, ref: Ref, field: string, request: import("../contract").RangeRequest) {
+  return new Read(host, target.scope, request).range(key(traceKey(target), ref.id, ref.rev, field), field, ref.rev, request.from, request.to, {
+    generation: target.generation,
+    ...(ref.kind !== "trace" || ref.digest !== ref.rev || ref.space !== target.scope.path.space ? { invalid: "forbidden" } : {}),
+  });
+}

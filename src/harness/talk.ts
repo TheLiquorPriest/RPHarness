@@ -21,6 +21,8 @@
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
 import type { CarryProgress, AgentRef, Harness, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
+import { beginTalk, TalkIndex, talkReads, type TalkWriter } from "../durable/talk-index";
+import type { ReadHost } from "../durable/read-index";
 import { type Seat, unclaimedAnswer } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
@@ -43,6 +45,7 @@ import { type EntryRecord, UserEntry } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 
 export interface TalksDeps {
+  index?: { writer: TalkWriter; host: ReadHost; live: Parameters<typeof talkReads>[1] };
   /** What a job's run is made with: a talk's is made the same way. */
   core: JobCore;
   seats: Seats;
@@ -158,6 +161,7 @@ export class Talks {
 
   constructor(deps: TalksDeps) {
     this.#d = deps;
+    if (deps.index) Object.assign(this.api, talkReads(deps.index.host, deps.index.live));
   }
 
   /** How many threads have a run going on. */
@@ -294,10 +298,11 @@ export class Talks {
       sink.error({ code: "failed", detail: said });
       return;
     }
+    let finishIndex: (() => Promise<void>) | undefined;
     thread.leave = async () => {
       thread.left = true;
       this.#leftThreads.set(threadKey(scope), thread);
-      await held.close();
+      try { await finishIndex?.(); } finally { await held.close(); }
     };
     try {
       const { seat } = held;
@@ -306,6 +311,14 @@ export class Talks {
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
       const conversation = await seat.conversation(talkKey(scope, agent), context);
       thread.conversation = conversation;
+      const writer = this.#d.index?.writer;
+      if (writer) {
+        const bound = writer.scope(scope);
+        const record = await this.#record(scope);
+        if (!record || seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
+        await seat.harness.commit(tx => beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound)), context);
+        finishIndex = new TalkIndex(seat, bound, conversation, agent, writer, talkEntries).follow();
+      }
       thread.stored = () => seat.queued(conversation, context, true);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       await seat.give(conversation, userMessage(message, env.clock.now()), context);
@@ -326,7 +339,11 @@ export class Talks {
       }
     } finally {
       thread.leave = undefined;
-      held.release();
+      try {
+        if (!thread.left) await finishIndex?.();
+      } finally {
+        held.release();
+      }
     }
   }
 
@@ -342,6 +359,12 @@ export class Talks {
     }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
     const record = await this.#record(scope);
+    const writer = this.#d.index?.writer;
+    if (writer && record) {
+      const bound = writer.scope(scope, id);
+      if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
+      await seat.harness.commit(tx => beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), id), seat.own);
+    }
     const kept = record?.rules as unknown as RuleMemory | undefined;
     const memory: RuleMemory = kept !== undefined ? { ...kept, turns: kept.turns + 1 } : { turns: 1, fired: {}, held: [] };
     // Its agent is told where what its opening block is made from changed since the thread's last message, and what it is made from now is kept for the next.
@@ -361,7 +384,9 @@ export class Talks {
     }
     const hit = prepared.day.reached(prepared.agent)[0];
     if (hit !== undefined) {
+      prepared.trace.event(prepared.agent, undefined, { kind: "run_started", run: "talk", lead: agent });
       prepared.trace.event(prepared.agent, undefined, { kind: "limit", hit });
+      prepared.trace.event(prepared.agent, undefined, { kind: "run_ended", outcome: { status: "limit", released: false, limit: hit, usage: emptyUsage() } });
       sink.error({ code: "limit", limit: hit });
       return false;
     }
@@ -386,6 +411,12 @@ export class Talks {
       thinking = { call };
       sink.thinking({ agent: lead, text, first });
     });
+    let terminal = false;
+    const endRun = (outcome: import("../contract").RunOutcome) => {
+      if (terminal || thread.left) return;
+      terminal = true;
+      trace.event(lead, undefined, { kind: "run_ended", outcome });
+    };
     let worked = false;
     let called = false;
     try {
@@ -395,10 +426,18 @@ export class Talks {
       if (refused !== undefined) await seat.passOver(conversation, { size: refused.start, room: refused.room }, seat.own);
       // Left by RPH's orderly stop: the host is told the application stopped and the thread's run goes on at its next message.
       if (thread.left === true) sink.error({ code: "closed", agent: lead.definition });
-      else told(sink, lead, end.outcome, end.usage);
+      else {
+        const status = end.outcome.status;
+        const success = status === "done" || status === "asked";
+        endRun({ status: success ? "released" : status, released: success, usage: end.usage,
+          ...(end.limit ? { limit: end.limit } : {}),
+          ...(status === "failed" ? { error: { code: end.outcome.failure === "model" ? "provider" : "failed", detail: end.outcome.error } } : {}) });
+        told(sink, lead, end.outcome, end.usage);
+      }
       called = end.usage.calls > 0;
       worked = called && end.outcome.status !== "failed" && end.outcome.status !== "stopped";
     } finally {
+      endRun({ status: thread.stop.signal.aborted ? "stopped" : "failed", released: false, usage: emptyUsage() });
       thread.tell = undefined;
       thread.run = undefined;
       const remembered = prepared.ruleMemory?.();

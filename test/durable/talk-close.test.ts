@@ -27,6 +27,7 @@ test("a talk's run mid-call when the host stops RPH is left parked, its message 
   await s.harness.close();
   await talking;
   expect(first.errors.map((error) => error.code)).toEqual(["closed"]);
+  expect(s.trace.of("run_ended")).toHaveLength(0);
 
   const model = scriptedModel([{ pieces: [{ text: "Both: the lamp is lit and the bell rang." }] }], { clock: s.clock });
   let next = 0;

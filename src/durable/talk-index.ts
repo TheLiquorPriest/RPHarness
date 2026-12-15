@@ -1,0 +1,330 @@
+// §5.resiliency. The Pi Durable commit observer queues a bounded catch-up of
+// fork-visible entries. Keep the indexed tail and the projection in one Pi commit.
+// A task's model input proves which assistant entry issued a provider call.
+import { InboxDoc, type ConversationId, type EntryId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
+import type { Message } from "@earendil-works/pi-ai";
+import type { RunHead, RunScope, TalkEntry, TalkEntrySummary, TalkHead, TalksApi, TalkView, TrustedRunScope, TrustedScope } from "../contract";
+import { aliasField, current, digest, get, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, source, updateTree, writeField } from "./read-index";
+import type { Seat } from "./seat";
+import { stampOf } from "./spent";
+import { CUT_RESULTS, PASSED, QUEUED, VIEW, resultOf } from "./view";
+
+function thread(scope: TrustedRunScope) {
+  return key("talk", source(scope), scope.session);
+}
+function catalog(scope: TrustedScope) {
+  return key("heads", source(scope));
+}
+
+interface ThreadState {
+  head: TalkHead;
+  seq: number;
+  latest?: { run: string; generation: string };
+  lastAnswer?: string;
+}
+
+export async function indexHead(tx: Tx, scope: TrustedScope, head: TalkHead): Promise<void> {
+  const id = key(catalog(scope), head.view.session, head.rev);
+  await put(tx, id, head);
+  const pos = position(head.view.opened) + ":" + head.view.session;
+  await updateTree(tx, catalog(scope), new Map([[pos, id]]));
+}
+
+async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState) {
+  state.head.activitySeq = `${BigInt(++state.seq)}`;
+  state.head.rev = crypto.randomUUID();
+  await put(tx, thread(scope), state);
+  await indexHead(tx, scope, state.head);
+}
+
+// Called by the admitting writer before the corresponding run starts. A delayed
+// publication from a different execution must never replace a newer pointer.
+export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, limits: ReadLimits, run?: string) {
+  if (scope.session !== view.session || scope.chat !== view.chat) throw new Error("talk-scope");
+  const { first, ...summary } = view;
+  const name = thread(scope);
+  const rev = digest(first);
+  const detail = { space: scope.path.space, kind: "talk", id: "first", rev, digest: rev };
+  const state: ThreadState = await current<ThreadState>(tx, name) ?? {
+    seq: 0,
+    head: { view: summary, first: { preview: preview(first, limits.preview), size: first.length, detail },
+      generation: scope.generation, activitySeq: "0", rev, workRev: rev, indexState: "preparing" },
+  } satisfies ThreadState;
+  if (!state.seq) await writeField(tx, key(name, detail.id, rev, "text"), first, limits.chunk);
+  state.head.view = summary;
+  if (run) {
+    if (state.head.latestRun !== run) state.head.previousRun = state.head.latestRun;
+    state.latest = { run, generation: scope.generation };
+    state.head.latestRun = run;
+    state.head.generation = scope.generation;
+    state.head.indexState = "preparing";
+    delete state.head.stoppable;
+  }
+  await save(tx, scope, state);
+}
+
+export async function noteRun(tx: Tx, scope: TrustedRunScope, run: RunHead) {
+  const state = await current<ThreadState>(tx, thread(scope));
+  if (!state || state.latest?.run !== run.run || state.latest.generation !== run.generation) return;
+  const { head } = state;
+  if (run.state === "active" || run.state === "parked") {
+    head.stoppable = state.latest;
+    if (run.state === "active") head.view.run = run.run;
+    else delete head.view.run;
+  } else if (run.state === "ended") {
+    delete head.stoppable;
+    delete head.view.run;
+  }
+  if (head.indexState === "preparing") head.indexState = "ready";
+  await updateTree(tx, key(thread(scope), "entries"), new Map(), cutOf(state));
+  await save(tx, scope, state);
+}
+
+function cutOf(state: ThreadState) {
+  const { indexState, stoppable } = state.head;
+  return { lastAnswer: state.lastAnswer, active: !!stoppable,
+    ...(indexState === "unknown" || indexState === "indexing" ? { incomplete: indexState } : {}) };
+}
+
+export interface TalkWriter {
+  scope(scope: RunScope, run?: string): TrustedRunScope;
+  limits(scope: TrustedScope): ReadLimits;
+  // Called only on the owning seat, including for a catch-up after a restart.
+  writable(scope: TrustedRunScope, seat: Seat): boolean;
+  invocation?(scope: TrustedRunScope, conversation: ConversationId, assistant: number, call: string): string | null;
+}
+
+type Project = (entries: readonly EntryRecord[], agent: string, named: boolean, going: boolean) => TalkEntry[];
+interface Row { pos: string; summary: TalkEntrySummary }
+interface Tail { after?: number; legacy?: boolean; queued: number; offset: number }
+
+export class TalkIndex {
+  constructor(readonly seat: Seat, readonly scope: TrustedRunScope, readonly conversation: ConversationId,
+    readonly agent: string, readonly writer: TalkWriter, readonly project: Project) {}
+
+  #dirtyInbox = true;
+
+  async batch(signal?: AbortSignal): Promise<boolean> {
+    const { seat, conversation, scope, writer, agent } = this;
+    const name = thread(scope);
+    const origin = key(name, conversation);
+    const limits = writer.limits(scope);
+    const check = () => {
+      signal?.throwIfAborted();
+      if (!writer.writable(scope, seat) || seat.readOnly) throw new Error("talk-authority");
+    };
+    check();
+    return seat.harness.commit(async tx => {
+      check();
+      const state = await current<ThreadState>(tx, name);
+      if (!state) throw new Error("talk-head");
+      const tailId = key(origin, "tail");
+      const tail: Tail = await current<Tail>(tx, tailId) ?? { queued: 0, offset: 0 };
+      if (this.#dirtyInbox) {
+        tail.offset = 0;
+        this.#dirtyInbox = false;
+      }
+      const page = await tx.scanEntries({
+        conversationId: conversation, order: "ascending",
+        ...(tail.after !== undefined ? { minEntryId: (tail.after + 1) as EntryId } : {}),
+      }, limits.scan);
+      const edits = new Map<string, string | null>();
+      const store = async (row: Row, fields: Record<string, string>) => {
+        const { summary, pos } = row;
+        const rev = summary.revision;
+        for (const [field, value] of Object.entries(fields)) {
+          await writeField(tx, key(name, summary.id, rev, field), value, limits.chunk);
+        }
+        const id = key(name, summary.id, rev);
+        await put(tx, id, summary);
+        await put(tx, key(origin, summary.id), row);
+        edits.set(pos, id);
+      };
+      const add = async (entry: TalkEntry, pos: string, assistant?: number, queued = false, run?: string) => {
+        const rev = digest([origin, entry]);
+        const detail = { space: scope.path.space, kind: "talk", id: entry.id, rev, digest: rev };
+        const line = entry.kind === "tool" ? JSON.stringify(entry.arguments) : entry.text;
+        const base = {
+          id: entry.id, at: entry.at, run, revision: rev, detail, excerpt: preview(line, limits.preview),
+          truncated: { [entry.kind === "tool" ? "arguments" : "text"]: line.length },
+        };
+        if (entry.kind === "tool" && assistant !== undefined) {
+          const invocation = writer.invocation?.(scope, conversation, assistant, entry.call) ?? null;
+          const summary: TalkEntrySummary = { ...base, role: "tool", agent: entry.agent, call: entry.call, tool: entry.tool,
+            invocation, result: null, state: "pending", placement: "placed" };
+          const link = key(origin, assistant, entry.call);
+          const old = await current<string>(tx, link);
+          await put(tx, link, old !== undefined && old !== entry.id ? "" : entry.id);
+          await store({ pos, summary }, { arguments: line });
+          if (!state.lastAnswer || pos > state.lastAnswer) state.lastAnswer = pos;
+        } else if (entry.kind === "agent") {
+          const summary: TalkEntrySummary = { ...base, role: "agent", agent: entry.agent, state: entry.error ? "failed" : "completed", placement: "placed" };
+          await store({ pos, summary }, { text: entry.text, ...(entry.thinking !== undefined ? { thinking: entry.thinking } : {}) });
+          if (!state.lastAnswer || pos > state.lastAnswer) state.lastAnswer = pos;
+        } else if (entry.kind === "user") {
+          const summary: TalkEntrySummary = { ...base, role: "user", state: "pending",
+            placement: queued ? "queued" : entry.steer ? "steer" : entry.followUp ? "followUp" : "placed" };
+          await store({ pos, summary }, { text: entry.text });
+        }
+      };
+      for (const entry of page.items) {
+        check();
+        tail.after = entry.id;
+        if (entry.kind === QUEUED || entry.kind === VIEW) tail.legacy = true;
+        if (entry.kind === "pi.tool-result") {
+          const answer = resultOf(entry);
+          const task = entry.byTaskId !== undefined ? await tx.task(entry.byTaskId) : undefined;
+          const input = task?.input as { kind?: string; assistant?: number; callId?: string } | undefined;
+          if (!answer || task?.kind !== "pi.tool" || task.conversationId !== entry.conversationId || input?.kind !== "model" || input.callId !== answer.toolCallId) continue;
+          const id = await current<string>(tx, key(origin, input.assistant, input.callId));
+          const row = id ? await current<Row>(tx, key(origin, id)) : undefined;
+          if (!row || row.summary.role !== "tool") continue;
+          const summary = row.summary;
+          const cut = CUT_RESULTS.has(answer);
+          const text = cut ? "" : answer.content.flatMap(p => p.type === "text" ? [p.text] : []).join("");
+          const rev = digest([summary.revision, entry.id, text, answer.isError, cut]);
+          await aliasField(tx, key(name, summary.id, summary.revision, "arguments"), key(name, summary.id, rev, "arguments"));
+          summary.result = { space: scope.path.space, kind: "talk-result", id: summary.id, rev, digest: digest(text) };
+          summary.state = cut ? "interrupted" : answer.isError ? "failed" : "completed";
+          summary.detail = { ...summary.detail, rev, digest: rev };
+          summary.revision = rev;
+          summary.truncated = { ...summary.truncated, answer: text.length };
+          await store(row, { answer: text });
+          continue;
+        }
+        if (entry.kind === PASSED) {
+          for (const edit of entry.edits ?? []) {
+            const row = await current<Row>(tx, key(origin, agent + ":" + edit.target + ".0"));
+            if (row?.summary.role !== "user") continue;
+            row.summary.state = "failed";
+            row.summary.placement = "tooLarge";
+            const id = key(name, row.summary.id, row.summary.revision, "passed");
+            await put(tx, id, row.summary);
+            edits.set(row.pos, id);
+          }
+          continue;
+        }
+        if (entry.kind === QUEUED || entry.kind === VIEW) continue;
+        for (const part of this.project([entry], agent, true, true)) {
+          const pos = "0" + position(part.at) + position(entry.id) + position(Number(part.id.slice(part.id.lastIndexOf(".") + 1)));
+          const message = entry.model?.[0];
+          await add(part, pos, entry.id, false, message?.role === "assistant" ? stampOf(message)?.run : undefined);
+        }
+      }
+      let pending = !!page.next;
+      if (!pending) {
+        const inbox = await tx.doc(InboxDoc, conversation);
+        const end = Math.max(tail.queued, inbox.items.length);
+        const stop = Math.min(end, tail.offset + limits.scan);
+        for (let i = tail.offset; i < stop; i++) {
+          const item = inbox.items[i];
+          const slot = key(origin, "inbox", i);
+          const old = await current<number | null>(tx, slot);
+          const next = !item || item.mode === "write" || item.entry?.kind === "rph.said" ? null : item.id;
+          if (next === old) continue;
+          const prefix = "1" + position(i);
+          if (old != null) edits.set(prefix + position(old), null);
+          await put(tx, slot, next);
+          if (next === null || !item || item.mode === "write") continue;
+          const message: Message = { role: "user", content: item.content, timestamp: 0 };
+          const text = typeof message.content === "string" ? message.content : message.content.flatMap(p => p.type === "text" ? [p.text] : []).join("");
+          await add({ kind: "user", id: agent + ":q." + item.id, at: state.head.view.last, text }, prefix + position(next), undefined, true);
+        }
+        tail.queued = stop < end ? end : inbox.items.length;
+        tail.offset = stop;
+        pending = stop < end;
+      }
+      await put(tx, tailId, tail);
+      state.head.indexState = tail.legacy ? "unknown" : pending ? "indexing" : "ready";
+      await updateTree(tx, key(name, "entries"), edits, cutOf(state));
+      if (edits.size) state.head.workRev = crypto.randomUUID();
+      await save(tx, scope, state);
+      check();
+      return pending;
+    }, seat.own);
+  }
+
+  // No Session calls inside the observer. Fold bursts into one sweep and yield
+  // between commits. The owner drains before releasing its existing hold.
+  follow() {
+    let dirty = true;
+    let running: Promise<void> | undefined;
+    let failed: unknown;
+    const drain = async () => {
+      while (dirty) {
+        dirty = false;
+        if (await this.batch()) dirty = true;
+        if (dirty) await new Promise<void>(resolve => setImmediate(resolve));
+      }
+    };
+    const kick = () => {
+      dirty = true;
+      running ??= Promise.resolve().then(drain).catch(error => { failed = error; }).finally(() => {
+        running = undefined;
+        if (dirty && !failed) kick();
+      });
+    };
+    const watch = this.seat.harness.observeCommits({
+      advance: ({ changes }) => {
+        if (changes.some(c => c.type === "submission" && c.value.conversationId === this.conversation)) this.#dirtyInbox = true;
+        if (changes.some(c => (c.type === "entry" || c.type === "submission") && c.value.conversationId === this.conversation)) kick();
+      },
+      end: () => {},
+    });
+    kick();
+    return async () => {
+      watch.detach();
+      while (running) await running;
+      if (failed) throw failed;
+    };
+  }
+}
+
+export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: string, generation: string) => "active" | "parked" | "unknown") {
+  const present = (scope: TrustedRunScope, value: TalkHead) => {
+    const head = plain(value);
+    delete head.view.run;
+    const target = head.stoppable;
+    if (target) {
+      const status = live(scope, target.run, target.generation);
+      if (status === "active") head.view.run = target.run;
+      else if (status === "unknown") delete head.stoppable;
+    }
+    return head;
+  };
+  return {
+    head(scope, budget = {}) {
+      return new Read(host, scope, budget).run<TalkHead | { unavailable: import("../contract").Unavailable }>("summary", unavailable => ({ unavailable }), async seat => {
+        const state = await get<ThreadState>(seat, thread(scope));
+        return state ? present(scope, state.head) : { unavailable: "unknown" };
+      });
+    },
+    heads(user, where, request) {
+      const { scope } = where;
+      return new Read(host, scope, request).page<TalkHead>(catalog(scope), request, {
+        reverse: true, ...(user !== scope.user || where.chat !== (scope.chat ?? null) ? { invalid: "forbidden" } : {}),
+        select: head => present({ ...scope, session: head.view.session } as TrustedRunScope, head),
+      });
+    },
+    page(scope, request) {
+      return new Read(host, scope, request).page<TalkEntrySummary>(key(thread(scope), "entries"), request, {
+        select(row, pos, cut) {
+          if (request.agent !== undefined && (row.role === "user" || row.agent.id !== request.agent)) return;
+          const copy = plain(row);
+          if (request.fields === "none") delete copy.excerpt;
+          if (copy.role === "user" && copy.placement !== "tooLarge" && copy.placement !== "queued") {
+            if (cut?.lastAnswer && pos < cut.lastAnswer) copy.state = "completed";
+            else if (!cut?.active) {
+              copy.placement = "unanswered";
+              copy.state = "interrupted";
+            }
+          }
+          return copy;
+        },
+      });
+    },
+    entryRange(scope, id, field, revision, from, to, budget = {}) {
+      return new Read(host, scope, budget).range(key(thread(scope), id, revision, field), field, revision, from, to);
+    },
+  } satisfies Required<Pick<TalksApi, "head" | "heads" | "page" | "entryRange">>;
+}

@@ -534,6 +534,8 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: No
 }
 
 export class Seat {
+  #readOnly = false;
+  get readOnly(): boolean { return this.#readOnly; }
   readonly harness: Harness;
   readonly #registry: Registry;
   readonly #loops = new Map<ConversationId, SeatWork>();
@@ -750,6 +752,7 @@ export class Seat {
       throw error;
     });
     const seat = new Seat(harness, storage, registry, options.report, db, own, options.runs, options.chat, telemetry);
+    seat.#readOnly = readOnly;
     seat.#restartLimit = options.restartLimit;
     seat.#misfit = options.misfit;
     holder.dropped = (task) => seat.#dropped.delete(task);

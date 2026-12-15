@@ -1,12 +1,16 @@
 // D85 10a/b. Use actual preset slices, Window, Pi measurements and seat records.
-// The session and evidence callbacks below supply explicit pages and capture writes.
+// Exercise the Pi evidence writer and request hooks, plus controlled gaps in the host proofs.
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
-import type { JsonObject, SourceMaterial, SourceNote, TrustedChatScope } from "../../src/contract";
+import type { JsonObject, ReleaseCut, SourceMaterial, SourceNote, TrustedChatScope } from "../../src/contract";
+import { projectRequest } from "../../src/durable/context";
+import { createEvidence } from "../../src/evidence/service";
+import { requestHooks, type RequestPart } from "../../src/evidence/request";
+import { key, type EvidenceHost } from "../../src/evidence/storage";
 import { WINDOW } from "../../src/durable/edits";
 import { keptData, Seat } from "../../src/durable/seat";
 import { Windows } from "../../src/harness/window";
@@ -14,10 +18,11 @@ import { openingSources, type OpeningHost, type OpeningInput, type PartWriter } 
 import { RunTrace } from "../../src/loop";
 import { type KeptWindow, textOf, Window, type WindowWords } from "../../src/loop/window";
 import { sourceDigest, type WindowOrigin } from "../../src/loop/window-source";
+import { signatureOf } from "../../src/prompt/locate";
 import { promptTokens, tokensOf } from "../../src/model/tokens";
 import { memorySeat } from "../../src/testing/rig/seat";
 import { FakeClock, TraceRecorder, user } from "../loop/support";
-import { A_TEXT, ENTRIES, LEAD, markedA, memoryHost, presetA, SCOPE, shippedParts, turnOf } from "../prompt/support";
+import { A_TEXT, build, ENTRIES, PRESET_A, LEAD, markedA, memoryHost, presetA, SCOPE, shippedParts, turnOf } from "../prompt/support";
 
 const path = { space: "shore", branch: "a", epoch: "1", attempt: "1" };
 function material(id: string, text: string, mode: SourceMaterial["mode"] = "reference"): SourceMaterial {
@@ -40,6 +45,7 @@ function fixture(materials: SourceMaterial[] = [item]): OpeningHost {
     current: () => true,
     copy: () => "unknown",
     ancestors: () => [],
+    historical: (s, step) => ({ ...s, path: step.path }),
     resolve: async () => ({ status: "resolved", sources: materials }),
     validate: async () => ({ status: "current" }),
     notes: async (s, reader, refs) => {
@@ -109,6 +115,7 @@ test("the actual preset, joined persona and card, lore overlaps, earlier message
   expect(textOf(messages.at(-1)!)).toBe(lore.text);
   const now = window.sourceParts();
   expect(service.audit(now, () => undefined).every(p => !("position" in p))).toBeTrue();
+  host.pointer = (_, source, position) => ({ ...source.material.source, kind: "line", digest: position.digest });
   const audited = service.audit(now, m => ({ message: messages.indexOf(m), entry: 1 as EntryId }));
   expect(audited.filter(a => a.material.source.id === lore.id).map(a => a.position?.form)).toEqual(["whole", "pointer"]);
 });
@@ -142,7 +149,7 @@ async function noted(at = origin) {
     const part = window.sourceParts()[0]!;
     expect(part.accepted).toEqual({ call, text: call });
     const result = await service.accept(writer, part);
-    expect(writes.at(-1)).toEqual([LEAD.id, result.item, carry]);
+    expect(writes.at(-1)).toEqual([LEAD.id, result.item, carry, call]);
     expect(result.material).toEqual({ source: result.item.note, mode: "reference", unit: "utf16", size: call.length });
     notes.push(result.item);
     await check();
@@ -163,7 +170,7 @@ test("only the selected ancestor note crosses a completed fork with the same ide
   host.notes = async () => ({ ...head, high: "1", through: "1", oldest: "1", more: false, gaps: [], asOf: "14", items: [row] });
   host.range = async (_, ref, field) => {
     expect(ref).toEqual(chosen.note);
-    return { ...head, revision: ref.rev, field, total: 1, from: 0, to: 1, text: "1", missing: [] };
+    return { ...head, scope: path, revision: ref.rev, field, total: 1, from: 0, to: 1, text: "1", missing: [] };
   };
   const service = openingSources(host, { ...scope, path: child.path }, child);
   const placed = await service.prepare(input, ratio);
@@ -171,7 +178,7 @@ test("only the selected ancestor note crosses a completed fork with the same ide
   expect(textOf(messages[0]!)).toBe(JSON.stringify(["note_line", "carry", tokensOf(carry, ratio), "1"]));
   expect(window.sourceParts()[0]?.source.prior?.origin).toEqual(origin);
   expect(window.sourceParts()[0]?.accepted).toBeUndefined();
-  host.range = async (_, ref, field) => ({ ...head, revision: ref.rev, field,
+  host.range = async (_, ref, field) => ({ ...head, scope: path, revision: ref.rev, field,
     total: carry.length, from: 0, to: carry.length, text: carry, missing: [] });
   const fromParent = parent.sourceParts()[0]!;
   expect(await service.restore(fromParent)).toBe(carry);
@@ -248,7 +255,231 @@ test("a bad or incomplete page cannot silently remove a note, and a changed open
   await expect(make()).rejects.toThrow("unknown");
 });
 
+function joined(seat: Seat, owner: WindowOrigin, materials: SourceMaterial[]) {
+  let holds = 0;
+  const limits = { bytes: 262144, rows: 128, scan: 4096, chunk: 13, restoreBytes: 8192 };
+  const host: EvidenceHost = {
+    async hold() {
+      holds++;
+      return { seat, close: () => seat.close(), release: () => { holds--; }, letGo: async () => { holds--; } };
+    },
+    store: () => "local",
+    cursorKey: crypto.getRandomValues(new Uint8Array(32)),
+    allows: s => s.principal === scope.principal,
+    current: () => true,
+    confirms: (_, proof) => {
+      if ("note" in proof) return proof.note.author === owner.author && proof.reader === owner.recipient;
+      if ("cut" in proof) return proof.cut.lead === owner.session;
+      if ("part" in proof) return proof.recipient === owner.recipient && proof.conversation === owner.conversation;
+      return false;
+    },
+    limits: () => limits,
+    now: () => 1,
+    lineage: s => [{ session: owner.session, author: owner.author, incarnation: owner.incarnation, path: s.path }],
+    port: {
+      async validate() { return { status: "current" }; },
+      async resolve(_, refs, reader) {
+        const sources = refs.flatMap(ref => materials.find(m => key(m.source) === key(ref)) ?? []);
+        return reader === owner.recipient && sources.length === refs.length ? { status: "resolved", sources } : { status: "forbidden" };
+      },
+      async publish() { throw new Error("unknown"); },
+    },
+  };
+  const service = createEvidence(host);
+  const ports: OpeningHost = {
+    limits, notes: service.notes, range: service.api.range, resolve: host.port.resolve, validate: host.port.validate,
+    current: (s, o, refs) => o.recipient === owner.recipient && service.authorized(s, refs),
+    ancestors: () => [], copy: () => "unknown",
+    historical: () => undefined,
+  };
+  return { service, host, ports, holds: () => holds };
+}
+
+test("the opening writer accepts the exact note on the Pi mutation line", async () => {
+  const rig = await memorySeat();
+  try {
+    const owner = { ...origin, conversation: await rig.seat.side("c") };
+    const { service, ports, host } = joined(rig.seat, owner, [item]);
+    const opening = openingSources(ports, scope, owner);
+    const { window, check } = await open(await opening.prepare(input, ratio));
+    await window.ask({ bringBack: ["carry"], letGo: [] }, "r");
+    await check();
+    await window.ask({ letGo: [{ name: "carry", note: "1" }], bringBack: [] }, "n");
+    await check();
+    const part = window.sourceParts()[0]!;
+    const write = () => rig.seat.harness.commit(async tx => opening.accept(service.transaction(scope, tx), part), rig.seat.own);
+    const confirms = host.confirms;
+    host.confirms = () => false;
+    await expect(write()).rejects.toThrow("forbidden");
+    host.confirms = confirms;
+    expect((await service.notes(scope, owner.recipient, [item.source], {})).items).toEqual([]);
+    const result = await write();
+    expect((await write()).seq).toBe(result.seq);
+  } finally { await rig.close(); }
+});
+
 for (const storage of ["memory", "sqlite"]) {
+  test(storage + " proves split and repeated source spans over actual Pi entries and distinguishes verified pointers", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "projection-"));
+    const database = () => Seat.open({ file: join(directory, "projection.db"), restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined });
+    let seat: Seat | undefined;
+    try {
+      seat = storage === "memory" ? (await memorySeat()).seat : await database();
+      const conversation = await seat.side("joined");
+      const owner = { ...origin, conversation };
+      const repeated = "🎐q";
+      const turn = await turnOf(memoryHost(), build([0, 1].map(() => ({
+        role: "system", parts: [{ kind: "other", text: repeated }],
+      })), [], PRESET_A), []);
+      const signature = signatureOf(turn.texts, turn.slices.flatMap(s => s.spans), 3);
+      turn.remap({ format: 1, preset: PRESET_A, slices: [{ marker: "a", kind: "style", line: "", behaviour: "fixed", find: { signature } }] });
+      expect(turn.slices).toHaveLength(1);
+      const normalized = turn.text(turn.slices[0]!);
+      expect(normalized).toBe(repeated + "\n\n" + repeated);
+      const source = material("twice", normalized, "required");
+      const first: Message = { role: "user", timestamp: 1, content: [
+        { type: "text", text: repeated + "|🎐" }, { type: "text", text: "q!" },
+      ] };
+      const second = user("q|" + repeated + "!");
+      const prompt = { turn, at: new Map<Message, number>([[first, 0], [second, 1]]),
+        starts: new Map([[0, 4], [1, 2]]), lore: [], input: [], material: () => source };
+      const materials = [source, item];
+      const initial = joined(seat, owner, materials);
+      const opening = openingSources(initial.ports, scope, owner);
+      const prepare = () => opening.prepare({ ...input, prompt }, ratio);
+      const misplaced = await prepare();
+      misplaced.things[0]!.places[0]!.ranges = [[0, repeated.length]];
+      await expect(open(misplaced)).rejects.toThrow("stale");
+      const { window, messages, check } = await open(await prepare());
+      const parts = window.sourceParts();
+      expect(parts[0]!.text).toBe(normalized);
+      expect(() => window.replaceFixed(first, user(repeated))).toThrow("stale");
+      expect(window.kept().things[0]?.state).toBe("carried");
+      expect(window.text("prompt:a")).toBeUndefined();
+      expect(window.carried("prompt:a")).toBeUndefined();
+      const line = textOf(messages[2]!);
+      const alternative = material("pointer", line);
+      materials.push(alternative);
+      const entryIds = await seat.harness.commit(async tx => {
+        const writer = initial.service.transaction(scope, tx);
+        for (const m of materials) await writer.source(m.source, {
+          scope: path, sources: m === alternative ? [item.source] : [], reads: [], contracts: [],
+        });
+        const ids: EntryId[] = [];
+        for (const [i, message] of messages.entries()) {
+          const projected = message === second ? user("🎐" + textOf(message)) : message;
+          const entry = await tx.appendEntry(conversation, { kind: "rph.input", model: [projected] });
+          ids.push(entry.id);
+          await opening.bind(writer, entry.id, parts[i < 2 ? 0 : 1]!);
+        }
+        return ids;
+      }, seat.own);
+      expect(initial.holds()).toBe(0);
+      if (storage === "sqlite") {
+        await seat.close();
+        seat = await database();
+      }
+      const { host, ports, service, holds } = joined(seat, owner, materials);
+      const current = openingSources(ports, scope, owner);
+      expect(await current.restore(parts[0]!)).toBe(normalized);
+      const view = await (await seat.harness.conversation(conversation, seat.own))!.context(seat.own);
+      const project = { first: true, keyOf: () => undefined, notices: undefined, words: {} };
+      const projection = projectRequest(view, project);
+      const locate = (message: Message, { span }: { span: { from: number; to: number } }) => {
+        const i = messages.indexOf(message);
+        const entry = entryIds[i];
+        const at = projection.sources.findIndex(s => s && "entry" in s && s.entry === entry);
+        if (!entry || at < 0) return;
+        const target = message === second ? { block: 0, span: { from: span.from + 2, to: span.to + 2 } } : undefined;
+        return { message: at, entry, target };
+      };
+      const limited = openingSources({ ...ports, limits: { ...ports.limits, scan: 6 } }, scope, owner);
+      expect(() => limited.audit(parts, locate)).toThrow("overloaded");
+      const absent = current.audit(parts, (m, piece) => m === first ? undefined : locate(m, piece));
+      expect(absent.map(p => p.position?.sourceSpan)).toEqual([undefined, undefined, { from: 5, to: 8 }, undefined]);
+      ports.pointer = () => item.source;
+      expect(current.audit(parts, locate).at(-1)?.position).toBeUndefined();
+      const confirms = host.confirms;
+      const expected = [[0, 0, 4, 6, 0, 2], [0, 1, 0, 1, 2, 3], [1, 0, 4, 7, 5, 8]];
+      host.confirms = (s, proof, tx) => {
+        if ("alternative" in proof) return key(proof.alternative, proof.source, proof.field, proof.recipient) ===
+          key(alternative.source, item.source, "carry", owner.recipient);
+        if (!confirms(s, proof, tx)) return false;
+        if (!("part" in proof)) return true;
+        const p = proof.part.position!;
+        if (p.entry !== entryIds[p.message]) return false;
+        if (p.form === "pointer") return p.message === 2 && p.span.from === 0 && p.span.to === line.length;
+        return expected.some(row => key(row) === key([p.message, p.block, p.span.from, p.span.to, p.sourceSpan?.from, p.sourceSpan?.to]));
+      };
+      ports.pointer = (s, source, position) => service.alternative(s, source.material.source, alternative.source, position.part, owner.recipient)
+        ? alternative.source : undefined;
+      const bindings = current.audit(parts, locate);
+      expect(bindings.slice(0, 3).map(({ position: p }) =>
+        [p!.message, p!.block, p!.span.from, p!.span.to, p!.sourceSpan?.from, p!.sourceSpan?.to])).toEqual(expected);
+      expect(bindings.map(p => p.position?.form)).toEqual(["range", "range", "range", "pointer"]);
+      expect(bindings.at(-1)?.position?.alternative).toEqual(alternative.source);
+      const work = { assignment: "a", attempt: path.attempt };
+      const begin = (request: string, entries: RequestPart[], projected = projection) => requestHooks(service, scope, async () => ({
+        conversation, request, work, recipient: owner.recipient, projection: projected,
+        basis: { scope: path, sources: [source.source, item.source], reads: [], contracts: [] },
+        parts: entries.map(binding => {
+          const at = binding.position;
+          if (!at) return binding;
+          const path: (string | number)[] = ["messages", at.message, "content"];
+          if (typeof projected.messages[at.message]?.content !== "string") path.push(at.block, "text");
+          return { ...binding, wire: { span: at.span, path } };
+        }),
+      }))({ call: 1, messages: projected.messages, fallback: false });
+      const evidence = await begin("ok", bindings);
+      const body = { messages: projection.messages };
+      await evidence.payload(body);
+      await evidence.check(JSON.stringify(body));
+      await evidence.transport(JSON.stringify(body));
+      const coverage = async (request: string) => (await service.api.coverage(scope, { request, work, recipient: owner.recipient })).items;
+      const rows = await coverage("ok");
+      for (const status of ["request-visible", "transport"]) {
+        expect(rows.filter(r => r.status === status).map(r => r.form)).toEqual(["range", "range", "range", "pointer"]);
+      }
+      await expect(begin("missing", absent)).rejects.toThrow("unknown");
+      const wrong = structuredClone(bindings);
+      wrong[2]!.position!.sourceSpan = { from: 0, to: 3 };
+      await expect(begin("swapped", wrong)).rejects.toThrow("unknown");
+      const framed = structuredClone(bindings);
+      framed[0]!.position!.span = { from: 0, to: 2 };
+      await expect(begin("framing", framed)).rejects.toThrow("unknown");
+      const noProof = structuredClone(bindings);
+      delete noProof[3]!.position!.alternative;
+      await begin("no-pointer", noProof);
+      expect((await coverage("no-pointer")).at(-1)).toMatchObject({ status: "unknown", form: "unknown" });
+
+      // On handoff the required part is one contiguous source, including both LF.
+      // The fixture layout omits the note. Its '-' must not match a placeholder.
+      await window.ask({ letGo: [], bringBack: [], handoff: { note: "-", keep: [] } }, "next");
+      await check();
+      expect(messages).toHaveLength(1);
+      expect(textOf(messages[0]!)).toBe(normalized + "\n\n-");
+      const handed = window.sourceParts();
+      const id = await seat.harness.commit(async tx => {
+        const entry = await tx.appendEntry(conversation, { kind: "rph.input", model: messages });
+        await current.bind(service.transaction(scope, tx), entry.id, handed[0]!);
+        return entry.id;
+      }, seat.own);
+      const next = projectRequest(await (await seat.harness.conversation(conversation, seat.own))!.context(seat.own), project);
+      const at = next.sources.findIndex(s => s && "entry" in s && s.entry === id);
+      const complete = current.audit(handed, m => m === messages[0] ? { message: at, entry: id } : undefined);
+      expect(complete.map(p => p.position?.form)).toEqual(["whole", undefined]);
+      expect(complete[0]?.position?.sourceSpan).toEqual({ from: 0, to: normalized.length });
+      host.confirms = (s, proof, tx) => confirms(s, proof, tx) && "part" in proof && proof.part.position?.entry === id &&
+        proof.part.position.message === at && proof.part.position.span.from === 0 && proof.part.position.span.to === normalized.length;
+      await begin("joined", complete, next);
+      expect((await coverage("joined")).filter(r => r.status === "request-visible").map(r => r.form)).toEqual(["whole"]);
+      expect(holds()).toBe(0);
+    } finally {
+      await seat?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   test(storage + " keeps exact originals through edits, replay and compaction", async () => {
     const directory = await mkdtemp(join(tmpdir(), "parts-"));
     const file = join(directory, "window.db");
@@ -257,29 +488,105 @@ for (const storage of ["memory", "sqlite"]) {
     try {
       seat = storage === "memory" ? (await memorySeat()).seat : await database();
       const conversation = await seat.side("c");
-      const { placed, host, messages, window, service } = await noted({ ...origin, conversation });
-      const original = window.sourceParts()[0]!;
-      const { writer, writes } = capture();
-      const data = keptData({ state: window.kept() as unknown as JsonObject, sizesOnly: false }, new Set());
-      await seat.harness.commit(async tx => {
+      const owner = { ...origin, conversation };
+      const materials = [item];
+      const first = joined(seat, owner, materials);
+      const opening = openingSources(first.ports, scope, owner);
+      const { window, messages, check } = await open(await opening.prepare(input, ratio));
+      const letGo = async (note: string) => {
+        await window.ask({ bringBack: ["carry"], letGo: [] }, "r" + note);
+        await check();
+        await window.ask({ letGo: [{ name: "carry", note }], bringBack: [] }, note);
+        await check();
+        return window.sourceParts()[0]!;
+      };
+      const original = await letGo("1");
+      const released = await seat.harness.commit(async tx => {
+        const writer = first.service.transaction(scope, tx);
+        await writer.source(item.source, { scope: path, sources: [], reads: [], contracts: [] });
         const entry = await tx.appendEntry(conversation, { kind: "rph.input", model: messages });
-        await service.bind(writer, entry.id, original);
-        expect(writes.at(-1)).toEqual([conversation, entry.id, "carry", item, carry]);
-        await tx.appendEntry(conversation, { kind: WINDOW, data });
+        await opening.bind(writer, entry.id, original);
+        const note = await opening.accept(writer, original);
+        const data = keptData({ state: window.kept() as unknown as JsonObject, sizesOnly: false, at: 1 }, new Set());
+        const saved = await tx.appendEntry(conversation, { kind: WINDOW, data });
+        const cut: ReleaseCut = { scope: path, prepare: "at", lead: owner.session, windows: [], parts: [item.source],
+          sessions: [{ key: owner.session, incarnation: owner.incarnation, conversation, entry: saved.id, inbox: "i" }],
+          high: await writer.high(), state: "prepared" };
+        return { cut, entry: entry.id, note, point: saved.id };
       }, seat.own);
+      materials.push(released.note.material);
+      // Pi verifies latestEntryId before any table writes on the release line.
+      await first.service.commit(scope, writer => writer.release(released.cut));
+      expect(await first.service.completeCut(scope, "at")).toBeUndefined();
+      await first.service.commit(scope, writer => writer.release({ ...released.cut, state: "complete", completion: "ok" }));
+      const changed = await letGo("2");
+      const late = await first.service.commit(scope, writer => opening.accept(writer, changed));
+      materials.push(late.material);
+      expect(first.holds()).toBe(0);
       if (storage === "sqlite") {
         await seat.close();
         seat = await database();
       }
-      const saved = await seat.windowKept(conversation, undefined, seat.own);
+      const { service, host, ports, holds } = joined(seat, owner, materials);
+      const cut = await service.completeCut(scope, "at");
+      expect(cut?.sessions[0]?.entry).toBe(released.point);
+      const parent = (await seat.harness.conversation(conversation, seat.own))!;
+      const fork = await parent.fork(released.point, { ownership: { kind: "ownerless" } }, seat.own);
+      const child = { ...owner, conversation: fork.id, path: { ...path, branch: "b", attempt: "2" } };
+      const branch = { ...scope, path: child.path };
+      const own = host.lineage;
+      const through = cut!.high;
+      host.lineage = (s, reader) => key(s.path) === key(child.path)
+        ? [...own(s, reader), { session: owner.session, author: owner.author, incarnation: owner.incarnation, path, through }]
+        : own(s, reader);
+      const notes = async (s: TrustedChatScope) => (await service.notes(s, owner.recipient, [item.source], {})).items;
+      expect(await notes(scope)).toEqual([late.item]);
+      expect(await notes(branch)).toEqual([released.note.item]);
+      expect(await notes({ ...branch, path: { ...child.path, branch: "sibling" } })).toEqual([]);
+      const childPorts: OpeningHost = { ...ports, ancestors: () => [{ ...owner, through }],
+        historical: (_, step) => step.conversation === conversation && step.through === through ? scope : undefined };
+      const offsets: number[] = [];
+      childPorts.range = (at, ref, name, request) => {
+        expect(at.path).toEqual(path);
+        if (name === "carry") {
+          offsets.push(request.from);
+          if (request.from) expect(request.cursor).toBeTruthy();
+        }
+        return service.api.range(at, ref, name, { ...request, scan: 2 });
+      };
+      const inherited = openingSources(childPorts, branch, child);
+      const placed = await inherited.prepare(input, ratio);
+      expect(placed.things[0]?.source?.prior).toEqual({ origin: owner, ref: released.note.item.note, text: "1" });
+      expect(await inherited.restore(original)).toBe(carry);
+      expect(offsets).toEqual([0, 26, 52, 78, 104, 130]);
+      const historical = childPorts.historical;
+      const range = childPorts.range;
+      childPorts.range = async (...args) => {
+        const page = await range(...args);
+        childPorts.historical = () => undefined;
+        return page;
+      };
+      await expect(inherited.restore(original)).rejects.toThrow("forbidden");
+      childPorts.historical = historical;
+      childPorts.range = range;
+      const allows = host.allows;
+      host.allows = (s, access) => access.action !== "range" && allows(s, access);
+      await expect(inherited.restore(original)).rejects.toThrow("unknown");
+      host.allows = allows;
+      childPorts.historical = () => ({ ...scope, principal: "other" });
+      await expect(inherited.prepare(input, ratio)).rejects.toThrow("forbidden");
+      const saved = await seat.windowKept(conversation, 1, seat.own);
       expect(saved?.things[0]?.text).toBe(carry);
       expect(saved?.things[0]?.source).toEqual(original.source);
-      const work = messages.slice(1);
-      await expect(open(placed, saved, work)).rejects.toThrow("unknown");
-      host.copy = () => work[0]!;
-      await expect(open(placed, saved, [structuredClone(work[0]!)])).rejects.toThrow("stale");
-      host.notes = async () => { throw new Error("stale"); };
-      const reopened = await service.prepare(input, ratio, { resume: saved });
+      const projection = projectRequest(await parent.context(seat.own), { first: true, notices: undefined, keyOf: () => undefined, words: {} });
+      const work = projection.messages.slice(1);
+      const from = projection.sources[1];
+      expect(from && "entry" in from && from.entry).toBe(released.entry);
+      ports.notes = async () => { throw new Error("stale"); };
+      const reopened = await openingSources(ports, scope, owner).prepare(input, ratio, { resume: saved });
+      await expect(open(reopened, saved, work)).rejects.toThrow("unknown");
+      ports.copy = () => work[0]!;
+      await expect(open(reopened, saved, [structuredClone(work[0]!)])).rejects.toThrow("stale");
       const resumed = await open(reopened, saved, work);
       expect(resumed.window.sourceParts()[0]?.accepted).toBeUndefined();
       expect(resumed.messages).toHaveLength(2);
@@ -295,6 +602,10 @@ for (const storage of ["memory", "sqlite"]) {
       await resumed.check();
       expect(textOf(resumed.messages[1]!)).toBe(carry);
       expect(resumed.window.sourceParts()[0]?.source).toEqual(original.source);
+      await service.api.refresh(scope, [item.source]);
+      expect(await service.completeCut(scope, "at")).toBeUndefined();
+      expect(await notes(branch)).toEqual([]);
+      expect(holds()).toBe(0);
     } finally {
       await seat?.close();
       await rm(directory, { recursive: true, force: true });
@@ -354,6 +665,30 @@ test("overlap with required text stays whole and counts once, even across text b
   expect(actual.filter(p => p.material.source.id === "l").map(p => p.position?.form)).toEqual(["range", "range"]);
   expect(parts.at(-1)?.visible[0]?.pointer).toBeTrue();
   expect((await window.ask({ letGo: [{ name: "briefing:l" }], bringBack: [] }, "x")).changes[0]?.ok).toBeFalse();
+  expect(() => window.replaceFixed(messages[0]!, user("!"))).toThrow("stale");
+  expect(window.sourceParts().map(p => p.text)).toEqual(["0123", "345", "567", "89"]);
+});
+
+test("a protected placement cannot share its home with a raw alias or disappear on replay", async () => {
+  const service = openingSources(fixture(), scope, origin);
+  const mixed = await service.prepare(input, ratio);
+  mixed.things.push({ name: "other", kind: "given", places: mixed.things[0]!.places });
+  await expect(open(mixed)).rejects.toThrow("conflict");
+  const unbound = await service.prepare(input, ratio);
+  delete unbound.things[0]!.source;
+  await expect(open(unbound)).rejects.toThrow("unknown");
+  const dropped = await service.prepare(input, ratio);
+  dropped.things[0]!.places = [];
+  await expect(open(dropped)).rejects.toThrow("unknown");
+  const required = { ...item, mode: "required" as const };
+  const mandatory = openingSources(fixture([required]), scope, origin);
+  const placement = await mandatory.prepare({ carry: { message: user(carry), material: required } }, ratio);
+  const { window, messages } = await open(placement);
+  expect(() => window.replaceFixed(messages[0]!, user("!"))).toThrow("stale");
+  expect(window.sourceParts()[0]?.text).toBe(carry);
+  const saved = window.kept();
+  saved.things[0]!.state = "gone";
+  await expect(open(placement, saved)).rejects.toThrow("stale");
 });
 
 test("note pagination uses the service cut and rejects a drifted continuation, cancelled reads and unproved lineage", async () => {

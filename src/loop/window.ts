@@ -824,24 +824,45 @@ export class Window {
   sourceParts(): WindowPart[] {
     this.#checkSources();
     const parts = new Map<string, WindowPart>();
+    const texts = new Map<Message, string>();
+    const slice = (message: Message, from: number, to: number) => {
+      let text = texts.get(message);
+      if (text === undefined) {
+        text = textOf(message);
+        texts.set(message, text);
+      }
+      return text.slice(from, to);
+    };
     const active = this.#last && new Set(this.#last.messages);
     for (const thing of this.#things.values()) {
       if (!thing.source) continue;
       const { name, source, text } = thing;
       const accepted = this.#accepted.get(thing);
       const visible: WindowPart["visible"] = [];
-      parts.set(name, { name, source, text, visible, ...(accepted ? { accepted } : {}) });
+      const part: WindowPart = { name, source, text, visible, ...(accepted ? { accepted } : {}) };
+      parts.set(name, part);
       if (thing.state !== "carried") continue;
-      const whole: string[] = [];
+      let next = 0;
       for (const { home, ranges } of thing.places ?? []) {
         for (const [start, end] of ranges) {
+          // A substitution is never the original, even with identical bytes.
+          if (home.cuts?.some(cut => cut.start < end && cut.end > start)) throw new Error("stale");
           const at = movedBy(home.cuts ?? [], start, end);
           if (!at) throw new Error("unknown");
-          whole.push(textOf(home.current).slice(...at));
-          if (!active || active.has(home.current)) visible.push({ message: home.current, span: { from: at[0], to: at[1] }, pointer: false });
+          // #placeAll normalizes disjoint ranges with two LF characters.
+          // The separator belongs to the source, never to the projected framing.
+          if (next) {
+            if (text.slice(next, next + 2) !== "\n\n") throw new Error("stale");
+            next += 2;
+          }
+          const sourceSpan = { from: next, to: next + end - start };
+          if (at[1] - at[0] !== end - start || slice(home.current, ...at) !== text.slice(next, sourceSpan.to)) throw new Error("stale");
+          next = sourceSpan.to;
+          if (!active || active.has(home.current)) visible.push({ message: home.current, span: { from: at[0], to: at[1] }, pointer: false, sourceSpan });
+          else part.omitted = (part.omitted ?? 0) + 1;
         }
       }
-      if (whole.join("\n\n") !== text) throw new Error("stale");
+      if (next !== text.length) throw new Error("stale");
     }
     // Frozen pointers survive bringing a separate copy back after the work.
     for (const home of this.#homes) {
@@ -853,7 +874,7 @@ export class Window {
         const part = cut.owner && parts.get(cut.owner);
         const to = sent + cut.text.length;
         if (part && sent < to) {
-          if (textOf(home.current).slice(sent, to) !== cut.text) throw new Error("stale");
+          if (slice(home.current, sent, to) !== cut.text) throw new Error("stale");
           part.visible.push({ message: home.current, span: { from: sent, to }, pointer: true });
         }
         sent = to;
@@ -865,8 +886,26 @@ export class Window {
 
   #placeAll(homes: readonly PlacedHome[], things: readonly PlacedThing[], since: number, later: boolean): void {
     const added = homes.map((placed): Home => ({ placed: placed.message, current: placed.message, part: placed.part, ...(placed.name !== undefined ? { partName: placed.name } : {}), things: [], ...(later ? { later: true as const } : {}) }));
+    const byMessage = new Map<Message, Home>();
+    for (const home of added) {
+      if (!byMessage.has(home.placed)) byMessage.set(home.placed, home);
+      else if (this.#d.checkSource) throw new Error("conflict");
+    }
     this.#homes.push(...added);
     for (const declared of things) {
+      const source = declared.source;
+      if (source) {
+        // Preserve the producer's coordinates, even when two fields are byte-identical.
+        let i = 0;
+        for (const place of declared.places) {
+          for (const [from, to] of place.ranges) {
+            const range = source.ranges[i++];
+            if (!range || added[range.message]?.placed !== place.message || from !== range.from || to !== range.to) throw new Error("stale");
+          }
+        }
+        if (!i || i !== source.ranges.length || !!source.whole === !!declared.atHand ||
+          (source.material.mode === "required" && !source.whole)) throw new Error("unknown");
+      }
       // An item handed to a stretch again takes the name of an older copy gone from the window; a name the window holds otherwise is that thing.
       // One that takes the place of the copy before it (`replaces`) leaves that copy for the `replaced` line at the next request.
       const held = this.#things.get(declared.name);
@@ -879,7 +918,7 @@ export class Window {
       if (replaces) this.#replacing.push(held);
       if (earlier) this.#earlier(held);
       const places = declared.places.flatMap((place) => {
-        const home = added.find((candidate) => candidate.placed === place.message);
+        const home = byMessage.get(place.message);
         return home === undefined || place.ranges.length === 0 ? [] : [{ home, ranges: place.ranges }];
       });
       if (places.length === 0) continue;
@@ -899,6 +938,10 @@ export class Window {
     // A thing whose text stands inside another's, in the same message, goes with it: it is let go
     // with it, and its own size counts in it. Of two with the very same text, the later one is inside.
     for (const home of added) {
+      if (home.things.some(t => !t.source)) {
+        if (home.things.some(t => t.source)) throw new Error("conflict");
+        if (this.#d.checkSource && ["prompt", "briefing", "carry"].includes(home.part)) throw new Error("unknown");
+      }
       home.things.forEach((thing, index) => {
         // Exact opening parts are independent even where their spans overlap.
         if (thing.source) return;
@@ -1101,6 +1144,9 @@ export class Window {
   /** Updates the window's home when a fixed-context message (e.g. `session:carry`) is replaced by earlier-turns compaction. */
   replaceFixed(replaces: Message, message: Message): void {
     const home = this.#homes.find((candidate) => candidate.current === replaces);
+    // Refuse before changing the binding, even on a joined home or during replay.
+    if (this.#homes.some(h => (h.current === replaces || h.placed === replaces) &&
+      h.things.some(t => t.source?.whole || t.source?.material.mode === "required"))) throw new Error("stale");
     if (home === undefined || home.things.length !== 1 || home.things[0]?.state !== "carried") return;
     const thing = home.things[0];
     if (thing.source) {
@@ -1593,8 +1639,9 @@ export class Window {
     const thing = this.#things.get(this.#resolve(name));
     // This synchronous attachment lookup has no authenticated recipient. A
     // caller's marker, alias or encompassing work range cannot confer access.
-    if (thing?.source || (this.#d.checkSource && (!thing || thing.work || thing.pieceRef || thing.sceneRef ||
-      thing.thinkingRef || thing.kind === "prompt" || thing.kind === "lore"))) return undefined;
+    if (thing?.source || (this.#d.checkSource && (!thing ||
+      ["work", "piece", "scene", "thinking", "prompt", "lore", "briefing", "carry"].includes(thing.kind) ||
+      thing.places?.some(place => place.home.things.some(other => other.source))))) return undefined;
     return this.#ownText(name);
   }
 
@@ -1616,8 +1663,10 @@ export class Window {
    */
   carried(name: string): Message | undefined {
     const thing = this.#things.get(this.#resolve(name));
+    if (thing && this.#d.checkSource && ["prompt", "lore", "briefing", "carry"].includes(thing.kind)) return undefined;
     const home = thing?.places?.[0]?.home;
-    return !thing?.source && thing?.state === "carried" && home !== undefined && home.made === undefined && home.current === home.placed ? home.current : undefined;
+    return !thing?.source && thing?.state === "carried" && home !== undefined && home.made === undefined &&
+      home.current === home.placed && !home.things.some(other => other.source) ? home.current : undefined;
   }
 
   /**
@@ -1950,12 +1999,19 @@ export class Window {
         return { name, text: randomUUID() };
       });
     }
-    let text = words.kept({ ...(note !== undefined ? { note } : {}), ...(things.length > 0 ? { things: things.map((thing) => ({ ...thing })) } : {}) }) ?? "";
+    const noteMarker = protectedText.size && note?.trim() ? randomUUID() : undefined;
+    let text = words.kept({ ...(note !== undefined ? { note: noteMarker ?? note } : {}), ...(things.length > 0 ? { things: things.map((thing) => ({ ...thing })) } : {}) }) ?? "";
     const at = new Map<string, [number, number]>();
     const taken: [number, number][] = [];
     const lacking: { name?: string; text: string }[] = [];
     const sought = note?.trim() ?? "";
-    if (sought !== "") {
+    if (noteMarker) {
+      // Even a one-character note may occur inside a protected placeholder.
+      const found = text.indexOf(noteMarker);
+      if (found !== text.lastIndexOf(noteMarker)) throw new Error("conflict");
+      if (found < 0) lacking.push({ text: sought });
+      else text = text.slice(0, found) + note + text.slice(found + noteMarker.length);
+    } else if (sought !== "") {
       const found = placeIn(text, sought, 0, taken);
       if (found >= 0) taken.push([found, found + sought.length]);
       else lacking.push({ text: sought });
@@ -2854,6 +2910,7 @@ export class Window {
       if (saved.source || placed?.source) {
         if (!saved.source || !saved.text || saved.unreadable || (saved.back && !saved.at)) throw new Error("unknown");
         this.#checkSource(saved.source, saved.text, saved.name);
+        if (saved.source.whole && saved.state !== "carried") throw new Error("stale");
         if (placed && (!isDeepStrictEqual(placed.source, saved.source) || placed.text !== saved.text)) throw new Error("stale");
         if (placed) {
           placed.tokens = saved.tokens;

@@ -2,7 +2,7 @@
 // service's Pi documents. Only the writer supplied for the actual entry may mutate them.
 import { isDeepStrictEqual as same } from "node:util";
 import type { Message } from "@earendil-works/pi-ai";
-import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
+import type { EntryId } from "@earendil-works/pi-durable";
 import type {
   Basis, ContextBlock, EvidenceApi, EvidencePort, Ref, Sequence, SessionsApi, SourceMaterial,
   SourceNote, Span, TrustedChatScope,
@@ -10,16 +10,13 @@ import type {
 import { textOf, type KeptWindow, type PlacedThing } from "../loop/window";
 import { sourceDigest, windowPositions, type CopyCheck, type WindowOrigin, type WindowPart, type WindowPosition, type WindowSource } from "../loop/window-source";
 import { tokensOf } from "../model/tokens";
+import type { EvidenceTransaction } from "../evidence/transaction";
+import type { RequestPart } from "../evidence/request";
+import { mergedSpans } from "../prompt/text";
 import type { Slice, TurnPrompt } from "../prompt/prompt";
 import type { Placed } from "./window";
 
-export interface PartWriter {
-  verify(basis: Basis): Promise<void>;
-  part(conversation: ConversationId, entry: EntryId, name: string, material: SourceMaterial, text: string): Promise<void>;
-  source(source: Ref, basis: Basis): Promise<void>;
-  field(ref: Ref, field: string, text: string): Promise<void>;
-  note(reader: string, item: SourceNote, text: string): Promise<Sequence>;
-}
+export type PartWriter = Pick<EvidenceTransaction, "verify" | "part" | "source" | "field" | "note">;
 
 type Ancestor = WindowOrigin & { through: Sequence };
 export interface OpeningHost {
@@ -29,6 +26,10 @@ export interface OpeningHost {
   validate: EvidencePort["validate"];
   limits: { rows: number; bytes: number; scan: number; restoreBytes: number };
   copy: CopyCheck;
+  // Resolve the original field partition only for a proved release or fork.
+  historical(scope: TrustedChatScope, ancestor: Ancestor): TrustedChatScope | undefined;
+  // A pointer is its own projection. The writer confirms it again during preflight.
+  pointer?(scope: TrustedChatScope, source: WindowSource, position: WindowPosition): Ref | undefined;
   // The same authorized, newest-first lineage used by evidence.notes, with the
   // actual conversation and recipient at each completed fork/release position.
   ancestors(): readonly Ancestor[] | undefined;
@@ -109,42 +110,64 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
     source.ranges.every(s => Number.isSafeInteger(s.message) && s.message >= 0 &&
       Number.isSafeInteger(s.from) && Number.isSafeInteger(s.to) && s.from >= 0 && s.to > s.from) &&
     (!source.prior || lineage.some(o => same(o, source.prior!.origin)) &&
-      source.prior.ref.kind === "window-note" && source.prior.ref.part === identity(source.prior.origin, source.material.source) && sourceDigest(source.prior.text) === source.prior.ref.digest) &&
+      source.prior.text.length <= restoreBytes && source.prior.ref.kind === "window-note" && source.prior.ref.part === identity(source.prior.origin, source.material.source) && sourceDigest(source.prior.text) === source.prior.ref.digest) &&
     current([...refsOf(source.material), ...source.prior ? [source.prior.ref] : []], source);
   const check = (source: WindowSource) => same(origin, source.origin) && permitted(source);
   const basis = (sources: Ref[]): Basis => ({ scope: path, sources, reads: [], contracts: [] });
-  const matches = (result: { scope: typeof path; generation: string; epoch: string }) =>
-    same(result.scope, path) && result.generation === scope.generation && result.epoch === path.epoch;
+  const matches = (result: { scope: typeof path; generation: string; epoch: string }, at = scope) =>
+    same(result.scope, at.path) && result.generation === at.generation && result.epoch === at.path.epoch;
+
+  function partition(owner: WindowOrigin): TrustedChatScope {
+    if (same(owner, origin)) return scope;
+    const index = lineage.findIndex(step => same(step, owner));
+    const step = ancestors[index - 1];
+    requireProof(step, "forbidden");
+    const historical = host.historical(scope, step);
+    requireProof(historical && same(historical.path, step.path) && historical.generation === scope.generation &&
+      historical.user === scope.user && historical.chat === scope.chat && historical.host === scope.host &&
+      historical.principal === scope.principal && historical.session === session && same(historical.grant, scope.grant), "forbidden");
+    return historical;
+  }
 
   async function visible(refs: Ref[]) {
     requireProof(refs.length <= scan, "overloaded");
     requireProof(current(refs), "forbidden");
-    if (!refs.length) return [];
+    const materials = new Map<string, SourceMaterial>();
+    if (!refs.length) return materials;
     const resolved = await host.resolve(scope, refs, recipient);
-    requireProof(resolved.status === "resolved" && refs.every(ref => resolved.sources.some(item => same(item.source, ref))), "forbidden");
+    requireProof(resolved.status === "resolved", "forbidden");
+    requireProof(resolved.sources.length <= scan, "overloaded");
+    for (const item of resolved.sources) {
+      const id = identity(origin, item.source);
+      requireProof(!materials.has(id) || same(materials.get(id), item), "conflict");
+      materials.set(id, item);
+    }
+    requireProof(refs.every(ref => same(materials.get(identity(origin, ref))?.source, ref)), "forbidden");
     requireProof((await host.validate(scope, basis(refs))).status === "current" && current(refs), "stale");
-    return resolved.sources;
+    return materials;
   }
 
   // Keep every continuation on the original signed query. A gap never yields
   // a partial note or a best-effort restoration of a different revision.
-  async function read(ref: Ref, field: string, length: number, signal?: AbortSignal) {
+  async function read(owner: WindowOrigin, ref: Ref, field: string, length: number, signal?: AbortSignal, pages = { left: scan }) {
+    const at = partition(owner);
+    const pinned = structuredClone(at);
     requireProof(Number.isSafeInteger(length) && length > 0 && length <= restoreBytes, "overloaded");
     let totalBytes = 0;
     let text = "";
     let cursor: string | undefined;
-    for (let page = 0; page < scan; page++) {
+    while (pages.left-- > 0) {
       signal?.throwIfAborted();
-      requireProof(current([ref]), "stale");
-      const result = await host.range(scope, ref, field, { from: text.length, to: length, cursor, signal, bytes, scan });
-      requireProof(!result.unavailable && matches(result) && result.field === field && result.revision === ref.rev &&
+      requireProof(current([ref]) && same(pinned, partition(owner)), "stale");
+      const result = await host.range(at, ref, field, { from: text.length, to: length, cursor, signal, bytes, scan });
+      requireProof(!result.unavailable && same(at, pinned) && matches(result, at) && result.field === field && result.revision === ref.rev &&
         result.from === text.length && result.total === length && !result.missing.length && result.text &&
         result.text.isWellFormed() && result.to === text.length + result.text.length && result.to <= length);
       totalBytes += Buffer.byteLength(result.text);
       requireProof(totalBytes <= restoreBytes, "overloaded");
       text += result.text;
       if (result.next === undefined) {
-        requireProof(text.length === length && sourceDigest(text) === ref.digest && current([ref]), "stale");
+        requireProof(text.length === length && sourceDigest(text) === ref.digest && current([ref]) && same(pinned, partition(owner)), "stale");
         signal?.throwIfAborted();
         return text;
       }
@@ -160,26 +183,30 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
     let cut: string | undefined;
     let through = 0;
     let remaining = restoreBytes;
+    const pages = { left: scan };
     while (through < refs.length) {
+      requireProof(pages.left-- > 0, "overloaded");
       signal?.throwIfAborted();
       requireProof(current(refs), "stale");
       const result = await host.notes(scope, recipient, refs, { cursor, signal, bytes, scan, limit: rows });
       requireProof(matches(result) && result.items.length <= rows && !result.unavailable && !result.gaps.length &&
         result.high === String(refs.length) && result.asOf && (!cut || cut === result.asOf));
-      requireProof(/^(0|[1-9]\d*)$/.test(result.asOf) && (!ancestors[0] || BigInt(ancestors[0].through) <= BigInt(result.asOf)));
+      // The service pins the lineage cut in its opaque watermark and cursor.
       cut = result.asOf;
       const end = Number(result.through);
       requireProof(Number.isSafeInteger(end) && String(end) === result.through && end > through && end <= refs.length &&
         result.more === (end < refs.length) && (!result.more || result.next));
+      requireProof(result.items.length <= end - through);
+      const page = new Map(refs.slice(through, end).map(ref => [identity(origin, ref), ref]));
       for (const item of result.items) {
-        const source = refs.slice(through, end).find(ref => same(item.source, ref));
+        const source = page.get(identity(origin, item.source));
         const owner = lineage.find(o => same(o.path, item.scope) && identity(o, item.source) === item.note.part);
-        requireProof(source && !found.has(source) && owner && item.author === author && item.session === session &&
+        requireProof(source && same(source, item.source) && !found.has(source) && owner && item.author === author && item.session === session &&
           item.note.kind === "window-note" && item.note.space === path.space);
         const resolved = await visible([source, item.note]);
-        const note = resolved.find(m => same(m.source, item.note));
+        const note = resolved.get(identity(origin, item.note));
         requireProof(note && note.unit === "utf16" && note.size <= remaining);
-        const text = await read(item.note, "note", note.size, signal);
+        const text = await read(owner, item.note, "note", note.size, signal, pages);
         remaining -= Buffer.byteLength(text);
         requireProof(remaining >= 0, "overloaded");
         found.set(source, { origin: owner, ref: item.note, text });
@@ -201,9 +228,10 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
     const messages = new Set<Message>();
     const fixed: (Span & { message: number })[] = [];
     const sources: WindowSource[] = [];
+    let blocks = 0;
     const home = (message: Message, part: "prompt" | "briefing" | "carry") => {
-      requireProof(texts.length < scan, "overloaded");
-      requireProof(typeof message.content === "string" || message.content.length <= scan, "overloaded");
+      blocks += typeof message.content === "string" ? 1 : message.content.length;
+      requireProof(texts.length < scan && blocks <= scan, "overloaded");
       requireProof(!messages.has(message), "conflict");
       messages.add(message);
       placed.homes.push({ message, part });
@@ -222,9 +250,12 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
       visited += ranges.length;
       requireProof(visited <= scan, "overloaded");
       const byMessage = new Map<number, [number, number][]>();
+      let length = (ranges.length - 1) * 2;
       const text = ranges.map(range => {
         const { message, from, to } = range;
         const whole = texts[message];
+        length += to - from;
+        requireProof(length <= restoreBytes, "overloaded");
         requireProof(whole !== undefined && validSpan(whole, range));
         const inMessage = byMessage.get(message) ?? [];
         requireProof(!inMessage.length || inMessage.at(-1)![1] <= from);
@@ -238,7 +269,6 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
       const source = { name: thing.name, origin: structuredClone(origin), material: structuredClone(material), ranges };
       placed.things.push({ ...thing, source, places: [...byMessage].map(([i, ranges]) => ({ message: placed.homes[i]!.message, ranges })) });
       sources.push(source);
-      if (material.mode === "required") fixed.push(...ranges);
     };
     const { prompt, briefing, carry } = input;
     if (prompt) {
@@ -267,12 +297,15 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
           if (offsets.has(span.message)) fixed.push(locate(span.message, span.start, span.end));
         }
       }
+      let spans = 0;
       for (const slice of prompt.turn.slices) {
-        requireProof(slice.marker && slice.spans.length <= scan);
+        spans += slice.spans.length;
+        requireProof(spans <= scan, "overloaded");
+        requireProof(slice.marker);
         if (!slice.spans.some(s => offsets.has(s.message))) continue;
         add({ name: "prompt:" + slice.marker, kind: "prompt", what: { slice: slice.kind },
           piece: { part: "prompt", name: slice.kind } }, prompt.material(slice),
-          slice.spans.map(s => locate(s.message, s.start, s.end)));
+          mergedSpans(prompt.turn.texts, slice.spans).map(s => locate(s.message, s.start, s.end)));
       }
       for (const lore of prompt.lore) {
         add({ name: "lore:" + lore.name, kind: "lore", what: { id: lore.name, title: lore.title },
@@ -291,19 +324,34 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
       add({ name: "carry", kind: "carry" }, carry.material, [{ message, from: 0, to: texts[message]!.length }]);
     }
 
-    // A reference crossing an input or mandatory span must stay whole too.
-    // Close the overlap transitively before cutting any text.
-    const held = new Set<WindowSource>();
-    for (let i = 0; i < fixed.length; i++) {
-      const f = fixed[i]!;
-      for (const source of sources) {
-        if (held.has(source) || !source.ranges.some(r => f.message === r.message && f.from < r.to && r.from < f.to)) continue;
-        held.add(source);
-        fixed.push(...source.ranges);
-      }
+    // A required interval keeps its entire overlap component, including
+    // disconnected ranges of the same part. Visit each interval and link once.
+    const held = new Set(sources.filter(s => s.material.mode === "required"));
+    const segments = [
+      ...fixed.map(r => ({ ...r, source: undefined })),
+      ...sources.flatMap(source => source.ranges.map(r => ({ ...r, source }))),
+    ].sort((a, b) => a.message - b.message || a.from - b.from);
+    const links = new Map<WindowSource, WindowSource[]>();
+    function link(a: WindowSource, b: WindowSource) {
+      const list = links.get(a) ?? [];
+      list.push(b);
+      links.set(a, list);
     }
+    let previousSpan: typeof segments[number] | undefined;
+    for (const span of segments) {
+      if (previousSpan && previousSpan.message === span.message && span.from < previousSpan.to) {
+        const a = previousSpan.source;
+        const b = span.source;
+        if (a && b) { link(a, b); link(b, a); }
+        else if (a) held.add(a);
+        else if (b) held.add(b);
+        if (previousSpan.to >= span.to) continue;
+      }
+      previousSpan = span;
+    }
+    for (const source of held) for (const next of links.get(source) ?? []) held.add(next);
     const resolved = await visible(sources.flatMap(s => refsOf(s.material)));
-    for (const source of sources) requireProof(resolved.some(m => same(m, source.material)), "stale");
+    for (const source of sources) requireProof(same(resolved.get(identity(origin, source.material.source)), source.material), "stale");
     const refs = sources.filter(s => !held.has(s)).map(s => s.material.source);
     // A restart reconstructs the original opening, not a new one containing
     // notes accepted later. The host checks the kept record against that cut.
@@ -339,6 +387,7 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
   // owning revision write. Binding a restored part does not re-author its note.
   async function bind(writer: PartWriter, entry: EntryId, part: WindowPart) {
     const { source, name, text } = part;
+    requireProof(text.length <= restoreBytes, "overloaded");
     requireProof(source.name === name && check(source) && sourceDigest(text) === source.material.source.digest, "stale");
     await writer.verify(basis([...refsOf(source.material), ...source.prior ? [source.prior.ref] : []]));
     await writer.part(conversation, entry, name, source.material, text);
@@ -347,6 +396,7 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
 
   async function accept(writer: PartWriter, part: WindowPart) {
     const { source, accepted, text } = part;
+    requireProof(text.length <= restoreBytes, "overloaded");
     requireProof(accepted && source.name === part.name && check(source) && sourceDigest(text) === source.material.source.digest, "stale");
     const ref = source.material.source;
     requireProof(Buffer.byteLength(accepted.text) <= restoreBytes, "overloaded");
@@ -354,7 +404,7 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
     await writer.source(note, basis(refsOf(source.material)));
     await writer.field(note, "note", accepted.text);
     const item: SourceNote = { session, author, source: ref, scope: path, note };
-    const seq = await writer.note(recipient, item, text);
+    const seq = await writer.note(recipient, item, text, accepted.text);
     requireProof(check(source), "stale");
     const material: SourceMaterial = { source: note, mode: "reference", unit: "utf16", size: accepted.text.length };
     return { item, seq, material };
@@ -366,25 +416,38 @@ export function openingSources(host: OpeningHost, scope: TrustedChatScope, origi
     requireProof(allowed(), "stale");
     const { material } = source;
     const refs = refsOf(material);
-    requireProof((await visible(refs)).some(m => same(m, material)), "stale");
+    requireProof(same((await visible(refs)).get(identity(origin, material.source)), material), "stale");
     const length = source.ranges.reduce((n, span, i) => n + span.to - span.from + (i ? 2 : 0), 0);
-    const text = await read(material.source, name, length, signal);
+    const text = await read(source.origin, material.source, name, length, signal);
     requireProof(allowed(), "stale");
     return text;
   }
 
-  function audit(parts: readonly WindowPart[], locate: Parameters<typeof windowPositions>[1]) {
-    requireProof(parts.length <= scan, "overloaded");
-    let count = 0;
-    return parts.flatMap<{ id: string; material: SourceMaterial; position?: WindowPosition }>(part => {
-      requireProof(part.name === part.source.name && check(part.source), "stale");
-      const material = part.source.material;
-      requireProof(part.visible.length <= scan, "overloaded");
-      const positions = windowPositions(part, locate);
-      count += Math.max(1, positions.length);
-      requireProof(count <= scan, "overloaded");
-      return positions.length ? positions.map((position, i) => ({ id: JSON.stringify([part.name, i]), material, position }))
-        : [{ id: JSON.stringify([part.name]), material }];
+  function audit(parts: readonly WindowPart[], locate: Parameters<typeof windowPositions>[1]): RequestPart[] {
+    let remaining = scan;
+    const visit = (n: number) => requireProof(Number.isSafeInteger(n) && n >= 0 && (remaining -= n) >= 0, "overloaded");
+    visit(parts.length);
+    return parts.flatMap(part => {
+      const { source, text, name } = part;
+      visit(source.ranges.length);
+      visit(part.visible.length);
+      visit(part.omitted ?? 0);
+      requireProof(text.length <= restoreBytes, "overloaded");
+      requireProof(name === source.name && check(source) && sourceDigest(text) === source.material.source.digest, "stale");
+      const positions = windowPositions(part, locate, visit);
+      for (let i = 0; i < (part.omitted ?? 0); i++) positions.push(undefined);
+      if (!positions.length) positions.push(undefined);
+      return positions.map((position, i): RequestPart => {
+        const binding = { id: JSON.stringify([name, i]), material: source.material };
+        if (!position) return binding;
+        if (position.form === "pointer") {
+          const alternative = host.pointer?.(scope, source, structuredClone(position));
+          if (!alternative || alternative.digest === source.material.source.digest || alternative.digest !== position.digest ||
+            !current([source.material.source, alternative], source)) return binding;
+          position.alternative = structuredClone(alternative);
+        }
+        return { ...binding, position };
+      });
     });
   }
 

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
 import type { Ref, ScopeRef, SourceMaterial, Span } from "../contract";
+import type { RequestPart } from "../evidence/request";
 
 export interface WindowOrigin {
   session: string;
@@ -30,7 +31,10 @@ export interface WindowPart {
   text: string;
   // Only an effective (non-replay) let_go can produce a note.
   accepted?: { call: string; text: string };
-  visible: { message: Message; span: Span; pointer: boolean }[];
+  visible: ({ message: Message; span: Span } & (
+    { pointer: false; sourceSpan: Span } | { pointer: true }
+  ))[];
+  omitted?: number;
 }
 
 // Host resolves a saved Pi entry against the actual conversation projection.
@@ -43,36 +47,61 @@ export function sourceDigest(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-export interface WindowPosition {
-  entry?: EntryId;
-  message: number;
-  block: number;
-  part: string;
+export type WindowPosition = NonNullable<RequestPart["position"]> & {
   form: "whole" | "range" | "pointer";
-  span: Span;
-  digest: string;
-}
+};
 
-// Offsets in the window count all text blocks together. The request hook addresses
-// individual Pi blocks. Never bridge an image, or guess an entry by text equality.
-export function windowPositions(part: WindowPart, locate: (message: Message) =>
-  { message: number; entry?: EntryId } | undefined): WindowPosition[] {
-  const positions: WindowPosition[] = [];
-  for (const { message, span, pointer } of part.visible) {
-    const address = locate(message);
-    if (!address) continue;
+// A producer can supply a different target block and span when projecting a
+// framed or joined message. Absence means no evidence for this particular piece.
+export type LocatePiece = (message: Message, piece: Omit<WindowPosition, "message" | "entry">) =>
+  { message: number; entry?: EntryId; target?: { block: number; span: Span } } | undefined;
+
+// Window offsets count text blocks together. Pi addresses one block at a time.
+// Source offsets are assigned during layout, before any messages can disappear.
+export function windowPositions(part: WindowPart, locate: LocatePiece, visit: (count: number) => void) {
+  const positions: (WindowPosition | undefined)[] = [];
+  for (const visible of part.visible) {
+    const { message, span } = visible;
+    if (!Number.isSafeInteger(span.from) || !Number.isSafeInteger(span.to) || span.from < 0 || span.to <= span.from ||
+      !visible.pointer && (!visible.sourceSpan || !Number.isSafeInteger(visible.sourceSpan.from) || visible.sourceSpan.from < 0 ||
+        visible.sourceSpan.to > part.text.length || visible.sourceSpan.to - visible.sourceSpan.from !== span.to - span.from)) {
+      positions.push(undefined);
+      continue;
+    }
     const blocks = typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
+    visit(blocks.length);
     let start = 0;
+    let covered = 0;
     for (const [block, item] of blocks.entries()) {
       if (item.type !== "text") continue;
       const from = Math.max(0, span.from - start);
       const to = Math.min(item.text.length, span.to - start);
+      const offset = start + from - span.from;
       start += item.text.length;
       if (to <= from) continue;
+      covered += to - from;
       const text = item.text.slice(from, to);
-      const form = pointer ? "pointer" : text === part.text ? "whole" : "range";
-      positions.push({ ...address, block, span: { from, to }, digest: sourceDigest(text), form, part: part.name });
+      const sourceFrom = visible.pointer ? undefined : visible.sourceSpan.from + offset;
+      const sourceSpan = sourceFrom === undefined ? undefined : { from: sourceFrom, to: sourceFrom + text.length };
+      if (sourceSpan && part.text.slice(sourceSpan.from, sourceSpan.to) !== text) throw new Error("stale");
+      const local: Omit<WindowPosition, "message" | "entry"> = {
+        block, span: { from, to }, part: part.name, digest: sourceDigest(text),
+        form: visible.pointer ? "pointer" : sourceSpan?.from === 0 && sourceSpan.to === part.text.length ? "whole" : "range",
+        ...(sourceSpan ? { sourceSpan } : {}),
+      };
+      const address = locate(message, structuredClone(local));
+      if (!address) {
+        positions.push(undefined);
+        continue;
+      }
+      const target = address.target ?? local;
+      if (!Number.isSafeInteger(address.message) || address.message < 0 || !Number.isSafeInteger(target.block) || target.block < 0 ||
+        !Number.isSafeInteger(target.span.from) || target.span.from < 0 || !Number.isSafeInteger(target.span.to) ||
+        target.span.to - target.span.from !== text.length) throw new Error("unknown");
+      positions.push({ ...local, message: address.message, block: target.block, span: { ...target.span },
+        ...(address.entry === undefined ? {} : { entry: address.entry }) });
     }
+    if (!covered || covered !== span.to - span.from) throw new Error("unknown");
   }
   return positions;
 }

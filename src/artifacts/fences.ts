@@ -76,7 +76,7 @@ async function pin(ctx: Context, r: Reservation, held: boolean) {
     await ctx.put(heads, h, ref.id);
     const stored = await ctx.get(revisions, ref.id, ref.rev);
     requireThat(stored, "unresolved");
-    if (stored.window) requireThat(await ctx.auth.windows?.pin(ctx.tx!, stored.window, id, held), "conflict");
+    if (stored.window) requireThat(await ctx.auth.windows?.pin(ctx.tx!, stored.window, id, held) === true, "conflict");
   }
 }
 
@@ -209,6 +209,10 @@ export function participants(o: Options) {
         await pin(ctx, r, true);
         await ctx.put(reservations, r, op, index);
       }
+      // Pinning can await a window writer. A withdrawn lease must roll the
+      // entire reservation back before this Pi transaction returns.
+      const checkpoint = ctx.auth.checkpoint(intent, action);
+      requireThat(checkpoint?.local === local && checkpoint.bindingRev === fence.bindingRev, "unresolved");
       live();
       return { prepared: true, fence: local ? fence : { ...fence, pinned: [] }, checks: [{ ...check, fence: fence.id }] };
     });

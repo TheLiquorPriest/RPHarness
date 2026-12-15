@@ -2,7 +2,7 @@
 // joins current authority and proof to those rows, never to a phase or status flag.
 import type { Binding, Check, Ref, Resolution, Selection, Use, WorkRef } from "../contract";
 import { effectiveWorkflow } from "../files/workflows";
-import { applies, definitionRef, hash, type Registry } from "./declarations";
+import { applies, definitionRef, hash, matches, type Registry } from "./declarations";
 import { discloseAttestation, discloseBook, disclosed, discloseResolution } from "./disclosure";
 import { validateRevision } from "./content";
 import { artifactRef, authorized, bindings, type Book, type Context, current, heads, marks, membership, permitted, pins, Refusal,
@@ -66,6 +66,7 @@ async function target(ctx: Context, r: Resolved, work: WorkRef, use: Use, ref: R
     same(stored.definition, r.effective.definitions[name]), "changed_definition");
   requireThat(ctx.auth.appliesTo(use, work, stored.revision), "forbidden");
   if (use.window) requireThat(stored.window && ctx.auth.windows?.identified(stored.window, use.window), "stale");
+  if (!binding && use.when) requireThat(h.rev === ref.rev, "unresolved", use.when.field);
   if (use.fresh === "current") requireThat(h.rev === ref.rev, "stale");
   return { h, stored };
 }
@@ -123,6 +124,31 @@ export async function bind(ctx: Context, registry: Registry, expected: string,
   return rows;
 }
 
+// Only the transaction's validated members determine the value. The host
+// independently attests the exact ordered cut, never a scalar or a bypass.
+async function condition(ctx: Context, book: Book, work: WorkRef, use: Use, ref: Ref,
+  { h, stored }: Awaited<ReturnType<typeof target>>) {
+  const when = use.when;
+  requireThat(when, "unresolved", use.id);
+  const { field } = when;
+  const repeats = stored.definition.parts?.filter(part => part.repeat);
+  requireThat(book.rows.filter(row => row.use?.when).length === 1 && repeats?.length === 1 &&
+    field === repeats[0]!.key + "Count" && same(ctx.auth.definition(stored.revision.definition), stored.definition),
+    "unresolved", field);
+  const keys = stored.revision.parts.map(p => p.part!).filter(key => matches(repeats[0]!, key));
+  requireThat(keys.length && keys.every((key, i) => !i || key > keys[i - 1]!), "unresolved", field);
+  const proof = { space: ref.space, kind: "predicate", id: field, rev: book.rev,
+    digest: hash([ctx.s.path, work, book.rev, field, use.id, ref, keys]) };
+  if (stored.window) requireThat(await ctx.auth.windows?.current?.(stored.window, ctx.tx) === true, "unresolved", field);
+  // Ordinary reads use separate snapshots. Reject a selection or ACL that
+  // changed during validation. Writers read the same documents via tx.doc.
+  requireThat(await ctx.get(selected, work) === book.rev && same(await ctx.get(heads, ref.id), h) &&
+    ctx.auth.predicateValue(work, use, ref, proof) === true, "unresolved", field);
+  const active = applies(when, keys.length);
+  requireThat(active !== undefined, "unresolved", field);
+  return { active, proof };
+}
+
 export async function inspect(ctx: Context, registry: Registry, work: WorkRef, action: string, bindingRev: string) {
   const check: Check = { action, work, bindingRev, expected: [], actual: [], owner: null, fixers: [], source: null,
     missing: [], status: "satisfied", checkedAt: ctx.options.now() };
@@ -136,6 +162,8 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
     requireThat(book.rev === bindingRev, "stale", "bindingRev");
     const first = book.rows[0]!;
     const r = verified(ctx, registry, first.workflow, first.contractDigest);
+    requireThat(same(book.resolution, r) && same(book.rows.flatMap(row => row.use ? [row.use] : []), r.effective.uses) &&
+      book.rows.every(row => same(row.basis, first.basis)), "changed_definition");
     check.source = r.source;
     proof.push(r.source);
     current(ctx, first.basis);
@@ -147,43 +175,50 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
       }
       const { use } = row;
       if (!use.before.includes(action)) continue;
-      if (use.when) {
-        const fact = ctx.auth.predicateValue(work, use.when.field);
-        const appliesNow = applies(use.when, fact?.value);
-        requireThat(fact && visible(ctx, fact.proof) && appliesNow !== undefined, "unresolved", use.when.field);
-        proof.push(fact.proof);
-        if (!appliesNow) continue;
-      }
-      requireThat(row.state === "bound", "missing", use.id);
+      requireThat(row.state === "bound", use.when ? "unresolved" : "missing", use.id);
       const ref = row.artifact;
       const { h, stored } = await target(ctx, r, work, use, ref, false);
-      if (use.require !== "locked") {
-        const writer = ctx.auth.role(ref.id, stored.revision.author, use.role);
-        requireThat(writer && permitted(ctx, h, ref.id, "write", stored.revision.author), "forbidden", use.id);
+      const evidence = await ctx.get(marks, ref.id, ref.rev);
+      if (use.when) await validateRevision(ctx, stored, evidence?.lock?.proof);
+      const fact = use.when && await condition(ctx, book, work, use, ref, { h, stored });
+      const predicate = fact?.proof;
+      if (predicate) {
+        proof.push(predicate);
+        if (stored.window) {
+          // The writer pins once per head. Another use cannot replace
+          // this live window dependency with a different historical cut.
+          requireThat(book.rows.every(b => b.state !== "bound" || b.artifact.id !== ref.id || !b.use.before.includes(action) ||
+            same(b.artifact, ref)), "unresolved", use.id);
+          proof.push(stored.window);
+        }
+      }
+      if (fact?.active !== false && use.require !== "locked") {
+        const writer = ctx.auth.role(ref.id, stored.revision.author, use.role, predicate);
+        requireThat(writer && permitted(ctx, h, ref.id, "write", stored.revision.author, predicate), "forbidden", use.id);
         proof.push(writer);
       }
       requireThat(ctx.auth.principal(h.owner), "forbidden");
+      targets.push(ref);
+      proof.push(ref, stored.revision.definition, { ...ref, kind: "acl", rev: h.aclRev, digest: hash(h.grants) });
+      if (fact?.active === false) continue;
       check.owner = h.owner;
       check.expected.push(ref);
       const latest = h.rev === ref.rev ? stored : await disclosed(ctx, ref.id, h.rev);
       requireThat(latest, "unresolved");
       check.actual!.push(artifactRef(latest.revision));
-      targets.push(ref);
-      proof.push(ref, stored.revision.definition, { ...ref, kind: "acl", rev: h.aclRev, digest: hash(h.grants) });
-      const evidence = await ctx.get(marks, ref.id, ref.rev);
-      await validateRevision(ctx, stored, evidence?.lock?.proof);
+      if (!use.when) await validateRevision(ctx, stored, evidence?.lock?.proof);
       const signing = use.require === "approved";
       const role = signing ? use.signer! : use.role;
       const right = signing ? "sign" : use.require === "present" ? "write" : "lock";
       check.fixers = [h.owner, ...h.grants.map(g => g.recipient)].filter(who =>
-        ctx.auth.principal(who) && permitted(ctx, h, ref.id, right, who) && ctx.auth.role(ref.id, who, role));
+        ctx.auth.principal(who) && permitted(ctx, h, ref.id, right, who, predicate) && ctx.auth.role(ref.id, who, role, predicate));
       if (use.require !== "present") {
         const witness = signing ? evidence?.signatures.find(a => a.proof.role === role) : evidence?.lock;
         const a = witness?.proof;
         requireThat(a && a.kind === (signing ? "approval" : "lock"), signing ? "approval_needed" : "unlocked", use.id);
         requireThat(a.role === role && same(a.artifact, ref) && same(a.definition, stored.revision.definition) &&
           check.fixers.includes(a.by) && witness && witness.membership === membership(h, a.by) &&
-          same(witness.authority, ctx.auth.role(ref.id, a.by, role)), "forbidden", use.id);
+          same(witness.authority, ctx.auth.role(ref.id, a.by, role, predicate)), "forbidden", use.id);
         discloseAttestation(ctx, a);
         proof.push(a.ref, witness.authority);
       }

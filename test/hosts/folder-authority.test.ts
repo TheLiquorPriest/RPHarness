@@ -3,17 +3,20 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { defineDocFamily } from "@earendil-works/pi-durable";
 import { createArtifactService } from "../../src/artifacts/service";
 import { type Authority, pins } from "../../src/artifacts/store";
-import { hash } from "../../src/artifacts/declarations";
+import { definitionRef, hash } from "../../src/artifacts/declarations";
 import { loadGuidance } from "../../src/files";
 import { randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
-  AuthorityLease, AuthorityLimits, AuthorityUse, ContractsPort, EffectIntent, FenceDecision, Ref, StockTraceRecord, TrustedRunScope, WorkEvent, WorkLimits,
+  AuthorityLease, AuthorityLimits, AuthorityUse, ContractsPort, Definition, EffectIntent, FenceDecision, Ref, StockTraceRecord, TrustedRunScope, WorkEvent, WorkLimits,
 } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { digest, inventory, same, sameScope, withAuthority } from "../../src/harness/authority";
+import { artifactTarget } from "../../src/harness/authority-artifacts";
+import { createHarness } from "../../src/harness";
+import { stockArtifacts } from "../../src/harness/stock-artifacts";
 import { createFolderHost, type FolderController, type FolderEnrollment, type FolderHost } from "../../src/hosts/folder";
 import { folderReceipt } from "../../src/hosts/folder/authority-receipts";
 import { journal } from "../../src/hosts/folder/authority-fences";
@@ -49,7 +52,7 @@ async function open(durable: boolean | "read" = true, users: string | string[] =
     clock: { now: () => now, setTimeout: () => undefined, clearTimeout() {} },
     authority: {
       key, connect(c) { controller = c; },
-      registry: () => ({ rev: "registry1", actions: ["save"], roles: [], predicates: [] }),
+      registry: () => ({ rev: "registry1", actions: ["save"], roles: ["writer"], predicates: ["rowCount"] }),
       limits: () => limits,
       async hold() { return { current: () => held, release() {} }; },
       async receipt(...args) { return piReceipt?.(...args); },
@@ -487,7 +490,7 @@ async function paired(stale = false) {
       } finally { await held.letGo(); }
     };
     piPending = pending;
-    async function restart() {
+    async function restart(factory = false) {
       if (!interrupted) {
         await grant.revoke();
         await book.revoke();
@@ -495,6 +498,11 @@ async function paired(stale = false) {
       }
       await close();
       await open();
+      if (factory) {
+        piPending = undefined;
+        piReceipt = undefined;
+        return createHarness(host);
+      }
       connect();
     }
     async function recover() {
@@ -908,3 +916,278 @@ test("an undecided Pi operation stays unresolved without admitting the recovery 
     expect(await f.writes()).toBe(0);
   } finally { await f.close(); }
 });
+
+function enrollment(input: FolderEnrollment, action: Extract<AuthorityUse, { kind: "artifact" }>["action"], args: unknown[],
+  checkpoint = input.checkpoint, role?: string) {
+  const target = artifactTarget(input.space, input.generation, action, args, role);
+  return controller.enroll({ ...input, checkpoint, grant: hash([input.principal, input.revision, target, checkpoint]), access: { kind: "artifact", action, target } });
+}
+
+test("construction rejects partial participation and keeps a standalone host standalone", async () => {
+  const contracts = host.contracts;
+  host.contracts = undefined;
+  expect(() => createHarness(host)).toThrow("forbidden");
+  host.contracts = contracts;
+  await host.close();
+  host = await createFolderHost({ dir, user });
+  const plain = createHarness(host);
+  try {
+    expect(plain.artifacts).toBeUndefined();
+    expect(plain.contracts).toBeUndefined();
+    expect(plain.definitions.effectiveWorkflows).toBeUndefined();
+  } finally { await plain.close(); }
+});
+
+test("the factory attaches one scoped workflow view and revokes its private peer at close", async () => {
+  const connect = host.contracts!.connect;
+  const peers: Parameters<typeof connect>[0][] = [];
+  host.contracts!.connect = peer => { peers.push(peer); connect(peer); };
+  const h = createHarness(host);
+  let closed = false;
+  try {
+    const spec = { ...request(), workflows: ["kit-night-watch"] };
+    const grant = await enrollment(spec, "resolve", []);
+    expect(peers.length).toBe(1);
+    expect("commits" in h).toBe(false);
+    expect("pending" in h).toBe(false);
+    const source = grant.basis.contracts[0];
+    await expect(h.contracts!.resolve(grant.scope, source)).rejects.toThrow();
+    await grant.run(async s => {
+      if (!s.chat) throw new Error();
+      const entries = await h.definitions.effectiveWorkflows!(s);
+      expect(entries.map(e => e.resolution)).toMatchObject([{ status: "resolved", source }]);
+      await expect(h.contracts!.resolve(s, source)).rejects.toThrow();
+      await expect(h.artifacts!.list(s, {})).rejects.toThrow();
+      await expect(peers[0].decision(s, "else", 0)).rejects.toThrow();
+    });
+    const read = await enrollment(spec, "resolve", [source]);
+    await read.run(async s => {
+      expect(await h.contracts!.resolve(s, source)).toMatchObject({ status: "resolved", source });
+      await expect(h.contracts!.resolve(s, { ...source, rev: "else" })).rejects.toThrow();
+      await expect(h.contracts!.resolve({ ...s, generation: "else" }, source)).rejects.toThrow();
+      held = false;
+      await expect(h.contracts!.resolve(s, source)).rejects.toThrow();
+    });
+    held = true;
+    await read.revoke();
+    await expect(read.run(s => h.contracts!.resolve(s, source))).rejects.toThrow();
+    await h.close();
+    closed = true;
+    await expect(peers[0].decision(grant.scope, "else", 0)).rejects.toThrow();
+    await expect(grant.run(async () => true)).rejects.toThrow();
+  } finally { if (!closed) await h.close(); }
+});
+
+for (const state of ["committed", "aborted", "refusal", "undecided"] as const) {
+  test("factory startup reconciles chatless Pi and folder records after revocation: " + state, async () => {
+    const f = await paired(state === "refusal");
+    let harness: ReturnType<typeof createHarness> | undefined;
+    try {
+      if (state === "committed") await f.commit();
+      else await f.start(async (s, commits) => {
+        if (state === "refusal") {
+          expect((await commits.prepare(s, f.intent, "save")).prepared).toBe(false);
+          return;
+        }
+        if (state === "undecided") return;
+        f.port.prepare = async () => { throw new Error("lost"); };
+        await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow("lost");
+        await expect(commits.abort(s, f.intent.op, f.intent.index, "cancel")).rejects.toThrow("lost");
+      });
+      harness = await f.restart(true);
+      if (state === "undecided") await expect(f.inventoryState()).rejects.toThrow();
+      else expect(await f.inventoryState()).toBe("ready");
+      expect(await pendingFor(f.grant.store)).toEqual(state === "undecided" ? [{ op: "save", index: 2 }] : []);
+      await expect(harness!.artifacts!.list(f.grant.scope, {})).rejects.toThrow();
+    } finally {
+      if (harness) await harness.close();
+      else await f.close();
+    }
+  });
+}
+
+test("factory binds ordered membership to the selected work, scope and live document across reopen", async () => {
+  const origin = { assignment: "rows", attempt: "first" };
+  const spec = { ...request(), origin, workflows: ["rows"], files: ["@global/TURN.md"] };
+  const definition: Definition = { version: 1, storage: "document", parts: [{ key: "row", repeat: "rNN", type: "text", min: 1 }] };
+  const header = { version: 1, definitions: { sheet: definition }, uses: [{
+    id: "table", definition: "sheet@1", role: "writer", require: "locked", fresh: "current", scope: "work",
+    when: { field: "rowCount", op: "gt", value: 1 }, before: ["save"],
+  }] };
+  await writeFile(join(dir, "files", ".workflows", "rows.md"), "---\ncontracts: " + JSON.stringify(header) + "\n---\n");
+  let h = createHarness(host);
+  try {
+    const { basis, scope } = await controller.enroll(spec);
+    const source = basis.contracts[0];
+    const view = await enrollment(spec, "resolve", [source]);
+    const r = await view.run(s => h.contracts!.resolve(s, source));
+    if (r.status !== "resolved") throw new Error(JSON.stringify(r));
+    const schema = definitionRef(source, "sheet", r.effective.definitions.sheet);
+    const first = { op: "add", expectedRev: null, artifact: "sheet1", definition: schema, basis,
+      parts: ["r10", "r02"].map(key => ({ key, value: key, sources: basis.sources })) };
+    const create = await enrollment(spec, "create", [first]);
+    await expect(create.run(s => h.artifacts!.create(s, { ...first, artifact: "other" }))).rejects.toThrow();
+    const forged = { ...first, parts: [{ key: "r10", value: "x",
+      sources: [{ ...target, kind: "artifact", id: first.artifact }] }] };
+    const improper = await enrollment(spec, "create", [forged]);
+    await expect(improper.run(s => h.artifacts!.create(s, forged))).rejects.toThrow();
+    const registry = host.contracts!.registry;
+    host.contracts!.registry = async s => {
+      const result = await registry(s);
+      held = false;
+      return result;
+    };
+    try { await expect(create.run(s => h.artifacts!.create(s, first))).rejects.toThrow(); }
+    finally { held = true; host.contracts!.registry = registry; }
+    const added = await create.run(s => h.artifacts!.create(s, first));
+    if (!added.ok) throw new Error(added.status);
+    const { rev, parts } = added.revision;
+    const ref = added.receipt.changes[0];
+    expect(parts.map(p => p.part)).toEqual(["r02", "r10"]);
+    const selection = { work: origin, workflow: source, contractDigest: r.digest, basis,
+      comparison: basis.sources[0], state: "declared" as const,
+      requirements: [{ state: "bound" as const, use: "table", artifact: ref }] as [{ state: "bound"; use: string; artifact: Ref }] };
+    const select = ["select", null, selection] as const;
+    const unproved = await enrollment(spec, "rebind", [...select]);
+    expect(await unproved.run(s => h.contracts!.rebind(s, ...select))).toMatchObject({ ok: false, status: "unresolved" });
+    const reviewed = await enrollment(spec, "rebind", [...select], hash(["absent", scope.path, origin]));
+    const selected = await reviewed.run(s => h.contracts!.rebind(s, ...select));
+    if (!selected.ok) throw new Error(selected.status);
+    const { bindingRev } = selected;
+    const check = async (checkpoint: string, role?: string) => {
+      const grant = await enrollment(spec, "check", [origin, "save", bindingRev], checkpoint, role);
+      return grant.run(s => h.contracts!.check(s, origin, "save", bindingRev));
+    };
+    const ordered = (keys: string[], path = scope.path) => hash([path, origin, bindingRev, "rowCount", "table", ref, keys]);
+    const exact = ordered(["r02", "r10"]);
+    for (const invalid of ["1", hash(1), ordered(["r10", "r02"]), ordered(["r02"]),
+      ordered(["r02", "r10"], { ...scope.path, branch: "other" })]) expect((await check(invalid)).status).toBe("unresolved");
+    expect((await check(exact, "writer")).status).toBe("unlocked");
+    const lock = { op: "seal", artifact: "sheet1", expectedRev: rev, parts, definition: schema, basis, role: "writer" };
+    const unprivileged = await enrollment(spec, "lock", [lock]);
+    expect(await unprivileged.run(s => h.artifacts!.lock(s, lock))).toMatchObject({ ok: false, status: "forbidden" });
+    const writer = await enrollment(spec, "lock", [lock], "check", "writer");
+    const locked = await writer.run(s => h.artifacts!.lock(s, lock));
+    if (!locked.ok) throw new Error(locked.status);
+    expect((await check(exact)).status).toBe("forbidden");
+    expect((await check(exact, "writer")).status).toBe("satisfied");
+    const changedRole = await enrollment({ ...spec, revision: "r2", principal: "reader" }, "check",
+      [origin, "save", bindingRev], exact, "writer");
+    expect((await changedRole.run(s => h.contracts!.check(s, origin, "save", bindingRev))).status).toBe("forbidden");
+    await h.close();
+    await host.close();
+    await open();
+    h = createHarness(host);
+    expect((await check(exact, "writer")).status).toBe("satisfied");
+    const interpret = await enrollment(spec, "definitionAt", ["sheet1", rev]);
+    expect(await interpret.run(s => h.artifacts!.definitionAt(s, "sheet1", rev))).toEqual(definition);
+    const amend = { op: "insert", expectedRev: rev, artifact: "sheet1", definition: schema, basis,
+      lock: locked.attestation.ref, reasonRef: basis.sources[0], parts: [{ key: "r01", value: "x", sources: basis.sources }] as [typeof first.parts[number]] };
+    const amendGrant = await enrollment(spec, "amend", [amend], "check", "writer");
+    const next = await amendGrant.run(s => h.artifacts!.amend(s, amend));
+    if (!next.ok) throw new Error(next.status);
+    expect((await check(exact, "writer")).status).toBe("unresolved");
+    const range = { from: 0, to: 3 };
+    const read = await enrollment(spec, "read", ["sheet1", rev, "r02", range]);
+    expect(await read.run(s => h.artifacts!.read(s, "sheet1", rev, "r02", range))).toMatchObject({ text: "r02" });
+    const page = await enrollment(spec, "history", ["sheet1", { limit: 1 }]);
+    const one = await page.run(s => h.artifacts!.history(s, "sheet1", { limit: 1 }));
+    expect(one.more).toBe(true);
+    await h.close();
+    await host.close();
+    await open();
+    h = createHarness(host);
+    const again = await enrollment(spec, "history", ["sheet1", { limit: 1 }]);
+    const two = await again.run(s => h.artifacts!.history(s, "sheet1", { limit: 1, cursor: one.next }));
+    expect(two.items.map(item => item.rev)).toEqual([next.revision.rev]);
+    const other = await enrollment({ ...spec, principal: "other" }, "history", ["sheet1", { limit: 1 }]);
+    expect(await other.run(s => h.artifacts!.history(s, "sheet1", { limit: 1, cursor: one.next })))
+      .toMatchObject({ items: [], unavailable: "forbidden" });
+    const single = { ...first, artifact: "sheet2", op: "single", parts: first.parts.slice(0, 1) };
+    const singleGrant = await enrollment(spec, "create", [single]);
+    const made = await singleGrant.run(s => h.artifacts!.create(s, single));
+    if (!made.ok) throw new Error(made.status);
+    const singleRef = made.receipt.changes[0];
+    const readBook = await enrollment(spec, "bindings", [origin, { at: bindingRev }]);
+    const previous = await readBook.run(s => h.contracts!.bindings(s, origin, { at: bindingRev }));
+    expect(previous.items.length).toBe(1);
+    const smaller = structuredClone(selection);
+    smaller.requirements[0].artifact = singleRef;
+    const replace = ["replace", bindingRev, smaller] as const;
+    const wrong = await enrollment(spec, "rebind", [...replace], hash([scope.path, [], smaller]));
+    expect(await wrong.run(s => h.contracts!.rebind(s, ...replace))).toMatchObject({ ok: false, status: "stale" });
+    const approved = await enrollment(spec, "rebind", [...replace], hash([scope.path, previous.items, smaller]));
+    const reselected = await approved.run(s => h.contracts!.rebind(s, ...replace));
+    if (!reselected.ok) throw new Error(reselected.status);
+    const inspect = [origin, "save", reselected.bindingRev] as const;
+    const membership = hash([scope.path, origin, reselected.bindingRev, "rowCount", "table", singleRef, ["r10"]]);
+    const onlyOne = await enrollment(spec, "check", [...inspect], membership);
+    expect((await onlyOne.run(s => h.contracts!.check(s, ...inspect))).status).toBe("satisfied");
+    const more = { ...single, expectedRev: singleRef.rev, op: "more", parts: first.parts.slice(1) };
+    const extend = await enrollment(spec, "revise", [more]);
+    expect((await extend.run(s => h.artifacts!.revise(s, more))).ok).toBe(true);
+    expect((await onlyOne.run(s => h.contracts!.check(s, ...inspect))).status).toBe("unresolved");
+  } finally { await h.close(); }
+});
+
+for (const disk of [false, true]) {
+  test("private assembly validates the real staged destination in the owning Pi writer " + (disk ? "on disk" : "in memory"), async () => {
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
+    const seats = new Seats(disk ? host.durable : undefined, host.log, settings);
+    seats.settingsOf = async () => settings;
+    const changed = { ...target, rev: "new" };
+    const stock = stockArtifacts(host, seats, {
+      async confirmed(binding, intent, receipt, tx) {
+        const doc = await tx.doc(effectDoc, intent.op, null);
+        return binding.current() && doc.writes === 1 && doc.target === intent.target && same(receipt.changes, [changed]);
+      },
+    });
+    try {
+      const origin = { assignment: "empty", attempt: "attempt" };
+      const input = { ...request(), chat: undefined, turn: undefined, root: "root", workflows: ["kit-night-watch"], files: ["@global/TURN.md"], origin };
+      const { basis, scope } = await controller.enroll(input);
+      const workflow = basis.contracts[0];
+      const grant = await enrollment(input, "resolve", [workflow]);
+      const r = await grant.run(s => stock.contracts.resolve(s, workflow));
+      if (r.status !== "resolved") throw new Error(r.status);
+      const selection = { work: origin, basis, workflow, state: "empty" as const, contractDigest: r.digest,
+        proof: basis.sources[0], comparison: basis.sources[0] };
+      const review = await enrollment(input, "rebind", ["select", null, selection], hash(["absent", scope.path, origin]));
+      const selected = await review.run(s => stock.contracts.rebind(s, "select", null, selection));
+      if (!selected.ok) throw new Error(selected.status);
+      const access = { kind: "effect", op: "op", index: 0, action: "save", bindingRev: selected.bindingRev,
+        target: target.id, argsDigest: hash([changed]) } as const;
+      const writer = await controller.enroll({ ...input, grant: "writer", access });
+      const intent = { op: access.op, index: 0, kind: access.action, argsDigest: access.argsDigest,
+        actor: scope.principal, basis, origin, target: target.id };
+      await writer.effect(intent, async s => {
+        await expect(stock.effect(s, { ...intent, argsDigest: "other" }, "save", async () => true)).rejects.toThrow();
+        await stock.effect(s, intent, "save", async ({ binding, commits, auth, seat }) => {
+          expect(binding.lease.root).toBe("root");
+          const prepared = await commits.prepare(s, intent, "save");
+          if (!prepared.prepared) throw new Error();
+          const { fence } = prepared;
+          expect(auth.held(fence)).toBe(true);
+          const attempt = (destination: string) => seat.harness.commit(async tx => {
+            const doc = await tx.doc(effectDoc, intent.op, null);
+            doc.writes++;
+            doc.target = destination;
+            await commits.decide(s, fence, {
+              state: "committed", fence: fence.id, receipt: { op: intent.op, index: 0, seq: "1", attempt: origin.attempt,
+                state: "committed", prior: [], changes: [changed], resultRefs: [] },
+            }, { tx, seat, auth, scope: s });
+          }, seat.own);
+          await expect(attempt("else")).rejects.toThrow();
+          expect((await seat.harness.snapshot(effectDoc, intent.op, seat.own))?.writes ?? 0).toBe(0);
+          await attempt(intent.target);
+          expect((await commits.recover(s, intent.op, intent.index))?.state).toBe("committed");
+          expect((await seat.harness.snapshot(effectDoc, intent.op, seat.own))?.writes).toBe(1);
+        });
+      });
+      expect(await writer.barrier(s => inventory(host, s))).toBe("ready");
+    } finally {
+      await stock.close();
+      await seats.close();
+    }
+  });
+}

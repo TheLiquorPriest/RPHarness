@@ -6,7 +6,7 @@ import type { ArtifactRevision, ArtifactRight, Attestation, Basis, Binding, Chec
   EffectIntent, Fence, FenceDecision, JsonValue, PartChange, Receipt, Ref, Resolution, ScopeRef, Selection, TrustedScope, WorkRef } from "../contract";
 import type { HeldSeat } from "../durable/seats";
 import type { WorkflowEntry } from "../files/api";
-import { hash, type Library, type Limits, type Scalar } from "./declarations";
+import { hash, type Library, type Limits } from "./declarations";
 
 export type Resolved = Extract<Resolution, { status: "resolved" }>;
 export type Book = { rows: Binding[]; resolution: Resolved; comparison: Ref; rev: string };
@@ -30,6 +30,8 @@ export interface WindowBridge {
     orderedKeys?: readonly string[]): Promise<{ window: Ref; parts: Ref[] }>;
   lock(tx: Tx, window: Ref, parts: Ref[], proof: Attestation): Promise<boolean>;
   valid(window: Ref, parts: Ref[], lock: Attestation | undefined, tx?: Tx): Promise<boolean>;
+  // An immutable cut can be valid after it ceases to be the live selection.
+  current?(window: Ref, tx?: Tx): Promise<boolean>;
   identified(window: Ref, name: string): boolean;
   value(part: Ref, tx?: Tx): Promise<JsonValue>;
   slice(part: Ref, from: number, to: number): Promise<string>;
@@ -42,8 +44,8 @@ export interface Authority extends Library {
   workflows(): WorkflowEntry[];
   workflow(name: string): WorkflowEntry | undefined;
   definition(ref: Ref): Definition | undefined;
-  right(id: string, who: string, right: ArtifactRight): boolean;
-  role(id: string, who: string, role: string): Ref | undefined;
+  right(id: string, who: string, right: ArtifactRight, predicate?: Ref): boolean;
+  role(id: string, who: string, role: string, predicate?: Ref): Ref | undefined;
   visible(ref: Ref): boolean;
   principal(id: string): boolean;
   workPath(work: WorkRef): ScopeRef | undefined;
@@ -53,7 +55,8 @@ export interface Authority extends Library {
   absent(work: WorkRef): "verified" | "unknown";
   review(previous: Binding[], selection: Selection): boolean;
   appliesTo(use: NonNullable<Binding["use"]>, work: WorkRef, artifact: ArtifactRevision): boolean;
-  predicateValue(work: WorkRef, field: string): { value: Scalar; proof: Ref } | undefined;
+  // Authenticate a witness derived from the selected documents in this reader/writer.
+  predicateValue(work: WorkRef, use: NonNullable<Binding["use"]>, artifact: Ref, proof: Ref): boolean | undefined;
   // Independent checkpoint lookup comparing every intent field, action and expected binding.
   checkpoint(intent: EffectIntent, action: string): { bindingRev: string; local: boolean } | undefined;
   held(fence: Fence): boolean;
@@ -86,8 +89,8 @@ export function same(a: unknown, b: unknown): boolean {
 export function artifactRef(r: ArtifactRevision): Ref {
   return { space: r.space, kind: "artifact", id: r.artifact, rev: r.rev, digest: r.contentDigest };
 }
-export function permitted(ctx: Context, head: Head, id: string, right: ArtifactRight, who = ctx.s.principal): boolean {
-  return ctx.auth.right(id, who, right) && (who === head.owner ||
+export function permitted(ctx: Context, head: Head, id: string, right: ArtifactRight, who = ctx.s.principal, predicate?: Ref): boolean {
+  return ctx.auth.right(id, who, right, predicate) && (who === head.owner ||
     head.grants.some(g => g.recipient === who && g.rights.includes(right)));
 }
 export function membership(head: Head, who: string) {

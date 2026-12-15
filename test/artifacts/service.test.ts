@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { ContractFences, ContractHeader, Definition, EffectIntent, FenceDecision, JsonObject, Receipt, Ref, Selection, TrustedScope } from "../../src/contract";
 import { bench } from "../files/support";
 import { createArtifactService } from "../../src/artifacts/service";
-import { access, artifactRef, type Authority, type Existing, type Options, revisions, same } from "../../src/artifacts/store";
+import { access, artifactRef, type Authority, bindings, type Existing, type Options, revisions, same } from "../../src/artifacts/store";
 import { definitionRef, hash } from "../../src/artifacts/declarations";
 import { workflowRef } from "../../src/files/workflows";
 import type { WorkflowEntry } from "../../src/files/api";
@@ -29,7 +29,7 @@ const definition = definitionRef(reference, "record", schema);
 const create = { artifact: "fold", definition, expectedRev: null, op: "one", basis, parts: [part("abc🌕xyz")] };
 const use = { id: "start", definition: "record@2", role: "maker", scope: "day", before: ["release"], require: "locked", fresh: "current" } as const;
 const data: ContractHeader = { version: 1, definitions: {}, uses: [{ ...use, before: ["release"] }] };
-const windowDoc = defineDocFamily<{ rev: string; lock: string; body: JsonObject; parts?: string }, null>({
+const windowDoc = defineDocFamily<{ rev: string; lock: string; body: JsonObject; parts?: string; pin?: string }, null>({
   kind: "fixture.window", version: 1, scope: "session", family: true, initial: () => ({ rev: "", lock: "", body: {} }), checkpointWhen: () => true,
 });
 
@@ -51,10 +51,10 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
   const peer = new Map<string, FenceDecision>();
   const denied = new Set<string>();
   let internal: ContractFences;
-  const state = { role: true, held: true, local: true, refuse: false, lose: false, lostFinish: false, recoveryOnly: false, bindingRev: "", count: 2, valid: true };
+  const state = { role: true, held: true, local: true, refuse: false, lose: false, lostFinish: false, recoveryOnly: false, bindingRev: "", keys: ["z03", "z15"], valid: true };
   const auth: Authority = {
     lookup: (name, version) => name === "record" && version === 2 ? { origin: reference, definition: schema } : undefined,
-    scope: n => n === "day", predicate: n => n === "count" ? "number" : undefined,
+    scope: n => n === "day", predicate: n => n === "pieceCount" ? "number" : undefined,
     workflows: () => [entry], workflow: n => n === entry.name ? entry : undefined,
     definition: r => same(r, definition) ? schema : undefined,
     right: () => true, role: (_, who, role) => who === "writer" && state.role && ["maker", "judge"].includes(role) ? ref(role) : undefined,
@@ -63,7 +63,8 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
     visible: r => r.space === space, work: w => same(w, work),
     review: (rows, sel) => same(sel.comparison, ref(rows[0]?.rev ?? "none")) && (sel.state !== "empty" || same(sel.proof, ref("empty"))),
     appliesTo: () => true, basis: () => state.valid ? "current" : "stale",
-    predicateValue: () => ({ value: state.count, proof: ref(String(state.count)) }),
+    predicateValue: (w, rule, artifact, proof) => proof.digest ===
+      hash([s.path, w, state.bindingRev, "pieceCount", rule.id, artifact, state.keys]),
     async confirmed(intent, receipt, tx) {
       if (tx && (await tx.doc(windowDoc, intent.op, null)).rev !== receipt.seq) return false;
       return [receipt.destinationRef, ...receipt.changes, ...receipt.resultRefs].some(r => r?.id === intent.target && r.rev === "1");
@@ -78,7 +79,7 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
       return run(auth);
     },
     port: {
-      registry: async () => ({ rev: "1", actions: ["release"], roles: ["maker", "judge"], predicates: ["count"] }),
+      registry: async () => ({ rev: "1", actions: ["release"], roles: ["maker", "judge"], predicates: ["pieceCount"] }),
       connect(h) { internal = h; },
       async prepare(scope, intent, action, proof) {
         const { op, index, basis } = intent;
@@ -268,7 +269,17 @@ function attachWindow(f: Awaited<ReturnType<typeof fixture>>) {
       const doc = tx ? await tx.doc(windowDoc, window.rev, null) : await snapshot(window.rev);
       return doc.rev === window.rev && doc.lock === (lock?.digest ?? "") && same(JSON.parse(doc.parts!), parts);
     },
-    identified: (w, n) => w.id === n, pin: async () => false,
+    identified: (w, n) => w.id === n,
+    async current(window, tx) {
+      return (tx ? await tx.doc(windowDoc, window.id, null) : await snapshot(window.id)).rev === window.rev;
+    },
+    async pin(tx, window, id, held) {
+      const head = await tx.doc(windowDoc, window.id, null);
+      if (head.rev !== window.rev || head.pin !== (held ? undefined : id)) return false;
+      if (held) head.pin = id;
+      else delete head.pin;
+      return true;
+    },
     async value(p, tx) { return (tx ? await tx.doc(windowDoc, p.rev, null) : await snapshot(p.rev)).body[p.part!]!; },
     async slice(p, from, to) { return String((await snapshot(p.rev)).body[p.part!]).slice(from, to); },
   };
@@ -313,7 +324,8 @@ async function ordered(storage: "document" | "window", fresh: "current" | "pinne
     { key: "anchor", type: "text" },
   ] };
   const f = await fixture(true, { version: 1, definitions: { layout: d },
-    uses: [{ ...data.uses[0]!, definition: "layout@4", fresh, when: { field: "count", op: "gte", value: 2 },
+    uses: [{ ...data.uses[0]!, definition: "layout@4", fresh,
+      ...(fresh === "current" && { when: { field: "pieceCount", op: "gte" as const, value: 2 } }),
       ...(storage === "window" && { window: "board" }) }] });
   const def = definitionRef(f.selection.workflow, "layout", d);
   f.auth.definition = r => same(r, def) ? d : undefined;
@@ -327,9 +339,9 @@ test("part declarations order repeats independently of edits and edges, while fi
   const { revision } = ok(await a.create(s, base));
   expect(revision.parts.map(p => p.part)).toEqual(order);
   await f.choose("pick", artifactRef(revision));
-  f.state.count = 1;
-  expect(await f.check()).toBe("satisfied");
-  f.state.count = 2;
+  f.state.keys = ["z15"];
+  expect(await f.check()).toBe("unresolved");
+  f.state.keys = ["z03", "z15"];
   expect(await f.check()).toBe("unlocked");
   const input = { ...base, op: "lock", expectedRev: revision.rev, parts: revision.parts, role: "maker" };
   expect(await a.lock(s, { ...input, parts: [...revision.parts].reverse() })).toMatchObject({ status: "stale" });
@@ -338,7 +350,8 @@ test("part declarations order repeats independently of edits and edges, while fi
   const amended = ok(await a.amend(s, { ...input, op: "edit", reasonRef: ref("why"), lock: locked.attestation.ref,
     parts: [{ ...end, value: "next" }, { ...middle, key: "z01" }], relock: true }));
   expect(amended.revision.parts.map(p => p.part)).toEqual(["z01", ...order]);
-  expect(await f.check()).toBe("stale");
+  expect(await f.check()).toBe("unresolved");
+  f.state.keys = ["z01", "z03", "z15"];
   await f.choose("renew", artifactRef(amended.revision));
   expect(await f.check()).toBe("satisfied");
   f.auth.predicateValue = () => undefined;
@@ -351,6 +364,108 @@ test("part declarations order repeats independently of edits and edges, while fi
     const custom = ok(await fields.service.artifacts.create(s, { ...create, artifact, op: artifact, parts }));
     expect(custom.revision.parts.map(p => p.part)).toEqual(parts.map(p => p.key));
   }
+});
+
+test("a pending or altered use cannot suppress a declared condition", async () => {
+  const { f, base } = await ordered("document");
+  await f.choose("pending");
+  expect(await f.check()).toBe("unresolved");
+  const { revision } = ok(await f.service.artifacts.create(s, { ...base, parts: [end, middle] }));
+  const rev = await f.choose("select", artifactRef(revision));
+  f.state.keys = ["z15"];
+  expect(await f.check()).toBe("satisfied");
+  const schema = f.auth.definition;
+  f.auth.definition = () => undefined;
+  expect(await f.check()).toBe("unresolved");
+  f.auth.definition = schema;
+  await access(f.options, s, "write", async ctx => {
+    const book = (await ctx.get(bindings, work, rev))!;
+    book.rows[0].use!.before = ["other"];
+    await ctx.put(bindings, book, work, rev);
+  });
+  await f.reopen();
+  expect(await f.check()).toBe("changed_definition");
+});
+
+test("an exempt window pins the exact live cut, ACL and selection through refusal, withdrawal and recovery", async () => {
+  const { f, base } = await ordered("window");
+  const { bridge, snapshot } = attachWindow(f);
+  const { revision } = ok(await f.service.artifacts.create(s, { ...base, parts: [end, middle] }));
+  const target = artifactRef(revision);
+  const bindingRev = await f.choose("pick", target);
+  f.state.keys = ["z15"];
+  f.state.role = false;
+  expect(await f.check()).toBe("satisfied");
+  const current = bridge.current!;
+  delete bridge.current;
+  expect(await f.check()).toBe("unresolved");
+  bridge.current = async () => false;
+  expect(await f.check()).toBe("unresolved");
+  let inspected: Parameters<typeof bridge.pin>[0] | undefined;
+  bridge.current = (w, tx) => {
+    inspected = tx;
+    return current(w, tx);
+  };
+  const reserve = bridge.pin;
+  bridge.pin = (tx, w, id, held) => {
+    if (held) expect(inspected).toBe(tx);
+    return reserve(tx, w, id, held);
+  };
+  const visible = f.auth.visible;
+  f.auth.visible = r => r.id !== "leaf" && visible(r);
+  expect(await f.check()).toBe("forbidden");
+  f.auth.visible = visible;
+  const right = f.auth.right;
+  f.auth.right = (_, __, r) => r !== "interpret";
+  expect(await f.check()).toBe("forbidden");
+  f.auth.right = right;
+  const intent = { op: "refuse", index: 0, actor: s.principal, origin: work, basis, target: "out", kind: "save", argsDigest: "a" };
+  f.state.refuse = true;
+  expect((await f.service.commits.prepare(s, intent, "release")).prepared).toBe(false);
+  expect((await snapshot("board")).pin).toBeUndefined();
+  f.state.refuse = false;
+  const pin = bridge.pin;
+  const checkpoint = f.auth.checkpoint;
+  bridge.pin = async (...args) => {
+    const pinned = await pin(...args);
+    f.auth.checkpoint = () => undefined;
+    return pinned;
+  };
+  const withdrawn = { ...intent, op: "withdraw" };
+  await expect(f.service.commits.prepare(s, withdrawn, "release")).rejects.toThrow("unresolved");
+  f.auth.checkpoint = checkpoint;
+  bridge.pin = pin;
+  expect((await snapshot("board")).pin).toBeUndefined();
+  expect(await f.internal.decision(s, withdrawn.op, 0)).toBeUndefined();
+  const revise = { ...base, expectedRev: target.rev, op: "edit", parts: [earlier] };
+  const share = { ...revise, op: "share", aclRev: revision.aclRev, recipient: "visitor", rights: [] };
+  for (const local of [true, false]) {
+    f.state.local = local;
+    const op = local ? "own" : "other";
+    const request = { ...intent, op };
+    const p = local ? await f.service.commits.prepare(s, request, "release") :
+      await f.internal.prepare(s, request, "release", { bindingRev });
+    if (!p.prepared) throw new Error();
+    if (local) expect(p.fence.pinned.some(r => r.kind === "window" && r.rev === revision.parts[0].rev)).toBe(true);
+    await f.reopen();
+    expect((await snapshot("board")).pin).toBe(p.fence.id);
+    expect(await f.service.artifacts.revise(s, revise)).toMatchObject({ status: "conflict" });
+    expect(await f.service.artifacts.share(s, share)).toMatchObject({ status: "conflict" });
+    expect(await f.service.contracts.rebind(s, "other-selection", bindingRev, f.declared(target, bindingRev)))
+      .toMatchObject({ status: "conflict" });
+    const abort = { state: "aborted" as const, fence: p.fence.id, cause: "cancel" };
+    f.state.recoveryOnly = true;
+    if (local) expect(await f.service.commits.abort(s, op, 0, abort.cause)).toEqual(abort);
+    else {
+      f.peer.set(op, abort);
+      expect(await f.internal.finish(s, op, 0, abort)).toEqual(abort);
+    }
+    f.state.recoveryOnly = false;
+    expect((await snapshot("board")).pin).toBeUndefined();
+  }
+  ok(await f.service.artifacts.share(s, share));
+  ok(await f.service.artifacts.revise(s, revise));
+  expect(await f.check()).toBe("unresolved");
 });
 
 test("an earlier window part can arrive last without changing old refs, sources or diff positions", async () => {
@@ -441,8 +556,44 @@ test("an older self-consistent revision in submission order cannot be sealed, si
   expect((await f.service.artifacts.attestations(s, artifactRef(old), {})).items).toEqual([]);
 });
 
+test("automatic release rechecks exempt membership inside acceptance and rolls back a changed witness", async () => {
+  const { f, base } = await ordered("document");
+  f.state.keys = ["z15"];
+  f.state.role = false;
+  const { revision } = ok(await f.service.artifacts.create(s, { ...base, parts: [middle, end] }));
+  await f.choose("select", artifactRef(revision));
+  const text = "🌕";
+  const part = { ...ref("span"), digest: createHash("sha256").update(text).digest("hex") };
+  const intent = { op: "emit", index: 0, kind: "automatic", actor: s.principal, origin: work, basis,
+    target: part.id, argsDigest: hash([part, 0]) };
+  const receipt = { op: intent.op, index: 0, state: "committed" as const, changes: [], prior: [],
+    resultRefs: [part], seq: "1" as const, attempt: work.attempt };
+  const p = await f.service.commits.preEmission(s, intent, part, 0);
+  if (!p.prepared) throw new Error();
+  await f.reopen();
+  const { commits } = f.service;
+  const accept = () => f.writer(intent.op, e => commits.accept(s, p.fence, receipt, part, 0, e));
+  f.state.keys = ["z03", "z15"];
+  await expect(accept()).rejects.toThrow("stale");
+  expect((await commits.recover(s, intent.op, 0))?.state).toBe("unresolved");
+  const emitted: string[] = [];
+  const send = () => commits.emit(s, intent.op, 0, part, 0, text, {
+    async accepted(_, __, delta) { emitted.push(delta); return "placed"; },
+  });
+  expect(await send()).toBe("uncertain");
+  expect(emitted).toEqual([]);
+  const edit = { ...base, expectedRev: revision.rev, op: "insert", parts: [earlier] };
+  expect(await f.service.artifacts.revise(s, edit)).toMatchObject({ status: "conflict" });
+  f.state.keys = ["z15"];
+  await accept();
+  expect(await f.service.artifacts.revise(s, edit)).toMatchObject({ status: "conflict" });
+  expect(await send()).toBe("placed");
+  expect(emitted).toEqual([text]);
+  ok(await f.service.artifacts.revise(s, edit));
+});
+
 test("no release before selection or a required lock, and invalidation after prepare holds publication", async () => {
-  const f = await fixture(true, { ...data, uses: [{ ...data.uses[0]!, when: { field: "count", op: "gte", value: 2 } }] });
+  const f = await fixture(true);
   const { artifacts: a, commits } = f.service;
   const text = " 🌕";
   const partRef = { ...ref("reply"), digest: createHash("sha256").update(text).digest("hex") };
@@ -454,9 +605,6 @@ test("no release before selection or a required lock, and invalidation after pre
   const { revision } = ok(await a.create(s, create));
   const base = { ...create, expectedRev: revision.rev };
   await f.choose("pick", artifactRef(revision));
-  f.state.count = 1;
-  expect(await f.check()).toBe("satisfied");
-  f.state.count = 2;
   const unlocked = { ...intent, op: "unlocked" };
   expect((await commits.preEmission(s, unlocked, partRef, 1)).prepared).toBe(false);
   const locked = ok(await a.lock(s, { ...base, op: "lock", parts: revision.parts, role: "maker" }));

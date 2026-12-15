@@ -8,7 +8,7 @@ import { rigModels } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { randomBytes } from "node:crypto";
 import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
-import { Budget, delivery, effect, key, partition, snapshot } from "../../src/evidence/storage";
+import { Budget, delivery, Documents, effect, key, partition, snapshot } from "../../src/evidence/storage";
 import type { Operation } from "../../src/evidence/operations";
 import { EvidenceTransaction } from "../../src/evidence/transaction";
 import { evidenceTarget } from "../../src/harness/stock-producer";
@@ -866,6 +866,174 @@ test("the factory binds signed talk requests and nested tool calls to the active
       await seats.close(true);
     }
   } finally { await f.close(); }
+});
+
+for (const schedule of ["live", "SQLite reopen", "fresh grant", "missing source", "missing operation",
+  "wrong invocation", "changed custody", "changed answer", "changed history"] as const)
+test(`a protected Talk keeps prior tool results as history across posts: ${schedule}`, async () => {
+  const sent: string[] = [];
+  const fetch = Object.assign(async (_: unknown, init?: RequestInit) => {
+    sent.push(String(init?.body));
+    const turn = sent.length % 2
+      ? { tool: { id: "action" + sent.length, name: "tool_search", input: { words: "slot" } } }
+      : { text: "Green" };
+    return new Response(anthropicStream(anthropicTurn(turn)), { headers: { "content-type": "text/event-stream" } });
+  }, { preconnect() {} });
+  const f = await protectedTalk([], fetch);
+  const admissions = new Map<string, ToolAdmission>();
+  const requests: string[] = [];
+  const claim = EvidenceTransaction.prototype.claim;
+  const claims = spyOn(EvidenceTransaction.prototype, "claim").mockImplementation(async function (this: EvidenceTransaction, ...args) {
+    if (requests.length === 2) {
+      const [op] = admissions.keys();
+      await expect(this.operation(op!)).rejects.toThrow("forbidden");
+      await expect(this.recovering(op!)).rejects.toThrow("forbidden");
+      await expect(this.dispatch(op!)).rejects.toThrow("forbidden");
+    }
+    requests.push(args[1]);
+    return claim.apply(this, args);
+  });
+  let changed = false;
+  const put = Documents.prototype.put;
+  const writes = spyOn(Documents.prototype, "put").mockImplementation(async function (this: Documents, token, id, value, replace) {
+    // Faults in private storage before the next request reads the result.
+    if (token === effect && sent.length === 3 && value && typeof value === "object") {
+      if ("answer" in value && "admission" in value) {
+        const row = value as Operation;
+        if (schedule === "missing operation") {
+          changed = true;
+          (await this.tx.doc(effect, id, null)).value = "";
+          return true;
+        }
+        if (schedule === "changed custody") { changed = true; value = { ...row, fact: { ...row.fact, custody: "other" } }; }
+        if (schedule === "changed answer") { changed = true; value = { ...row, answer: { ...row.answer, visible: "other" } }; }
+      } else if (schedule === "wrong invocation" && "invocation" in value && "op" in value && !("fact" in value)) {
+        changed = true;
+        value = { ...value, invocation: [...admissions.values()][0]!.invocation };
+      }
+    }
+    return put.call(this, token, id, value, replace);
+  });
+  try {
+    let h = await f.reopen();
+    const saved = await h.models.save(USER, { provider: "anthropic", name: "Fixture", auth: "key", model: "claude-sonnet-4-5" }, "fixture-only");
+    await h.models.setDefault(USER, saved.id);
+    const { session } = THREAD;
+    let shared: AuthorityLease["scope"] | undefined;
+    const send = async (run: string, message: string) => {
+      const enrolled: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+        ...f.input(run, talkUse(f.space, session, run, "keeper", message)), run, checkpoint: "step-" + run,
+        files: ["@global/Ledger.md"], agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }],
+        origin: { assignment: "thread", attempt: "first", session, talk: session, run },
+        producer: { session, role: "lead", parts: [], withdrawn: [], reads: ["tool_search"] },
+      };
+      const ticket = await f.enroll(enrolled);
+      const scope = schedule === "fresh grant" ? ticket.scope : shared ??= ticket.scope;
+      expect({ ...ticket.scope, grant: scope.grant }).toEqual(scope);
+      // A paired host keeps one thread grant. Translate only that grant at the
+      // fixture boundary, retaining the folder's separate signed enrollments.
+      const port = f.active.authority!;
+      const acquire = port.acquire.bind(port);
+      port.acquire = async () => {
+        const lease = await acquire();
+        if (lease && same(lease.scope, ticket.scope)) return { ...lease, scope };
+        return lease;
+      };
+      const evidence = f.active.evidence!;
+      const { validate, resolve } = evidence;
+      evidence.validate = (s, basis) => validate(same(s, scope) ? ticket.scope : s, basis);
+      evidence.resolve = async (s, refs, recipient) => {
+        const material = await resolve(same(s, scope) ? ticket.scope : s, refs, recipient);
+        if (run === "evening" && schedule === "missing source" && material.status === "resolved" && material.sources.length) {
+          changed = true;
+          return { status: "missing" };
+        }
+        return material;
+      };
+      const producer = port.producer!;
+      const authorize = producer.authorize.bind(producer);
+      producer.authorize = async (call, admission, proof) => {
+        if (admission && !same(admission.scope, scope)) return;
+        const plan = await authorize(call, admission && { ...admission, scope: ticket.scope }, proof);
+        if (plan && admission) admissions.set(admission.op, admission);
+        return plan;
+      };
+      const sink = new WatchedSink();
+      try {
+        await ticket.run(() => h.talk!(THREAD, "keeper", message, sink));
+      } finally {
+        port.acquire = acquire;
+        evidence.validate = validate;
+        evidence.resolve = resolve;
+        producer.authorize = authorize;
+      }
+      if (changed) {
+        expect(sink.errors).toEqual([{ agent: "keeper", code: "failed", detail: "stale" }]);
+        expect(sink.text).toBe("");
+      } else {
+        expect(sink.errors).toEqual([]);
+        expect(sink.text).toBe("Green");
+      }
+      return ticket;
+    };
+    const first = await send("morning", "Beacon");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toContain('"tool_use_id":"action1"');
+    if (schedule === "changed history") {
+      await h.close();
+      const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+      const hold = await seats.hold(THREAD, seats.latest);
+      try {
+        const { seat } = hold;
+        await seat.harness.commit(async tx => {
+          const [op] = admissions.keys();
+          const doc = await tx.doc(effect, key(first.store, "operation", op), null);
+          const row: Operation = JSON.parse(doc.value);
+          row.fact.identity = key("other");
+          doc.value = JSON.stringify(row);
+        }, seat.own);
+        changed = true;
+      } finally {
+        await hold.letGo();
+        await seats.close(true);
+      }
+    }
+    if (schedule === "SQLite reopen" || schedule === "changed history") h = await f.reopen();
+    const second = await send("evening", "Harbor");
+    expect(second.store).toBe(first.store);
+    if (schedule !== "live" && schedule !== "SQLite reopen" && schedule !== "fresh grant") {
+      expect(changed).toBe(true);
+      expect(sent).toHaveLength(schedule === "missing source" || schedule === "changed history" ? 2 : 3);
+      return;
+    }
+    expect(sent).toHaveLength(4);
+    expect(sent[2]).toContain('"tool_use_id":"action1"');
+    expect(sent[3]).toContain('"tool_use_id":"action3"');
+    expect(admissions.size).toBe(2);
+    expect(new Set(requests).size).toBe(4);
+    await h.close();
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const hold = await seats.hold(THREAD, seats.latest);
+    try {
+      const read = snapshot(hold.seat, new Budget({ scan: 8, bytes: 65536 }));
+      const root = partition(first.scope, first.store);
+      const rows = await Promise.all([...admissions.keys()].map(op => read<Operation>(effect, key(first.store, "operation", op))));
+      expect(rows.map(r => r!.admission.work.run)).toEqual(["morning", "evening"]);
+      expect(rows[0]!.fact.custody).not.toBe(rows[1]!.fact.custody);
+      expect(rows[0]!.admission.invocation).not.toBe(rows[1]!.admission.invocation);
+      const history = await Promise.all(requests.map((request, i) => {
+        const { work, scope } = rows[i < 2 ? 0 : 1]!.admission;
+        const id = key(root, "request", scope.path, scope.generation, work, "keeper-1", request);
+        return read<{ conversation: number; entries: number[]; results: { entry: number; op: string }[] }>(delivery, id);
+      }));
+      expect(new Set(history.map(c => c!.conversation)).size).toBe(1);
+      expect(history.map(c => c!.results.map(r => r.op))).toEqual([[], [rows[0]!.admission.op], [], [rows[1]!.admission.op]]);
+      expect(history[2]!.entries).toContain(history[1]!.results[0]!.entry);
+    } finally {
+      await hold.letGo();
+      await seats.close(true);
+    }
+  } finally { claims.mockRestore(); writes.mockRestore(); await f.close(); }
 });
 
 for (const change of ["revocation", "identity", "argsDigest", "denial"] as const)

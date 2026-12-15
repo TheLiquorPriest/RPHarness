@@ -1046,8 +1046,8 @@ export class Team implements TeamWork {
     }
     // A definition that stands is reached as its session: the call says the brief to it, and waits for its answer unless `wait: false`.
     const session = await this.#reach(call.agent, call.plays, ctx.agent);
+    if (session && "nobody" in session) return answer(words("said_off", { to: addressOf(`${call.agent}:${call.plays}`), no_session: true }), true);
     if (session !== undefined) return this.#toSession(session, call, ctx, loaded, call.wait !== false, true, "delegate", call.wait !== false);
-    if (await this.#invalidPlayer(call.agent, call.plays)) return answer(words("said_off", { to: addressOf(`${call.agent}:${call.plays}`), no_session: true }), true);
     const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
     const { depth, agents } = d.settings();
     const per = d.job !== undefined ? "job" : "turn";
@@ -1232,8 +1232,6 @@ export class Team implements TeamWork {
     const sessions = await Promise.all(
       resolvedPieces.map(({ piece, person }) => ("refused" in person || piece.fork === true ? undefined : this.#reach(person.agent, person.plays, ctx.agent))),
     );
-    const invalid = await Promise.all(resolvedPieces.map(({ piece, person }, index) =>
-      "refused" in person || piece.fork || sessions[index] ? false : this.#invalidPlayer(person.agent, person.plays)));
     const loops = this.#loopsOf(ctx.agent.id);
     const isAsync = call.wait === false && pi !== undefined && loops.asyncChild !== undefined;
     // Why each piece is not started is decided before anything more is awaited, and each that is
@@ -1243,7 +1241,7 @@ export class Team implements TeamWork {
       if ("refused" in person) return { piece, agent: askedAgent, askedAgent, why: person.refused };
       const agent = person.agent;
       const session = sessions[at];
-      if (invalid[at]) return { piece, agent, askedAgent, why: words("said_off", { to: addressOf(`${agent}:${person.plays}`), no_session: true }) ?? "" };
+      if (session && "nobody" in session) return { piece, agent, askedAgent, why: words("said_off", { to: addressOf(`${agent}:${person.plays}`), no_session: true }) ?? "" };
       const why = this.#refusal(ctx, definition, agent, piece, session === undefined ? agents : undefined, per, words);
       if (why === undefined && session === undefined) {
         this.#started += 1;
@@ -3334,22 +3332,19 @@ export class Team implements TeamWork {
   }
 
   /** The session a call to `definition` playing `plays` reaches, where one stands for it and it is not the caller's own; a helper of a stretch's team calls as that session. */
-  async #reach(definition: string, plays: string | undefined, caller: AgentRef): Promise<Reached | undefined> {
+  async #reach(definition: string, plays: string | undefined, caller: AgentRef): Promise<Resolved> {
     const d = this.#d;
     const scope = this.#chat();
     if (d.standing === undefined || scope === undefined) return undefined;
     const starter = caller.key === undefined ? (this.#members.has(caller.id) || caller.parent !== undefined ? this.#starterKey(caller) : d.key) : undefined;
     const as = starter !== undefined ? { ...caller, key: starter } : caller;
+    // Keep a typed miss distinct from the caller's own session. A second
+    // lookup could turn a refusal into permission to start a local piece.
+    if (plays !== undefined && (definition === "character" || definition === "ensemble")) {
+      const current = await d.standing.resolve(scope, definition, plays, "grant");
+      return current && "key" in current && current.key === as.key ? undefined : current;
+    }
     return d.standing.route(scope, definition, plays, as);
-  }
-
-  /** A miss for an explicit player must not start a separate helper. A
-   * standing caller's own valid session may still start its local pieces. */
-  async #invalidPlayer(definition: string, plays?: string) {
-    const scope = this.#chat();
-    if (!scope || !this.#d.standing || !plays || (definition !== "character" && definition !== "ensemble")) return false;
-    const current = await this.#d.standing.resolve(scope, definition, plays, "grant");
-    return current !== undefined && "nobody" in current;
   }
 
   /** Whether the caller's definition lets it speak to the session `key`, written `to`: an entry that names either, or one written with a name (`@character:Wren`) the host resolves to that same session; no definition, any. */
@@ -3374,8 +3369,7 @@ export class Team implements TeamWork {
     const target = targetOf(handle);
     if ("session" in target) {
       const reached = await this.#reach(target.session.definition, target.session.words, agent);
-      if (reached !== undefined) return reached;
-      if (await this.#invalidPlayer(target.session.definition, target.session.words)) return;
+      if (reached !== undefined) return "key" in reached ? reached : undefined;
       return this.#spoken.get(agent.id)?.has(target.session.written) === true ? { key: target.session.written } : undefined;
     }
     if (this.#spoken.get(agent.id)?.has(handle) === true) return { key: handle };

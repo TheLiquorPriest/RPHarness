@@ -104,6 +104,7 @@ import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
 import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, saidReporter, SAID_SIGNAL, SAID_UPDATE, type ParkedSpeech, type ReverseGuard, type SaidReporterInput, type SaidData, saidDataOf, saidDraft } from "./said";
 import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
 import { isDeepStrictEqual } from "node:util";
+import { unclaimedOpening } from "./standing";
 import type { DirectAnswer, ReverseMatch, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
@@ -907,16 +908,12 @@ export class Seat {
     const deferred: { generation: (typeof generations)[number]; owner: TaskId | undefined; kind: string | undefined }[] = [];
     const parkedJobRuns = new Set<string>();
     const preAborted: PreAbortCapture[] = [];
-    const capture = async (conversation: ConversationId, generation: (typeof generations)[number], earlier: boolean): Promise<PreAbortCapture | undefined> => {
-      if (earlier) return undefined;
-      return await this.#captureState(conversation, generation.record);
-    };
     // Re-read after every asynchronous classification. Opening owns the writer
     // exclusively and has yet to hand out a hold. Pi alone records the abort.
-    const endGeneration = async (generation: (typeof generations)[number], earlier: boolean) => {
+    const endGeneration = async (generation: (typeof generations)[number], skipCapture: boolean) => {
       const { id: task, conversationId: conversation } = generation.record;
       const key: RecoveryKey = { task, conversation, kind: "generation" };
-      const snap = await capture(conversation, generation, earlier);
+      const snap = skipCapture ? undefined : await this.#captureState(conversation, generation.record);
       const same = await this.harness.commit(async tx => {
         const current = await tx.task(task);
         const run = (await tx.doc(LiveDoc, conversation)).run;
@@ -1002,6 +999,17 @@ export class Seat {
       // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
       const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
       const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
+      // A placed submission may still be waiting for its first runner.
+      // Never charge its abort to a previous stretch's ABOUT.
+      if (takeable && owner === undefined && active.first && generation.record.state.status === "sleeping" && !awaitedByParked(conversation)) {
+        const { signals } = generation.record.state;
+        const cp = generation.record.state.checkpoint as { phase?: unknown; gated?: unknown; attempt?: unknown } | undefined;
+        if (cp?.phase === "prepare" && cp.gated === true && cp.attempt === 1 && signals?.length === 1 &&
+            signals[0]?.signal === TAKEN_UP.name && await unclaimedOpening(this, conversation, active.first, active.inputs, about?.run)) {
+          await endGeneration(generation, true);
+          continue;
+        }
+      }
       if (about !== undefined) {
         // Cut off by RPH stopping while it ran (pi durable counts that at its open, its model call or a tool call under way): counted with the run, and ended at the limit. A job's ends by pi durable's own count.
         const cut = kind !== "rph.job" && cuts.has(conversation);

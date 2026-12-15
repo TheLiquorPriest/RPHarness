@@ -6,6 +6,7 @@ import type {
   CommandReceipt, ForgetStandingResult, OwnerCandidate, OwnerPort, SessionsApi,
   StorePort, TrustedScope,
 } from "../contract";
+import { same } from "../harness/authority";
 import { chatSegment, keySegment } from "../keys";
 import { rootForgetPending } from "../durable/forget";
 import type { HeldSeat } from "../durable/seats";
@@ -14,7 +15,7 @@ import type { Seat } from "../durable/seat";
 import { planStanding, StandingRefusal, type Refusal, type StandingReader } from "../durable/forget-standing";
 import {
   acceptStanding, finishStanding, intentOf, pendingStanding, standingCutoff, standingGate,
-  standingOutcome, type Address, type Intent,
+  standingOutcome, type Address, type Intent, type Writer,
 } from "../durable/forget-intent";
 
 export interface StandingTarget {
@@ -29,6 +30,7 @@ export interface StandingPin {
   /** Check actual ownership, active writers, waits, jobs and dependencies
    * under the pin. Inside Pi's commit use only tx and synchronous host facts. */
   check(tx: Tx): Promise<"ready" | Refusal>;
+  current?(): "ready" | Refusal;
   release(): void;
 }
 
@@ -39,6 +41,7 @@ export interface StandingForgetDeps {
   now(): number;
   scan(scope: TrustedScope): number;
   reader(seat: Seat): StandingReader;
+  writer(seat: Seat, scope: TrustedScope): Writer;
   hold(scope: TrustedScope): Promise<HeldSeat>;
   /** Validate the authenticated scope including current grant, path and generation. */
   current(scope: TrustedScope): boolean;
@@ -49,7 +52,7 @@ export interface StandingForgetDeps {
   pin(seat: Seat, candidate: OwnerCandidate): Promise<StandingPin | Refusal>;
   /** Count through release. A pending decision remains unresolved across errors. */
   activity(scope: Address): () => void;
-  pending(scope: Address, op: string, active: boolean): void;
+  pending(scope: Address, op: string, active: boolean, aliases?: readonly string[]): void;
   /** Drop only this key's records, holds, failures and cached conversation ids. */
   invalidate(seat: Seat, scope: Address, key: string, conversations: readonly number[]): Promise<void>;
 }
@@ -60,6 +63,10 @@ function chatScope(scope: TrustedScope): scope is Scope {
   return [scope.user, scope.chat, scope.host, scope.generation, scope.principal, scope.grant?.rev,
     scope.grant?.id, scope.grant?.space, scope.grant?.kind, scope.grant?.digest,
     scope.path?.branch, scope.path?.space, scope.path?.epoch].every(present);
+}
+
+export function lastCut(chat: string) {
+  return `standing/${chatSegment(chat)}/last-cut`;
 }
 
 function base(chat: string, key: string) {
@@ -83,40 +90,47 @@ export async function listedStanding(seat: Seat, key: string) {
 export function standingDeletion(d: StandingForgetDeps) {
   const hooks = {
     reader: (seat: Seat) => d.reader(seat), now: () => d.now(),
-    async outside(seat: Seat, intent: Intent) {
+    async outside(seat: Seat, intent: Intent, valid: () => boolean) {
       const { user, chat, key, cutoff } = intent;
       await d.store.set({ user }, `${base(chat, key)}/cutoff`, { ...cutoff });
+      if (!valid()) throw new StandingRefusal("unresolved");
+      await d.store.set({ user }, lastCut(chat), { ...cutoff });
       // standingSession() normalizes punctuation. Its result is not a key:
       // two distinct records can share a root id. Keep lead mail and files.
+      if (!valid()) throw new StandingRefusal("unresolved");
       await d.store.update({ user }, `standing/${chatSegment(chat)}/keys`, (current) => {
+        if (!valid()) throw new StandingRefusal("unresolved");
         if (current === undefined) return current;
         if (!current || typeof current !== "object" || Array.isArray(current)) throw new StandingRefusal("unresolved");
         const { [key]: _removed, ...others } = current;
         return others;
       });
+      if (!valid()) throw new StandingRefusal("unresolved");
       await d.invalidate(seat, { user, chat }, key, intent.removal.conversations);
     },
   };
 
-  async function finish(seat: Seat, scope: Address, intent: Intent) {
-    d.pending(scope, intent.receipt.op, true);
-    const result = await finishStanding(seat, intent, hooks);
+  async function finish(seat: Seat, scope: Address, intent: Intent, current: () => boolean) {
+    d.pending(scope, intent.receipt.op, true, intent.aliases);
+    const result = await finishStanding(seat, intent, {
+      ...hooks, current, outside: (s, i) => hooks.outside(s, i, current),
+    });
     d.pending(scope, intent.receipt.op, false);
     return result;
   }
 
   /** Seat lifecycle only, before carrying or admitting any work. A copied
    * or unreadable pending decision must hold the open, never authorize it. */
-  async function recover(seat: Seat, scope: Address) {
+  async function recover(seat: Seat, scope: Address, current: () => boolean) {
     const intent = await pendingStanding(seat);
     if (!intent) return;
-    if (d.readOnly || scope.user !== intent.user || scope.chat !== intent.chat) throw new StandingRefusal("unresolved");
+    if (d.readOnly || !current() || scope.user !== intent.user || scope.chat !== intent.chat) throw new StandingRefusal("unresolved");
     const state = standingGate(seat);
     if (state.locked || state.using.size) throw new StandingRefusal("at-work");
     const end = d.activity(scope);
     state.locked = new Set(intent.aliases);
     try {
-      await finish(seat, scope, intent);
+      await finish(seat, scope, intent, current);
     } finally {
       delete state.locked;
       end();
@@ -146,10 +160,11 @@ export function standingDeletion(d: StandingForgetDeps) {
   async function receipt(scope: TrustedScope, op: string) {
     return read(scope, async (seat, bound) => {
       const saved = await standingOutcome(seat, bound, op);
-      if (saved) return saved.host === bound.host && saved.principal === bound.principal ? saved.result.receipt : undefined;
-      const intent = await pendingStanding(seat);
-      return intent?.user === bound.user && intent.host === bound.host && intent.principal === bound.principal
-        && intent.receipt.op === op ? intent.receipt : undefined;
+      const entry = saved ?? await pendingStanding(seat);
+      if (!entry || entry.host !== bound.host || entry.principal !== bound.principal ||
+        entry.candidate.control.op !== op || !same(d.writer(seat, bound), entry.writer) ||
+        !await d.owner.authorize(structuredClone(entry.candidate), "admission")) return undefined;
+      return "result" in entry ? entry.result.receipt : entry.receipt;
     });
   }
 
@@ -192,7 +207,7 @@ export function standingDeletion(d: StandingForgetDeps) {
       async function replay() {
         const saved = await standingOutcome(seat, scope, request.op);
         if (!saved) return undefined;
-        if (saved.host !== scope.host || saved.principal !== scope.principal || !d.current(scope)) return refuse("forbidden");
+        if (!same(d.writer(seat, scope), saved.writer) || saved.host !== scope.host || saved.principal !== scope.principal || !d.current(scope)) return refuse("forbidden");
         if (saved.result.receipt.argsDigest !== request.argsDigest) return refuse("stale");
         d.pending(scope, request.op, false);
         return saved.result;
@@ -201,7 +216,7 @@ export function standingDeletion(d: StandingForgetDeps) {
       if (saved) return saved;
       const pending = await pendingStanding(seat);
       if (pending) {
-        if (pending.user !== user || pending.host !== scope.host || pending.principal !== scope.principal
+        if (!same(d.writer(seat, scope), pending.writer) || pending.user !== user || pending.host !== scope.host || pending.principal !== scope.principal
           || !d.current(scope)) return refuse("forbidden");
         if (pending.receipt.op !== request.op) return refuse("at-work");
         if (pending.receipt.argsDigest !== request.argsDigest) return refuse("stale");
@@ -231,10 +246,10 @@ export function standingDeletion(d: StandingForgetDeps) {
       const inbox = await d.store.get({ user }, `${base(chat, key)}/inbox`);
       if (inbox !== undefined && (!Array.isArray(inbox) || inbox.length)) return refuse("dependent");
 
-      const plan = await planStanding(seat, reader, key, limit - aliases.size);
+      const plan = await planStanding(seat, reader, key, limit - aliases.size, aliases);
       const intent = intentOf({
-        user, chat, key, host: scope.host, principal: scope.principal, space: scope.path.space,
-        aliases: [...aliases], incarnation: expected, removal: plan.removal,
+        candidate, writer: d.writer(seat, scope), user, chat, key, host: scope.host, principal: scope.principal, space: scope.path.space,
+        aliases: [...aliases], incarnation: expected, removal: plan.removal, scan: limit - aliases.size,
         receipt: { ...request, state: "pending" },
       });
       if (await d.owner.authorize(candidate, "effect") !== true) return refuse("forbidden");
@@ -245,13 +260,18 @@ export function standingDeletion(d: StandingForgetDeps) {
         await acceptStanding(tx, intent);
         const ready = await acquired.check(tx);
         if (ready !== "ready") throw new StandingRefusal(ready);
+        const latest = acquired.current?.() ?? "ready";
+        if (latest !== "ready") throw new StandingRefusal(latest);
         if (d.readOnly) throw new StandingRefusal("read-only");
         if (!d.current(scope)) throw new StandingRefusal("forbidden");
         deciding = true;
       }, seat.own);
-      return await finish(seat, scope, intent);
+      const result = await finish(seat, scope, intent, () => d.current(scope) && same(d.writer(seat, scope), intent.writer)
+        && (acquired.current?.() ?? "ready") === "ready");
+      return d.current(scope) ? result : refuse("forbidden", "uncertain");
     } catch (error) {
       if (deciding) d.pending(scope, request.op, true);
+      if (!d.current(scope)) return refuse("forbidden", deciding ? "uncertain" : "refused");
       if (!deciding && error instanceof StandingRefusal) return refuse(error.why);
       return refuse("unresolved", deciding ? "uncertain" : "refused");
     } finally {

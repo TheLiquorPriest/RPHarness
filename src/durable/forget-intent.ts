@@ -3,8 +3,9 @@
 // Nothing from an unaccepted request can drive recovery.
 import { createHash } from "node:crypto";
 import { defineDocFamily, type JsonObject, type Tx } from "@earendil-works/pi-durable";
-import type { CommandReceipt, ForgetStandingResult, Ref } from "../contract";
-import { type StandingReader, type StandingRemoval, StandingRefusal } from "./forget-standing";
+import type { CommandReceipt, ForgetStandingResult, OwnerCandidate, Ref } from "../contract";
+import { planStanding, type StandingReader, type StandingRemoval, StandingRefusal } from "./forget-standing";
+import { digest, spaceOf } from "../harness/controls/identity";
 import type { Seat } from "./seat";
 
 function family(kind: string) {
@@ -13,6 +14,9 @@ function family(kind: string) {
   });
 }
 const PENDING = family("rph.standing-forget");
+// Same Pi address and envelope as LiveHub commands. A competing press
+// must see the reservation inside its own transaction in either order.
+const COMMAND = family("rph.live-command");
 const RESULT = family("rph.standing-forget-result");
 const CUT = family("rph.standing-cutoff");
 const SLOT = "pending";
@@ -22,7 +26,11 @@ export interface Address {
   chat: string;
 }
 
+export type Writer = { store: string; root: string; physical: string };
+
 export interface Decision extends Address {
+  candidate: OwnerCandidate;
+  writer: Writer;
   key: string;
   aliases: string[];
   incarnation: string;
@@ -31,6 +39,7 @@ export interface Decision extends Address {
   space: string;
   receipt: CommandReceipt;
   removal: StandingRemoval;
+  scan: number;
 }
 
 export interface Intent extends Decision {
@@ -62,6 +71,10 @@ export async function pendingStanding(seat: Seat): Promise<Intent | undefined> {
   if (!doc) return undefined;
   const intent = doc.intent as unknown as Intent;
   requireSame(intent && intent.chat === seat.chat && intent.receipt.state === "pending" && doc.digest === hash(intent));
+  const { candidate, writer } = intent;
+  requireSame(candidate && writer && candidate.argsDigest === intent.receipt.argsDigest &&
+    candidate.control.op === intent.receipt.op && candidate.variant.kind === "forgetStanding" &&
+    candidate.variant.key === intent.key && candidate.variant.incarnation === intent.incarnation);
   return intent;
 }
 
@@ -71,6 +84,8 @@ export async function standingCutoff(seat: Seat, key: string): Promise<Ref | und
 }
 
 export interface Outcome {
+  candidate: OwnerCandidate;
+  writer: Writer;
   host: string;
   principal: string;
   result: ForgetStandingResult;
@@ -84,8 +99,15 @@ export async function standingOutcome(seat: Seat, scope: Address, op: string): P
   return value;
 }
 
+function commandAddress({ candidate: { scope, control } }: Intent) {
+  return digest([spaceOf(scope), scope.principal, control.op]);
+}
+
 /** The operation becomes irrevocable here, under the same host pin as the CAS. */
 export async function acceptStanding(tx: Tx, intent: Intent) {
+  const command = await tx.doc(COMMAND, commandAddress(intent), null);
+  if (command.operation) throw new StandingRefusal("stale");
+  command.operation = JSON.parse(JSON.stringify({ candidate: intent.candidate, result: { receipt: intent.receipt, value: null } }));
   const pending = await tx.doc(PENDING, SLOT, null);
   requireSame(!pending.intent);
   pending.intent = JSON.parse(JSON.stringify(intent));
@@ -95,6 +117,7 @@ export async function acceptStanding(tx: Tx, intent: Intent) {
 }
 
 export interface FinishStanding {
+  current(): boolean;
   reader(seat: Seat): StandingReader;
   /** Idempotent exact-key cleanup, including the private standing cache. */
   outside(seat: Seat, intent: Intent): Promise<void>;
@@ -112,24 +135,32 @@ export async function finishStanding(seat: Seat, intent: Intent, hooks: FinishSt
   requireSame((await standingCutoff(seat, key))?.digest === cutoff.digest);
   const reader = hooks.reader(seat);
   const current = await reader.incarnation(seat, user, key);
+  const command = await harness.snapshot(COMMAND, commandAddress(intent), own);
+  requireSame(digest(command?.operation ?? null) === digest({ candidate: intent.candidate, result: { receipt, value: null } }));
+  requireSame(hooks.current());
   if (current !== undefined) {
     requireSame(current === incarnation && await seat.find(`standing:${key}`, own) === removal.head);
     for (const { conversation, id } of removal.passive) {
+      requireSame(hooks.current());
       const answer = await harness.abortSubmission(id, own, conversation);
       if (answer === "aborted") continue;
       const row = await seat.submitted(id);
       requireSame(answer === "settled" && row?.conversationId === conversation && row.status === "unanswered" && row.reason === "aborted");
     }
-    // Pi closes ownership transitively. A new dependent after a crash must
-    // never be swept up by a decision that didn't include it.
-    const plan = await harness.forget(removal.conversations, { documents: removal.documents, plan: true }, own);
-    const owned = new Set(removal.conversations);
-    requireSame(plan.status === "planned" && plan.conversations.length === owned.size && plan.conversations.every((id) => owned.has(id)));
+    // Withdrawal and a restart can both yield to other writers. Re-prove
+    // the complete graph, waits and exclusive texts on Pi's line. A new
+    // passive submission cannot become part of the accepted decision.
+    const plan = await planStanding(seat, reader, key, intent.scan, new Set(intent.aliases));
+    requireSame(!plan.removal.passive.length && digest(plan.removal.conversations) === digest(removal.conversations) &&
+      digest(plan.removal.documents) === digest(removal.documents));
+    await harness.commit(plan.compare, own);
+    requireSame(hooks.current());
     const answer = await harness.forget(removal.conversations, { documents: removal.documents }, own);
     requireSame(answer.status === "forgotten");
   }
   requireSame(await reader.incarnation(seat, user, key) === undefined);
   requireSame(await seat.find(`standing:${key}`, own) === undefined);
+  requireSame(hooks.current());
   await hooks.outside(seat, intent);
   const result: ForgetStandingResult = {
     forgot: true, cutoff, letGo: removal.letGo,
@@ -140,8 +171,12 @@ export async function finishStanding(seat: Seat, intent: Intent, hooks: FinishSt
     requireSame(pending.digest === hash(intent));
     const doc = await tx.doc(RESULT, operation(intent, receipt.op), null);
     requireSame(!doc.value);
-    doc.value = JSON.parse(JSON.stringify({ host: intent.host, principal: intent.principal, result }));
+    const saved = await tx.doc(COMMAND, commandAddress(intent), null);
+    requireSame(digest(saved.operation ?? null) === digest(command!.operation));
+    saved.operation = JSON.parse(JSON.stringify({ candidate: intent.candidate, result: { receipt: result.receipt, value: null } }));
+    doc.value = JSON.parse(JSON.stringify({ candidate: intent.candidate, writer: intent.writer, host: intent.host, principal: intent.principal, result }));
     await tx.retireDoc(PENDING, SLOT);
+    requireSame(hooks.current());
   }, own);
   return result;
 }

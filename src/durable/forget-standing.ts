@@ -7,10 +7,14 @@ import {
   InboxDoc, ROOT_CONVERSATION_ID, type ConversationId, type SessionDocumentAddress,
   type Storage, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
-import type { ForgetStandingResult } from "../contract";
-import { LEFT_SAID, saidDataOf, SAID } from "./said";
+import { family } from "../harness/controls/identity";
+import type { ForgetStandingResult, WaitRecord } from "../contract";
+import { reporterInput } from "./recovery";
+import { isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, saidDataOf, SAID } from "./said";
 import { KEYS, type Seat, TOOLS } from "./seat";
 import { INDEX, type IndexDoc, ITEM, STRETCH, TEXT, WINDOW } from "./standing";
+
+const WAIT = family("rph.live-wait");
 
 export type Refusal = Extract<ForgetStandingResult, { forgot: false }>["why"];
 export class StandingRefusal extends Error {
@@ -33,6 +37,9 @@ export function standingReader(storage: Pick<Storage, "findDocument" | "scanDocu
       // A newly branched chat can inherit the same numeric document id.
       return createHash("sha256").update(JSON.stringify([user, seat.chat, key, record.id, record.createdAt])).digest("hex");
     },
+    async cut(seat: Seat, key: string) {
+      return !!await storage.findDocument({ scope, kind: "rph.standing-cutoff", key }, "current", seat.own);
+    },
     async keys(seat: Seat, kind: string, limit: number) {
       return storage.scanDocuments({ scope, kind, at: "current" }, limit, undefined, seat.own);
     },
@@ -54,7 +61,7 @@ export interface StandingRemoval {
 /** Refuse incomplete proofs. In particular a single passive queue makes
  * Harness.forget(plan) report busy even when a second task also holds the
  * target. Prove absence of every other blocker before withdrawing anything. */
-export async function planStanding(seat: Seat, read: StandingReader, key: string, limit: number) {
+export async function planStanding(seat: Seat, read: StandingReader, key: string, limit: number, aliases = new Set([key])) {
   let left = limit;
   function visit(count: number) {
     left -= count;
@@ -96,12 +103,17 @@ export async function planStanding(seat: Seat, read: StandingReader, key: string
   const inboxIds = new Set(index.inbox);
   const items = new Set([...inboxIds, ...index.open]);
   const stretches = new Set(index.stretches);
-  const statuses = new Map<string, string>();
+  const unchanged: ((tx: Tx) => Promise<void>)[] = [];
+  function compareDoc(value: unknown, expected: unknown) {
+    requireProof(isDeepStrictEqual(JSON.parse(JSON.stringify(value)), expected), "stale");
+  }
   const texts = new Set<string>();
   // A legacy text address can be shared. Only window things name TEXT
   // documents. A handed-item hash alone does not establish ownership.
   async function windowHashes(id: string, ours: boolean) {
-    const kept = (await harness.snapshot(WINDOW, id, own))?.kept;
+    const snapshot = await harness.snapshot(WINDOW, id, own);
+    if (ours && snapshot) unchanged.push(async tx => compareDoc(await tx.doc(WINDOW, id, null), snapshot));
+    const kept = snapshot?.kept;
     if (kept === undefined) return;
     requireProof(kept && typeof kept === "object" && !Array.isArray(kept));
     if (kept.things === undefined) return;
@@ -121,7 +133,7 @@ export async function planStanding(seat: Seat, read: StandingReader, key: string
     requireProof(stretch?.id === id && typeof stretch.status === "string" && Array.isArray(stretch.took));
     requireProof(stretch.status !== "working", "at-work");
     requireProof(["done", "asked", "limit", "stopped", "failed", "cut"].includes(stretch.status));
-    statuses.set(id, stretch.status);
+    unchanged.push(async tx => compareDoc(await tx.doc(STRETCH, id, {}), stretch));
     await windowHashes(id, true);
     requireProof(stretch.conversation === undefined || roots.has(stretch.conversation as ConversationId));
     visit(stretch.took.length);
@@ -156,6 +168,7 @@ export async function planStanding(seat: Seat, read: StandingReader, key: string
       requireProof(!open.has(id) && !inboxIds.has(id));
       continue;
     }
+    unchanged.push(async tx => compareDoc(await tx.doc(ITEM, id, {}), item));
     requireProof(item.id === id && item.to === key);
     if (item.taken !== undefined) {
       const taken = item.taken;
@@ -168,16 +181,39 @@ export async function planStanding(seat: Seat, read: StandingReader, key: string
 
   // Bound the graph Pi itself will visit. Ownership and fork ancestry are
   // separate. Only the former includes a descendant in the removal.
+  function independent(name: string) {
+    requireProof(typeof name === "string" && name.length);
+    requireProof(!aliases.has(name) && !(name.startsWith("@") && aliases.has(name.slice(1))), "dependent");
+  }
   async function owned(tx: Tx) {
     const all = page(await tx.scanConversations({}, left + 1));
     const byId = new Map(all.map((row) => [row.id, row]));
     for (const id of roots) requireProof(id !== ROOT_CONVERSATION_ID && byId.has(id) && !byId.get(id)?.owner);
     const going = new Set(roots);
     for (const row of all) if (row.owner && going.has(row.owner.conversationId)) going.add(row.id);
+    for (const id of going) requireProof(!seat.isTaken(id), "at-work");
     for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
       for (const task of page(await tx.scanTasks({ status }, left + 1))) {
         requireProof(!going.has(task.conversationId), "at-work");
+        const helper = reporterInput(task);
+        if (helper) independent(helper.callerKey);
         const state = task.state;
+        if (task.kind === "pi.tool" && state.status === "sleeping") {
+          const tool = state.checkpoint as { phase?: string; checkpoint?: unknown } | undefined;
+          if (tool?.phase === "parked") {
+            const cp = tool.checkpoint;
+            if (isParkedSayCheckpoint(cp)) {
+              visit(cp.waitingOn.length);
+              independent(cp.callerKey);
+              cp.waitingOn.forEach(independent);
+            } else if (isParkedListenCheckpoint(cp)) {
+              visit(cp.from.length + cp.until.length);
+              independent(cp.callerKey);
+              cp.from.forEach(independent);
+              cp.until.forEach(independent);
+            }
+          }
+        }
         const on = state.status === "waiting" ? state.on : "wake" in state && state.wake?.reason === "tasks" ? state.wake.ended : [];
         visit(on.length);
         for (const id of on) {
@@ -210,11 +246,14 @@ export async function planStanding(seat: Seat, read: StandingReader, key: string
   // Withdrawn off-path words are still passive. Never let turnShown restore
   // them on a conversation Pi retained through a fork.
   const ids = new Set(conversations.map(String));
-  for (const name of await keys(LEFT_SAID.definition.kind)) {
+  const offPath = (name: string) => ids.has(name.slice(0, name.indexOf(":")));
+  const withdrawn = (await keys(LEFT_SAID.definition.kind)).filter(offPath);
+  for (const name of withdrawn) {
     const at = name.indexOf(":");
     if (at < 0 || !ids.has(name.slice(0, at))) continue;
     const doc = await harness.snapshot(LEFT_SAID, name, own);
     requireProof(Array.isArray(doc?.items));
+    unchanged.push(async tx => compareDoc(await tx.doc(LEFT_SAID, name, null), doc));
     visit(doc.items.length);
     for (const item of doc.items) {
       requireProof(item && typeof item === "object" && !Array.isArray(item));
@@ -255,8 +294,49 @@ export async function planStanding(seat: Seat, read: StandingReader, key: string
     removal,
     async compare(tx: Tx) {
       requireProof(isDeepStrictEqual(await owned(tx), conversations), "stale");
-      for (const [id, status] of statuses) {
-        requireProof((await tx.doc(STRETCH, id, {})).status === status, "stale");
+      for (const compare of unchanged) await compare(tx);
+      // New sibling records or waits may have appeared while the host was
+      // authenticating the effect. Enumerate bounded addresses again and
+      // compare their actual values on this writer before accepting the cut.
+      for (const name of await keys(KEYS.definition.kind)) {
+        if (name !== address) requireProof(!going.has((await tx.doc(KEYS, name, 0)).id as ConversationId), "dependent");
+        else requireProof(head !== undefined, "stale");
+      }
+      for (const name of await keys(INDEX.definition.kind)) {
+        if (name === key) continue;
+        const sibling = await tx.doc(INDEX, name, null);
+        checkIndex(sibling);
+        requireProof(!sibling.conversations?.some(id => going.has(id as ConversationId)) &&
+          !sibling.stretches.some(id => stretches.has(id)) &&
+          !sibling.inbox.some(id => items.has(id)) && !sibling.open.some(id => items.has(id)), "dependent");
+      }
+      if (texts.size) {
+        for (const name of await keys(WINDOW.definition.kind)) {
+          if (stretches.has(name)) continue;
+          const kept = (await tx.doc(WINDOW, name, null)).kept;
+          if (kept === undefined) continue;
+          requireProof(kept && typeof kept === "object" && !Array.isArray(kept));
+          if (kept.things === undefined) continue;
+          requireProof(Array.isArray(kept.things));
+          visit(kept.things.length);
+          for (const thing of kept.things) {
+            requireProof(thing && typeof thing === "object" && !Array.isArray(thing));
+            requireProof(typeof thing.textHash !== "string" || !texts.has(thing.textHash), "dependent");
+          }
+        }
+      }
+      compareDoc((await keys(LEFT_SAID.definition.kind)).filter(offPath), withdrawn);
+      for (const name of await keys(WAIT.definition.kind)) {
+        const wait = (await tx.doc(WAIT, name, null)).state as unknown as { record?: WaitRecord } | undefined;
+        if (!wait) continue;
+        const w = wait.record;
+        requireProof(w?.reason);
+        if (w.ended !== undefined) continue;
+        if (w.agent?.key) independent(w.agent.key);
+        if (w.reason.on === "answer") {
+          visit(w.reason.from.length);
+          w.reason.from.forEach(independent);
+        }
       }
       requireProof(isDeepStrictEqual(JSON.parse(JSON.stringify(await tx.doc(INDEX, key, null))), index), "stale");
       if (head !== undefined) requireProof((await tx.doc(KEYS, address, 0)).id === head, "stale");

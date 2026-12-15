@@ -108,6 +108,7 @@ import type { DirectAnswer, ReverseMatch, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import { activeTasks, helperOf, Rearm, reconcileGeneration, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
+import { StandingRefusal, standingReader, type StandingReader } from "./forget-standing";
 import type { SeatActivity } from "./activity";
 import type { KeptWindow } from "../loop/window";
 
@@ -126,6 +127,7 @@ interface SeatRunOptions {
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
   work?: { teams?: import("../work/team").WorkTeams; task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
+  beforeResume?(seat: Seat): Promise<void>;
   recovery?: Recovery;
   /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
   owner?: { chat?: string; session: string };
@@ -704,6 +706,7 @@ export class Seat {
   /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
   readonly #turnDead: DeadRun[] = [];
   readonly #storage: Storage;
+  readonly standingReader: StandingReader;
   #closing = false;
   /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
   readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();
@@ -712,6 +715,7 @@ export class Seat {
   private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.#storage = storage;
+    this.standingReader = standingReader(storage);
     this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;
@@ -823,6 +827,14 @@ export class Seat {
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     holder.fetchDeferred = (inner, model, handle, fetchOptions) => seat.#fetchDeferred(inner, model, handle, fetchOptions);
     holder.cancelDeferred = (inner, model, handle, cancelOptions) => seat.#cancelDeferred(inner, model, handle, cancelOptions);
+    if (!readOnly && options.beforeResume) {
+      try {
+        await options.beforeResume(seat);
+      } catch (error) {
+        await seat.close();
+        throw error;
+      }
+    }
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
@@ -1138,6 +1150,10 @@ export class Seat {
 
   /** The conversation of an RPH key made in `tx`, ownerless: a carry's, which writes all it makes in one commit (`carry.ts`). The key must have none yet. */
   async keyIn(tx: Tx, key: string): Promise<ConversationId> {
+    // Only the legacy carrier uses this path. A deliberate new writer
+    // creates its record through StandingRecord.ready instead.
+    if (key.startsWith("standing:") && await this.standingReader.cut(this, key.slice(9)))
+      throw new StandingRefusal("stale");
     const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
     const doc = await tx.doc(KEYS, key, made.id);
     doc.id = made.id;

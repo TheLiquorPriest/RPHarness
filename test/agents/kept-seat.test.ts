@@ -9,10 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily, type TaskId, type ConversationRecord } from "@earendil-works/pi-durable";
-import { admitSayTargets, PLAYER_SIGNAL, type PlayerCaller, type PlayerDelivery } from "../../src/agents/say";
+import { admitSayTargets, registerSayTargets, PLAYER_SIGNAL, type PlayerCaller, type PlayerDelivery } from "../../src/agents/say";
 import { loadGuidance } from "../../src/files";
 import type { LoopToolCtx } from "../../src/loop/types";
-import { SAID_REPORTER } from "../../src/durable/said";
+import { createSpeech, type SpeechProof } from "../../src/agents/player";
+import { SAID_REPORTER, SAID_UPDATE } from "../../src/durable/said";
 import type { ParkedSayPlan, ParkedSayTarget } from "../../src/standing/api";
 import { keptLoop } from "../../src/durable/kept";
 import { Seat } from "../../src/durable/seat";
@@ -215,6 +216,7 @@ test("the reporter loses unavailable slots, retains one productive submission ac
   }));
   const turn = await s.play("start");
   const results: ParkedSayPlan[] = [];
+  const replayed: { reporter: TaskId; selected: string[]; missing: string[] }[] = [];
   const drops: string[] = [];
   const ids: number[] = [];
   Object.assign(turn.team, {
@@ -230,6 +232,10 @@ test("the reporter loses unavailable slots, retains one productive submission ac
         }));
         return { kind: "park" as const, callerKey: "lead", session: "s1", turn: "t1", window: "fire", targets, directTargets: [], waitingOn: keys };
       };
+      for (const keys of [["vanished", "retained"], ["retained"]]) {
+        const { reporter, selected } = await registerSayTargets(plan(keys), pi);
+        replayed.push({ reporter, selected: selected.targets.map(t => t.signalKey), missing: selected.nobody?.map(n => n.who) ?? [] });
+      }
       for (const keys of [["lost"], ["busy", "gone", "revoked"]]) {
         const prepared = plan(keys);
         const reporter = await api.createTask(SAID_REPORTER, {
@@ -250,10 +256,81 @@ test("the reporter loses unavailable slots, retains one productive submission ac
   });
   ready.resolve();
   expect((await turn.done).status).toBe("done");
+  expect(replayed).toHaveLength(2);
+  expect(replayed[0]?.reporter).toBe(replayed[1]?.reporter);
+  expect(replayed[1]).toMatchObject({ selected: ["t:1"], missing: ["vanished"] });
   expect(results[0]).toEqual({ kind: "immediate", answer: { kind: "off", why: "no-session", nobody: [{ who: "lost" }] } });
   expect(results).toHaveLength(3);
   for (const result of results.slice(1)) expect(result).toMatchObject({ kind: "park", waitingOn: ["busy"], nobody: [{ who: "gone" }, { who: "revoked" }] });
   expect(ids).toHaveLength(2);
   expect(ids[0]).toBe(ids[1]);
   expect(drops).toEqual(["lost", "gone", "revoked", "busy", "gone", "revoked"]);
+});
+
+for (const authority of ["current", "revoked", "missing"] as const) test(`the seat checks the original caller for a late passive reply with ${authority} authority`, async () => {
+  dir = await mkdtemp(join(tmpdir(), "rph-replies-"));
+  const file = join(dir, "replies.sqlite");
+  const state = { granted: true, checks: 0 };
+  const speech = createSpeech({
+    actor: async ctx => ({
+      seat: seat!, run: ctx.run, agent: ctx.agent, what: "turn", current: () => true, checkpoint: "original",
+      scope: { ...ctx.scope, chat: "lighthouse", host: "fixture", principal: "speaker", generation: "g",
+        path: { space: "s", branch: "b", epoch: "e", turn: ctx.scope.turn },
+        grant: { space: "s", kind: "speak", id: "a", rev: "1", digest: "d" } },
+    }),
+    check: async (_tx, proof) => {
+      state.checks++;
+      return () => state.granted && proof.target === "watch" && proof.checkpoint === "original";
+    },
+    recover: async () => undefined, projected: async () => {}, now: () => 52,
+    record: async () => { throw Error("unexpected_player"); },
+  });
+  const options = { file, restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined,
+    ...(authority === "missing" ? {} : { late: speech.late }) };
+  const own = seat = await Seat.open(options);
+  const ready = Promise.withResolvers<void>();
+  const s = opened = await stage({
+    seat: own, files: { ".agents/lead.md": LEAD.replace("[delegate, agent_message]", "[say]") },
+    models: { "lead-model": [
+      async () => {
+        await ready.promise;
+        return { pieces: [{ call: "say", args: { to: "@watch", text: "A" }, id: "s" }] };
+      },
+      { pieces: [{ text: "B" }] },
+    ] },
+  });
+  const turn = await s.play("start");
+  const reporter = Promise.withResolvers<TaskId>();
+  Object.assign(turn.team, {
+    async say(_call: unknown, ctx: LoopToolCtx) {
+      const actor = (await speech.actor(ctx))!;
+      const { api, context } = ctx.pi!;
+      const proof: SpeechProof = { scope: actor.scope, run: ctx.run, agent: actor.agent, checkpoint: actor.checkpoint,
+        task: api.taskId, conversation: api.conversationId, call: ctx.callId, target: "watch", input: "a", attachments: [] };
+      const writer = speech.writer(ctx, actor, new Map([["watch", proof]]));
+      const destination = await own.conversation("watch", own.own);
+      if (!await api.commit(tx => writer.current(tx, "watch", destination), context)) throw Error("denied");
+      reporter.resolve(await api.createTask(SAID_REPORTER, {
+        authenticated: true as const, callerTaskId: api.taskId, callerConversation: api.conversationId,
+        callerKey: actor.agent.id, session: actor.scope.session, turn: actor.scope.turn!,
+        targets: [{ key: "watch", conversation: destination, signalKey: "t:0", itemId: writer.id("watch") }],
+      }, { ownership: { kind: "conversation" }, background: true, abandonOnRestart: false, key: "late" }, context));
+      return { content: [] };
+    },
+  });
+  ready.resolve();
+  expect((await turn.done).status).toBe("done");
+  expect(state.checks).toBe(1);
+  const task = await reporter.promise;
+  const caller = await own.conversation("s1", own.own);
+  state.granted = authority !== "revoked";
+  expect(await own.harness.signal(task, SAID_UPDATE, "t:0", { action: "status", status: "limit", words: "C" }, own.own)).toBe("delivered");
+  await own.harness.waitForTask(task, own.own);
+  expect(state.checks).toBe(authority === "missing" ? 1 : 2);
+  await s.close();
+  await own.close();
+  const reopened = seat = await Seat.open(options);
+  const queued = await reopened.queuedSaid(caller, reopened.own);
+  expect(queued).toHaveLength(authority === "current" ? 1 : 0);
+  if (authority === "current") expect(queued[0]).toMatchObject({ startsRun: false, data: { text: "C", waitedBefore: true, wake: false } });
 });

@@ -7,7 +7,7 @@
 // here.
 
 import type { Message } from "@earendil-works/pi-ai";
-import type { ConversationId, EntryId, SubmissionId, SubmissionNotify, TaskId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, SubmissionId, SubmissionNotify, TaskId, Tx } from "@earendil-works/pi-durable";
 import type { AgentRef, BeginAtResult, ContextBlock, JsonObject, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingHandoffResult, StandingLetGoResult, StandingView, StandingWindowView, StretchStatus, StretchView, TurnReleasePoint, Usage } from "../contract/index";
 import type { PromptPart, TemplatePart } from "../files/api";
 import type { ReplyFormSetting } from "../harness/settings";
@@ -152,6 +152,7 @@ export interface BegunStretch {
 /** Result of admitting words as a Pi `input` submission (`rph.said`). */
 export interface GivenSaid {
   item: InboxItem;
+  replay?: boolean;
   submissionId?: SubmissionId;
   status?: "queued" | "placed" | "done" | "unanswered";
 }
@@ -254,7 +255,7 @@ export interface SessionRecords {
   /** Ensures a standing session's conversation (`standing:<key>`) exists on the chat's seat and returns its `ConversationId`. */
   ensureConversation?(user: string, chat: string, key: SessionKey): Promise<ConversationId>;
   /** Signals any live parked `say` / `ask_author` tool tasks on the chat's seat that are interrupted early (`asked`) or answered mid-piece (`answered`) by `words` from `from`; returns signaled caller keys. */
-  interruptParkedSay?(user: string, chat: string, match: { target?: SessionKey; window?: string; askWindow?: string; from: SessionKey; onBehalfOf?: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]>;
+  interruptParkedSay?(user: string, chat: string, match: { current?: DeliveryWriter["current"]; target?: SessionKey; window?: string; askWindow?: string; from: SessionKey; onBehalfOf?: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]>;
   /** Signals any live parked `say` / `ask_author` tool tasks that asked `by` directly (no new submission) when `by`'s stretch or lead ends; returns signaled caller keys. */
   answerDirectParkedSay?(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: boolean } | { by: SessionKey; off: "left" | "stopped" }): Promise<SessionKey[]>;
   /** Signals `SAID_UPDATE` (`status`) on any live submission in `key`'s active run before aborting on limit/failure. */
@@ -487,9 +488,19 @@ export interface CauseHandle {
  * A change of definition or revision invalidates the earlier decision. */
 export type DeliveryCheck = (target: { key: SessionKey; membershipRev?: string; window?: string; attached: readonly string[] }) => Promise<boolean>;
 
+/** Scoped to one tool invocation. A denied writer never falls through to an
+ * unguarded admission. A reverse edge has no submission of its own. */
+export interface DeliveryWriter {
+  id(key: SessionKey): string;
+  pinned(key: SessionKey): boolean;
+  current(tx: Tx, key: SessionKey, destination?: ConversationId): Promise<boolean>;
+  admit(conversation: ConversationId | string, data: SaidData, options: GiveOptions): Promise<GivenSaid | undefined>;
+}
+
 /** Words said to a session, or into a shared window. */
 export interface Say {
   authorize?: DeliveryCheck;
+  writer?: DeliveryWriter;
   scope: Scope;
   cause?: CauseHandle;
   from: Speaker;
@@ -559,6 +570,7 @@ export type ParkedSayPlan =
   | { kind: "immediate"; answer: SayAnswer }
   | {
       kind: "park";
+      writer?: DeliveryWriter;
       callerKey: SessionKey;
       turn: string;
       session: string;
@@ -614,7 +626,7 @@ export interface OwnerWords {
 /** The standing sessions of a process (`Standing`). */
 export interface StandingApi {
   /** The key a call reaches: where `definition` stands, the host gives `durable`, and `plays` (where named) is named by `NamesPort.played(scope, plays, definition)`; none where the key is the caller's own, or any of these is missing. */
-  route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string; user?: true } } | undefined>;
+  route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<Extract<Resolved, { key: string }> | undefined>;
   /** What `definition` playing `plays` names, as `route` finds it, the caller's own included; nobody, with the nearest names, where the host finds none. */
   resolve(scope: Scope, definition: string, plays: string | undefined, usage?: "address" | "grant"): Promise<Resolved>;
   say(say: Say): Promise<SayAnswer>;

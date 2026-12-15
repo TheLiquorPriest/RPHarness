@@ -101,7 +101,7 @@ import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, u
 import { type OpeningKey, requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
-import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
+import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, saidReporter, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
 import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
 import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
@@ -119,6 +119,8 @@ export interface SeatTelemetry {
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
+  /** Check a late reply against the original enrolled caller on this writer. */
+  late?: Parameters<typeof saidReporter>[0];
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
   work?: { task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
@@ -597,6 +599,7 @@ export class Seat {
   readonly #sectionExt = new WeakMap<SeatWork, string>();
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
+  #said = SAID_REPORTER;
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
   readonly #queued = new Map<ConversationId, Promise<void | { error: unknown }>>();
   readonly #report: (report: Report) => void;
@@ -817,6 +820,7 @@ export class Seat {
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
+    if (options.late && !readOnly && !("ownCopy" in options && options.ownCopy)) seat.#said = saidReporter(options.late);
     seat.#install();
     // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
     if (!readOnly && !("ownCopy" in options && options.ownCopy === true)) {
@@ -4136,7 +4140,7 @@ export class Seat {
       defineExtension({
         name: RPH,
         tools: [...this.#tools.values()],
-        tasks: [END, SAID_REPORTER, HELPER_REPORTER, ...this.#tasks.values()],
+        tasks: [END, this.#said, HELPER_REPORTER, ...this.#tasks.values()],
         hooks: [
           hook(GenerationTask, {
             // The gate before each request: a run no run of this process works on (one a restart left, or a fresh run started by `rph.said` at a boundary) parks here until one takes it up (`run`). Runs are identified by `pi.live.run.inputs[0]` (shared across every tool round of the same run, distinct across consecutive runs).

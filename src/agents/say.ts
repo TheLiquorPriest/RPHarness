@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { defineSignal, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { obj, str } from "@earendil-works/pi-schema";
 import type { JsonValue, PlayerAsk, Receipt, TraceEvent, TrustedRunScope } from "../contract";
-import { saidDraft, SAID_UPDATE } from "../durable/said";
+import { saidDraft, SAID_REPORTER, SAID_UPDATE, type SaidReporterInput } from "../durable/said";
 import type { AgentDefinition } from "../files/api";
 import { permittedNames, speakPermission } from "../files/definitions";
 import type { LoopToolCtx, LoopToolResult } from "../loop/types";
@@ -215,6 +215,45 @@ export function sayTool(work: Speech, own: ToolText | undefined): OwnTool {
   };
 }
 
+/** Pi compares a keyed child task's entire input on replay. Keep the order
+ * and ids the reporter actually received, even if a slot disappeared. */
+export async function registerSayTargets(plan: Extract<ParkedSayPlan, { kind: "park" }>, pi: NonNullable<LoopToolCtx["pi"]>) {
+  const { api, context } = pi;
+  try {
+    const input: SaidReporterInput = {
+      ...(plan.writer ? { authenticated: true } : {}),
+      callerTaskId: api.taskId, callerConversation: api.conversationId,
+      callerKey: plan.callerKey, turn: plan.turn, session: plan.session,
+      ...(plan.window !== undefined ? { window: plan.window } : {}),
+      targets: plan.targets.map(({ key, conversation, signalKey, data }) => ({ key, conversation, signalKey, itemId: data.id })),
+    };
+    const saved = JSON.parse(await api.memo("rph.said.reporter", JSON.stringify(input), context)) as SaidReporterInput;
+    if (saved.callerTaskId !== input.callerTaskId || saved.callerConversation !== input.callerConversation ||
+        saved.callerKey !== input.callerKey || saved.turn !== input.turn || saved.session !== input.session ||
+        saved.window !== input.window || saved.authenticated !== input.authenticated) throw new Error("speech_binding");
+    const reporter = await api.createTask(SAID_REPORTER, saved,
+      { ownership: { kind: "conversation" }, background: true, abandonOnRestart: false, key: `said:${api.callId}` }, context);
+    const current = new Map(plan.targets.map(t => [t.key, t]));
+    const selected: typeof plan.targets = [];
+    const nobody = [...(plan.nobody ?? [])];
+    for (const slot of saved.targets) {
+      const target = current.get(slot.key);
+      if (!target || slot.conversation !== target.conversation || (plan.writer && target.data.id !== slot.itemId)) {
+        await api.commit(tx => tx.signal(reporter, SAID_UPDATE, slot.signalKey, { action: "status", status: "stopped", words: "" }), context);
+        if (!nobody.some(n => n.who === slot.key)) nobody.push({ who: slot.key });
+        continue;
+      }
+      selected.push({ ...target, signalKey: slot.signalKey });
+      current.delete(slot.key);
+    }
+    for (const target of current.values()) target.drop();
+    return { reporter, selected: { ...plan, targets: selected, ...(nobody.length ? { nobody } : {}) } };
+  } catch (error) {
+    for (const target of plan.targets) target.drop();
+    throw error;
+  }
+}
+
 /** §5.1. Team registers the entire reporter selection first. Admit one recipient
  * per commit (Pi's request lookup must precede writes). Close a vanished slot in
  * the same transaction that rules it out so the reporter cannot wait forever.
@@ -236,12 +275,15 @@ export async function admitSayTargets(
       const allowed = handle && !target.passive && target.data.wake && await target.eligible();
       const admitted = await api.commit(async (tx) => {
         const existing = await tx.submissionByRequest(conversation, requestId);
-        if (existing?.notify?.taskId === reporter && existing.notify.key === signalKey) return "existing";
-        if (!existing && allowed && handle && await current(tx, key, requestId, target.membershipRev)) {
+        const live = allowed && await current(tx, key, requestId, target.membershipRev) &&
+          (!plan.writer || await plan.writer.current(tx, key, conversation));
+        if (existing?.notify?.taskId === reporter && existing.notify.key === signalKey) return live ? "existing" : "lost";
+        if (!existing && live && handle) {
           await handle.admit(tx, saidDraft(target.data, {
             requestId, notify: { taskId: reporter, key: signalKey },
             ...(target.whenBusy ? { whenBusy: target.whenBusy } : {}),
           }));
+          if (plan.writer && !plan.writer.pinned(key)) throw new Error("speech_revoked");
           return "new";
         }
         await tx.signal(reporter, SAID_UPDATE, signalKey, { action: "status", status: "stopped", words: "" });

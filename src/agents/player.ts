@@ -1,10 +1,11 @@
 // §5.1. Pi owns tool replay, sleep, timers and signals. The existing control
 // wait owns the question and its CAS. This document binds the exact producing
 // invocation to its trace receipt and the owner's committed answer.
-import type { ConversationId, TaskId, Tx } from "@earendil-works/pi-durable";
+import { ConversationIdle, type ConversationId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { AgentRef, Receipt, RunView, TrustedRunScope, TrustedScope } from "../contract";
 import type { ControlEvent } from "../contract/trace";
-import { plainJson } from "../durable/said";
+import type { DeliveryWriter } from "../standing/api";
+import { inboxItemOf, plainJson, saidDraft, type SaidReporterInput, type SaidReporterTarget } from "../durable/said";
 import type { Seat } from "../durable/seat";
 import { digest, execution, family, named, validScope } from "../harness/controls/identity";
 import type { ControlHooks, ControlPorts } from "../harness/controls/ports";
@@ -12,6 +13,7 @@ import { endedWait, openQuestion, putWait, readWait, type WaitState } from "../h
 import type { LoopToolCtx } from "../loop/types";
 import { isPlayerCheckpoint, PLAYER_SIGNAL, type PlayerCheckpoint, type PlayerDelivery, type PlayerResult } from "./say";
 
+const SPOKEN = family("rph.speech-binding");
 const DELIVERY = family("rph.player-delivery");
 type End = "expired" | "stopped" | "withdrawn" | "ended";
 type PlayerEvent = PlayerDelivery["event"] | Extract<ControlEvent, { kind: "player_answered" }>;
@@ -36,6 +38,9 @@ export interface SpeechProof {
   task: TaskId;
   conversation: ConversationId;
   target: string;
+  address?: string;
+  requestId?: string;
+  destination?: ConversationId;
   window?: string;
   membershipRev?: string;
   attachments: readonly { name: string; digest: string }[];
@@ -219,7 +224,101 @@ export function createSpeech(ports: SpeechPorts) {
     if (state?.ask && !outcome) return actor.agent;
   }
 
-  return { actor, answer, end, check: ports.check.bind(ports), deliver, project, recover };
+  async function late(tx: Tx, input: SaidReporterInput, target: SaidReporterTarget) {
+    const doc = await tx.doc(SPOKEN, digest([input.callerTaskId, target.key]), null);
+    if (!doc.proof) return;
+    const proof = JSON.parse(JSON.stringify(doc.proof)) as SpeechProof;
+    if (proof.task !== input.callerTaskId || proof.conversation !== input.callerConversation ||
+        proof.target !== target.key || proof.destination !== target.conversation || proof.scope.session !== input.session ||
+        (proof.scope.turn !== undefined && proof.scope.turn !== input.turn) ||
+        (proof.agent.key ?? proof.agent.id) !== input.callerKey || (input.window && proof.window !== input.window) ||
+        target.itemId !== digest([proof.task, proof.call, proof.target])) return;
+    return ports.check(tx, proof);
+  }
+
+  /** A parked answer must still belong to the caller that sent the words.
+   * Keep the original grant and material digests out of tool checkpoints. */
+  async function resume(ctx: LoopToolCtx, targets: string[]) {
+    const caller = await actor(ctx);
+    if (!caller || !ctx.pi || !targets.length) return false;
+    const { api, context } = ctx.pi;
+    return api.commit(async tx => {
+      const checks: (() => boolean)[] = [];
+      for (const target of targets) {
+        const doc = await tx.doc(SPOKEN, digest([api.taskId, target]), null);
+        if (!doc.proof) return false;
+        const proof = JSON.parse(JSON.stringify(doc.proof)) as SpeechProof;
+        if (proof.task !== api.taskId || proof.conversation !== api.conversationId || proof.target !== target ||
+            proof.call !== ctx.callId || proof.run !== caller.run || digest(proof.scope) !== digest(caller.scope) ||
+            digest(proof.agent) !== digest(caller.agent) || proof.checkpoint !== caller.checkpoint) return false;
+        const check = await ports.check(tx, proof);
+        if (!check) return false;
+        checks.push(check);
+      }
+      return valid(caller) && checks.every(check => check());
+    }, context);
+  }
+
+  function writer(ctx: LoopToolCtx, caller: SpeechActor, targets: ReadonlyMap<string, SpeechProof>): DeliveryWriter {
+    const { api, context } = ctx.pi!;
+    const pins = new Map<string, () => boolean>();
+    async function pin(tx: Tx, key: string, destination?: ConversationId) {
+      const original = targets.get(key);
+      if (!original || !valid(caller) || ctx.signal.aborted) return;
+      const doc = await tx.doc(SPOKEN, digest([api.taskId, key]), null);
+      const saved = doc.proof as unknown as SpeechProof | undefined;
+      const at = destination ?? saved?.destination;
+      const proof = { ...original, ...(at !== undefined ? { destination: at } : {}) };
+      if (saved && digest(saved) !== digest(saved.destination === undefined ? original : proof)) return;
+      const grant = await ports.check(tx, proof);
+      const current = () => grant?.() === true && !ctx.signal.aborted && valid(caller);
+      if (!current()) return;
+      if (!saved || saved.destination !== at) doc.proof = plainJson(proof);
+      return current;
+    }
+    return {
+      id: key => digest([api.taskId, ctx.callId, key]),
+      pinned: key => pins.get(key)?.() === true,
+      async current(tx, key, destination) {
+        const check = await pin(tx, key, destination);
+        if (!check) return false;
+        pins.set(key, check);
+        return check();
+      },
+      async admit(target, data, options) {
+        const { seat } = caller;
+        const proof = targets.get(data.to);
+        if (!proof || !options.requestId || proof.requestId !== options.requestId ||
+            digest(proof.attachments) !== digest(data.attached.map(({ name, text }) => ({ name, digest: digest(text) })))) return;
+        const conversation = typeof target === "string" ? await seat.conversation(target, seat.own) : target;
+        const handle = await api.conversation(conversation, context);
+        if (!handle) return;
+        const submit = (draft: ReturnType<typeof saidDraft>) => api.commit(async tx => {
+          const current = await pin(tx, data.to, conversation);
+          if (!current?.()) return;
+          const prior = await tx.submissionByRequest(conversation, options.requestId!);
+          if (!current()) return;
+          const id = prior?.id ?? await handle.admit(tx, draft);
+          if (!current()) throw new Error("speech_revoked");
+          return { id, replay: !!prior };
+        }, context);
+        let result;
+        if (!data.wake && data.urgent && options.passive === undefined) {
+          try {
+            result = await submit(saidDraft(data, { ...options, passive: false, whenBusy: "steer", whenIdle: "reject" }));
+          } catch (error) {
+            if (!(error instanceof ConversationIdle)) throw error;
+            result = await submit(saidDraft(data, { ...options, passive: true }));
+          }
+        } else result = await submit(saidDraft(data, options));
+        if (!result) return;
+        const record = await seat.submitted(result.id);
+        return { item: inboxItemOf(data), submissionId: result.id, status: record?.status ?? "queued", replay: result.replay };
+      },
+    };
+  }
+
+  return { actor, answer, end, writer, resume, late, deliver, project, recover };
 }
 
 export type Speech = ReturnType<typeof createSpeech>;

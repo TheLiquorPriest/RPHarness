@@ -213,6 +213,7 @@ test("a recast uses the scoped group before the old key, including after reopeni
       { pieces: [{ text: "solo" }] },
       { pieces: [{ text: "<reply>one</reply>" }] },
       { pieces: [{ call: "say", args: { to: "@character:Tamsin", text: "invalid", wait: true }, id: "invalid" }] },
+      { pieces: [{ call: "delegate", args: { agent: "character", plays: "c-7", brief: "A" }, id: "invalid-start" }] },
       { pieces: [{ call: "say", args: { to: "@character:c-7", text: "after", wait: true }, id: "old" }] },
       (request) => {
         expect(JSON.stringify(request.messages)).not.toContain("private");
@@ -228,6 +229,7 @@ test("a recast uses the scoped group before the old key, including after reopeni
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
   expect((await s.turn(request("t2", { lead: "chief" }))).outcome.status).toBe("released");
   expect(resultOf(s, "invalid")).not.toContain("group");
+  expect(resultOf(s, "invalid-start")).toContain("@character:c-7");
   expect(resultOf(s, "old")).toContain("group");
   expect(resultOf(s, "fire")).toContain("group again");
   expect(s.trace.of("stretch_began").map(({ event }) => event.stretch.key)).toEqual(["character:c-7", "ensemble:watch", "ensemble:watch"]);

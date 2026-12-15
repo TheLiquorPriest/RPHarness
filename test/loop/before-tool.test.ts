@@ -182,7 +182,9 @@ describe("before a tool runs, in Pi's beforeTool", () => {
     expect(ran).toEqual(['tide_table {"day":2}']);
     expect(answerTo(s, "x-1")).toBe(lines.line("not_switched_on", { tool: "dice_roll", name: "dice-tower", kind: "mcp-server" }) ?? "");
     // Refused by the switch: its end gives that reason as a fact, and the permission it would have run under.
-    expect(ended(s, "x-1")).toMatchObject({ permission: { lane: "external", setting: "auto" }, refused: { by: "switch", thing: DICE_TOWER, state: "off" } });
+    expect(ended(s, "x-1")).toMatchObject({ permission: { lane: "external", setting: "auto" }, refused: { by: "switch", thing: { ...DICE_TOWER, target: "" }, state: "off" } });
+    expect(JSON.stringify(s.trace.records)).not.toContain("2d6");
+    expect(JSON.stringify(s.trace.records)).not.toContain(DICE_TOWER.target);
   });
 
   test("once the turn's tokens have run out no tool starts: the work ends at that limit and says which, and the call it kept from running still ends in the trace", async () => {
@@ -219,8 +221,10 @@ describe("before a tool runs, in Pi's beforeTool", () => {
       answers: [{ pieces: [{ call: "tool_use", args: { name: "dice_roll", args: { formula: "2d6" } }, id: "u-2" }] }, REPLY],
     }));
     expect((await switched.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
-    expect(switched.trace.of("tool_started").find((record) => record.event.callId === "u-2")?.event).toMatchObject({ tool: "dice_roll", via: "tool_use", args: { formula: "2d6" } });
-    expect(ended(switched, "u-2")).toMatchObject({ tool: "dice_roll", refused: { by: "switch", thing: DICE_TOWER, state: "waiting" } });
+    expect(switched.trace.of("tool_started").find((record) => record.event.callId === "u-2")?.event).toMatchObject({ tool: "dice_roll", via: "tool_use", args: {} });
+    expect(ended(switched, "u-2")).toMatchObject({ tool: "dice_roll", refused: { by: "switch", thing: { ...DICE_TOWER, target: "" }, state: "waiting" } });
+    expect(JSON.stringify(switched.trace.records)).not.toContain("2d6");
+    expect(JSON.stringify(switched.trace.records)).not.toContain(DICE_TOWER.target);
     await switched.close();
 
     // Stopped by a spent limit before its carrier began: recorded as the write it named, with its lane, its own line and the limit.

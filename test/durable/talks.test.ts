@@ -134,6 +134,7 @@ test("a thread's run is in the live view as its run while it works, and stop end
   expect(await s.harness.talks!.stop(THREAD)).toBe(true);
   await talking;
   expect(sink.errors.map((error) => error.code)).toEqual(["stopped"]);
+  expect(s.trace.of("run_ended").filter(record => record.run === run)).toMatchObject([{ event: { outcome: { status: "stopped" } } }]);
   expect((await s.harness.talks!.get(THREAD))?.run).toBeUndefined();
   expect(await s.harness.talks!.stop(THREAD)).toBe(false);
 });

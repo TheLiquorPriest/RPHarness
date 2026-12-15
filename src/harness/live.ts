@@ -12,9 +12,13 @@
 // agent, and every runner of the run asks the run's hold before each request. And his hand on the
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run.
+import type { CommandResult, Control, HoldReason, LiveCommand, OwnerScope, PageRequest, RetryResult, RunOnChange, TrustedScope } from "../contract";
+import { liveControls } from "./controls/commands";
+import type { ControlPorts } from "./controls/ports";
+import { emptyPage, type WaitProjection } from "./controls/waits";
 import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, RunWait, StorePort, TracePort, TraceRecord, WaitView } from "../contract";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
-import { Holds } from "../jobs/hold";
+import { Holds, type Activation } from "../jobs/hold";
 import type { RunHold } from "../loop";
 import type { OwnerWords } from "../standing/api";
 import type { Standing } from "../standing/standing";
@@ -43,6 +47,8 @@ export interface LiveDeps {
 }
 
 export interface LiveHubOptions {
+  /** §5.1. Supplied only by the trusted assembly. Paired hosts must use the owner boundary. */
+  controls?: ControlPorts;
   /** Where a listener that throws, or that is cut off, is reported. */
   log?: Log;
   /** Where the owner's pause of a session, and of a job's run, is kept past a restart; none: in memory alone. */
@@ -92,9 +98,14 @@ interface Subscriber {
 }
 
 export class LiveHub implements LiveApi {
+  readonly #controls?: ReturnType<typeof liveControls>;
+  readonly #pending = new Set<Promise<unknown>>();
   readonly #runs = new Map<string, Omit<RunView, "held" | "sessions">>();
   /** What each run going on waits on now, where it waits on the carry of its chat's earlier databases or on a reader of its chat's database. */
   readonly #waiting = new Map<string, RunWait>();
+  /** RunView retains every agent seen. Only active members project a live pause. */
+  readonly #changes = new Map<string, { signal: AbortSignal; waits: Map<string, number>; database: number; cause?: string }>();
+  readonly #inactive = new Map<string, Set<string>>();
   /** The owner's hand on each run going on (C-19). */
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
@@ -106,9 +117,30 @@ export class LiveHub implements LiveApi {
   #record: ((record: TraceRecord) => void) | undefined;
 
   constructor(options: LiveHubOptions = {}) {
+    const ports = options.controls;
+    if (ports) this.#controls = liveControls(ports, this.holds, () => ports.closing() || this.#live?.closing() === true,
+      (scope, state, pin) => this.#project(scope, state, pin), () => this.#live?.pokeJobs?.(), (promise) => this.#track(promise),
+      (scope, key) => {
+        if (key.kind !== "run" && key.kind !== "job") return true;
+        const view = this.#runs.get(key.id);
+        return !view || (view.scope.user === scope.user && view.scope.chat === scope.chat && view.generation === key.generation);
+      },
+      ({ scope, trace, runner }) => {
+        const { run } = trace;
+        const lifetime = this.#inactive.get(run);
+        const generation = scope.generation;
+        return () => {
+          const view = this.#runs.get(run);
+          return !!lifetime && this.#inactive.get(run) === lifetime && !lifetime.has(runner.agent.id)
+            && view?.generation === generation && view.scope.user === trace.scope.user
+            && view.scope.chat === trace.scope.chat && view.scope.session === trace.scope.session;
+        };
+      });
     this.#log = options.log;
-    this.#store = options.store;
-    const store = options.store;
+    // Legacy store keys have no branch or incarnation proof. Leave those
+    // historical records untouched when the paired Pi boundary is present.
+    this.#store = ports ? undefined : options.store;
+    const store = this.#store;
     if (store !== undefined) this.holds.loadWith((user) => this.#load(store, user));
   }
 
@@ -139,7 +171,7 @@ export class LiveHub implements LiveApi {
 
   /** Settles once every pause told so far is kept or gone: what a close waits for, so nothing is written after it. */
   async settled(): Promise<void> {
-    while (this.#writes.size > 0) await Promise.all(this.#writes.values());
+    while (this.#writes.size || this.#pending.size) await Promise.allSettled([...this.#writes.values(), ...this.#pending]);
   }
 
   /** A job ended (done, failed, cancelled, interrupted, off the path): a pause of its run kept in the store goes, settled once it is gone. */
@@ -168,6 +200,7 @@ export class LiveHub implements LiveApi {
         port.event(record);
         if (durable) this.#record?.(record);
         if (record.event.kind === "agent_started" && record.agent !== undefined) this.#joined(record.run, record.agent);
+        if (record.event.kind === "agent_ended" && record.agent !== undefined) this.#inactive.get(record.run)?.add(record.agent.id);
         this.#send({ type: "event", record }, record.scope, record.run, backlog);
       },
       delta: (delta) => {
@@ -180,12 +213,51 @@ export class LiveHub implements LiveApi {
 
   /** A run began. */
   started(view: Omit<RunView, "held" | "sessions">): void {
-    this.#runs.set(view.run, { ...view, agents: [...view.agents] });
+    const previous = this.#runs.get(view.run);
+    if (previous && (view.generation !== previous.generation || view.scope.user !== previous.scope.user
+      || view.scope.chat !== previous.scope.chat || view.scope.session !== previous.scope.session)) this.ended(view.run);
+    this.#runs.set(view.run, structuredClone(view));
+    if (!this.#inactive.has(view.run)) this.#inactive.set(view.run, new Set());
+  }
+
+  #project(scope: TrustedScope, { state: { record, ask }, change }: WaitProjection, pin: Activation): void {
+    const view = this.#runs.get(record.run);
+    if (!view || scope.generation !== view.generation || view.scope.user !== scope.user || view.scope.chat !== scope.chat
+      || view.scope.session !== record.scope.session || view.scope.turn !== record.scope.turn) return;
+    let order = this.#changes.get(record.run);
+    if (pin.signal.aborted || (order && !order.signal.aborted && order.signal !== pin.signal)) return;
+    if (!order || order.signal !== pin.signal) {
+      order = { signal: pin.signal, waits: new Map(), database: 0 };
+      this.#changes.set(record.run, order);
+    }
+    if ((order.waits.get(record.id) ?? 0) >= change) return;
+    order.waits.set(record.id, change);
+    const { reason, since } = record;
+    if ((reason.on === "carry" || reason.on === "held") && change > order.database) {
+      order.database = change;
+      if (record.ended === undefined) {
+        order.cause = record.id;
+        this.waits(record.run, { ...reason, since });
+      } else if (order.cause === record.id) {
+        delete order.cause;
+        this.waits(record.run, undefined);
+      }
+    }
+    const waits = view.waits?.filter((w) => w.id !== record.id);
+    const asking = view.asking?.filter((q) => q.id !== record.id);
+    if (record.ended === undefined) {
+      waits?.push(structuredClone(record));
+      if (ask) asking?.push(structuredClone(ask));
+    }
+    if (waits) view.waits = waits;
+    if (asking) view.asking = asking;
   }
 
   /** A run ended. */
   ended(run: string): void {
     this.#runs.delete(run);
+    this.#inactive.delete(run);
+    this.#changes.delete(run);
     this.#waiting.delete(run);
     this.holds.close(run);
   }
@@ -200,11 +272,25 @@ export class LiveHub implements LiveApi {
   running(user: string): RunView[] {
     return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => {
       const waiting = this.#waiting.get(view.run);
-      const held =
-        this.holds.held(view.run) ||
-        (view.scope.chat !== undefined && view.scope.turn !== undefined && this.holds.turnHeld(user, view.scope.chat, view.scope.turn)) ||
-        (view.what === "job" && this.holds.jobCauseHeld(user, view.run));
-      return { ...view, agents: [...view.agents], held, sessions: this.#live?.standing.atWork(view.run) ?? [], ...(waiting !== undefined ? { waiting: { ...waiting } } : {}) };
+      const { chat, turn } = view.scope;
+      const reasons = new Set<HoldReason>(view.holds);
+      if (this.holds.heldFor(view.run, "paused")) reasons.add("run");
+      if (this.holds.heldFor(view.run, "all")) reasons.add("user");
+      if (this.holds.heldFor(view.run, "asking")) reasons.add("job");
+      const bound = this.holds.boundReasons(view.run);
+      if (bound) for (const reason of bound) reasons.add(reason);
+      else if (chat !== undefined && turn !== undefined && (view.what === "turn" || view.what === "stretch")
+        && this.holds.turnHeld(user, chat, turn)) reasons.add("turn");
+      if (view.what === "job" && this.holds.jobCauseHeld(user, view.run)) reasons.add("job");
+      const sessions = this.#live?.standing.atWork(view.run) ?? [];
+      if (chat !== undefined) {
+        for (const agent of view.agents) {
+          if (this.#inactive.get(view.run)?.has(agent.id)) continue;
+          if (agent.agentLane && this.holds.laneHeld(user, chat, agent.agentLane)) reasons.add("lane");
+          if (agent.key && this.holds.sessionHeld(user, chat, agent.key)) reasons.add("session");
+        }
+      }
+      return structuredClone({ ...view, held: reasons.size > 0, holds: [...reasons], sessions, ...(waiting ? { waiting } : {}) });
     });
   }
 
@@ -219,7 +305,62 @@ export class LiveHub implements LiveApi {
     return this.holds.of(run);
   }
 
+  #track<T>(promise: Promise<T>): Promise<T> {
+    this.#pending.add(promise);
+    const done = () => this.#pending.delete(promise);
+    void promise.then(done, done);
+    return promise;
+  }
+
+  async command<C extends LiveCommand>(scope: OwnerScope, control: Control, variant: C): Promise<CommandResult<C>> {
+    if (!this.#controls) throw new Error("owner_unavailable");
+    return this.#track(this.#controls.execute(scope, control, variant));
+  }
+
+  async receipt(scope: OwnerScope, op: string) {
+    if (this.#controls) return this.#track(this.#controls.receipt(scope, op));
+  }
+
+  async waitRecords(scope: TrustedScope, request: PageRequest) {
+    return this.#controls ? this.#track(this.#controls.waitRecords(scope, request)) : emptyPage(scope, "unavailable");
+  }
+
+  async #lane(kind: "pauseLane" | "letGoLane" | "stopLane", user: string, chat: string, lane: string, control?: Control, owner?: OwnerScope) {
+    if (!control || !owner || owner.user !== user || owner.chat !== chat || !this.#controls) return false;
+    const answer = await this.command(owner, control, { kind, lane });
+    return answer.value === true || answer.receipt.state === "pending";
+  }
+
+  pauseLane(user: string, chat: string, lane: string, control?: Control, owner?: OwnerScope) {
+    return this.#lane("pauseLane", user, chat, lane, control, owner);
+  }
+
+  letGoLane(user: string, chat: string, lane: string, control?: Control, owner?: OwnerScope) {
+    return this.#lane("letGoLane", user, chat, lane, control, owner);
+  }
+
+  stopLane(user: string, chat: string, lane: string, control?: Control, owner?: OwnerScope) {
+    return this.#lane("stopLane", user, chat, lane, control, owner);
+  }
+
+  async answer(user: string, run: string, agent: string, call: string, text: string, control?: Control, owner?: OwnerScope) {
+    if (!control || !owner || owner.user !== user || !this.#controls) return false;
+    return this.#track(this.#controls.answer(owner, control, run, agent, call, text));
+  }
+
+  async retry(user: string, run: string, agent: string, control?: Control, owner?: OwnerScope): Promise<RetryResult> {
+    if (!control || !owner || owner.user !== user || !this.#controls) return null;
+    return (await this.command(owner, control, { kind: "retry", run, agent })).value;
+  }
+
+  async runOn(user: string, run: string, agent: string, on: RunOnChange, control?: Control, owner?: OwnerScope) {
+    if (!control || !owner || owner.user !== user || !this.#controls) return false;
+    const answer = await this.command(owner, control, { kind: "runOn", run, agent, on });
+    return answer.value === true || answer.receipt.state === "pending";
+  }
+
   async pause(user: string, run: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     const paused = this.#owns(user, run) && this.holds.add(run, "paused");
     // A job's run keeps its id past a restart: its pause is kept for the run that goes on, and the press answers once it is.
@@ -230,6 +371,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGo(user: string, run: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     const freed = this.#owns(user, run) && this.holds.drop(run, "paused");
     if (freed) await this.#keep(user, runHoldKey(run), false);
@@ -238,13 +380,14 @@ export class LiveHub implements LiveApi {
   }
 
   say(user: string, run: string, words: string): boolean {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     return this.#owns(user, run) && this.holds.say(run, words);
   }
 
   async tell(user: string, chat: string, to: string, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {
     const live = this.#live;
-    if (live === undefined || words.trim() === "") return false;
+    if (this.#controls || live === undefined || live.closing() || words.trim() === "") return false;
     const at = { ...(options.session !== undefined ? { session: options.session } : {}), ...(options.turn !== undefined ? { turn: options.turn } : {}) };
     if (to.startsWith("@")) {
       const key = await live.standing.ownerKey(user, chat, to, at);
@@ -279,11 +422,13 @@ export class LiveHub implements LiveApi {
   }
 
   async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     return this.holdStanding(user, chat, key);
   }
 
   async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     return this.releaseStanding(user, chat, key);
   }
@@ -295,10 +440,12 @@ export class LiveHub implements LiveApi {
   }
 
   async stopSession(user: string, chat: string, key: string): Promise<boolean> {
+    if (this.#controls) return false;
     return this.stopStanding(user, chat, key);
   }
 
   async pauseTurn(user: string, chat: string, turn: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     const paused = this.holds.holdTurn(user, chat, turn);
     if (paused) await this.#keep(user, turnHoldKey(chat, turn), true);
@@ -306,6 +453,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGoTurn(user: string, chat: string, turn: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     const freed = this.holds.letGoTurn(user, chat, turn);
     if (freed) await this.#keep(user, turnHoldKey(chat, turn), false);
@@ -314,10 +462,12 @@ export class LiveHub implements LiveApi {
   }
 
   async stopTurn(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
+    if (this.#controls) return false;
     return (await this.#live?.stopTurn?.(user, chat, turn, options)) ?? false;
   }
 
   async pauseJob(user: string, job: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     const owns = this.#owns(user, job) || ((await this.#live?.ownsJob?.(user, job)) === true);
     if (!owns || this.#live?.closing()) return false;
@@ -328,6 +478,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGoJob(user: string, job: string): Promise<boolean> {
+    if (this.#controls) return false;
     if (this.#live?.closing()) return false;
     const freed = this.holds.letGoJobCause(user, job);
     if (freed) await this.#keep(user, jobCauseHoldKey(job), false);
@@ -359,6 +510,7 @@ export class LiveHub implements LiveApi {
 
   #joined(run: string, agent: AgentRef): void {
     this.holds.joined(run, agent);
+    this.#inactive.get(run)?.delete(agent.id);
     const view = this.#runs.get(run);
     if (view !== undefined && !view.agents.some((known) => known.id === agent.id)) view.agents.push(agent);
   }

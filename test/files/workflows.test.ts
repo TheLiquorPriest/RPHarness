@@ -6,6 +6,8 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { loadGuidance } from "../../src/files/index";
+import { effectiveWorkflow, parseWorkflow } from "../../src/files/workflows";
+import { resolveHeader, type Library } from "../../src/artifacts/declarations";
 import type { Bench } from "./support";
 import { bench, scope } from "./support";
 
@@ -101,4 +103,63 @@ test("the briefing is handed each workflow whose situations hold, its body whole
   expect((await g.stack("lead", { situations: ["new"] })).entries.some((e) => e.kind === "workflow")).toBe(false);
   expect((await g.stack("lead")).entries.filter((e) => e.kind === "workflow").map((e) => [e.part, e.situations])).toEqual([["workflows/after-edit", ["edit", "saved-differs"]]]);
   expect((await g.stack("helper", { situations: ["edit"] })).entries.some((e) => e.kind === "workflow")).toBe(false);
+});
+
+const registry = { rev: "1", actions: ["arrive"], roles: ["warden"], predicates: ["count"] };
+const limits = { rows: 2, scan: 3, chunk: 8, bytes: 4096, nodes: 500, documentBytes: 8192, depth: 20 };
+const source = { kind: "workflow", space: "local", rev: "1", id: "test", digest: "one" };
+const library: Library = {
+  lookup: (name, version) => name === "record" && version === 2
+    ? { origin: source, definition: { storage: "document", version, fields: { color: "text" } } } : undefined,
+  scope: n => n === "day",
+  predicate: n => n === "count" ? "number" : undefined,
+};
+const use = { id: "start", definition: "record@2", role: "warden", scope: "day", fresh: "current",
+  require: "present", before: ["arrive"], when: { field: "count", op: "gte", value: 2 } };
+const data = { version: 1, definitions: {}, uses: [use] };
+
+test("the effective file supplies contracts, including reusable definitions, without reviving an overridden requirement", async () => {
+  b = await bench({
+    global: { ".workflows/route.md": "---\ncontracts: " + JSON.stringify(data) + "\n---\n" },
+    chat: { "workflows/route.md": "---\ncontracts: { version: 3, definitions: {}, uses: [] }\n---\n" },
+  });
+  const read = async () => effectiveWorkflow("local", (await loadGuidance(b!.host.files, scope).workflow("route"))!, registry, library, limits);
+  expect((await read()).resolution).toMatchObject({ status: "invalid" });
+  await b.drop("chat", "workflows/route.md");
+  expect(await read()).toMatchObject({ header: { contracts: { definitions: { record: { version: 2 } } } },
+    resolution: { status: "resolved", origins: { record: source } } });
+  await b.put("chat", "workflows/route.md", "---\ncontracts: { version: 1, uses: [], definitions: {}, uses: [] }\n---\n");
+  expect(await loadGuidance(b.host.files, scope).workflow("route")).toBeUndefined();
+});
+
+test("declaration checks reject drift, unsupported conditions, cyclic data and ambiguous keys", () => {
+  const resolve = (v: unknown) => resolveHeader(source, v, registry, library, limits);
+  const cyclic: Record<string, unknown> = {};
+  cyclic.loop = cyclic;
+  for (const change of [{ role: "other" }, { require: "approved" }, { before: [] }, { before: ["other"] },
+    { definition: "../record@2" }, { definition: "record@1" }, { when: { ...use.when, value: "2" } },
+    { when: { ...use.when, op: "run" } }, { scope: "other" }]) {
+    expect(resolve({ ...data, uses: [{ ...use, ...change }] }).status).toBe("invalid");
+  }
+  for (const def of [{ fields: { color: "number" } }, { fields: cyclic }, { parts: [{ key: "a", type: "text", repeat: "xNN", min: 3, max: 1 }] },
+    { parts: [{ key: "a", type: "text" }, { key: "a", type: "text" }] }]) {
+    expect(resolve({ ...data, definitions: { record: { storage: "document", version: 2, ...def } } }).status).toBe("invalid");
+  }
+  expect(resolve({ ...data, uses: [use, use] }).status).toBe("invalid");
+  expect(resolve(undefined)).toMatchObject({ status: "resolved", effective: { uses: [] } });
+});
+
+test("existing descriptions and ordinary front matter survive a contract between header fields", async () => {
+  for (const path of [".tools/write_reply.md", ".tools/file_write.guide.md", ".rules/improvising.md"]) {
+    const original = (await Bun.file(new URL("../../guidance/" + path, import.meta.url)).text()).split("\n---")[0]!;
+    const lines = original.split("\n");
+    const expected = Bun.YAML.parse(lines.slice(1).join("\n")) as Record<string, unknown>;
+    lines.splice(2, 0, "contracts: " + JSON.stringify(data));
+    lines.push("---");
+    const text = lines.join("\n");
+    const result = parseWorkflow({ path, status: "read", text, kind: "yours", level: "global", start: 1, end: lines.length,
+      lines: lines.length, bytes: Buffer.byteLength(text), hash: "test", modified: 1 }, "test", []);
+    expect(result.problems).toEqual([]);
+    expect(result.workflow?.header).toEqual({ ...expected, contracts: data });
+  }
 });

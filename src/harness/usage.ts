@@ -709,7 +709,7 @@ export class UsageBook implements UsageApi {
 
 /** Emits host trace events for a made-up dead run: `call_failed (restarted)` for any non-taken-up cut call, plus `call_ended` for calls the dead process already ended that were missing from the day book. */
 export function emitDeadTrace(dead: DeadRun, untold: readonly RunCall[], emit: (record: TraceRecord) => void, atNow: number): void {
-  let seq = 0;
+  let seq = dead.afterSeq ?? 0;
   if (dead.cut !== undefined && !dead.cut.takenUp) {
     const cutAt = dead.answers.find((a) => a.call.key.agent === dead.agent.id && a.call.key.call === dead.cut!.call)?.call.at ?? dead.answers.at(-1)?.call.at ?? atNow;
     seq += 1;

@@ -147,6 +147,28 @@ function isOwnerWords(item: { from: Speaker; cause?: unknown }): boolean {
   return "owner" in item.from && item.cause === undefined;
 }
 
+function leadWake(item: SaidData): boolean {
+  return item.wake && "owner" in item.from && item.cause !== undefined;
+}
+
+/** A restarted stretch must have both its original wake and the purpose #stretch will run under. */
+function samePurpose(items: readonly SaidData[], wake: SaidData, purpose: string | undefined): boolean {
+  return wake.purpose === purpose && items.findLast((item) => item.wake && item.purpose !== undefined)?.purpose === purpose;
+}
+
+/** New words can wake an independent piece. A turn lead or job needs its own
+ * restart request. Otherwise admit the words normally behind the parked work.
+ * An interrupted say already has its answer and supplies no replacement intent. */
+async function messageRestart(record: SessionRecord, words?: { purpose?: string }): Promise<SubmissionId | undefined> {
+  const run = await record.fromRestart?.();
+  if (run === undefined) return;
+  const items = (await record.generationSaid?.(run))?.map(({ data }) => data);
+  const wake = items?.find((item) => item.wake);
+  if (!items || !wake || items.some((item) => leadWake(item) || item.cause?.job !== undefined)) return;
+  if (!samePurpose(items, wake, words === undefined ? wake.purpose : words.purpose)) return;
+  return run;
+}
+
 /** Whether a queued `rph.said` item is an urgent owner steer that must immediately unpark `listen`. */
 function isUrgentOwnerSaid(data: SaidData): boolean {
   return data.urgent === true && typeof data.from === "object" && data.from !== null && "owner" in data.from;
@@ -854,7 +876,7 @@ export class Standing implements StandingApi {
       const record = await session.record;
       await records.waitForReadyReporters?.(chat.user, chat.chat, key);
       const conv = await records.ensureConversation(chat.user, chat.chat, key);
-      const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
+      const restartRun = session.stretch === undefined ? await messageRestart(record, say) : undefined;
       const hearsAtWork = await this.#hearsAtWork(scope, key);
       if (!await eligible()) {
         this.#rest(chat, session);
@@ -943,7 +965,7 @@ export class Standing implements StandingApi {
         const record = await session.record;
         await records.waitForReadyReporters?.(chat.user, chat.chat, key);
         const conv = await records.ensureConversation(chat.user, chat.chat, key);
-        const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
+        const restartRun = session.stretch === undefined ? await messageRestart(record, say) : undefined;
         const hearsAtWork = await this.#hearsAtWork(scope, key);
         const itemId = this.#d.ids();
         const data: SaidData = {
@@ -1032,7 +1054,7 @@ export class Standing implements StandingApi {
     const session = this.#session(chat, key);
     if (session.stretch !== undefined) return;
     const record = await session.record;
-    const restartRun = await record.fromRestart?.();
+    const restartRun = await messageRestart(record);
     if (restartRun === undefined) return;
     const placeholder: InboxItem = { id: this.#d.ids(), to: key, from: { owner: true }, text: "", attached: [], turn, wake: true, urgent: false, at: this.#d.now() };
     const dummyWords: Words = { scope, from: { owner: true }, text: "", attached: [], wake: true, urgent: false, turn };
@@ -1706,7 +1728,7 @@ export class Standing implements StandingApi {
       }
       if (words.wake) await this.#d.records?.waitForReadyReporters?.(chat.user, chat.chat, key);
       // Check if a surviving parked generation from a restart is waiting on this session's conversation.
-      const restartTask = working === undefined ? await record.fromRestart?.() : undefined;
+      const restartTask = working === undefined && words.id === undefined && words.cause?.run.own !== key ? await messageRestart(record, words) : undefined;
       if (words.recipient && (words.authorize || words.recipient.membershipRev) && !await this.#eligible(chat, words.recipient, words)) return undefined;
       if (restartTask !== undefined) {
         const admitted = await record.giveSaid(payload, {
@@ -1949,9 +1971,14 @@ export class Standing implements StandingApi {
           }
           record = await session.record;
           placed = await record.generationSaid?.(runKey);
-          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [{ ...item, session: words.scope.session } as SaidData];
+          // A new message cannot replace missing input for a parked generation.
+          if (!placed?.length) {
+            await this.#settleDropped(chat, session, record, [{ data: item }], "failed");
+            return;
+          }
+          const dataList = placed.map((one) => one.data);
           const items = dataList.map(inboxItemOf);
-          const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
+          const entryIds = placed.map((one) => one.entryId);
           const waker = this.#pickAnchor(dataList);
           const wakerCause = words.cause ?? (waker.cause !== undefined ? this.#causes.get(waker.cause.run) : undefined);
           const turn = words.turn !== BEFORE_ANY ? words.turn : waker.turn;
@@ -2848,62 +2875,70 @@ export class Standing implements StandingApi {
   /** Wakes a standing lead session for a turn (`4.45 (a)`): delivers the turn's message under the turn's cause and resolves when the stretch ends. */
   async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string; resume?: boolean }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
     const chat = this.#chat(wake.scope.user, wake.scope.chat);
-    chat.over.delete(wake.scope.turn);
-    chat.turnLead.set(wake.scope.turn, wake.key);
-    chat.lastLead = wake.key;
+    const register = () => {
+      chat.over.delete(wake.scope.turn);
+      chat.turnLead.set(wake.scope.turn, wake.key);
+      chat.lastLead = wake.key;
+    };
     const cause = this.#causes.get(wake.cause.ids.run);
 
-    if (wake.resume === true && this.#d.records !== undefined) {
+    if (this.#d.records !== undefined) {
       const session = this.#session(chat, wake.key);
       const record = await session.record;
       const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
       if (restartRun !== undefined) {
         const placed = await record.generationSaid?.(restartRun);
-        const turnMatch =
-          placed?.some((one) => one.data.turn === wake.scope.turn) === true ||
-          (await record.stretches()).findLast((one) => one.status === "working" || one.status === "cut")?.turn === wake.scope.turn;
-        if (turnMatch) {
-          // First resume any peer standing sessions on this chat that have surviving parked runs for this turn
-          // (e.g. `@gm` or `@director` that the standing lead was parked waiting on when orderly close hit).
-          const allRestartRuns = (await this.#d.records.standingRestartRuns?.(chat.user, chat.chat)) ?? [];
-          const seenPeers = new Set<SessionKey>([wake.key]);
-          for (const peer of allRestartRuns) {
-            if (seenPeers.has(peer.key)) continue;
-            seenPeers.add(peer.key);
-            const peerSession = this.#session(chat, peer.key);
-            if (peerSession.stretch !== undefined || peerSession.claimed.has(String(peer.runKey))) continue;
-            const peerRecord = await peerSession.record;
-            const peerPlaced = await peerRecord.generationSaid?.(peer.runKey);
-            if (peerPlaced?.some((one) => one.data.cause?.job !== undefined) === true) continue;
-            const peerTurnMatch =
-              peerPlaced?.some((one) => one.data.turn === wake.scope.turn) === true ||
-              (await peerRecord.stretches()).findLast((one) => one.status === "working" || one.status === "cut")?.turn === wake.scope.turn;
-            if (!peerTurnMatch) continue;
-            this.#resumeTurnRun(chat, peerSession, peer.runKey, {
-              scope: wake.scope,
-              turn: wake.scope.turn,
-              ...(cause !== undefined ? { cause } : {}),
-              ...(peerPlaced !== undefined ? { placed: peerPlaced } : {}),
-            });
-          }
-
-          // Now resume the standing lead's own surviving parked run without admitting a duplicate user message.
-          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
-          const waitId = dataList.findLast((one) => one.wake)?.id ?? dataList.at(-1)?.id ?? this.#d.ids();
-          const { promise, resolve } = Promise.withResolvers<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }>();
-          this.#leadWaiters.set(waitId, resolve);
-          this.#resumeTurnRun(chat, session, restartRun, {
-            scope: wake.scope,
-            turn: wake.scope.turn,
-            ...(cause !== undefined ? { cause } : {}),
-            ...(placed !== undefined ? { placed } : {}),
-            leadWaiterId: waitId,
-          });
-          return { item: waitId, done: promise };
+        // Only the turn's own placed wake proves the intent. A later steer, a job or a
+        // peer on this turn cannot stand in for it. Leave the original work parked on
+        // mismatch, before claiming any peer or admitting another copy of the prompt.
+        const items = placed?.map((one) => one.data) ?? [];
+        const lead = items.find(leadWake);
+        if (
+          wake.resume !== true || !placed || !cause || !lead || lead.to !== wake.key ||
+          lead.session !== wake.scope.session || lead.turn !== wake.scope.turn || lead.cause?.turn !== wake.scope.turn ||
+          items.some((item) => item.cause?.job !== undefined) || !samePurpose(items, lead, wake.purpose)
+        ) {
+          this.#rest(chat, session);
+          return { item: lead?.id ?? this.#d.ids(), done: Promise.resolve({ status: "failed", words: "", usage: emptyUsage() }) };
         }
+        register();
+        // First resume any peer standing sessions on this chat that have surviving parked runs for this turn
+        // (e.g. `@gm` or `@director` that the standing lead was parked waiting on when orderly close hit).
+        const allRestartRuns = (await this.#d.records.standingRestartRuns?.(chat.user, chat.chat)) ?? [];
+        const seenPeers = new Set<SessionKey>([wake.key]);
+        for (const peer of allRestartRuns) {
+          if (seenPeers.has(peer.key)) continue;
+          seenPeers.add(peer.key);
+          const peerSession = this.#session(chat, peer.key);
+          if (peerSession.stretch !== undefined || peerSession.claimed.has(String(peer.runKey))) continue;
+          const peerRecord = await peerSession.record;
+          const peerPlaced = await peerRecord.generationSaid?.(peer.runKey);
+          // A peer keeps its own purpose. Neither another lead nor a job belongs to this wake.
+          if (!peerPlaced || peerPlaced.some(({ data }) => data.cause?.job !== undefined || leadWake(data))) continue;
+          const peerWake = peerPlaced.find(({ data }) => data.wake && data.cause !== undefined)?.data;
+          if (!peerWake || peerWake.cause?.turn !== wake.scope.turn || peerWake.turn !== wake.scope.turn || peerWake.session !== wake.scope.session || peerWake.to !== peer.key) continue;
+          this.#resumeTurnRun(chat, peerSession, peer.runKey, {
+            scope: wake.scope,
+            cause,
+            placed: peerPlaced,
+          });
+        }
+
+        // Now resume the standing lead's own surviving parked run without admitting a duplicate user message.
+        const waitId = lead.id;
+        const { promise, resolve } = Promise.withResolvers<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }>();
+        this.#leadWaiters.set(waitId, resolve);
+        this.#resumeTurnRun(chat, session, restartRun, {
+          scope: wake.scope,
+          cause,
+          placed,
+          leadWaiterId: waitId,
+        });
+        return { item: waitId, done: promise };
       }
     }
 
+    register();
     const itemId = this.#d.ids();
     const { promise, resolve } = Promise.withResolvers<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }>();
     this.#leadWaiters.set(itemId, resolve);
@@ -2945,9 +2980,8 @@ export class Standing implements StandingApi {
     runKey: SubmissionId,
     options: {
       scope: Scope & { turn: string };
-      turn: string;
-      cause?: CauseState;
-      placed?: { submissionId: SubmissionId; entryId: EntryId; data: SaidData }[];
+      cause: CauseState;
+      placed: { submissionId: SubmissionId; entryId: EntryId; data: SaidData }[];
       leadWaiterId?: string;
     },
   ): void {
@@ -2967,16 +3001,13 @@ export class Standing implements StandingApi {
             if (options.leadWaiterId !== undefined) this.#resolveLeadWaiter(options.leadWaiterId, { status: "stopped" });
             return;
           }
-          const record = await session.record;
-          const placed = options.placed ?? (await record.generationSaid?.(runKey));
-          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
+          const dataList = options.placed.map((one) => one.data);
           const items = dataList.map(inboxItemOf);
-          const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
-          const pickSession = options.scope.session || dataList.at(-1)?.session || record.session;
+          const entryIds = options.placed.map((one) => one.entryId);
           const done = await this.#stretch(
             chat,
             session,
-            { turn: options.turn, session: pickSession, ...(options.cause !== undefined ? { cause: options.cause } : {}) },
+            { turn: options.scope.turn, session: options.scope.session, cause: options.cause },
             { runKey, items, entryIds, data: dataList, resume: true },
           );
           if (options.leadWaiterId !== undefined) {
@@ -3064,13 +3095,22 @@ export class Standing implements StandingApi {
             resolve({ kind: "off", why: "stopped" });
             return;
           }
-          const dataList = placed !== undefined && placed.length > 0 ? placed.map((one) => one.data) : [];
+          const dataList = placed?.map((one) => one.data) ?? [];
+          // A conversation key alone does not establish which job owns its parked run.
+          const job = cause?.run.ids.job;
+          const waker = dataList.find((item) => item.wake && item.cause?.job !== undefined);
+          if (
+            !placed || job === undefined || cause?.run.own !== resume.key || waker?.cause?.job !== job ||
+            waker.to !== resume.key || waker.session !== resume.scope.session || waker.cause.turn !== resume.scope.turn ||
+            (resume.scope.turn !== undefined && waker.turn !== resume.scope.turn) ||
+            dataList.some(leadWake) || !samePurpose(dataList, waker, resume.purpose)
+          ) {
+            resolve({ kind: "answered", by: session.key, stretch: "", status: "failed", words: "" });
+            return;
+          }
           const items = dataList.map(inboxItemOf);
-          const entryIds = placed !== undefined ? placed.map((one) => one.entryId) : [];
-          const waker = dataList.length > 0 ? this.#pickAnchor(dataList) : undefined;
-          const turn = resume.scope.turn ?? waker?.turn ?? BEFORE_ANY;
-          const pickSession = resume.scope.session || waker?.session || record.session;
-          const done = await this.#stretch(chat, session, { turn, session: pickSession, ...(cause !== undefined ? { cause } : {}) }, { runKey: resume.runKey, items, entryIds, data: dataList, resume: true });
+          const entryIds = placed.map((one) => one.entryId);
+          const done = await this.#stretch(chat, session, { turn: waker.turn, session: resume.scope.session, cause }, { runKey: resume.runKey, items, entryIds, data: dataList, resume: true });
           resolve(done);
         })
         .catch((error: unknown) => {

@@ -66,6 +66,8 @@ export interface LeadPlaced {
 
 /** What a builder placed, as the window takes it. */
 export interface Placed {
+  check?: WindowDeps["checkSource"];
+  copy?: WindowDeps["sourceCopy"];
   homes: PlacedHome[];
   things: PlacedThing[];
 }
@@ -308,7 +310,10 @@ export class Windows {
    */
   async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; files?: boolean; rescue?: WindowDeps["rescue"]; pieces?: readonly PastPiece[]; plays?: boolean; thinkingCrosses?: boolean | null }): Promise<Window> {
     let kept: KeptFile | undefined = made.kept;
-    const path = made.files === true || (kept === undefined && made.again === true) ? await this.#path(made.session) : undefined;
+    // Source-bound windows always use the authenticated Pi state, including on
+    // a memory seat. A legacy session file has no entry or branch proof.
+    if (made.placed.check && made.again && !kept) throw new Error("unknown");
+    const path = !made.placed.check && (made.files === true || (kept === undefined && made.again === true)) ? await this.#path(made.session) : undefined;
     if (path !== undefined && kept === undefined && made.again === true) {
       // A window opened again within the run that wrote it reads what it last kept, not a write still on its way.
       await this.#writes.get(path);
@@ -329,6 +334,8 @@ export class Windows {
     const window = new Window(
       {
         agent,
+        checkSource: made.placed.check,
+        sourceCopy: made.placed.copy,
         trace: this.#d.trace,
         ratio: () => made.ratio(),
         ...(made.laidAt !== undefined ? { laidAt: made.laidAt } : {}),

@@ -15,11 +15,12 @@
 // 7. `DefinitionsApi.compare` & `compareAll` compare laid context beside `runsOn`, and `Harness.talk`
 //    accepts `{ purpose }` resolving `for.<purpose>`.
 import { describe, expect, test } from "bun:test";
-import { loadGuidance } from "../../src/files";
+import { loadGuidance, rightState } from "../../src/files";
 import { listedTools, ownTexts } from "../../src/harness/own";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
-import { CHAT, request, said, stage, USER, WatchedSink } from "./support";
+import { Registry } from "../../src/tools/registry";
+import { CHAT, type HostToolFixture, request, said, stage, USER, WatchedSink } from "./support";
 import { until, whose } from "../standing/support";
 
 const call = (tool: string, args: Record<string, unknown>, id: string): Answer => ({ pieces: [{ call: tool, args: args as never, id }] });
@@ -394,6 +395,165 @@ describe("RPH 4.49 scenarios and rights", () => {
     const actorReqs = s.model.requests.filter((r) => whose(r).includes("Fixture actor."));
     expect(actorReqs[0]?.tools?.map((t) => t.name)).not.toContain("session");
     expect(toolCalls(s, "tool_search").find((c) => c.callId === "ts-a")?.text).not.toContain("session");
+  });
+
+  test("records.world merge requires a matching registered host tool and preserves purpose overrides", async () => {
+    const ran: (string | undefined)[] = [];
+    const previews: (string | undefined)[] = [];
+    const s = await stage({
+      files: {
+        ".agents/warden/agent.yml": 'description: "Multi-scenario warden."\n',
+        ".agents/warden/system-prompt.md": "Warden base prompt.\n",
+        ".agents/warden/tools.yml": 'tools:\n  ledger_join: "held"\n  tool_search: "held"\n  tool_use: "held"\n',
+        ".agents/warden/permissions.yml": [
+          "records:",
+          '  world: "merge"',
+          '  story: "merge"',
+          '  cast: "merge"',
+          "for:",
+          "  table:",
+          "    records:",
+          '      world: "no"',
+          "  edit:",
+          "    records:",
+          '      world: "yes"',
+        ].join("\n"),
+      },
+      tools: {
+        ledger_join: {
+          tier: "write",
+          right: "records.world",
+          rightStates: ["merge"],
+          description: "Apply world patch.",
+          lanes: async (args, ctx) => {
+            previews.push(ctx.right);
+            return [{ lane: "ledger", args }];
+          },
+          run: async (_args, ctx) => {
+            ran.push(ctx.right);
+            return said("");
+          },
+        },
+      },
+      answers: [
+        call("ledger_join", {}, "limited"), words("Fixture."),
+        call("tool_use", { name: "ledger_join", args: {} }, "closed"), words("Fixture."),
+        call("ledger_join", {}, "full"), words("Fixture."),
+      ],
+    });
+    try {
+      const scope = request("t1").scope;
+      const guidance = loadGuidance(s.host.files, scope);
+      const definition = (await guidance.definition("warden"))!;
+      const [host] = await s.env.tools.all(scope);
+      const registry = new Registry([], [host], [{ ...host, name: "owner_join" }]);
+      const [tool, owner] = registry.all();
+      expect(rightState(definition, "records.world")).toBeUndefined();
+      expect(rightState(definition, "records.world", { registry })).toBeUndefined();
+      expect(rightState(definition, "records.world", { tool: host })).toBeUndefined();
+      expect(rightState(definition, "records.world", { tool })).toBe("merge");
+      expect(owner.rightStates).toBeUndefined();
+      expect(rightState(definition, "records.world", { tool: owner })).toBeUndefined();
+      expect(rightState(definition, "records.world", { tool: { ...owner, rightStates: ["merge"] } })).toBeUndefined();
+      expect(rightState(definition, "records.world", { tool: { ...tool, right: "records.story" } })).toBeUndefined();
+      expect(rightState(definition, "records.world", { tool: { ...tool, rightStates: ["yes"] } })).toBeUndefined();
+      for (const right of ["records.story", "records.cast"]) {
+        expect(definition.keys.key("permissions", right)).toBeUndefined();
+        expect(rightState(definition, right, { tool: { ...tool, right } })).toBeUndefined();
+      }
+      const closed = (await guidance.definition("warden", { purpose: "table" }))!;
+      expect(rightState(closed, "records.world", { tool })).toBeUndefined();
+      const full = (await guidance.definition("warden", { purpose: "edit" }))!;
+      expect(rightState(full, "records.world", { tool })).toBe("yes");
+      expect(rightState(full, "records.world", { tool: owner })).toBe("yes");
+
+      // Talk's job runner must resolve the same purpose for discovery and for execution.
+      for (const purpose of [undefined, "table", "edit"]) {
+        await s.harness.talk!({ user: USER, chat: CHAT, session: purpose ?? "general" }, "warden", "Fixture.", new WatchedSink(), undefined, { purpose });
+      }
+      expect(toolCalls(s, "tool_use").find((c) => c.callId === "closed")?.isError).toBe(true);
+      expect(ran).toEqual(["merge", "yes"]);
+      expect(previews).toEqual(ran);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("the gate preserves merge for direct, found and script calls and checks a reopened declaration before lanes", async () => {
+    const ran: [string, string | undefined][] = [];
+    const previews: [string, string | undefined][] = [];
+    const states = ["merge"];
+    const record = (name: string, rightStates?: readonly string[]): HostToolFixture => ({
+      tier: "write",
+      family: "ledger",
+      description: "Apply world patch.",
+      right: "records.world",
+      rightStates,
+      lanes: async (_args, ctx) => {
+        previews.push([name, ctx.right]);
+        return [{ lane: "ledger", args: {} }];
+      },
+      run: async (_args, ctx) => {
+        ran.push([name, ctx.right]);
+        return said("");
+      },
+    });
+    const s = await stage({
+      durable: true,
+      config: "sessions:\n  openingChangedShare: 1\n",
+      files: {
+        ".agents/warden/agent.yml": 'description: "Multi-scenario warden."\n',
+        ".agents/warden/system-prompt.md": "Warden base prompt.\n",
+        ".agents/warden/tools.yml": 'tools:\n  ledger_join: "held"\n  ledger_write: "held"\n  ledger_off: "off"\n  tool_search: "held"\n  tool_use: "held"\n  codemode: "held"\n',
+        ".agents/warden/permissions.yml": 'records:\n  world: "merge"\n',
+      },
+      switches: { state: async () => "on" },
+      tools: {
+        ledger_join: record("join", states),
+        ledger_write: record("write"),
+        ledger_off: record("off", states),
+        ledger_found: record("found", states),
+      },
+      answers: [
+        call("tool_search", { words: "ledger" }, "search"),
+        call("tool_use", { name: "ledger_write", args: { rightStates: ["merge"] } }, "closed"),
+        call("tool_use", { name: "ledger_off", args: {} }, "off"),
+        call("ledger_join", { right: "yes" }, "direct"),
+        call("tool_use", { name: "ledger_found", args: {} }, "found"),
+        call("codemode", { code: "await tools.ledger_join({});" }, "script"),
+        words("<reply>Fixture.</reply>"),
+        call("ledger_join", {}, "revoked"),
+        call("tool_use", { name: "ledger_found", args: {} }, "revoked-found"),
+        words("<reply>Fixture.</reply>"),
+      ],
+    });
+    try {
+      expect((await s.turn(request("t1", { lead: "warden" }))).outcome.status).toBe("released");
+      const declared = s.model.requests[0]!.tools.map((tool) => tool.name);
+      expect(declared).toContain("ledger_join");
+      expect(declared).not.toContain("ledger_found");
+      expect(declared).not.toContain("ledger_write");
+      expect(declared).not.toContain("ledger_off");
+      expect(JSON.stringify(s.model.requests[0]!.tools)).not.toContain("rightStates");
+      const found = toolCalls(s, "tool_search")[0]!.text;
+      expect(found).toContain("ledger_found");
+      expect(found).not.toContain("ledger_write");
+      expect(found).not.toContain("ledger_off");
+      expect(toolCalls(s, "tool_use").filter((c) => c.isError).map((c) => c.callId)).toEqual(["closed", "off"]);
+      expect(ran).toEqual([["join", "merge"], ["found", "merge"], ["join", "merge"]]);
+
+      // The opening still declares the tool, but the host has withdrawn its opt-in.
+      states.length = 0;
+      expect((await s.turn(request("t2", { lead: "warden" }))).outcome.status).toBe("released");
+      expect(s.model.requests.at(-1)!.tools.map((tool) => tool.name)).toContain("ledger_join");
+      expect(previews).toEqual(ran);
+      expect(ran).toHaveLength(3);
+      for (const callId of ["revoked", "revoked-found"]) {
+        expect(s.trace.of("tool_ended").find((r) => r.event.callId === callId)?.event.refused).toEqual({ by: "right", right: "records.world" });
+      }
+    } finally {
+      await s.close();
+    }
   });
 
   test("4. user-closed speak and start name the user's file and level, with longest pattern match winning over *", async () => {

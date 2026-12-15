@@ -14,7 +14,7 @@
 // position in the request the window was shown to the entry it came from, since Pi names no part of
 // a request and the window names its things by where they stand.
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import type { ContextEdit, ContextView, EntryId } from "@earendil-works/pi-durable";
+import type { ContextEdit, ContextView, EntryId, ConversationId, Tx } from "@earendil-works/pi-durable";
 
 /**
  * Where a message of a request came from: a message of an entry's contribution as Pi's context holds
@@ -27,6 +27,8 @@ export type Source = { entry: EntryId; message: Message; entries?: readonly Entr
 export interface LaidRequest {
   messages: readonly Message[];
   sources: readonly Source[];
+  /** Baseline provenance only. The opening remains outside the window's edit targets. */
+  baseline?: Source;
 }
 
 /** Messages standing in place of the request's messages from `from` up to but not including `to`. */
@@ -268,7 +270,8 @@ export function editsOf(view: Pick<ContextView, "entries" | "contributions">, la
       if (owners.get(inside) === entry.id && !placed.has(inside)) place(inside);
     }
     for (const span of mine) if (!placed.has(span)) place(span);
-    if (after.length === before.length && after.every((message, at) => message === before[at])) return;
+    if (after.length === before.length && after.every((message, at) =>
+      message === before[at] || JSON.stringify(message) === JSON.stringify(before[at]))) return;
     edits.push(after.length === 0 ? { target: entry.id, action: "omit" } : { target: entry.id, action: "replace", messages: after });
   });
   return { edits, appended };
@@ -345,4 +348,37 @@ export function spansBetween(had: readonly Message[], wanted: readonly Message[]
   }
   close();
   return spans;
+}
+
+/** §4.88. Apply an intentional change only against its original Pi head and entry
+ * contributions. A concurrent steer or compaction requires a fresh projection. */
+export async function checkView(tx: Tx, conversation: ConversationId, view: ContextView) {
+  const head = await tx.latestHeadMarker(conversation);
+  const tail = await tx.latestEntryId(conversation);
+  const newest = view.entries.reduce<EntryId | undefined>((last, entry) =>
+    last === undefined || entry.id > last ? entry.id : last, undefined);
+  if (head?.id !== view.head?.id || tail !== newest) throw new Error("stale");
+}
+
+export async function replaceAtView(tx: Tx, conversation: ConversationId, view: ContextView,
+  laid: LaidRequest, spans: readonly Span[]) {
+  await checkView(tx, conversation, view);
+  const entries = new Map(view.entries.map((entry, index) => [entry.id, view.contributions[index]]));
+  for (const span of spans) {
+    for (let at = span.from; at < span.to; at++) {
+      const source = laid.sources[at];
+      const valid = source && ("entry" in source ? entries.get(source.entry)?.includes(source.message) :
+        entries.get(source.of)?.some((message) => message.role === "assistant" && message.content.some((part) => {
+          const result = laid.messages[at];
+          return part.type === "toolCall" && result?.role === "toolResult" && part.id === result.toolCallId;
+        })));
+      if (!valid) {
+        throw new Error("unknown");
+      }
+    }
+  }
+  const placed = editsOf(view, laid, spans);
+  if (placed.edits.length) await tx.appendEntry(conversation, { kind: WINDOW, edits: placed.edits, data: {} });
+  if (placed.appended.length) await tx.appendEntry(conversation, { kind: "rph.input", model: placed.appended });
+  return placed;
 }

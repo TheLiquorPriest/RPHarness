@@ -120,9 +120,9 @@ function namedCause(error: Error): WebSearchCause | undefined {
   if (!isRecord(cause)) return undefined;
   switch (cause.kind) {
     case "status":
-      return typeof cause.status === "number" ? { kind: "status", status: cause.status } : undefined;
+      return typeof cause.status === "number" && Number.isInteger(cause.status) && cause.status >= 100 && cause.status <= 599 ? { kind: "status", status: cause.status } : undefined;
     case "late":
-      return typeof cause.seconds === "number" ? { kind: "late", seconds: cause.seconds } : undefined;
+      return typeof cause.seconds === "number" && Number.isFinite(cause.seconds) && cause.seconds > 0 ? { kind: "late", seconds: cause.seconds } : undefined;
     case "other":
       return typeof cause.words === "string" && cause.words.trim() !== "" ? { kind: "other", words: cause.words } : undefined;
     case "page":
@@ -183,6 +183,9 @@ export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): 
         if (request && (deps.web !== web || typeof given["query"] !== "string" || (given["limit"] !== undefined && limit === undefined))) return failed();
         const count = request ? most : limit;
         const query = { text: text(given, "query") ?? "", ...(count !== undefined ? { limit: count } : {}) };
+        // These belong to the operation, never to the serializable query or its cache key.
+        Object.defineProperty(query, "signal", { value: signal });
+        if (request) Object.defineProperty(query, "maxBytes", { value: request.maxBytes });
         try {
           signal.throwIfAborted();
           if (!await awaitWithContext(web.enabled(ctx.scope), context)) return answer(words("web_off"), true);

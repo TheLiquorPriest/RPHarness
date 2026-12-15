@@ -600,6 +600,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       const first = result.content.find((part) => part.type === "text");
       heard?.wrote({ tool: tool.name, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), line: first?.type === "text" ? (first.text.split("\n")[0] ?? "").trim() : "" });
     },
+    runAs: (agent) => {
+      if (agent.id === firstAt.id || team.definitionOf(agent.id) === agent.definition) return runOf(agent);
+      for (const st of stretchTeams) if (st.definitionOf(agent.id) === agent.definition) return runOf(agent);
+      return undefined;
+    },
     resolveRight: async (agent, tool) => {
       if (tool.right === undefined) return undefined;
       const def = await guidance.definition(agent.definition, runOf(agent));

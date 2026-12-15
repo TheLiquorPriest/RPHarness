@@ -173,3 +173,221 @@ test("legacy pre-4.14 inline TRACE_RUN records and new chunked records read back
   expect(fromThree.map((r) => r.seq)).toEqual([3, 4]);
   held.release();
 });
+
+import { emptyUsage } from "../../src/loop";
+import { appendStream, appendTraces, parkRun, traceDetail, traceReads } from "../../src/durable/trace-index";
+import { beginTalk, matchesTalkStop, TalkIndex, talkReads } from "../../src/durable/talk-index";
+import { talkEntries } from "../../src/harness/talk";
+import { aliasField, get, key, Read, type ReadHost, source, writeField } from "../../src/durable/read-index";
+import type { TrustedRunScope } from "../../src/contract";
+
+test("scoped Pi pages pin the cut, seek past filtered gaps and retain independent stream offsets on reopen", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-trace-index-"));
+  dirs.push(dir);
+  await seedChat(dir, "c-1");
+  const host = await createFolderHost({ dir, user: "reader" });
+  const owner = { user: "reader", chat: "c-1", session: "s-1" };
+  const path = { space: "room", branch: "b", epoch: "e" };
+  const scope: TrustedRunScope = { ...owner, host: "fixture", principal: "p", generation: "g", path,
+    grant: { space: "room", kind: "grant", id: "reader", rev: "1", digest: "d" } };
+  const limits = { scan: 5, rows: 4, chunk: 16, preview: 8, bytes: 4096 };
+  let seats = new Seats(host.durable, host.log, DEFAULT_SETTINGS.durable);
+  cleanups.push(() => seats.close());
+  const read: ReadHost = {
+    hold: () => seats.hold(owner, seats.latest),
+    allowed: s => s.principal === scope.principal,
+    limits: () => limits, signingKey: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  const watches = traceReads(read);
+  const talks = talkReads(read, () => "unknown");
+  const run = "r";
+  const target = { scope, run, generation: "g" };
+  const held = await seats.hold(owner, seats.latest, "work");
+  const seat = held.seat;
+  const trace = (seq: number) => ({ scope, limits, record: { run, seq, scope: owner, path, generation: "g", at: 10,
+    event: { kind: "paused" as const, call: seq } } });
+  const piece = { run, scope: owner, path, generation: "g", agent: "a", call: 1, attempt: 1, at: 1, fromSeq: 1, toSeq: 2 };
+  try {
+    const ingest = Array.from({ length: 80 }, (_, i) => trace(i * 2 + 1));
+    await expect(seat.harness.commit(tx => appendTraces(tx, ingest), seat.own)).rejects.toThrow("trace-budget");
+    for (let i = 0; i < ingest.length; i += limits.scan) {
+      await seat.harness.commit(tx => appendTraces(tx, ingest.slice(i, i + limits.scan)), seat.own);
+    }
+    await seat.harness.commit(async tx => {
+      await appendStream(tx, scope, { ...piece, text: "world", textAt: 6, thinking: "wait", thinkingAt: 0 }, limits);
+      for (let i = 0; i < 43; i++) {
+        const session = "s-" + i;
+        await beginTalk(tx, { ...scope, session }, { session, chat: owner.chat, opened: 100, last: 101, state: "open", agent: "a", first: "🙂".repeat(24) }, limits);
+      }
+    }, seat.own);
+    const immutable = key("complete");
+    const alias = key("alias");
+    await seat.harness.commit(async tx => {
+      await writeField(tx, immutable, "abcde", 3);
+      await aliasField(tx, immutable, alias);
+    }, seat.own);
+    const snapshot = seat.harness.snapshot.bind(seat.harness);
+    let paused = true;
+    seat.harness.snapshot = new Proxy(snapshot, { async apply(fn, context, args) {
+      const result = await Reflect.apply(fn, context, args);
+      if (paused && args[1] === alias) {
+        paused = false;
+        await seat.harness.commit(tx => writeField(tx, immutable, "X", 3, 2, false), seat.own);
+      }
+      return result;
+    } });
+    try {
+      const mixed = await new Read(read, scope, {}).range(alias, "text", undefined, 0, 5);
+      expect(mixed.unavailable).toBe("unreadable");
+      expect(mixed.text).toBeUndefined();
+      expect(await get(seat, key(immutable, 0))).toMatchObject({ text: "abc" });
+      expect((await new Read(read, scope, {}).range(immutable, "text", undefined, 0, 5)).unavailable).toBe("unreadable");
+    } finally { seat.harness.snapshot = snapshot; }
+    await expect(seat.harness.commit(tx => appendStream(tx, scope, { ...piece, text: "a".repeat(5000), textAt: 0 }, limits), seat.own)).rejects.toThrow("stream-budget");
+    await expect(seat.harness.commit(tx => appendTraces(tx, [trace(200)], AbortSignal.abort()), seat.own)).rejects.toThrow();
+    await expect(seat.harness.commit(tx => appendTraces(tx, [{ ...trace(201), scope: { ...scope, path: { ...path, branch: "" } } }]), seat.own)).rejects.toThrow("trace-scope");
+    const execution = "talk-current";
+    const view = { session: scope.session, chat: scope.chat, opened: 100, last: 101, state: "open" as const, agent: "a", first: "🙂".repeat(24) };
+    await seat.harness.commit(tx => beginTalk(tx, scope, view, limits, execution), seat.own);
+    let allowed = true;
+    const recorder = new TraceRecorder({ seats, store: host.store, log: host.log,
+      writable: (issuer, current, proof) => allowed && issuer === scope && current === seat && (!proof || proof(issuer, current)),
+      project: record => {
+      const { event, ...common } = record;
+      if (event.kind === "run_started" || event.kind === "run_ended") return { scope, limits, record: { ...common, path, generation: "g", event } };
+    } });
+    const active = talkReads(read, () => "active");
+    const parked = talkReads(read, () => "parked");
+    const start = { ...trace(1).record, run: execution, event: { kind: "run_started" as const, run: "talk" as const, lead: "a" } };
+    expect(() => recorder.record({ ...start, scope: { ...owner, session: "else" } })).toThrow("trace-projection");
+    expect(() => recorder.stream(scope, { ...piece, generation: "else", text: "abc", textAt: 0 }, limits)).toThrow("stream-scope");
+    recorder.record(start);
+    await recorder.flush(owner);
+    expect(await active.head(scope)).toMatchObject({ view: { run: execution }, stoppable: { run: execution, generation: "g" } });
+    await seat.harness.commit(tx => parkRun(tx, scope, execution), seat.own);
+    expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("parked");
+    const resting = await parked.head(scope);
+    expect(resting).toMatchObject({ stoppable: { run: execution, generation: "g" } });
+    if (!("view" in resting)) throw new Error("park");
+    expect(resting.view.run).toBeUndefined();
+    const command = { kind: "stopTalk" as const, session: scope.session, run: execution, generation: scope.generation, rev: resting.rev };
+    expect(await seat.harness.commit(tx => matchesTalkStop(tx, scope, command), seat.own)).toBe(true);
+    for (const wrong of [{ generation: "else" }, { run: "else" }, { rev: "else" }, { session: "else" }]) {
+      expect(await seat.harness.commit(tx => matchesTalkStop(tx, scope, { ...command, ...wrong }), seat.own)).toBe(false);
+    }
+    recorder.record({ ...start, seq: 3, event: { kind: "run_ended", outcome: { status: "stopped", released: false, usage: emptyUsage() } } });
+    await recorder.flush(owner);
+    let currentGrant = true;
+    recorder.stream(scope, { ...piece, text: "gone", textAt: 0, attempt: 5 }, limits, () => currentGrant);
+    recorder.stream(scope, { ...piece, text: "kept", textAt: 0, attempt: 6 }, limits, () => true);
+    currentGrant = false;
+    await recorder.flush(owner);
+    expect((await watches.streamRange(target, "a", 1, 5, "text", 0, 4)).unavailable).toBe("unknown");
+    expect((await watches.streamRange(target, "a", 1, 6, "text", 0, 4)).text).toBe("kept");
+    recorder.stream(scope, { ...piece, text: "revoked", textAt: 0, attempt: 4 }, limits, () => true);
+    allowed = false;
+    await recorder.flush(owner);
+    expect((await watches.streamRange(target, "a", 1, 4, "text", 0, 7)).unavailable).toBe("unknown");
+    recorder.close();
+    const ended = await parked.head(scope);
+    if ("view" in ended) expect(ended.stoppable).toBeUndefined();
+    expect(await seat.harness.commit(tx => matchesTalkStop(tx, scope, command), seat.own)).toBe(false);
+    expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("ended");
+    const conversation = await seat.conversation("talk:s-1:a", seat.own);
+    const index = new TalkIndex(seat, scope, conversation, "a", { scope: () => scope, limits: () => limits, writable: () => true }, talkEntries);
+    const finish = index.follow();
+    await seat.give(conversation, { role: "user", content: "one", timestamp: 100 }, seat.own);
+    await seat.give(conversation, { role: "user", content: "two", timestamp: 100 }, seat.own);
+    await finish();
+    expect((await talks.page(scope, {})).items.map(row => row.excerpt)).toEqual(["one", "two"]);
+    // A read-only broker must not borrow a mutable Seat or close the writer.
+    const observer = new Seats({ ...host.durable!, readOnly: true }, host.log, DEFAULT_SETTINGS.durable);
+    try {
+      await expect(observer.hold(owner, observer.latest)).rejects.toBeDefined();
+      expect(observer.size).toBe(0);
+    } finally { await observer.close(true); }
+    // An independent grant can use the authenticated writer's existing hold for a bounded snapshot.
+    const reader = traceReads({ ...read, hold: async () => (await seats.holdIfOpen(owner))!,
+      allowed: (s, current, access) => s.principal === "observer" && current === seat && access === "summary" });
+    const observed = { ...target, scope: { ...scope, principal: "observer" } };
+    expect((await reader.tracePage(observed, { limit: 1 })).items[0]?.seq).toBe(1);
+    expect((await reader.tracePage(observed, { fields: "all" })).unavailable).toBe("forbidden");
+    const delayed = Promise.withResolvers<typeof held>();
+    const cancel = new AbortController();
+    const aborted = traceReads({ ...read, hold: () => delayed.promise }).tracePage(target, { signal: cancel.signal });
+    cancel.abort();
+    expect((await aborted).unavailable).toBe("cancelled");
+    const released = Promise.withResolvers<void>();
+    delayed.resolve({ ...held, release: () => released.resolve() });
+    await released.promise;
+    expect((await watches.tracePage(target, { bytes: 32 })).unavailable).toBe("overloaded");
+    const partial = await watches.streamRange(target, "a", 1, 1, "text", 0, 11);
+    expect(partial.missing).toEqual([{ from: 0, to: 6 }]);
+    expect(partial.next).toBe(6);
+    expect((await watches.streamRange(target, "a", 1, 1, "text", 6, 11, { cursor: partial.cursor })).text).toBe("world");
+    expect((await watches.streamRange(target, "a", 1, 1, "text", 7, 11, { cursor: partial.cursor })).unavailable).toBe("stale");
+    await seat.harness.commit(async tx => {
+      await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);
+      await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);
+      await appendStream(tx, scope, { ...piece, attempt: 3, text: "hello wo", textAt: 0 }, limits);
+      await appendStream(tx, scope, { ...piece, attempt: 3, text: "foo", textAt: 2 }, limits);
+    }, seat.own);
+    expect((await watches.streamRange(target, "a", 1, 1, "text", 6, 11, { cursor: partial.cursor })).unavailable).toBe("stale");
+    expect((await watches.streamRange(target, "a", 1, 3, "text", 0, 8)).unavailable).toBe("unreadable");
+  } finally {
+    held.release();
+  }
+  const query = { after: 120, seqs: [133, 139] };
+  const first = await watches.tracePage(target, query);
+  expect(first).toMatchObject({ items: [], through: 129, high: 159, more: true });
+  const another = await seats.hold(owner, seats.latest, "work");
+  try {
+    await another.seat.harness.commit(tx => appendTraces(tx, [trace(130), trace(170)]), another.seat.own);
+  } finally {
+    another.release();
+  }
+  await seats.close();
+  seats = new Seats({ ...host.durable!, readOnly: true }, host.log, DEFAULT_SETTINGS.durable);
+  const resumed = await watches.tracePage(target, { ...query, cursor: first.next });
+  expect(resumed.items.map(row => row.seq)).toEqual([133, 139]);
+  expect(resumed.high).toBe(159);
+  const ref = resumed.items[0]!.detail!;
+  const span = { from: 0, to: 10 };
+  const historical = { ...target, scope: { ...scope, generation: "current" } };
+  const restricted: ReadHost = { ...read, allowed: (s, _seat, _access, execution) =>
+    s.generation === "current" && execution?.run === run && execution.generation === "g" };
+  expect((await traceDetail(restricted, historical, ref, "event", span)).text).toBeDefined();
+  for (const bad of [{ generation: "" }, { run: "" }, { scope: { ...scope, path: { ...path, branch: "" } } }]) {
+    expect((await traceDetail(read, { ...target, ...bad }, ref, "event", span)).unavailable).toBe("forbidden");
+  }
+  expect((await traceDetail(read, target, { ...ref, part: "else" }, "event", span)).unavailable).toBe("forbidden");
+  expect((await traceDetail(read, target, ref, "else", span)).unavailable).toBe("forbidden");
+  expect((await watches.tracePage(target, { after: 20, before: 19 })).unavailable).toBe("unavailable");
+  expect((await watches.tracePage(target, { ...query, cursor: first.next + "!" })).unavailable).toBe("stale");
+  expect((await watches.tracePage({ ...target, scope: { ...scope, grant: { ...scope.grant, rev: "2" } } }, { ...query, cursor: first.next })).unavailable).toBe("stale");
+  expect(Buffer.from(first.next!, "base64url").toString()).not.toContain("0000000000000129");
+  expect((await watches.tracePage(target, { ...query, after: 119, cursor: first.next })).unavailable).toBe("stale");
+  expect((await watches.tracePage({ ...target, generation: "old" }, {})).unavailable).toBe("unknown");
+  expect((await watches.tracePage({ ...target, scope: { ...scope, principal: "other" } }, {})).unavailable).toBe("forbidden");
+  expect((await watches.tracePage(target, { signal: AbortSignal.abort() })).unavailable).toBe("cancelled");
+  expect((await watches.runHeads(scope, run, {})).items[0]?.high).toBe(170);
+  expect((await watches.streamRange(target, "a", 1, 1, "text", 0, 11)).text).toBe("hello world");
+  expect((await watches.streamRange(target, "a", 1, 1, "thinking", 0, 4)).text).toBe("wait");
+  expect((await watches.streamRange(target, "a", 1, 2, "text", 0, 2)).unavailable).toBe("unknown");
+  const descending = await talks.heads(owner.user, { scope, chat: owner.chat }, {});
+  expect(descending.more).toBe(true);
+  const forward = { cursor: descending.next };
+  expect((await new Read(read, scope, forward).page(key("heads", source(scope)), forward)).unavailable).toBe("stale");
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await talks.heads(owner.user, { scope, chat: owner.chat }, { cursor });
+    for (const head of page.items) seen.add(head.view.session);
+    cursor = page.next;
+  } while (cursor && seen.size <= 43);
+  expect(seen.size).toBe(43);
+  const head = await talks.head(scope);
+  if (!("first" in head) || !head.first) throw new Error("head");
+  expect(head.first.preview).toBe("🙂".repeat(4));
+  expect((await talks.entryRange(scope, "first", "text", head.first.detail.rev, 12, 26)).text).toBe("🙂".repeat(7));
+});

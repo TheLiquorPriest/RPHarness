@@ -101,18 +101,20 @@ export function updatesWorded(messages: readonly Message[], keyOf: (key: string)
       out.push(message);
       continue;
     }
-    const worded = updateWorded(message, later.slice(at + 1), keyOf, notices);
+    const worded = updateWorded(message, later, at + 1, keyOf, notices);
     if (worded !== undefined) out.push(worded);
   }
   return out;
 }
 
 /** One update of the opening in the notices' words, its tool changes kept, `later` the messages after it; none where it says nothing and changes no tool. */
-function updateWorded(message: SystemMessage & { sections: Record<string, string | null> }, later: readonly Message[], keyOf: (key: string) => OpeningKey | undefined, notices: PromptPart | undefined): Message | undefined {
+function updateWorded(message: SystemMessage & { sections: Record<string, string | null> }, later: readonly Message[], start: number, keyOf: (key: string) => OpeningKey | undefined, notices: PromptPart | undefined): Message | undefined {
   let sections: Record<string, string | null> = message.sections;
   // Pi's pair for an order that changed: every section taken out, then each put back. A key put back by the next update is no part switched off.
   const values = Object.values(sections);
-  const next = later.find((one) => one.role === "system");
+  let at = start;
+  while (at < later.length && later[at]?.role !== "system") at++;
+  const next = later[at];
   if (values.length > 0 && values.every((value) => value === null) && next !== undefined && sectioned(next)) sections = Object.fromEntries(Object.entries(sections).filter(([key]) => !Object.hasOwn(next.sections, key)));
   const text = updateText(sections, keyOf, notices);
   const { sections: _sections, ...rest } = message;
@@ -181,6 +183,8 @@ export interface LayOptions {
   first: boolean;
   /** The opening's text where it is not the text of Pi's baseline; absent: the baseline's. */
   opening?: string;
+  /** Authenticated opening sections excluded from this request, including update notices. */
+  withdrawn?: ReadonlySet<string>;
   /** What a key of the opening's sections stands for, for the words of an update. */
   keyOf(key: string): OpeningKey | undefined;
   notices: PromptPart | undefined;
@@ -205,6 +209,9 @@ export interface LayOptions {
  * only user messages come before it) is laid where its entry stands, as the runner sends it.
  */
 export function requestLaid(view: ContextView, options: LayOptions): LaidRequest {
+  const withheld = options.withdrawn;
+  if (withheld?.size && options.opening !== undefined) throw new Error("stale");
+  const keyOf = (key: string) => withheld?.has(key) ? undefined : options.keyOf(key);
   const entries = new Map(view.entries.map((entry) => [entry.id, entry]));
   const { messages: inOrder, sources } = whereWritten(view, sourcesOf(view), options.first);
   // The baseline: the first active (non-omitted) system entry Pi wrote in the range, after its head marker where it has one.
@@ -258,7 +265,7 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
     }
     if (message.role === "assistant") stopped = message.stopReason;
     let laid: Message | undefined = message;
-    if (baselineAt >= 0 && i > baselineAt && sectioned(message)) laid = updateWorded(message, inOrder.slice(i + 1), options.keyOf, options.notices);
+    if (baselineAt >= 0 && i > baselineAt && sectioned(message)) laid = updateWorded(message, inOrder, i + 1, keyOf, options.notices);
     else if (message.role === "toolResult") {
       const entry = source !== undefined && "entry" in source ? entries.get(source.entry) : undefined;
       const codes = diagnosticsOf(entry);
@@ -276,14 +283,17 @@ export function requestLaid(view: ContextView, options: LayOptions): LaidRequest
     messages.push(laid);
     from.push(source);
   }
-  const text = options.opening ?? (baseline !== undefined ? getSystemMessageText(baseline) : "");
+  const visible = baseline?.sections && withheld?.size ? { ...baseline, sections:
+    Object.fromEntries(Object.entries(baseline.sections).filter(([key]) => !withheld.has(key))) } : baseline;
+  const text = options.opening ?? (visible !== undefined ? getSystemMessageText(visible) : "");
   const opening = createInitialSystemMessage(text === "" ? undefined : text, baseline?.toolsAdded);
   if (opening !== undefined) {
     const place = options.first ? 0 : openingAt;
     messages.splice(place, 0, opening);
     from.splice(place, 0, undefined);
   }
-  return { messages, sources: from };
+  return { messages, sources: from, ...(baselineAt >= 0 && opening && options.opening === undefined
+    ? { baseline: sources[baselineAt] } : {}) };
 }
 
 /**
@@ -309,4 +319,24 @@ function whereWritten(view: Pick<ContextView, "entries" | "messages">, sources: 
   }
   if (before === 1) return { messages: view.messages, sources };
   return { messages: [...view.messages.slice(1, before), lead, ...view.messages.slice(before)], sources: [...sources.slice(1, before), source, ...sources.slice(before)] };
+}
+
+/** §4.88. The actual Pi projection, including the writer's opening move and request-only
+ * suffix. Keep the source alongside its message through every move. No durable copy. */
+export function projectRequest(view: ContextView, options: LayOptions, after: readonly Message[] = [], fixed?: number) {
+  const laid = requestLaid(view, options);
+  const messages = [...laid.messages];
+  const sources = [...laid.sources];
+  const opening = sources.findIndex((source, i) => source === undefined && messages[i]?.role === "system");
+  if (opening >= 0) {
+    sources[opening] = laid.baseline;
+    if (!options.first && fixed !== undefined && opening > fixed) {
+      messages.splice(fixed, 0, ...messages.splice(opening, 1));
+      sources.splice(fixed, 0, ...sources.splice(opening, 1));
+    }
+  }
+  const history = messages.length;
+  messages.push(...after);
+  for (const _ of after) sources.push(undefined);
+  return { messages, sources, history, view, restricted: !!options.withdrawn?.size };
 }

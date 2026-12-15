@@ -60,6 +60,255 @@ function tools(ran: { tool: string; permissions?: Readonly<Record<string, CallPe
 
 const OPEN_LEDGER = { pieces: [{ call: "ledger_open", args: { holder: "Mira" }, id: "w-1" }] };
 
+for (const next of ["merge", "yes", "no", "withdrawn", "restart", "repurposed"]) {
+  test(`a pending merge approval stays bound to its original grant and purpose: ${next}`, async () => {
+    const states = ["merge"];
+    const retold = Promise.withResolvers<void>();
+    const port = host({ engine: "confirm" }, () => {
+      if (port.told.length === 2) retold.resolve();
+      if (next !== "withdrawn") return;
+      states.length = 0;
+      return { go: true };
+    });
+    const previews: (string | undefined)[] = [];
+    const ran: (string | undefined)[] = [];
+    const path = ".agents/warden/permissions.yml";
+    const s = (open = await stage({
+      durable: true,
+      approvals: port,
+      files: {
+        ".agents/warden/agent.yml": 'description: "Fixture lead."\n',
+        ".agents/warden/system-prompt.md": "Fixture lead: you run the turn.\n",
+        ".agents/warden/tools.yml": 'tools:\n  ledger_open: "held"\n',
+        [path]: 'records:\n  world: "merge"\n',
+      },
+      tools: {
+        ledger_open: {
+          ...tools([]).ledger_open!,
+          right: "records.world",
+          rightStates: states,
+          lanes: async (args, ctx) => {
+            previews.push(ctx.right);
+            return [{ lane: "engine", args }];
+          },
+          run: async (_args, ctx) => {
+            ran.push(ctx.right);
+            return said("");
+          },
+        },
+      },
+      answers: [OPEN_LEDGER, REPLY],
+    }));
+    let turn = s.turn(request("t1", { lead: "warden", purpose: "review" }));
+    const restart = next === "restart" || next === "repurposed";
+    if (restart) {
+      await s.trace.seen((record) => record.event.kind === "approval_asked");
+      await s.clock.idle();
+      await s.restart(true);
+      expect((await turn).outcome).toMatchObject({ status: "failed", error: { code: "closed" } });
+      turn = s.turn(request("t1", { lead: "warden", purpose: next === "restart" ? "review" : "edit", resume: {} }));
+      await Promise.race([retold.promise, turn]);
+      if (port.told.length === 2) {
+        expect(port.told[1]!.id).toBe(port.told[0]!.id);
+        expect(await s.harness.approvals.answer(request("t1").scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+      }
+    } else if (next !== "withdrawn") {
+      await s.trace.seen((record) => record.event.kind === "approval_asked");
+      await Bun.write(`${s.dir}/files/${path}`, `records:\n  world: "${next}"\n`);
+      expect(await s.harness.approvals.answer(request("t1").scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+    }
+    expect((await turn).outcome.status).toBe("released");
+    const allowed = next === "merge" || next === "restart";
+    expect(ran).toEqual(allowed ? ["merge"] : []);
+    expect(previews).toEqual(["merge"]);
+    expect(port.told).toHaveLength(next === "restart" ? 2 : 1);
+    expect(port.settledWith).toHaveLength(next === "withdrawn" ? 0 : 1);
+    if (!allowed) expect(s.trace.of("tool_ended")[0]?.event.refused).toEqual({ by: "right", right: "records.world" });
+  });
+}
+
+async function standingWriter(answers: Parameters<typeof stage>[0]["answers"]) {
+  const retold = Promise.withResolvers<void>();
+  const port = host({ engine: "confirm" }, () => {
+    if (port.told.length === 2) retold.resolve();
+    return undefined;
+  });
+  const writes: (string | undefined)[] = [];
+  const s = (open = await stage({
+    durable: true,
+    approvals: port,
+    files: {
+      ".agents/lead.md": LEAD.replace("tools: [ledger_open, harbour_write, delegate]", "standing: true\ntools: [say]"),
+      ".agents/warden/agent.yml": 'description: "Fixture lead."\nstanding: true\n',
+      ".agents/warden/system-prompt.md": "Fixture lead: you run the turn.\n",
+      ".agents/warden/tools.yml": 'tools:\n  ledger_open: "held"\n',
+      ".agents/warden/permissions.yml": 'records:\n  world: "merge"\n',
+    },
+    tools: {
+      ledger_open: {
+        ...tools([]).ledger_open!,
+        right: "records.world",
+        rightStates: ["merge"],
+        run: async (_args, ctx) => {
+          writes.push(ctx.right);
+          return said("");
+        },
+      },
+    },
+    answers,
+  }));
+  return { s, port, writes, retold: retold.promise };
+}
+
+for (const [before, after] of [["owed", "review"], ["review", "owed"], ["review", undefined], [undefined, "review"], ["owed", "owed"], [undefined, undefined]] as const) {
+  test(`a parked standing write keeps its admitted purpose across restart: ${before} to ${after}`, async () => {
+    const { s, port, writes, retold } = await standingWriter([OPEN_LEDGER, REPLY]);
+    const lead = (purpose?: string) => request("t1", { lead: "warden", ...(purpose !== undefined ? { purpose } : {}) });
+    const original = lead(before);
+    const pending = s.turn(original);
+    await s.trace.seen((record) => record.event.kind === "approval_asked");
+    await s.clock.idle();
+    const question = port.told[0]!;
+    await s.restart(true);
+    expect((await pending).outcome).toMatchObject({ status: "failed", error: { code: "closed" } });
+    const answer = () => s.harness.approvals.answer(original.scope.user, question.id, { go: true });
+    const delivered = before === "review" && after === "owed";
+    if (delivered) expect(await answer()).toEqual({ answered: true });
+    let resumed = s.turn({ ...lead(after), resume: {} });
+    await Promise.race([resumed, retold]);
+    if (before !== after) {
+      expect(port.told).toHaveLength(1);
+      expect((await resumed).outcome).toMatchObject({ status: "failed", error: { code: "failed" } });
+      expect(writes).toEqual([]);
+      expect(s.model.requests).toHaveLength(1);
+      expect(s.trace.of("approval_answered")).toHaveLength(0);
+      expect(port.settledWith).toEqual([]);
+      // The failed restart did not spend the old answer or replace the original input.
+      resumed = s.turn({ ...original, resume: {} });
+      await Promise.race([resumed, retold]);
+    }
+    if (!delivered) {
+      expect(port.told[1]?.id).toBe(question.id);
+      expect(await answer()).toEqual({ answered: true });
+    }
+    expect((await resumed).outcome.status).toBe("released");
+    expect(port.told).toHaveLength(delivered ? 1 : 2);
+    expect(writes).toEqual(["merge"]);
+    expect(s.model.requests).toHaveLength(2);
+    expect(port.settledWith).toEqual([[question.id, { answered: { go: true } }]]);
+    expect((await answer()).answered).toBe(false);
+    expect(writes).toEqual(["merge"]);
+  });
+}
+
+test("new words cannot take up the standing lead's parked approval", async () => {
+  const { s, port, writes, retold } = await standingWriter([OPEN_LEDGER, REPLY]);
+  const original = request("t1", { lead: "warden", purpose: "review" });
+  const pending = s.turn(original);
+  await s.trace.seen((record) => record.event.kind === "approval_asked");
+  await s.clock.idle();
+  await s.restart(true);
+  expect((await pending).outcome.error?.code).toBe("closed");
+  const { user, chat, session, turn } = original.scope;
+  const status = await s.harness.live.tell(user, chat, "@warden", "Mira", { session, turn, purpose: "edit" });
+  if (status === "woken") await Promise.race([retold, s.trace.seen(() => s.trace.of("call_started").length > 1)]);
+  await s.clock.idle();
+  expect(port.told).toHaveLength(1);
+  expect(status).toBe("inbox");
+  expect(writes).toEqual([]);
+  expect(s.model.requests).toHaveLength(1);
+});
+
+test("a restarted peer keeps its own purpose and cannot be taken up as the lead", async () => {
+  const { s, port, writes, retold } = await standingWriter([
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Mira", for: "review", wait: true } }] },
+    OPEN_LEDGER, { pieces: [{ text: "Mira" }] }, REPLY,
+  ]);
+  const original = request("t1", { lead: "lead", purpose: "turn" });
+  const pending = s.turn(original);
+  await s.trace.seen((record) => record.event.kind === "approval_asked");
+  await s.clock.idle();
+  await s.restart(true);
+  expect((await pending).outcome.error?.code).toBe("closed");
+  for (const lead of ["lead", "warden"]) {
+    const rejected = s.turn({ ...original, lead, purpose: "review", resume: {} });
+    await Promise.race([retold, rejected]);
+    expect(port.told).toHaveLength(1);
+    expect((await rejected).outcome.status).toBe("failed");
+    expect(s.model.requests).toHaveLength(2);
+    expect(writes).toEqual([]);
+  }
+  const resumed = s.turn({ ...original, resume: {} });
+  await Promise.race([retold, resumed]);
+  expect(port.told[1]?.id).toBe(port.told[0]!.id);
+  expect(await s.harness.approvals.answer(original.scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+  expect((await resumed).outcome.status).toBe("released");
+  expect(writes).toEqual(["merge"]);
+  expect(s.model.requests).toHaveLength(4);
+});
+
+test("a standing job resumes its own parked approval once", async () => {
+  const { s, port, writes, retold } = await standingWriter([OPEN_LEDGER, { pieces: [{ text: "Mira" }] }]);
+  const { scope } = request("t1");
+  const job = await s.harness.jobs.start(scope, { agent: "warden", brief: "Mira", for: "review" });
+  if ("refused" in job) throw new Error(job.refused);
+  await s.trace.seen((record) => record.event.kind === "approval_asked");
+  await s.clock.idle();
+  await s.restart(true);
+  await s.harness.jobs.list(scope);
+  await retold;
+  expect(port.told[1]?.id).toBe(port.told[0]!.id);
+  expect(await s.harness.approvals.answer(scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+  await s.trace.seen(({ event }) => event.kind === "job" && event.job.id === job.id && event.job.state === "done");
+  expect(writes).toEqual(["merge"]);
+  expect(port.settledWith).toHaveLength(1);
+  expect(s.model.requests).toHaveLength(2);
+});
+
+test("a standing restart after a confirmed write keeps its result without replay", async () => {
+  const hold = gate();
+  const { s, port, writes } = await standingWriter([OPEN_LEDGER, { pieces: [{ hold }] }, REPLY]);
+  const original = request("t1", { lead: "warden", purpose: "review" });
+  const pending = s.turn(original);
+  await s.trace.seen((record) => record.event.kind === "approval_asked");
+  expect(await s.harness.approvals.answer(original.scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+  await s.trace.seen(() => s.trace.of("call_started").length === 2);
+  await s.clock.idle();
+  expect(writes).toEqual(["merge"]);
+  await s.restart(true);
+  hold.open();
+  expect((await pending).outcome.error?.code).toBe("closed");
+  expect((await s.turn({ ...original, resume: {} })).outcome.status).toBe("released");
+  expect(writes).toEqual(["merge"]);
+  expect(port.told).toHaveLength(1);
+  expect(port.settledWith).toHaveLength(1);
+  expect(s.model.requests.at(-1)?.messages.filter((m) => m.role === "toolResult" && m.toolCallId === "w-1")).toHaveLength(1);
+});
+
+test("Pi may resume a parked reader but a world writer consumes its authorization once", async () => {
+  const writes: (string | undefined)[] = [];
+  let reads = 0;
+  const park = { content: [], park: { kind: "sleep" as const, until: 0 } };
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/lead.md": LEAD },
+    tools: {
+      ledger_open: {
+        ...tools([]).ledger_open!,
+        right: "records.world",
+        rightStates: ["merge"],
+        run: async (_args, ctx) => writes.push(ctx.right) === 1 ? park : said(""),
+      },
+      harbour_write: { ...tools([]).harbour_write!, tier: "read", run: async () => ++reads === 1 ? park : said("") },
+    },
+    answers: [OPEN_LEDGER, { pieces: [{ call: "harbour_write", args: {}, id: "read-1" }] }, REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(writes).toEqual(["yes"]);
+  expect(s.trace.of("tool_ended")[0]?.event.refused).toEqual({ by: "right", right: "records.world" });
+  expect(reads).toBe(2);
+});
+
 async function line(s: Stage, name: string, fields: Record<string, string>): Promise<string> {
   const part = await loadGuidance(s.env.files, request("t1").scope).part("tool-notices");
   return part?.format === "lines" ? (part.line(name, fields) ?? "") : "";

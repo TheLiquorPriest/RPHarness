@@ -72,3 +72,26 @@ test("as attachments: what delegate and a definition name is found the same way,
     ["prompt:persona.card", true],
   ]);
 });
+
+test("at-hand prompt lore uses the recipient's reading and attachment signal, never a raw span", async () => {
+  const { host, prompt } = await turn();
+  const stop = new AbortController();
+  const reader = { id: "tam", definition: "character", plays: "Tam" };
+  const read = host.env.lore.read;
+  const env = {
+    ...host.env, chat: {} as Environment["chat"],
+    events: { attachments: async () => [] } as unknown as Environment["events"],
+  };
+  host.env.lore.read = async (scope, ids, who, signal, purpose) => {
+    expect(signal).toBe(stop.signal);
+    expect(purpose).toBe("activation");
+    return read(scope, ids, who);
+  };
+  const result = await attach({
+    env, scope: SCOPE, lines: undefined, most: 1, moment: { task: "" }, atHand: true, signal: stop.signal,
+    slice: promptSlice(async () => prompt, shippedParts()), slices: async () => [{ name: "raw", text: "raw-detail" }],
+  }, reader, [{ ref: "at-hand:prompt:kind(lore)", from: "definition" }]);
+  expect(result.blocks[0]?.text).toContain(ENTRIES["e-1"]!.text);
+  expect(result.blocks[0]?.text).not.toContain(ENTRIES["e-4"]!.text);
+  expect(result.blocks[0]?.text).not.toContain("raw-detail");
+});

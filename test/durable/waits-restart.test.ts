@@ -310,6 +310,32 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
+  test("one selected session resumes among 43 resting standing sessions without waking its peers", async () => {
+    const names = Array.from({ length: 43 }, (_, i) => `keeper${i}`);
+    const files = Object.fromEntries(names.map(name => [`.agents/${name}.md`, KEEPER.replace("name: keeper", `name: ${name}`)]));
+    const s = await stage({ durable: true, files, answers: [{ pieces: [{ text: KEEPER_DONE }] }] });
+    const selected = names[37]!;
+    try {
+      for (const name of names) await s.harness.live.tell(USER, CHAT, `@${name}`, `note-for-${name}`, { wake: false });
+      expect(await s.harness.live.pauseSession(USER, CHAT, selected)).toBe(true);
+      await s.harness.live.tell(USER, CHAT, `@${selected}`, GO_ON);
+      await s.trace.seen(of(selected, "paused"));
+      expect(s.model.requests).toHaveLength(0);
+      await s.restart(true);
+      const sessions = await s.harness.sessions.standing(USER, CHAT);
+      expect(new Set(sessions.map(session => session.key))).toEqual(new Set(names));
+      const cut = s.trace.records.length;
+      await s.harness.live.tell(USER, CHAT, `@${selected}`, GO_ON);
+      await s.trace.seen(() => s.trace.records.slice(cut).some(of(selected, "paused")));
+      expect(s.model.requests).toHaveLength(0);
+      expect(await s.harness.live.letGoSession(USER, CHAT, selected)).toBe(true);
+      await s.trace.seen(() => s.trace.records.slice(cut).some(of(selected, "agent_ended")));
+      expect(s.model.requests).toHaveLength(1);
+      expect(all(s.model.requests[0]!)).toContain(`note-for-${selected}`);
+      expect(all(s.model.requests[0]!)).not.toContain(`note-for-${names[38]}`);
+    } finally { await s.close(); }
+  });
+
   test("a standing session the owner held is still held after a restart: words to it begin no request until he lets it go, and what waits shows its piece held by his pause", async () => {
     const { s, asked } = await after("paused", () => ({ pieces: [{ text: KEEPER_DONE }] }));
     try {

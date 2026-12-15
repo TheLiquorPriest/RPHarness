@@ -406,6 +406,8 @@ export async function carryTurnWindows(
   release?: { at: number; windows?: Record<string, number> },
   onCarried?: (toTurnFolder: string) => Promise<void>,
 ): Promise<CarriedWindowsView> {
+  // The file-only writer has no Pi identity or proof of a complete cut.
+  if (options.cut !== undefined) return { carried: [], skipped: [], unavailable: "unknown" };
   const carried: string[] = [];
   const skipped: string[] = [];
   const [fromPlaces, toPlaces] = await Promise.all([files.places(from), files.places(to)]);

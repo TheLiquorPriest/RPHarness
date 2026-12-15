@@ -69,18 +69,23 @@ export interface Searcher {
   search(scope: Scope, query: GapQuery): Promise<SearchHit[]>;
 }
 
-/** What to look for on the web. */
+/** What to look for on the web. Read signal and maxBytes directly. The harness makes
+ * these controls non-enumerable so copying query data cannot retain a live operation. */
 export interface WebQuery {
   /** The words to look for. */
   text: string;
   /** At most this many hits; the searcher's own cap when absent. */
   limit?: number;
+  /** This operation's stop and deadline. Check before dispatch and during body reads, alongside any shorter provider timeout. */
+  signal?: AbortSignal;
+  /** Positive byte ceiling on the response body before JSON parsing. A host's smaller local ceiling still applies. */
+  maxBytes?: number;
 }
 
 /**
  * Why a web search failed, as a host names it: the `cause` of the `Error` its `search` rejects with.
- * The harness answers the agent that searched with it and logs it at warn. An error with no such
- * cause is passed on as `other` with its message.
+ * Admitted searches report only validated structured causes, omitting arbitrary failure text.
+ * Legacy calls also report `other` and fall back to the error's message.
  */
 export type WebSearchCause =
   /** The provider answered with this HTTP status. */
@@ -104,6 +109,8 @@ export type WebSearchCause =
 export interface WebSearchPort {
   /** Whether the user has a web search provider set and on, for this scope, now. */
   enabled(scope: RunScope): Promise<boolean>;
-  /** Searches the web by the words given. Each hit's `ref` is the page's address. It may reject with an `Error` whose `cause` is a `WebSearchCause`. */
+  /** Search by text and limit only. Keep signal and maxBytes local to this call, out of URLs,
+   * logs and caches. Each hit's `ref` is the page's address. Reject failures with an `Error`
+   * whose `cause` is a `WebSearchCause`. */
   search(scope: RunScope, query: WebQuery): Promise<SearchHit[]>;
 }

@@ -10,7 +10,9 @@ import {
   defineSignal,
   defineTask,
   SubmissionSettled,
+  type Conversation,
   type ConversationId,
+  type Tx,
   type EntryRecord,
   type InputSubmissionDraft,
   type JsonObject,
@@ -289,7 +291,12 @@ export interface ParkedListenCheckpoint {
 }
 
 export function isParkedListenCheckpoint(value: unknown): value is ParkedListenCheckpoint {
-  return isObject(value) && value["rphListen"] === 1 && typeof value["callerKey"] === "string" && typeof value["seq"] === "number" && Array.isArray(value["from"]) && Array.isArray(value["until"]);
+  const strings = (a: unknown) => Array.isArray(a) && a.every(v => typeof v === "string");
+  return isObject(value) && value["rphListen"] === 1 && typeof value["callerKey"] === "string" &&
+    typeof value["callId"] === "string" && isObject(value["caller"]) && typeof value["caller"]["id"] === "string" &&
+    typeof value["seq"] === "number" && Number.isSafeInteger(value["seq"]) && value["seq"] >= 0 &&
+    strings(value["from"]) && strings(value["until"]) && strings(value["windows"]) && strings(value["unfound"]) &&
+    (value["untilHelpers"] === undefined || strings(value["untilHelpers"]));
 }
 
 /** Pi keeps a signal sent before sleep. Arm the next key before polling so a change between poll and park is not lost. */
@@ -585,4 +592,19 @@ async function settledAnswerOf(
   }
   const reason = settled.status === "unanswered" ? settled.reason : "failed";
   return { by: target.key, stretch: "", status: mapUnansweredReason(reason), words: "" };
+}
+
+/** One placement for a verified work request. A request id alone is not
+ * enough to adopt another reporter's submission. */
+export async function admitWorkInput(
+  tx: Tx,
+  conversation: Pick<Conversation, "admit" | "id">,
+  data: SaidData, notify: SubmissionNotify,
+) {
+  const prior = await tx.submissionByRequest(conversation.id, data.id);
+  if (prior) {
+    if (prior.type !== "input" || prior.notify?.taskId !== notify.taskId || prior.notify.key !== notify.key) return;
+    return prior.id;
+  }
+  return conversation.admit(tx, saidDraft(data, { requestId: data.id, notify }));
 }

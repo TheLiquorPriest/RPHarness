@@ -30,7 +30,7 @@ const SIZES = { partTokens: DEFAULT_SETTINGS.partTokens, charsPerToken: DEFAULT_
 const CACHE = "sessions/s1/cache/";
 
 /** Plays a turn whose prompt activated the bell's entry and the gulls', the gulls' with `gull` as its text; with `gull` null, the bell's alone. */
-async function played(s: Stage, req: TurnRequest, gull: string | null = GULL): Promise<TurnOutcome> {
+async function played(s: Stage, req: TurnRequest, gull: string | null = GULL, signal = new AbortController().signal): Promise<TurnOutcome> {
   const folder = join(s.dir, "host", "lore");
   await mkdir(folder, { recursive: true });
   await writeFile(join(folder, "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: BELL, gist: BELL_GIST }));
@@ -40,7 +40,7 @@ async function played(s: Stage, req: TurnRequest, gull: string | null = GULL): P
     messages: prompt,
     activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell" }, ...(gull !== null ? [{ id: "gull", source: "harbour-book", title: "The gulls' ledge" }] : [])],
   });
-  return s.harness.answer({ ...req, prompt }, new WatchedSink(s.clock), new AbortController().signal);
+  return s.harness.answer({ ...req, prompt }, new WatchedSink(s.clock), signal);
 }
 
 function all(request: { messages: readonly Message[] }): string {
@@ -146,3 +146,74 @@ test("a lead lets one entry go: prompt:kind(lore) handed to a sub-agent holds th
   expect(named).toContain(line);
   expect(named).toContain(GULL);
 });
+
+test("a changed or restricted reading cannot promote an old public file in the next briefing", async () => {
+  const s = (open = await stage({
+    answers: [answered(1), answered(2), answered(3), answered(4)],
+    around: (env) => ({ ...env, lore: { ...env.lore, async read(scope, ids, reader, signal, purpose) {
+      const entries = await env.lore.read(scope, ids, reader);
+      return entries.flatMap((entry) => {
+        if (entry.id !== "gull" || scope.turn === "t1") return [entry];
+        if (scope.turn === "t2") return [{ ...entry, text: GULL_MOVED }];
+        if (scope.turn === "t3") return [{ ...entry, knowing: { by: "characters" as const, names: ["Reed"] } }];
+        throw Object.assign(new Error("private-detail"), { name: "ReadRefused", reason: "stale" });
+      });
+    } } }),
+  }));
+  expect((await played(s, turn("t1"))).status).toBe("released");
+  const path = CACHE + keptLoreFile("gull", GULL);
+  for (const [id, parent] of [["t2", "t1"], ["t3", "t2"], ["t4", "t3"]] as const) {
+    expect((await played(s, turn(id, { parent }), null)).status).toBe("released");
+    expect(all(s.model.requests.at(-1)!)).not.toContain(path);
+  }
+  expect(JSON.stringify(s.logged)).not.toContain("private-detail");
+});
+
+test("a turn asks once for over a hundred distinct activations and keeps no group variant in shared files", async () => {
+  const ids = Array.from({ length: 109 }, (_, i) => "entry-" + i);
+  const calls: string[][] = [];
+  const s = (open = await stage({
+    answers: [answered(1)],
+    around: (env) => ({ ...env, lore: {
+      activated: async () => [...ids, ids[0]!].map((id) => ({ id, source: "Shelf", title: id })),
+      search: env.lore.search,
+      async read(_, asked, reader, signal, purpose) {
+        expect(signal).toBeInstanceOf(AbortSignal);
+        expect(purpose).toBe("activation");
+        calls.push(asked);
+        return asked.flatMap((id) => ["East", "West"].map((name) => ({
+          id, source: name, title: id, text: name + id, keys: [], knowing: { by: "characters" as const, names: [name] },
+        })));
+      },
+    } }),
+  }));
+  expect((await played(s, turn("t1"))).status).toBe("released");
+  expect(calls).toEqual([ids]);
+  const found = await s.env.files.find(S1, { by: "glob", pattern: "lore-*", path: CACHE });
+  expect(found.status === "found" && found.hits).toEqual([]);
+});
+
+for (const mode of ["stale", "abort"] as const) {
+  test(`activation stops on ${mode} before the first request without recording the host exception`, async () => {
+    const stop = new AbortController();
+    let attempts = 0;
+    const s = (open = await stage({
+      answers: [answered(1)],
+      around: (env) => ({ ...env, lore: { ...env.lore, async read(_, ids, reader, signal, purpose) {
+        attempts++;
+        expect(purpose).toBe("activation");
+        if (mode === "abort") {
+          stop.abort();
+          expect(signal?.aborted).toBe(true);
+        }
+        throw Object.assign(new Error("private-detail"), { name: "ReadRefused", reason: "stale" });
+      } } }),
+    }));
+    const outcome = await played(s, turn("t1"), GULL, stop.signal);
+    expect(outcome.status).toBe(mode === "abort" ? "stopped" : "failed");
+    expect(attempts).toBe(1);
+    expect(s.model.requests).toHaveLength(0);
+    expect(JSON.stringify([outcome, s.logged])).not.toContain("private-detail");
+    if (mode === "stale") expect(JSON.stringify(outcome)).toContain("stale");
+  });
+}

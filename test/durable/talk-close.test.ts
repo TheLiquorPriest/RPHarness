@@ -4,13 +4,14 @@
 // before the run, reads as unanswered, and the thread's next message's run takes it up. Every text is
 // invented.
 import { afterEach, expect, test } from "bun:test";
+import { stat } from "node:fs/promises";
 import type { RunScope } from "../../src/contract";
 import { LiveDoc, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
 import { RunRecords } from "../../src/durable/runs";
 import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { emitDeadTrace } from "../../src/harness/usage";
-import { createHarness } from "../../src/index";
+import { createHarness, observeWriter } from "../../src/index";
 import { scriptedModel } from "../../src/testing/rig";
 import { CHAT, gate, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
@@ -63,9 +64,26 @@ test("a saved Stop survives unknown and held writers and ends only the interrupt
   for (const state of ["save", "unknown", "held", "owned", "again"] as const) {
     const records = new RunRecords(s.host.store, s.host.log, s.host.durable);
     const seats = new Seats(s.host.durable, s.host.log, DEFAULT_SETTINGS.durable, undefined, { records });
+    const port = s.host.durable!;
+    const { dev, ino } = await stat(await port.file({ user: USER, chat: CHAT }), { bigint: true });
+    const account = { user: USER, host: "harbour", generation: "g1", principal: "keeper",
+      grant: { space: CHAT, kind: "writer", id: "keeper", rev: "one", digest: "first" } };
+    const signal = new AbortController().signal;
+    const authority = {
+      current: () => ({ scope: account, chat: CHAT, session: THREAD.session, store: "book", writer: "primary",
+        history: [], file: { dev, ino }, barred: true }),
+      original: () => undefined,
+    };
+    const observed = await observeWriter(port, authority, signal);
     seats.guardRecovery({
       acquire: async () => undefined, inventory: () => "ready",
-      seat: owner => ({
+      seat: owner => state === "owned" ? observed.writer.current() && {
+        interrupted: observed.writer.interrupted,
+        check(key) {
+          expect(observed.writer.check({ ...key, task: key.task + 1 })).toBe("unknown");
+          return observed.writer.check({ ...key });
+        },
+      } : ({
         check(key) {
           if (owner.user !== USER || owner.chat !== CHAT || owner.session !== THREAD.session ||
               key.kind !== "generation" || key.conversation !== conversation || key.task !== task) return "unknown";
@@ -81,6 +99,11 @@ test("a saved Stop survives unknown and held writers and ends only the interrupt
       ended.push(status);
     };
     try {
+      if (state === "owned") {
+        expect(observed.writer.interrupted(run)).toBe(false);
+        expect((await records.waiting(USER, CHAT, () => false)).some(entry => entry.run === run)).toBe(true);
+        expect(observed.writer.check({ task, conversation, kind: "generation" })).toBe("unknown");
+      }
       const held = await seats.hold(THREAD, seats.latest);
       const { seat } = held;
       try {
@@ -96,6 +119,9 @@ test("a saved Stop survives unknown and held writers and ends only the interrupt
           expect(ended).toEqual([]);
           expect(() => seats.claimRecovery(seat, conversation, () => true)).toThrow("seat-authority");
         } else {
+          expect(observed.writer.check({ task, conversation, kind: "generation" })).toBe("unknown");
+          expect(await observed.pending("g1", undefined, 1, 65536, signal)).toEqual({ done: true, items: [] });
+          await expect(observeWriter({ ...port }, authority, signal)).rejects.toThrow();
           expect(live).toBeUndefined();
           expect((await seat.harness.getTask(task, seat.own))?.state).toMatchObject({ status: "terminal", outcome: { status: "aborted" } });
           expect(ended).toEqual(["stopped"]);
@@ -103,6 +129,8 @@ test("a saved Stop survives unknown and held writers and ends only the interrupt
         expect((await records.stopsOf(THREAD)).get(conversation)?.has(run) ?? false).toBe(state !== "owned" && state !== "again");
       } finally { await held.letGo(); }
     } finally {
+      observed.close();
+      expect(observed.writer.current()).toBeUndefined();
       await seats.close(true);
       await records.close();
     }

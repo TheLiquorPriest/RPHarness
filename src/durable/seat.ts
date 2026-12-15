@@ -509,7 +509,7 @@ function isMessage(message: Message): message is Message {
 type Begin = ({ from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] }) & { resumedTalk?: (previousRun: string) => void };
 
 /** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
-export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
+export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy"> & { inspect?: true };
 
 /**
  * The one place a seat's database is opened: the file through Pi's SQLite adapter, prepared as the
@@ -521,6 +521,7 @@ export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "s
  */
 export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: NodeSqliteDatabase; storage: Storage }> {
   const readOnly = options.readOnly === true;
+  if (options.inspect && !readOnly) throw new Error("unavailable");
   const opened = openSeatDatabase(options.file, {
     synchronous: options.synchronous ?? "normal",
     ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
@@ -530,7 +531,14 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: No
   });
   let behind: number | undefined;
   try {
-    if (options.ownCopy === true) {
+    if (options.inspect) {
+      // Pi checks its schema on open. An inspection must never initialize
+      // missing metadata, run a migration or trigger a user write.
+      if (await schemaVersion(opened) !== CURRENT_SQLITE_SCHEMA_VERSION ||
+          !await opened.get("SELECT 1 FROM pragma_table_info('durable_schema') WHERE name = 'singleton' AND type = 'INTEGER' AND pk = 1") ||
+          await opened.get("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'durable_schema' COLLATE NOCASE LIMIT 1"))
+        throw new Error("unavailable");
+    } else if (options.ownCopy === true) {
       const version = await schemaVersion(opened);
       behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
     } else behind = await keepBeforeMigration(opened, options.file, readOnly);
@@ -543,7 +551,10 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: No
     throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
   });
   // A reader changes nothing past the storage's own check of its schema.
-  if (readOnly) await opened.exec("PRAGMA query_only = 1");
+  if (readOnly) {
+    try { await opened.exec("PRAGMA query_only = 1"); }
+    catch (error) { await storage.close(BACKGROUND_CONTEXT); throw error; }
+  }
   return { db: opened, storage };
 }
 
@@ -704,6 +715,11 @@ export class Seat {
   /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
   readonly #turnDead: DeadRun[] = [];
   readonly #storage: Storage;
+  async pendingRecovery(request: import("./inventory").Inspection) {
+    const { inspectPending } = await import("./inventory");
+    if (this.closing || this.#readOnly) throw new Error("unavailable");
+    return inspectPending(this.#storage, request);
+  }
   #closing = false;
   /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
   readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();

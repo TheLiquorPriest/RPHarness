@@ -7,7 +7,7 @@ import { common } from "../../src/evidence/operations";
 import { createStockEvidence, stockRunner, type EvidenceProducer } from "../../src/harness/stock-evidence";
 import { workTools, type Handle, type WorkToolDeps } from "../../src/tools/work";
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectRequest, requestLaid } from "../../src/durable/context";
@@ -20,7 +20,7 @@ import { requestHooks, type RequestPlan } from "../../src/evidence/request";
 import { readerInput } from "../../src/evidence/reader";
 import type { FenceDecision } from "../../src/contract/contracts";
 import { recoverTool, toolAdmission } from "../../src/evidence/tools";
-import { digest, key, type EvidenceHost } from "../../src/evidence/storage";
+import { digest, effect, key, type EvidenceHost } from "../../src/evidence/storage";
 import type { Basis, EffectIntent, Ref, TrustedChatScope } from "../../src/contract/evidence";
 import type { WorkEvent } from "../../src/contract/work";
 import type { LoopTool } from "../../src/loop/types";
@@ -29,7 +29,8 @@ import { createFacts, rightState } from "../../src/files";
 import { TurnGate } from "../../src/harness/gate";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { createHarness } from "../../src/harness";
-import { stage } from "../harness/support";
+import { CHAT, stage, USER as reader } from "../harness/support";
+import { observeWriter, type WriterHold } from "../../src/index";
 import { RunTrace } from "../../src/loop/trace";
 import { Registry } from "../../src/tools/registry";
 import { rig as modelRig, anthropicStream, anthropicTurn, eventStream, USER } from "../model/support";
@@ -816,6 +817,110 @@ test("required parts need the exact immutable field, alternative, role, source a
   } finally { await rig.close(); }
 });
 
+test("a held writer pages Pi decisions under the original grant without returning delivery events", async () => {
+  const s = await stage({ durable: true, answers: [] });
+  const port = s.host.durable!;
+  const old = { ...actor, user: reader, chat: CHAT };
+  const current = { ...old, generation: "g2" };
+  const signal = new AbortController().signal;
+  const file = await port.file(old);
+  const open = () => Seat.open({ file, chat: CHAT, restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined });
+  const seat = await open();
+  try {
+    const { service } = fixture(seat);
+    await service.commit(old, async w => {
+      const { receipt } = await w.reserve(intent, source);
+      await w.finish(intent, receipt.seq, outcome);
+      for (const [op, index] of [["z", 0], ["a", 11], ["a", 2]] as const)
+        await w.reserve({ ...intent, op, index }, source);
+    });
+    await service.commit(current, w => w.reserve({ ...intent, op: "next" }, source));
+    await expect(service.commit(old, async w => {
+      await w.reserve({ ...intent, op: "rollback" }, source);
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
+    await seat.close();
+    const before = await readFile(file);
+    const { dev, ino } = await stat(file, { bigint: true });
+    const enrollment = { scope: current, chat: CHAT, session: old.session, file: { dev, ino },
+      writer: "primary", store: "local", history: [old.generation], barred: true };
+    const hold: WriterHold = { current: () => enrollment, original: op => op === "next" ? current : old };
+    const bind = (overrides: Partial<typeof enrollment>) => observeWriter(port,
+      { ...hold, current: () => ({ ...enrollment, ...overrides }) }, signal);
+    await expect(bind({ scope: { ...current, user: "other" } })).rejects.toThrow();
+    await expect(bind({ file: { dev, ino: ino + 1n } })).rejects.toThrow();
+    await expect(bind({ history: ["g2"] })).rejects.toThrow();
+    await expect(bind({ barred: false })).rejects.toThrow();
+    await expect(observeWriter({ ...port, readOnly: true }, hold, signal)).rejects.toThrow();
+    for (const invalid of [{ store: "other" }, { history: [] }]) {
+      const unknown = await bind(invalid);
+      await expect(unknown.pending("g2", undefined, 1, 65536, signal)).rejects.toThrow();
+      unknown.close();
+    }
+    const held = await observeWriter(port, hold, signal);
+    const page = (after?: { op: string; index: number }) => held.pending("g1", after, 2, 65536, signal);
+    expect(held.writer.current()).toEqual({ user: reader, chat: CHAT, session: old.session,
+      writer: "primary", store: "local", generation: "g2" });
+    const first = await page();
+    expect(first).toEqual({ items: [{ op: "a", index: 2 }, { op: "a", index: 11 }], done: false });
+    await expect(page({ op: "z", index: 0 })).rejects.toThrow();
+    expect(await page(first.items.at(-1))).toEqual({ items: [{ op: "z", index: 0 }], done: true });
+    await expect(page(first.items.at(-1))).rejects.toThrow();
+    expect(await held.pending("g2", undefined, 1, 65536, signal)).toEqual({ items: [{ op: "next", index: 0 }], done: true });
+    await expect(held.pending("g0", undefined, 1, 65536, signal)).rejects.toThrow();
+    await expect(held.pending("g1", undefined, 1, 64, signal)).rejects.toThrow();
+    const cancel = new AbortController();
+    const reading = held.pending("g1", undefined, 1, 65536, cancel.signal);
+    setImmediate(() => cancel.abort());
+    await expect(reading).rejects.toThrow();
+    expect(await readFile(file)).toEqual(before);
+    const revoking = await bind({});
+    const interrupted = revoking.pending("g1", undefined, 1, 65536, signal);
+    setImmediate(revoking.close);
+    await expect(interrupted).rejects.toThrow();
+    expect(revoking.writer.current()).toBeUndefined();
+    enrollment.barred = false;
+    await expect(page()).rejects.toThrow();
+    expect(held.writer.current()?.writer).toBe("primary");
+    enrollment.barred = true;
+    const replacing = page();
+    setImmediate(() => { enrollment.writer = "replacement"; });
+    await expect(replacing).rejects.toThrow();
+    enrollment.writer = "primary";
+    expect(held.writer.current()).toBeUndefined();
+    held.close();
+    const broken = await open();
+    try {
+      await broken.harness.commit(async tx => {
+        (await tx.doc(effect, key("damaged"), null)).value = "{";
+      }, broken.own);
+    } finally { await broken.close(); }
+    const incomplete = await bind({});
+    // Even the first page needs the tail of Pi's id-ordered scan.
+    await expect(incomplete.pending("g1", undefined, 1, 65536, signal)).rejects.toThrow();
+    incomplete.close();
+    const stale = await bind({});
+    await rename(file, file + ".old");
+    await writeFile(file, "");
+    expect(stale.writer.current()).toBeUndefined();
+    stale.close();
+    const replacement = await stat(file, { bigint: true });
+    await expect(bind({ file: { dev: replacement.dev, ino: replacement.ino } })).rejects.toThrow();
+    expect((await stat(file)).size).toBe(0);
+    const earlier = await port.earlier(old);
+    const prior = await Seat.open({ file: earlier, chat: CHAT, restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined });
+    try { await fixture(prior).service.commit(old, w => w.reserve(intent, source)); }
+    finally { await prior.close(); }
+    const stamp = await stat(earlier, { bigint: true });
+    const historic = await observeWriter(port, { ...hold, current: () => ({ ...enrollment, earlier: true,
+      file: { dev: stamp.dev, ino: stamp.ino } }) }, signal);
+    expect(await historic.pending("g1", undefined, 1, 65536, signal)).toEqual({
+      items: [{ op: intent.op, index: 0 }], done: true,
+    });
+    historic.close();
+  } finally { await seat.close(); await s.close(); }
+});
+
 test("SQLite recovery can find a chatless reservation by its Pi task and cancel before dispatch after rights change", async () => {
   const dir = await mkdtemp(join(tmpdir(), "evidence-"));
   const open = () => Seat.open({ file: join(dir, "fixture.db"), restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined });
@@ -832,6 +937,22 @@ test("SQLite recovery can find a chatless reservation by its Pi task and cancel 
       targets: [{ action: "change", target: source, bindingRev: "p" }],
     }));
     await seat.close();
+    const file = join(dir, "fixture.db");
+    const { dev, ino } = await stat(file, { bigint: true });
+    const signal = new AbortController().signal;
+    const held = await observeWriter({
+      async file(owner) {
+        if (owner.user !== s.user || !("session" in owner) || owner.session !== s.session) throw new Error();
+        return file;
+      },
+      async earlier() { throw new Error(); }, async earlierSessions() { throw new Error(); },
+    }, {
+      current: () => ({ scope: s, chat: undefined, session: s.session, file: { dev, ino }, history: [],
+        store: "local", writer: "writer", barred: true }),
+      original: (op, n) => op === intent.op && n === 0 ? s : undefined,
+    }, signal);
+    const pending = () => held.pending(s.generation, undefined, 1, 65536, signal);
+    expect(await pending()).toEqual({ items: [{ op: intent.op, index: 0 }], done: true });
     seat = await open();
     const { service, host } = fixture(seat);
     host.allows = (_, access) => access.action === "recover";
@@ -847,6 +968,9 @@ test("SQLite recovery can find a chatless reservation by its Pi task and cancel 
     const prior = await service.commit(s, w => w.reserve(intent));
     expect(prior.receipt.state).toBe("refused");
     await expect(service.commit(s, w => w.finish(intent, prior.receipt.seq, outcome))).rejects.toThrow("conflict");
+    await seat.close();
+    expect(await pending()).toEqual({ items: [], done: true });
+    held.close();
   } finally {
     await seat.close();
     await rm(dir, { recursive: true, force: true });

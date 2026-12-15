@@ -9,6 +9,7 @@ import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
+import { stockSpeech } from "../harness/stock-speech";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
@@ -671,6 +672,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     stretches: ownShared.stretches,
   };
   const teamDeps: TeamDeps = {
+    speech: stockSpeech(core.hub),
     evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
     env,
     ...(core.watches !== undefined ? { watches: core.watches } : {}),

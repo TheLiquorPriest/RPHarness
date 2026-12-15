@@ -386,7 +386,7 @@ export class Seats {
    * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
    * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { speech?: Pick<SeatOptions, "late" | "reverse" | "peers">; activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
     this.activity = port?.readOnly ? undefined : means.activity;
     this.#pictures = means.pictures;
     this.#refused = means.refused;
@@ -397,6 +397,7 @@ export class Seats {
     this.latest = settings;
     this.#open = async options => {
       try {
+        if (means.speech) options = { ...options, late: means.speech.late, reverse: means.speech.reverse, peers: means.speech.peers };
         if (!this.#guarded) return await open(options);
         const claims = new Map<number, () => boolean>();
         const recovery = options.recovery;

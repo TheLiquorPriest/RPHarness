@@ -19,6 +19,7 @@ import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { participating } from "./authority";
 import { createStockEvidence } from "./stock-evidence";
+import { mountStockSpeech } from "./stock-speech";
 import { stockProducer } from "./stock-producer";
 import { mountStockWork } from "./stock-work-mount";
 import { stockArtifacts } from "./stock-artifacts";
@@ -262,7 +263,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     seats: () => seats,
     settings: async user => (await cachedDurableSettings({ user })).durable as unknown as SeatSettings,
   });
+  const speech = mountStockSpeech(env, hub, () => seats, () => evidence, () => closing);
   const seats: Seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, assignments?.open, {
+    speech: speech?.speech,
     activity: storageReads?.activity,
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
@@ -556,7 +559,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const producers = paired ? stockProducer(env, () => closing) : undefined;
+  const producers = paired ? stockProducer(env, () => closing, speech?.destination) : undefined;
   const evidence = producers && storageReads ? createStockEvidence({
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,

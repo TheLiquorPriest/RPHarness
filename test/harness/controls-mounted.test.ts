@@ -1,10 +1,15 @@
 // Independent owner observations over the public factory and real Pi writer.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { LEAD_FILE } from "../lead-file";
+import type { ProducerPort } from "../../src/contract/producer";
+import type { SpeechProducer } from "../../src/harness/stock-speech";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import { expect, test } from "bun:test";
+import { expect, test, spyOn, onTestFinished } from "bun:test";
 import type {
   AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
   OwnerScope, PageRequest, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
 import { beginControls, createLiveHub, endControls, runnerControls, stockControls } from "../../src/harness/stock-controls";
 import { RunTrace } from "../../src/loop/trace";
@@ -21,8 +26,11 @@ import { request, stage } from "./support";
 const invalid = async (): Promise<never> => { throw new Error("unexpected"); };
 const reply: Answer = { pieces: [{ text: "<reply>7</reply>" }] };
 
-async function mounted(answers: Answer[], enabled = true) {
-  const s = await stage({ answers: [], durable: true, config: "calls:\n  retryWaitSeconds: 60\n" });
+async function mounted(answers: Answer[], enabled = true, speech = false) {
+  const job = answers.length > 0;
+  const s = await stage({ answers: [], durable: true,
+    ...(speech && { shipped: { ".agents/lead.md": LEAD_FILE.replace("tools: [", 'speaks: ["@player"]\ntools: [say, ') } }),
+    config: "calls:\n  retryWaitSeconds: 60\n" });
   await s.harness.close();
   const req = request("round", { lead: "lead" });
   const { user, chat } = req.scope;
@@ -31,7 +39,7 @@ async function mounted(answers: Answer[], enabled = true) {
   const ref = { space: "harbour", kind: "grant", id: "local", rev: "r1", digest: "first" };
   const scope: TrustedRunScope = {
     user, chat, session, turn, host: s.env.id, principal: "reader", generation: "one", grant: ref,
-    path: { space: ref.space, branch: "main", epoch: "epoch" },
+    path: { space: ref.space, branch: "main", epoch: "epoch", ...(job && { attempt: "first" }) },
   };
   const envTrace: StockTraceRecord[] = [];
   const first = scriptedModel(answers, { clock: s.clock, id: "one", provider: "primary" });
@@ -44,6 +52,44 @@ async function mounted(answers: Answer[], enabled = true) {
     member: undefined as LiveSelection | undefined, use: undefined as AuthorityUse | undefined, lost: false,
     before: undefined as (() => Promise<void>) | undefined,
   };
+  const opened = Promise.withResolvers<Seat>();
+  let conversation: string | undefined;
+  if (job) {
+    const open = Seat.open.bind(Seat);
+    const observer = spyOn(Seat, "open").mockImplementation(options => open({ ...options, onAgentConversation(info) {
+      if (info.scope.session === session) conversation = String(info.conversation);
+      options.onAgentConversation?.(info);
+    } }).then(seat => { opened.resolve(seat); return seat; }));
+    onTestFinished(() => { observer.mockRestore(); });
+  }
+  const basis = { scope: scope.path, sources: [], contracts: [], reads: [] };
+  const destination = { ...ref, kind: "player", id: "asked" };
+  const record = { kind: "evidence", action: "record", target: ref } as const;
+  const work = (m: LiveSelection) => ({ assignment: "task", attempt: scope.path.attempt!, session, job: m.job,
+    conversation, run: m.run });
+  const context = new AsyncLocalStorage<AuthorityUse>();
+  const admitted = new Set<string>();
+  const producer: ProducerPort & { speech: SpeechProducer } = {
+    capture: () => run => context.run(record, run),
+    record: () => ({ session, role: "job", parts: [], withdrawn: [] }),
+    async authorize(call) {
+      if (call.name === "todo" && !speech) return { approvals: [], units: [] };
+      if (!speech || call.name !== "say" || call.from !== "rph") return;
+      admitted.add(call.op);
+      return { approvals: [], units: [{ kind: "say", action: "say", target: destination, resolved: call.args }] };
+    },
+    recover: (op, index, run) => context.run({ kind: "recover", op, index }, run),
+    refused: async () => false,
+    speech: {
+      select({ run, agent, call, op }) {
+        const member = state.member;
+        if (!member || member.run !== run || member.agent.id !== agent || call !== "question" || !admitted.has(op)) return;
+        return { scope, member, scan: 50, what: "job", root: session, store: "book", checkpoint: "cut", work: work(member),
+          basis, record: ref, destination, current: () => member === state.member && !state.lost,
+          approve: material => material.target === "@player" && material.content === digest("Q") && !material.attachments.length };
+      },
+    },
+  };
   const lease = (use: AuthorityUse, producer = false): AuthorityLease => {
     const at = state.active;
     const generation = state.generation;
@@ -52,14 +98,15 @@ async function mounted(answers: Answer[], enabled = true) {
     state.leases++;
     return {
       scope: use.kind === "command" ? owner(use.op) : scope,
-      root: session, store: "book", actor: "worker", checkpoint: "cut", agent: member?.agent, run: member?.run,
-      origin: { root: ref }, basis: { scope: scope.path, sources: [], contracts: [], reads: [] }, use,
+      root: session, store: "book", actor: job && member ? member.agent.id : "worker", checkpoint: "cut", agent: member?.agent, run: member?.run,
+      origin: job && member ? work(member) : { root: ref }, basis, use,
       cursorKey: new Uint8Array(32).fill(8),
-      limits: { rows: 10, bytes: 8192, scan: 50, preview: 10, chunk: 64, nodes: 64, depth: 5, documentBytes: 8192,
+      limits: { rows: 10, bytes: job ? 65536 : 8192, scan: 50, preview: 10, chunk: 64, nodes: 64, depth: 5, documentBytes: 8192,
         pieces: 10, observers: 10, graph: 5, inputBytes: 8192, minCheckMs: 1, maxCheckMs: 10, retryMs: 5 },
       current: () => !released && !at.signal.aborted && generation === state.generation && (producer || state.allowed),
       release() { expect(released).toBe(false); released = true; state.leases--; },
-      held: () => false, confirmed: () => false,
+      held: () => false, confirmed: (intent, receipt) => speech && admitted.has(intent.op) && receipt.op === intent.op &&
+        receipt.state === "committed" && digest(receipt.destinationRef) === digest(destination),
     };
   };
   const owner = (op: string): OwnerScope & TrustedRunScope => ({ ...scope, intent: { ...ref, kind: "intent", id: op } });
@@ -69,7 +116,12 @@ async function mounted(answers: Answer[], enabled = true) {
     ...s.env,
     authority: {
       inventory: () => "ready",
-      async acquire() { if (state.use && state.allowed) return lease(state.use); },
+      ...(job && { producer }),
+      async acquire() {
+        const active = context.getStore();
+        if (active) return lease(active, true);
+        if (state.use && state.allowed) return lease(state.use);
+      },
       seat: () => ({ check: () => "owned", interrupted: () => false }),
     },
     owner: {
@@ -101,7 +153,7 @@ async function mounted(answers: Answer[], enabled = true) {
     trace: { event: r => s.trace.event(r), delta: d => s.trace.delta(d), flush: () => s.trace.flush(),
       record: r => envTrace.push(r), stream() {} },
     approvals: { permission: async () => "auto", asked: invalid, settled: invalid },
-    evidence: { validate: async () => ({ status: "current" }), publish: invalid, resolve: invalid },
+    evidence: { validate: async () => ({ status: "current" }), publish: invalid, resolve: job ? async () => ({ status: "resolved", sources: [] }) : invalid },
     work: { authorize: invalid, resolveRecipient: invalid, checkBasis: invalid, record: invalid },
     contracts: { connect() {}, registry: invalid, prepare: invalid, decision: invalid, finish: invalid },
   };
@@ -123,19 +175,19 @@ async function mounted(answers: Answer[], enabled = true) {
     await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "cancelled", "interrupted"].includes(r.event.job.state));
     return h.jobs!.get(user, job.id);
   }
-  function press(op: string, variant: LiveCommand, attempt?: string) {
+  function press(op: string, variant: LiveCommand, attempt = scope.path.attempt, rev = ref.rev, other = h) {
     const member = state.member!;
     const kind = variant.kind === "answer" ? "player" : "agent" in variant ? "agent" : "turn" in variant ? "turn" : "target" in variant ? "job" : "key" in variant ? "session" : "run";
     const id = variant.kind === "answer" ? variant.question : "agent" in variant ? variant.agent : "turn" in variant ? variant.turn! : "key" in variant ? variant.key : member.run;
-    const control: Control = { op, run: member.run, epoch: scope.path.epoch, expectedRev: ref.rev, sessionIncarnation: member.incarnation,
+    const control: Control = { op, run: member.run, epoch: scope.path.epoch, expectedRev: rev, sessionIncarnation: member.incarnation,
       ...(attempt && { attempt }) };
     approvals.set(op, candidateOf(owner(op), control, variant).argsDigest);
-    const use: AuthorityUse = { kind: "command", action: variant.kind, op, target: { ...ref, kind, id } };
+    const use: AuthorityUse = { kind: "command", action: variant.kind, op, target: { ...ref, kind, id, rev } };
     state.use = use;
-    state.observed = { run: member.run, turn, epoch: scope.path.epoch, rev: ref.rev, generation: scope.generation,
+    state.observed = { run: member.run, turn, epoch: scope.path.epoch, rev, generation: scope.generation,
       sessionIncarnation: member.incarnation, members: [member], target: id, ...(attempt && { attempt }) };
     return {
-      send: () => h.live.command!(owner(op), control, variant),
+      send: () => other.live.command!(owner(op), control, variant),
       read: (other = h) => { state.use = use; return other.live.receipt!(owner(op), op); },
       control, owner: owner(op),
     };
@@ -146,7 +198,7 @@ async function mounted(answers: Answer[], enabled = true) {
       digest: digest(["waits", branch, scope.generation, null, null]) } };
     return h.live.waitRecords!(scope, { signal });
   }
-  return { s, h, env, state, start, press, open, waits, envTrace, first, second, scope };
+  return { s, h, env, state, start, press, open, opened, waits, envTrace, first, second, scope };
 }
 
 test("a mounted owner's exact retry uses the newly approved stream once and the receipt survives reopen", async () => {
@@ -268,7 +320,7 @@ test("changed grants, wrong actors and retained commands cannot address a newer 
     const { run, agent } = state.member!;
     const observe = state.read!;
     const attempt = await observe();
-    const stale = x.press("stale", { kind: "retry", run, agent: agent.id }, attempt + "x");
+    const stale = x.press("stale", { kind: "retry", run, agent: agent.id }, digest(["stale", attempt]));
     expect((await stale.send()).receipt.reason).toBe("stale");
     const other = x.press("other", { kind: "retry", run, agent: "other" }, attempt);
     expect((await other.send()).receipt.reason).toBe("forbidden");
@@ -491,4 +543,76 @@ test("loss after a committed press returns uncertain and permits only the origin
     expect(state.leases).toBe(0);
     expect(await h.live.receipt!(press.owner, press.control.op)).toBeUndefined();
   } finally { held.open(); await x.h.close(); }
+});
+
+test("the stock job speaker commits the approved player delivery on the enrolled seat", async () => {
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q" } }] }, reply], true, true);
+  try {
+    const job = await x.start();
+    expect(x.s.trace.of("spoke").map(t => t.event)).toEqual([{ kind: "spoke", callId: "question", text: "Q",
+      to: "@player", urgent: false, wake: false, wait: false }]);
+    expect(x.s.trace.of("tool_ended")).toMatchObject([{ event: { clean: true } }]);
+    expect(job?.state).toBe("done");
+  } finally { await x.h.close(); }
+});
+
+for (const disposition of ["reopen", "cancel", "lost-reply"] as const)
+test(`the stock job speaker settles the original player question on ${disposition}`, async () => {
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q", wait: true } }] }, reply], true, true);
+  const { h, s, state, scope } = x;
+  let reopened: typeof h | undefined;
+  try {
+    const done = x.start();
+    await Promise.race([s.trace.seen(r => r.event.kind === "spoke"), done.then(job => { throw Error(JSON.stringify(job)); })]);
+    const seat = await x.opened.promise;
+    const [wait] = (await x.waits()).items;
+    expect(wait).toMatchObject({ reason: { on: "player", call: "question" }, work: { assignment: "task" } });
+    const asleep = Promise.withResolvers<void>();
+    const parked = (graph: import("@earendil-works/pi-durable").TaskGraph) => {
+      if (Object.values(graph.tasks).some(t => t.kind === "pi.tool" &&
+        t.state.status === "sleeping" && t.state.signals?.some(signal => signal.key === wait!.id))) asleep.resolve();
+    };
+    const observe = await seat.harness.observeTaskGraph({
+      advance(value) { if (value.kind === "value") parked(value.value); },
+      end() {},
+    }, seat.own);
+    parked(observe.value);
+    try { await Promise.race([asleep.promise, done.then(() => { throw Error("ended"); })]); }
+    finally { observe.detach(); }
+    const { agent, run } = state.member!;
+    const command = { kind: "answer", run, agent: agent.id, call: "question", question: wait!.id, text: "" } as const;
+    if (disposition === "cancel") {
+      await h.jobs!.cancel(scope.user, run);
+      await done;
+      expect((await x.waits()).items[0]?.ended).toBeDefined();
+      expect((await x.press("late", command, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("refused");
+      return;
+    }
+    await h.close();
+    reopened = x.open();
+    const press = (op: string) => x.press(op, command, scope.path.attempt, wait!.rev, reopened);
+    state.lost = true;
+    expect((await press("lost").send()).receipt.state).toBe("refused");
+    state.lost = false;
+    const replaced = press("replaced");
+    state.observed!.members = [{ ...state.member!, incarnation: "second" }];
+    expect((await replaced.send()).receipt.state).toBe("refused");
+    const original = press("original");
+    if (disposition === "lost-reply") {
+      const authorize = x.env.owner!.authorize;
+      let reads = 0;
+      x.env.owner!.authorize = async (candidate, phase) => {
+        const ok = await authorize(candidate, phase);
+        if (phase === "admission" && ++reads === 2) state.allowed = false;
+        return ok;
+      };
+      expect((await original.send()).receipt.state).toBe("uncertain");
+      expect(await original.read(reopened)).toBeUndefined();
+      state.allowed = true;
+      expect((await original.read(reopened))?.state).toBe("effective");
+    } else expect((await original.send()).receipt.state).toBe("effective");
+    expect((await original.send()).receipt.state).toBe("effective");
+    expect((await press("duplicate").send()).receipt.state).toBe("refused");
+    expect(s.trace.of("spoke")).toHaveLength(1);
+  } finally { await h.close(); await reopened?.close(); }
 });

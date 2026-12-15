@@ -13,6 +13,7 @@ import { admitSayTargets, registerSayTargets, PLAYER_SIGNAL, type PlayerCaller, 
 import { loadGuidance } from "../../src/files";
 import { PlaceLine } from "../../src/loop/line";
 import type { LoopToolCtx } from "../../src/loop/types";
+import { digest } from "../../src/harness/controls/identity";
 import { createSpeech, type SpeechProof } from "../../src/agents/player";
 import { SAID_REPORTER, SAID_UPDATE } from "../../src/durable/said";
 import type { Receipt } from "../../src/contract";
@@ -343,18 +344,19 @@ for (const mode of ["reopened", "listen", "revoked"] as const) test(`a reverse w
   const grant = { sender: true, receiver: true, revision: "m1" };
   const speech = createSpeech({
     actor: async ctx => ({
-      seat: seat!, run: ctx.run, agent: ctx.agent, what: "turn", current: () => true, checkpoint: ctx.agent.id,
+      seat: seat!, run: ctx.run, agent: ctx.agent, what: "turn", current: () => true, scan: 32, checkpoint: ctx.agent.id,
       scope: { ...ctx.scope, chat: "lighthouse", host: "fixture", principal: "speaker", generation: "g",
         path: { space: "s", branch: "b", epoch: "e", turn: ctx.scope.turn },
         grant: { space: "s", kind: "speak", id: "a", rev: "1", digest: "d" } },
     }),
     check: async (_tx, proof) => () => (proof.agent.key === "gm" ? grant.receiver : grant.sender) &&
-      (proof.listening || proof.membershipRev === grant.revision),
+      (proof.listening || proof.membershipRev === grant.revision) &&
+      (!proof.terminal || proof.terminal.to === "watch" && proof.terminal.content === digest("result")),
     recover: async () => undefined, projected: async () => {}, now: () => 52,
     record: async () => { throw Error("unexpected_player"); },
   });
   const options = { ...(mode === "reopened" ? { file: join(dir, "park.sqlite") } : { memory: true as const }),
-    restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined, late: speech.late, reverse: speech.reverse };
+    restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined, late: speech.late, reverse: speech.reverse, peers: speech.peers };
   seat = await Seat.open(options);
   const receipt: Receipt = { op: "window", index: 0, seq: "2", attempt: "first", state: "committed", changes: [], resultRefs: [], prior: [] };
   const sharedWindows = {
@@ -451,6 +453,7 @@ for (const mode of ["reopened", "listen", "revoked"] as const) test(`a reverse w
       return result;
     };
     const answer = { by: "gm", stretch: "stretch", status: "done" as const, words: "result", producer: { agent: turn.lead, run: turn.run } };
+    expect(await seat.answerDirectParkedSay({ ...answer, words: "substitute" })).toEqual([]);
     expect(await seat.answerDirectParkedSay({ ...answer, stretch: "other" })).toEqual([]);
     expect(await seat.answerDirectParkedSay({ ...answer, producer: { ...answer.producer, run: "other" } })).toEqual([]);
     expect(await seat.answerDirectParkedSay({ ...answer, producer: { ...answer.producer, agent: { ...turn.lead, id: "other" } } })).toEqual([]);

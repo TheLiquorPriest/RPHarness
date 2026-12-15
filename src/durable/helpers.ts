@@ -232,8 +232,26 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
         return finish([task, runtime, phaseContext], renderFailed(input, "failed", "", ""), true);
       }
 
+      // A signal wakes this invocation. Only the original child submission on
+      // this Session proves its outcome. It may have settled before the first
+      // sleep, including on an older seat that did not attach notify.
       const sig = await runtime.readSignal(SubmissionSettled, input.signalKey, phaseContext);
-      if (sig?.kind !== "value") {
+      let saved: SettledSubmissionRecord | undefined;
+      await runtime.commit(async tx => {
+        const child = await tx.conversation(helperConv!);
+        if (child?.owner?.taskId !== task.id || child.owner.conversationId !== input.callerConversation ||
+            task.conversationId !== input.callerConversation) return;
+        const sub = await tx.submissionByRequest(child.id, input.requestId);
+        if (!sub || sub.type === "write" || sub.status === "queued" || sub.status === "placed" ||
+            (sub.notify && (sub.notify.taskId !== task.id || sub.notify.key !== input.signalKey))) return;
+        if (sub.status === "done") {
+          const answer = await tx.entry(sub.answer);
+          if (answer?.conversationId !== child.id || answer.model?.[0]?.role !== "assistant") return;
+        }
+        saved = sub;
+      }, phaseContext);
+      if (saved === undefined) {
+        if (sig?.kind === "value") throw new Error("helper-submission");
         await runtime.commit(
           () => ({
             status: "sleeping",
@@ -247,7 +265,7 @@ export const HELPER_REPORTER = defineTask<HelperReporterInput, HelperReporterSta
 
       const upd = await runtime.readSignal(SAID_UPDATE, input.signalKey, phaseContext);
       const updateStatus = upd?.kind === "value" && upd.value.action === "status" ? { status: upd.value.status, words: upd.value.words } : undefined;
-      const { text, stopped } = await formatHelperOutcome(input, helperConv, sig.value, updateStatus, runtime, phaseContext);
+      const { text, stopped } = await formatHelperOutcome(input, helperConv, saved, updateStatus, runtime, phaseContext);
       await finish([task, runtime, phaseContext], text, stopped);
     },
   },

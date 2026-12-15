@@ -222,6 +222,18 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     await seat.give(conversation, { role: "user", content: "two", timestamp: 100 }, seat.own);
     await finish();
     expect((await talks.page(scope, {})).items.map(row => row.excerpt)).toEqual(["one", "two"]);
+    // A read-only broker must not borrow a mutable Seat or close the writer.
+    const observer = new Seats({ ...host.durable!, readOnly: true }, host.log, DEFAULT_SETTINGS.durable);
+    try {
+      await expect(observer.hold(owner, observer.latest)).rejects.toBeDefined();
+      expect(observer.size).toBe(0);
+    } finally { await observer.close(true); }
+    // An independent grant can use the authenticated writer's existing hold for a bounded snapshot.
+    const reader = traceReads({ ...read, hold: async () => (await seats.holdIfOpen(owner))!,
+      allowed: (s, current, access) => s.principal === "observer" && current === seat && access === "summary" });
+    const observed = { ...target, scope: { ...scope, principal: "observer" } };
+    expect((await reader.tracePage(observed, { limit: 1 })).items[0]?.seq).toBe(1);
+    expect((await reader.tracePage(observed, { fields: "all" })).unavailable).toBe("forbidden");
     expect((await watches.streamRange(target, "a", 1, 1, "text", 0, 11)).missing).toEqual([{ from: 0, to: 6 }]);
     await seat.harness.commit(async tx => {
       await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);

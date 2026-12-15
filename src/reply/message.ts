@@ -16,7 +16,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ReplySink } from "../contract";
 import type { ChannelMarks, TextChannel } from "../loop/channel";
-import { HELD_WHOLE, Release, type ReleaseCheck } from "./release";
+import { beforeOutput, HELD_WHOLE, Release, type ReleaseCheck } from "./release";
 import { lastSentences } from "./sentences";
 
 export interface MessageReplyOptions {
@@ -61,7 +61,7 @@ export class MessageReply implements TextChannel {
 
   constructor(options: MessageReplyOptions) {
     this.#o = options;
-    this.#release = new Release((text) => options.sink.content(text), options.beforeRelease !== undefined ? HELD_WHOLE : options.heldSentences, () => this.#claim());
+    this.#release = new Release((text) => { if (!options.beforeRelease?.place) options.sink.content(text); }, options.beforeRelease !== undefined ? HELD_WHOLE : options.heldSentences, () => this.#claim());
   }
 
   /** Whether the reply was released. */
@@ -111,6 +111,7 @@ export class MessageReply implements TextChannel {
   }
 
   goOn(shown: string): void {
+    if (shown && this.#o.beforeRelease?.place) throw new Error("unavailable");
     // Shown whole, a reply is sent only at its message's end: nothing of an earlier one was shown to go on from.
     if (shown === "" || !this.#o.stream || !this.#claim()) return;
     this.#release.goOnFrom(shown);
@@ -157,9 +158,7 @@ export class MessageReply implements TextChannel {
     this.#state = "checking";
     const at = ++this.#checks;
     hooks.waits();
-    this.#checking = hooks
-      .check(this.#release.held)
-      .catch(() => undefined)
+    this.#checking = beforeOutput(hooks, this.#release.held, () => at === this.#checks && this.#state === "checking")
       .then((reason) => {
         if (at !== this.#checks || this.#state !== "checking") return;
         if (reason === undefined) {

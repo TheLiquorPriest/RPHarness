@@ -60,7 +60,7 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
     return actual;
   };
   const old: WindowRun["legacy"] = async (s, name) => {
-    check(s.chat && "session" in s, "forbidden");
+    check(s.chat && "session" in s && name !== "reply" && !name.startsWith("reply/"), "forbidden");
     return legacy(s as TrustedChatScope, name);
   };
   function bound(binding: Binding, hold?: WindowOptions["hold"], signal?: AbortSignal, seated?: Seat) {
@@ -225,7 +225,7 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
       return { state: "effective", value: "window" };
     };
   }
-  return { ...pages, hooks, run, process: new ProcessWindows(run), tell,
+  return { ...pages, hooks, bound, run, process: new ProcessWindows(run), tell,
     async read(where: Scope, name: string) {
       try {
         const s = resolve(where);

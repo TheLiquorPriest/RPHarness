@@ -23,7 +23,9 @@ An optional first line sets the script's own bounds: `// @options: {"timeout_ms"
 
 Between scripts, `store(key, value)` keeps a JSON value for the later scripts of this conversation, `load(key)` reads it back, and `store(key, undefined)` removes it. It is for small things such as ids and sums.
 
-Finding tools: `ALL_TOOLS` lists every tool a script can call, `await searchTools(query, { limit })` finds tools by what they do, and `await describeTool(name)` gives one tool's declaration with what a call of it resolves to. Your instructions list the tools that give data, each with its declaration.
+Find tools by what you want to do with `return await api({ query: "what you want to do" })`. Add `namespace` to search within one group. Pass tool or group names together to `await api(name, otherName)` to see their declarations. A large group can give an index. Ask for a tool by name to read its full description and the arguments it takes. The group itself cannot be called. Use the tool's declared name in `await tools.<name>(args)`.
+
+`ALL_TOOLS` lists the tools a script can call. `await searchTools(query, { limit })` returns matching tools and `await describeTool(name)` gives a tool's declaration and result type. If a script is interrupted, check what its calls already changed before continuing. A missing answer leaves the change uncertain.
 {{#draws}}
 
 Drawing: `(await models.getAvailableOfType("image"))[0]` is the model the user named for pictures, and `await models.generateImages(model, { input: [{ type: "text", text: "what to draw" }] })` draws with it. The result's `output` holds the pictures as blocks. Show each with `image(block)`, or none of it comes back to you. A drawing is counted and paid for as one you ask for yourself.

@@ -1,5 +1,5 @@
 ---
-description: Every word an agent reads of codemode's answers - the head of a script's result and its layout, a failure and the calls made before it, a cut, a kept picture, a script that cannot go on after a restart, what a script is told when it calls a model, looks for a tool or uses a global wrongly (script_ lines are read by the script's own code, each fill left for the script to fill), what the sandbox says (host_ lines) and what is wrong with a script's options line (source_ lines). A line left out is given empty. {{nl}} is a line break in every line.
+description: Every word an agent reads of codemode's answers - the head of a script's result and its layout, a failure and the calls made before it, a cut, a kept picture, a script that cannot go on after a restart, what a script is told when it calls a model, looks for a tool or uses a global wrongly (script_ lines are read by the script's own code, each fill left for the script to fill), what a tool or namespace lookup returns (api_ lines), what the sandbox says (host_ lines) and what is wrong with a script's options line (source_ lines). A line left out is given empty. {{nl}} is a line break in every line.
 format: lines
 ---
 header: {{#ok}}The script finished{{/ok}}{{^ok}}The script failed{{/ok}} after {{seconds}} seconds.{{nl}}Output:{{nl}}
@@ -16,8 +16,8 @@ full_output: {{nl}}{{nl}}[The whole output is at {{path}}. Read it in parts.]
 full_output_unsaved: {{nl}}{{nl}}[The whole output was not kept. A larger max_output_tokens in the script's first line gives more of it.]
 image_saved: [Picture kept at {{path}} ({{mimeType}}, {{bytes}} bytes)]
 images_not_shown: Pictures drawn and not shown by the script: {{count}}. Show each picture block of a drawing's output with image(block), or it does not come back to you.
-cannot_resume_version: The script was cut by a restart and cannot go on, because code mode has changed since it began ({{was}}, now {{now}}). Run it again if its work is still wanted; the calls it had finished are not undone.
-cannot_resume_sandbox: The script was cut by a restart and cannot go on, because its sandbox has changed since it began ({{was}}, now {{now}}). Run it again if its work is still wanted; the calls it had finished are not undone.
+cannot_resume_version: The script was cut by a restart and cannot go on, because code mode has changed since it began ({{was}}, now {{now}}). Check the results of earlier calls before continuing. Their changes stand. If a call lost its answer, verify whether its change took effect. Leave any uncertain change pending and report it.
+cannot_resume_sandbox: The script was cut by a restart and cannot go on, because its sandbox has changed since it began ({{was}}, now {{now}}). Check the results of earlier calls before continuing. Their changes stand. If a call lost its answer, verify whether its change took effect. Leave any uncertain change pending and report it.
 deadline_passed: The script was cut by a restart, and its time limit passed before it could go on.
 diverged: The script was cut by a restart and took another path when it went on: {{detail}} A script has to do the same thing each time it is run over the same answers.
 diverged_ended_early: it ended after result {{seq}}, where before it had gone on.
@@ -33,6 +33,14 @@ nested_truncated: {{tool}}: {{message}}
 nested_truncated_more: Other calls whose answers were cut: {{count}}.
 tool_failed: {{tool}} failed and gave no reason.
 unknown_global: There is no global named {{name}}.
+api_expects: // Give api() a tool name, a namespace name or an object with a query. A query can also name a namespace and a limit.
+api_search_instead: // No tool or namespace is named "{{name}}". Here is the search for those words.
+api_no_namespace: // There is no namespace named "{{name}}" among your tools.
+api_no_matches: // No tool{{#namespace}} in {{namespace}}{{/namespace}} matched "{{query}}".
+api_matches: // The closest matches for "{{query}}"{{#namespace}} in {{namespace}}{{/namespace}} follow.
+api_namespace_index: // {{name}} contains {{count}} tools.{{#prefix}} Each name below follows tools.{{prefix}} in a call.{{/prefix}} To see declarations use await api({{examples}}). To search within this group use await api({ query: "what you want to do", namespace: "{{name}}" }).
+api_signatures: // For a tool's full declaration, pass its name to await api(name).
+api_instructions: // Read the full instructions with await describeNamespace("{{name}}").
 describe_tool_expects: describeTool() takes a tool's name.
 describe_namespace_expects: describeNamespace() takes a namespace's name.
 search_expects_query: searchTools() takes what to look for, as a string.
@@ -72,7 +80,8 @@ script_member_missing: {{label}}.{{property}} does not exist.
 script_member_close: Did you mean {{names}}?
 script_member_available: There are: {{names}}.
 script_member_check: Look in {{label}} for a member with "{{property}}" in its name.
-script_tools_hint: ALL_TOOLS lists every tool a script can call, and searchTools(query) finds tools by what they do.
+script_tools_hint: Look up the name "{{name}}" with await api("{{name}}"). ALL_TOOLS lists the tools your script can call.
+script_namespace_called: {{label}} names a group of tools. Look up the group with api() and call a tool in it by the name in its declaration.
 script_store_key: {{name}}() takes a key that is a string.
 script_store_not_json: The value given to store({{key}}) cannot be written as JSON.
 script_store_not_json_error: The value given to store({{key}}) cannot be written as JSON: {{error}}

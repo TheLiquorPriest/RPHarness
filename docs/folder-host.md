@@ -64,9 +64,14 @@ A tool with a `command` runs it as you with its arguments as JSON on stdin, once
 answer is the result. From the command line only such tools run (a program that embeds the folder
 host gives the others their handlers).
 
-`host/config.json`: `{ "files": { "findHits": 200, "grepBytes": 1048576, "grepLineChars": 1000, "listDepth": 1, "flushFolders": true, "watchMaxFolders": 10000, "watchPollMs": 2000 }, "search": { "hits": 20, "snippetChars": 80 }, "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 }, "web": { "address": "https://…" } }`;
-each left out keeps the number shown. Three of `files` make the host's disk and are read once, as the
-host is made:
+The limits you omit from `host/config.json` keep the values shown here.
+
+`{ "files": { "findHits": 200, "grepBytes": 1048576, "grepLineChars": 1000, "listDepth": 1, "flushFolders": true, "watchMaxFolders": 10000, "watchPollMs": 2000 }, "search": { "hits": 20, "snippetChars": 80 }, "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 }, "web": { "address": "https://…" } }`
+
+The host reads four `files` keys once when it creates the disk (`flushFolders`, `watchMaxFolders`,
+`watchMode` and `watchPollMs`). A file search reads the current values of `files.findHits`,
+`files.grepBytes`, `files.grepLineChars` and `files.listDepth`. The host also rereads the `search`
+and `tools` limits when it uses them.
 
 - `flushFolders`: whether a folder is flushed after a file is written whole in it, so that the new
   file is still there after a power loss (on by default; off writes faster, and a power loss may then
@@ -74,8 +79,12 @@ host is made:
 - `watchMaxFolders`: the most folders a watch on the agents' files may stand over; a watch over more
   is not set, or stops where its folders grow past it, and its files are read again before each
   request, as without a watch.
-- `watchPollMs`: how often a watch that can only look at the files again and again looks, in
-  milliseconds (a network disk; such a watch is kept only where `files.watchPolling` is on).
+- Set `watchMode` to `"native"` or `"polling"` to choose how Pi watches files. If omitted, the host
+  uses polling on macOS because opening and closing native watches can stall a turn or shutdown.
+  Elsewhere Pi chooses the mode. A host that supplies its own `env` controls its own watches.
+- `watchPollMs` sets the interval between snapshots in milliseconds. To keep a polling watch, set
+  `files.watchPolling` to `true` in the global `config.yml` and leave `files.watch` on. Otherwise RPH
+  stops the polling watch and reads the files again before each request.
 
 Every file the host reads or writes goes through Pi's environment (`createFolderHost({ env })`, this
 machine's `machineEnv` when it is left out) and `hostDisk` ([hosts.md](hosts.md), A host's files on

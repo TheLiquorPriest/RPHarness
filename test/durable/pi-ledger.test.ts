@@ -1,5 +1,5 @@
-// The ledger this repository's patch gives Pi Durable 1.8.0 (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`, with
-// the type of `cost.unpriced` in `patches/@earendil-works%2Fpi-ai@1.8.0.patch`): each conversation's `pi.usage` keeps a
+// The ledger this repository's patch gives Pi Durable 1.10.0 (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`, with
+// the type of `cost.unpriced` in `patches/@earendil-works%2Fpi-ai@1.10.0.patch`): each conversation's `pi.usage` keeps a
 // call's spend under the model the attempt was requested on, whatever names its answer gives (an answer, a tool round,
 // a failed try, an overflow and its summary, a piece stored before a restart); counts the calls no price was known
 // for and keeps a provider's own total only while every call summed has one; records a run's stopped attempt as its

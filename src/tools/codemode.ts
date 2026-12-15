@@ -20,7 +20,7 @@
 // Every word is a file's: a line the file does not have is given empty.
 import type { AssistantImages, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierResult, ImageApi, ImageContent, ImageModel, ImagesContext, TextContent } from "@earendil-works/pi-ai";
 import { CodemodeSourceError, type CodemodeHostWords, type CodemodeScriptWord, type CodemodeSourceWords, type CodemodeWords } from "@earendil-works/pi-codemode";
-import { CLASSIFY_TOOL, type CodemodeModels, createCodemodeTool, createModelTools, CODEMODE_TOOL_NAME, type CodemodeToolOptions, GENERATE_IMAGES_TOOL } from "@earendil-works/pi-durable/codemode";
+import { CLASSIFY_TOOL, type CodemodeModels, createCodemodeTool, createModelTools, CODEMODE_TOOL_NAME, type CodemodeToolOptions, GENERATE_IMAGES_TOOL, namespacesOf } from "@earendil-works/pi-durable/codemode";
 import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
 import type { AgentRef, JsonObject, JsonSchema, Switchable, SwitchesPort, SwitchState, ToolContent } from "../contract";
 import { renderToolSignature, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
@@ -211,7 +211,8 @@ const SCRIPT_FILLS: Readonly<Record<CodemodeScriptWord, readonly string[]>> = {
   member_close: ["names"],
   member_available: ["names"],
   member_check: ["label", "property"],
-  tools_hint: [],
+  tools_hint: ["name"],
+  namespace_called: ["label", "member"],
   store_key: ["name"],
   store_not_json: ["key"],
   store_not_json_error: ["key", "error"],
@@ -283,10 +284,19 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
       const part = lines(await guidance.part(CODEMODE_ANSWERS));
       // What its script lists and calls: the agent's own tools a program may call; none the model alone calls, and none the seat holds for another agent.
       const may = ctx.scriptMay;
-      const api = may === undefined ? pi.api : (Object.create(pi.api, { agent: { value: async (...given: Parameters<typeof pi.api.agent>) => {
+      // Pi resolves loose spellings inside the VM and runs beforeTool under the resolved name.
+      // Keep its discovery view to this caller, including extension metadata. No pending calls.
+      const scoped: typeof pi.api.agent = async (...given) => {
         const agent = await pi.api.agent(...given);
-        return { ...agent, callable: agent.callable.filter((tool) => may(tool.name)) };
-      } } }) as typeof pi.api);
+        const callable = agent.callable.filter((tool) => may === undefined || may(tool.name));
+        const namespaces = namespacesOf(agent.extensions);
+        const tools = callable.map((tool) => {
+          const namespace = namespaces.get(tool.name);
+          return namespace === undefined ? tool : { ...tool, namespace: { ...namespace, pending: false } };
+        });
+        return { ...agent, callable, extensions: [{ name: CODEMODE, tools }] };
+      };
+      const api = Object.create(pi.api, { agent: { value: scoped } }) as typeof pi.api;
       const { terms } = deps;
       const options: CodemodeToolOptions = {
         sandbox,

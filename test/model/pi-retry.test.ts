@@ -1,4 +1,4 @@
-// What this repository's patch gives pi-ai 1.8.0 (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`): a caller's own
+// What this repository's patch gives pi-ai 1.10.0 (`patches/@earendil-works%2Fpi-ai@1.10.0.patch`): a caller's own
 // decision and sleep on both of pi-ai's engines of retries (`retryAssistantCall`, for an answer of any kind that says
 // why it stopped, and `retryProviderRequest`), and its list of usage limits no retry helps, exported alone
 // (`isProviderLimitError`). Tested as pi-ai tests them, so that a move of the pin that loses a hunk fails here.
@@ -88,7 +88,7 @@ describe("retryAssistantCall", () => {
 
 describe("isProviderLimitError", () => {
   test("says a usage, quota or plan limit was reached, which isRetryableAssistantError never retries", () => {
-    for (const words of ["429 insufficient_quota: You exceeded your current quota", "Monthly usage limit reached", '{"error":{"code":"1308","message":"limit"}}']) {
+    for (const words of ["429 insufficient_quota: You exceeded your current quota", "Monthly usage limit reached", "Monthly Google AI Ultra allowance reached", "fixture is not available on the Google AI Ultra plan", '{"error":{"code":"1308","message":"limit"}}']) {
       expect(isProviderLimitError(words)).toBe(true);
       expect(isRetryableAssistantError(fauxAssistantMessage([], { stopReason: "error", errorMessage: words }))).toBe(false);
     }

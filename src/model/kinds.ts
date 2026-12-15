@@ -23,6 +23,7 @@ import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messag
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createProvider } from "@earendil-works/pi-ai/models";
+import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { ConnectionAuth, ModelChoice, ProviderOffer } from "../contract";
 
@@ -149,7 +150,7 @@ export function embeddingDefaultsOf(providerId: string): readonly ModelChoice[] 
 }
 
 /** The APIs whose client takes no fetch of its caller's: the AWS SDK's own handler sends Bedrock's calls. */
-const NO_FETCH: Readonly<Record<string, true>> = { "bedrock-converse-stream": true };
+export const NO_FETCH: Readonly<Record<string, true>> = { "bedrock-converse-stream": true };
 
 /** The APIs with a switch for one tool call per answer (call.ts sets it): Anthropic's, OpenAI's three shapes and Mistral's. Google's, Bedrock's and Radius's have none. */
 const SERIAL_SWITCH: Readonly<Record<string, true>> = { "anthropic-messages": true, "openai-completions": true, "openai-responses": true, "azure-openai-responses": true, "openai-codex-responses": true, "mistral-conversations": true };
@@ -240,6 +241,7 @@ let made: { providers: Provider[]; kinds: ProviderKind[] } | undefined;
 /** pi-ai's providers and the kinds made of them, made once for the process: their catalogues are pi-ai's as pinned. */
 function table(): { providers: Provider[]; kinds: ProviderKind[] } {
   if (made !== undefined) return made;
+  setProviderEnvFallback(false);
   const providers = builtinProviders();
   const kinds = providers.flatMap((p) => kindOfProvider(p) ?? []);
   made = { providers, kinds: [...kinds, ...COMPATIBLE] };

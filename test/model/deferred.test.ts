@@ -35,6 +35,8 @@ test("supportsDeferred reads pi-ai's provider directly without a harness provide
   const faux = fauxProvider({ provider: "groq", models: [{ id: "faux-1" }] });
   models.setProvider(faux.provider);
   expect(supportsDeferred(models, groq!)).toBe(true);
+  models.setProvider(fauxProvider({ provider: "amazon-bedrock", models: [{ id: "faux-2" }] }).provider);
+  expect(supportsDeferred(models, kindOf("amazon-bedrock")!)).toBe(false);
 });
 
 test("fauxProvider deferred stream, poll, and cancel flow through connectionProvider and redact poll errors", async () => {

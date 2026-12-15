@@ -4,6 +4,7 @@
 // and embedding model discovery with offline defaults. All network calls are local mocks.
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { builtInProviders } from "../../src/model/kinds";
 import { failed, json, type Rig, rig, USER } from "./support";
 
 const OPENAI_KEY = "sk-proj-harbour-0123456789abcdef";
@@ -24,7 +25,7 @@ afterEach(async () => {
 
 describe("connection lookup by id, name, and default", () => {
   test("models and limits resolve a saved connection by id, exact name, case-insensitive name, 'default', and null", async () => {
-    r = rig({ script: () => json({ data: [{ id: "harbour-local", max_model_len: 32_768 }] }) });
+    r = rig({ script: () => json({ data: [{ id: "harbour-local", max_model_len: 32_768, max_output_tokens: 901 }] }) });
     const saved = await r.layer.api.save(USER, { name: "Harbour Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-local" });
     await r.layer.api.setDefault(USER, saved.id);
 
@@ -34,7 +35,8 @@ describe("connection lookup by id, name, and default", () => {
     const byDefault = await r.layer.api.models(USER, "default");
     const byNull = await r.layer.api.models(USER, null);
 
-    expect(byId).toEqual([{ id: "harbour-local", name: "harbour-local" }]);
+    const reported = { id: "harbour-local", name: "harbour-local", maxReply: 901, maxReplySource: "provider" };
+    expect(byId).toEqual([reported]);
     expect(byName).toEqual(byId);
     expect(byLower).toEqual(byId);
     expect(byDefault).toEqual(byId);
@@ -44,6 +46,9 @@ describe("connection lookup by id, name, and default", () => {
     const limByDefault = await r.layer.api.limits(USER, "default");
     expect(limByName.contextWindow).toEqual({ tokens: 32_768, from: "connection" });
     expect(limByDefault.contextWindow).toEqual({ tokens: 32_768, from: "connection" });
+    await r.layer.api.save(USER, { id: saved.id, name: "Harbour Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-local", limits: { "harbour-local": { maxTokens: 123 } } });
+    const overridden = { ...reported, maxReply: 123, maxReplySource: "override" };
+    expect(await r.layer.api.models(USER, saved.id)).toEqual([overridden]);
   });
 
   test("reports clear errors when no default connection exists or a named connection is missing", async () => {
@@ -159,12 +164,25 @@ describe("built-in providers: Pi catalog + efforts + live /models merge", () => 
     expect(list.length).toBeGreaterThan(1);
   });
 
+  test("Astra keeps its per-provider limits and effort mappings, and Ultra requires an explicit client", () => {
+    const providers = builtInProviders();
+    expect(providers.some((provider) => provider.id === "google-ai-ultra")).toBe(false);
+    const variants = providers.flatMap((provider) => provider.getModels().filter((m) => m.id.includes("gpt-6.3-astra")));
+    expect(variants).toHaveLength(8);
+    for (const model of variants) {
+      expect(model.contextWindow).toBe(["openai", "openai-codex", "azure"].includes(model.provider) ? 272_000 : 1_050_000);
+      expect(model.maxTokens).toBe(128_000);
+      if (model.provider === "vercel-ai-gateway") expect(model.thinkingLevelMap).toEqual({ xhigh: "xhigh" });
+      else expect(model.thinkingLevelMap).toMatchObject({ minimal: model.provider === "openai-codex" ? "low" : null, max: "max" });
+    }
+  });
+
   test("OpenAI and OpenAI Codex sign-in catalogs include gpt-6.3-astra with supported thinking efforts", async () => {
     r = rig();
     for (const provider of ["openai", "openai-codex"] as const) {
       const list = await r.layer.api.models(USER, { provider, auth: "signin" });
       const astra = list.find((m) => m.id === "gpt-6.3-astra");
-      expect(astra).toBeDefined();
+      expect(astra).toMatchObject({ maxReply: 128_000, maxReplySource: "catalog" });
       expect(astra?.name).toBe("GPT-6.3 Astra");
       expect(astra?.efforts).toBeDefined();
       expect(astra?.efforts!.length).toBeGreaterThan(0);
@@ -195,9 +213,10 @@ describe("ModelPreviewAsk and secret-to-place safety", () => {
 
     // Keyless preview fetches models and attaches borrowed Pi efforts where known.
     const preview = await r.layer.api.models(USER, { provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1" });
+    const borrowed = { id: "gpt-4.1", name: "gpt-4.1", efforts: ["off"] as const, maxReply: 32_768, maxReplySource: "catalog" };
     expect(preview).toEqual([
       { id: "served-custom", name: "served-custom" },
-      { id: "gpt-4.1", name: "gpt-4.1", efforts: ["off"] },
+      borrowed,
     ]);
     expect(r.sent).toHaveLength(1);
     expect(r.sent[0]?.headers.authorization).toBeUndefined();

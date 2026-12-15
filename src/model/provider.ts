@@ -26,7 +26,7 @@ import { CONNECTION_CALL, NO_KEY, askOf, callFetch, endWith, failedWith, makeCal
 import type { ProviderKind } from "./kinds";
 import { classifiesOn } from "./classify";
 import { drawsOn } from "./draw";
-import { keyWayOf } from "./kinds";
+import { NO_FETCH, keyWayOf } from "./kinds";
 import { unmadeAuth, unmadeIn, UnmadeCall } from "./unmade";
 import { errorWords, redact } from "./words";
 
@@ -123,7 +123,7 @@ async function callOf(deps: CallDeps, connection: Connection, model: Model<Api>,
 
 /** Whether pi-ai's underlying provider for `kind` supports deferred async responses (`4.111 (a)`). */
 export function supportsDeferred(pi: Pick<MutableModels, "getProvider">, kind: ProviderKind): boolean {
-  return pi.getProvider(kind.id)?.fetchDeferred !== undefined;
+  return !kind.apis.some((api) => Object.hasOwn(NO_FETCH, api)) && pi.getProvider(kind.id)?.fetchDeferred !== undefined;
 }
 
 /** A connection of a kind pi-ai offers, as one of pi-ai's providers (see the head of this file). */

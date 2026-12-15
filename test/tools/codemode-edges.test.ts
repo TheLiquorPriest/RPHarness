@@ -181,7 +181,9 @@ test("a script reaches no file system, socket, timer, module or environment, nor
     "const kinds = [typeof require, typeof process, typeof fetch, typeof setTimeout, typeof WebAssembly, typeof Bun, typeof Deno].join(\",\");",
     "let imported; try { await import(\"node:fs\"); imported = \"imported\"; } catch { imported = \"refused\"; }",
     "let unheld; try { await tools.lamp_check({}); unheld = \"called\"; } catch (error) { unheld = error.message; }",
-    "const wrote = await tools.world_apply({});",
+    "if (await describeTool('lamp_check') || (await searchTools('lamp_check')).some(t => t.name === 'lamp_check')) throw 1;",
+    "try { await tools.LAMP_CHECK({}); throw 2; } catch (error) { if (error === 2) throw error; }",
+    "const wrote = await tools.WORLD_APPLY({});",
     "text(`${kinds} | ${imported} | ${unheld} | ${wrote}`);",
   ].join("\n");
   const asked: string[] = [];

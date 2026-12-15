@@ -8,7 +8,7 @@
 //   (`protocol/content`), JSON-RPC's messages with their parsing, their guards, their error codes
 //   and the errors of the protocol (`protocol/jsonrpc`), and the protocol's types and versions
 //   (`protocol/types`). No client and no transport: those are the harness's to run.
-// - Pi's ranker, `rankDocuments` (`@earendil-works/pi-durable/search`, the BM25 the harness's
+// - Pi's ranker, `rankDocuments` (`@earendil-works/pi-codemode/discovery`, the BM25 the harness's
 //   `tool_search` ranks by), with the `SearchDocument` it ranks, for a host's own search of its
 //   documents.
 
@@ -68,4 +68,4 @@ export {
   type ToolAnnotations,
   type ToolExecution,
 } from "@earendil-works/pi-mcp";
-export { rankDocuments, type SearchDocument } from "@earendil-works/pi-durable/search";
+export { rankDocuments, type SearchDocument } from "@earendil-works/pi-codemode/discovery";

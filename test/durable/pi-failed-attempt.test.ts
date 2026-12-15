@@ -1,4 +1,4 @@
-// The hook this repository's patch gives Pi Durable 1.8.0 (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`):
+// The hook this repository's patch gives Pi Durable 1.10.0 (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`):
 // the generation's `onFailedAttempt`, asked about every failed attempt before Pi's own retry policy, an overflow before
 // it compacts (`pi-compaction.test.ts` holds that part), whose answer makes the next attempt after its delay and under
 // its input, or ends the run. Tested as Pi tests its generation
@@ -117,6 +117,10 @@ describe("onFailedAttempt", () => {
   });
 
   test("keeps the backoff the hook asked for durably, in the live document, as Pi's own", async () => {
+    const retry = { at: 321, error: "503" };
+    const migrated = LiveDoc.definition.migrate?.({ generation: { attempt: 2, retry }, compactions: [{ retry }] }, 3);
+    expect(migrated?.generation?.retry).toEqual({ ...retry, from: 321 });
+    expect(migrated?.compactions?.[0]?.retry).toEqual({ ...retry, from: 321 });
     const { faux, harness, root } = await chat(() => ({ retry: true, delayMs: 60_000 }), { retry: { enabled: false } });
     faux.setResponses([ERROR_503, fauxAssistantMessage("never")]);
     harness.resume();
@@ -128,6 +132,7 @@ describe("onFailedAttempt", () => {
       live = await harness.snapshot(LiveDoc, root.id, context);
     }
     expect(live?.generation?.retry?.error).toBe("503 Service Unavailable");
+    expect((live?.generation?.retry?.at ?? 0) - (live?.generation?.retry?.from ?? 0)).toBe(60_000);
     expect((live?.generation?.retry?.at ?? 0) - Date.now()).toBeGreaterThan(50_000);
     await root.abort(context);
     expect((await submitted.wait(context)).status).toBe("unanswered");

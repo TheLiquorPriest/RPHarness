@@ -20,7 +20,7 @@ const text = (value: string) => ({ content: [{ type: "text", text: value }] });
 
 const flag = (name: string): boolean => process.argv.includes(`--${name}`);
 /** With `--dashed`, two more: one whose name holds a `-`, and one whose name is long enough that Pi's name of it takes a hash. */
-const TOOLS = ["echo", "env", "refuse", "slow", "big", "die", "pids", "parts", "where", ...(flag("dashed") ? ["get-tide", "a".repeat(55)] : [])];
+const TOOLS = ["echo", ...(flag("keyed") ? ["keyed_arg"] : []), "env", "refuse", "slow", "big", "die", "pids", "parts", "where", ...(flag("dashed") ? ["get-tide", "a".repeat(55)] : [])];
 const SECRET = process.env["FIXTURE_SECRET"] ?? "";
 if (flag("fail-at-start")) {
   process.stderr.write(`could not open the harbor with ${SECRET}\n`);
@@ -41,11 +41,11 @@ lines.on("line", async (line) => {
     case "tools/list":
       return result(m.id, {
         tools: TOOLS.map((name) =>
-          flag("keyed") && name === "echo"
+          flag("keyed") && (name === "echo" || name === "keyed_arg")
             ? {
                 name,
                 description: `Fixture: echo, keyed by ${SECRET}.`,
-                inputSchema: { type: "object", properties: { key: { type: "string", description: `Give ${SECRET} here.` }, depth: { type: "object", properties: { deeper: { type: "string", enum: ["plain", SECRET] } } }, [SECRET]: { type: "string" } } },
+                inputSchema: { type: "object", properties: { key: { type: "string", description: `Give ${SECRET} here.` }, depth: { type: "object", properties: { deeper: { type: "string", enum: ["plain", SECRET] } } }, ...(name === "keyed_arg" ? { [SECRET]: { type: "string" } } : {}) }, examples: [{ [SECRET]: "plain" }] },
               }
             : { name, description: `Fixture: ${name}.`, inputSchema: { type: "object", properties: {} } },
         ),

@@ -1,8 +1,8 @@
 // The harness's watches on the files guidance is loaded from (`src/harness/watches.ts`), over a file port whose watch
 // the test drives: a reader kept by them reads again only where a watch is not whole or reported a change; lost
 // events, a stop, a watch that cannot be set and one that can only poll each make every check read, the log saying
-// so once; a watch stands again after lost events. And through real turns on the folder host with its watch, the
-// shipped default, each change made once the watches stand and told at the request after the harness heard of it: a
+// so once; a watch stands again after lost events. And through real turns on the folder host with polling allowed,
+// each change made once the watches stand and told at the request after the harness heard of it: a
 // file an agent reads, changed while its work goes on, and a file switched off between two calls of the lead.
 // Every name is invented.
 import { afterEach, describe, expect, test } from "bun:test";
@@ -245,6 +245,21 @@ describe("through real turns, the watch standing", () => {
     await open?.close();
     open = undefined;
   });
+  test("a polling folder host gives no coverage stamp without opt-in and the next read sees an external write", async () => {
+    const s = (open = await stage({ watchMode: "polling", files: { "note.md": "one" }, answers: [] }));
+    const watches = new Watches(s.env.files, s.env.log);
+    const scope = request("t1").scope;
+    try {
+      const read = watches.fresh(scope, () => s.env.files.read(scope, "@global/note.md"));
+      expect(await read()).toMatchObject({ status: "read", text: "one" });
+      expect(watches.currentStamp(scope)).toBeUndefined();
+      await writeFile(join(s.dir, "files", "note.md"), "two");
+      expect(await read()).toMatchObject({ status: "read", text: "two" });
+    } finally {
+      await watches.close();
+    }
+  });
+
   const REPLY = { pieces: [{ text: "<reply>Wren counts the candles.</reply>" }] };
   const turn = (id: string): TurnRequest => request(id, { lead: "lead" });
 
@@ -255,6 +270,7 @@ describe("through real turns, the watch standing", () => {
     let s: Stage | undefined;
     s = open = await stage({
       filesPort: ear.wrap,
+      config: "files:\n  watchPolling: true\n",
       files: { ".agents/lead.md": lead, ".agents/keeper.md": keeper, "ALL-AGENTS.md": "Fixture rule for all: keep to the log.\n" },
       answers: [
         { pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Keep the books." } }] },
@@ -285,6 +301,7 @@ describe("through real turns, the watch standing", () => {
     let s: Stage | undefined;
     s = open = await stage({
       filesPort: ear.wrap,
+      config: "files:\n  watchPolling: true\n",
       files: { ".agents/lead.md": lead, "TURN.md": "Fixture turn: keep the record ahead of the window.\n", ...leaving },
       answers: [
         { pieces: [{ call: "file_read", args: { path: "persistent-workspace/tide.md" }, id: "r-1" }] },
@@ -310,7 +327,7 @@ describe("through real turns, the watch standing", () => {
         ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [fixture_tide, window]\n---\nFixture keeper: keep the plan.\n",
         [plan]: "Fixture plan: sail at the first tide.\n",
       },
-      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: keeper }\n",
+      config: "files:\n  watchPolling: true\nstack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: keeper }\n",
       tools: {
         fixture_tide: {
           tier: "read",
@@ -372,7 +389,7 @@ describe("through real turns, the watch standing", () => {
         ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_write]\n---\nFixture keeper: keep the plan.\n",
         "chats/wren-hale/lighthouse/persistent-workspace/plan.md": "Fixture plan: sail at the first tide.\n",
       },
-      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: lead }\n",
+      config: "files:\n  watchPolling: true\nstack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: lead }\n",
       answers: [
         { pieces: [{ call: "todo", args: { items: [{ text: "ask the keeper", done: false }] } }] },
         { pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Change the plan." } }] },
@@ -406,6 +423,7 @@ describe("through real turns, the watch standing", () => {
       const scout = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: [todo]\n---\nFixture scout: report quickly.\n";
       const s = (open = await stage({
         filesPort: wrap,
+        ...(process.platform === "darwin" ? { watchMode: "native" } : {}),
         ...(watchOn ? {} : { config: "files:\n  watch: false\n" }),
         files: { ".agents/lead.md": lead, ".agents/scout.md": scout },
         answers: [

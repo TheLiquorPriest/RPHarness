@@ -7,7 +7,8 @@
 // told so once. Every text is invented.
 
 import { afterEach, expect, test } from "bun:test";
-import type { Message, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, fauxAssistantMessage, type Message, type Provider, type SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 import type { ConnectionInput } from "../../src/contract";
 import type { LayerEvent, LayerOptions } from "../../src/model";
 import type { Rig, Script } from "./support";
@@ -92,6 +93,45 @@ test("a call that runs to within the margin of its cache's lifetime is read once
   expect(r.sent).toHaveLength(2);
   gate.open();
   await done;
+});
+
+test("Bedrock keeps the signed session and cancellation on both requests without accepting a fetch wrapper", async () => {
+  const seen: SimpleStreamOptions[] = [];
+  const standIn: Provider = {
+    ...amazonBedrockProvider(),
+    streamSimple(model, _context, options = {}) {
+      const out = createAssistantMessageEventStream();
+      seen.push(options);
+      void Promise.resolve(options.onPayload?.({ system: [{ cachePoint: { type: "default" } }] }, model)).then(() => {
+        const message = fauxAssistantMessage("x");
+        out.push({ type: "done", reason: "stop", message });
+        out.end(message);
+      });
+      return out;
+    },
+  };
+  r = rig({ providers: [standIn] });
+  const saved = await r.layer.api.save(USER, { name: "Bedrock", provider: "amazon-bedrock", auth: "key", model: "amazon.nova-2-lite-v1:0" }, KEY);
+  const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+  const heard: LayerEvent[] = [];
+  const options: SimpleStreamOptions & LayerOptions = {
+    sessionId: "warm-test", cache: { working: () => true }, heard: (event) => heard.push(event),
+    fetch: Object.assign(async () => { throw new Error("unexpected fetch"); }, { preconnect: fetch.preconnect }),
+  };
+  expect((await call(agent, ASK, options)).stopReason).toBe("stop");
+  r.clock.advance(DUE);
+  await until(() => warms(heard).length === 1);
+  expect(seen).toHaveLength(2);
+  for (const request of seen) {
+    expect("fetch" in request).toBe(false);
+    expect(request.signal).toBeInstanceOf(AbortSignal);
+    expect(request.apiKey).toBe(KEY);
+    expect(request.timeoutMs).toBeGreaterThan(0);
+    expect(request.sessionId).toBeTruthy();
+    expect(request.sessionId).toBe(seen[0]?.sessionId);
+  }
+  expect(seen[1]?.maxTokens).toBe(1);
+  expect(r.sent).toEqual([]);
 });
 
 test("the user's margin times the read in place of pi-ai's rule", async () => {

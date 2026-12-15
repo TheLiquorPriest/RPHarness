@@ -1,11 +1,14 @@
 // What a host's ports do on the disk through Pi's environment (`src/hosts/disk.ts`): a whole file replaced so that
 // nothing of the user's is lost when a step of it fails, the failure told with the environment's own cause; a path
 // looked at with no link followed. Every name is invented.
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type ExecutionEnv, FileError, hostDisk, machineEnv } from "../../src/hosts/disk";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type ExecutionEnv, type FileChange, FileError, hostDisk, machineEnv } from "../../src/hosts/disk";
+import { diskConfig } from "../../src/hosts/folder/config";
+import { folderDisk } from "../../src/hosts/folder";
 
 let dir: string;
 
@@ -55,6 +58,66 @@ describe("a whole file replaced", () => {
     expect((await stat(join(dir, "keys"))).mode & 0o777).toBe(0o700);
     expect((await stat(join(dir, "keys", "secret.json"))).mode & 0o777).toBe(0o600);
     expect(await readdir(join(dir, "keys"))).toEqual(["secret.json"]);
+  });
+});
+
+describe("Pi's file watches", () => {
+  test("the folder host keeps Pi's bounds and the machine default unless a mode is selected", async () => {
+    const host = join(dir, "host");
+    await mkdir(host);
+    const config = join(host, "config.json");
+    await writeFile(config, JSON.stringify({ files: { watchMode: "unknown", watchPollMs: 50, watchMaxFolders: 3 } }));
+    const env = machineEnv();
+    expect((await diskConfig(env, host)).watch).toEqual({ pollIntervalMs: 50, maxDirectories: 3 });
+    const disk = await folderDisk(dir);
+    const watcher = await disk.watch([{ path: config }], () => {});
+    try {
+      if (process.platform === "darwin" || process.platform === "win32") expect(watcher.mode).toBe("polling");
+      await writeFile(config, JSON.stringify({ files: { watchMode: "native", watchPollMs: 50, watchMaxFolders: 3 } }));
+      expect((await diskConfig(env, host)).watch).toEqual({ mode: "native", pollIntervalMs: 50, maxDirectories: 3 });
+      const supplied = machineEnv({ watch: { mode: "polling" } });
+      expect((await folderDisk(dir, supplied)).env).toBe(supplied);
+    } finally {
+      await watcher.stop(BACKGROUND_CONTEXT);
+    }
+  });
+
+  test("a polling watch follows a moved parent and a replacement, then stops reporting", async () => {
+    await mkdir(join(dir, "host"));
+    await writeFile(join(dir, "host", "config.json"), JSON.stringify({ files: { watchMode: "polling", watchPollMs: 25 } }));
+    const disk = await folderDisk(dir);
+    const parent = join(dir, "notes");
+    const path = join(parent, "entry.md");
+    await mkdir(parent);
+    await writeFile(path, "one");
+    let report = Promise.withResolvers<FileChange>();
+    const changes: FileChange[] = [];
+    const watcher = await disk.watch([{ path }], (change) => {
+      changes.push(change);
+      report.resolve(change);
+    });
+    onTestFinished(() => watcher.stop(BACKGROUND_CONTEXT));
+    expect(watcher.mode).toBe("polling");
+    await rename(parent, join(dir, "old"));
+    expect(await report.promise).toEqual({ kind: "paths", paths: [path] });
+    const replacement = join(dir, "replacement");
+    await mkdir(replacement);
+    await writeFile(join(replacement, "entry.md"), "two");
+    report = Promise.withResolvers<FileChange>();
+    await rename(replacement, parent);
+    expect(await report.promise).toEqual({ kind: "paths", paths: [path] });
+    report = Promise.withResolvers<FileChange>();
+    await disk.replace(path, "new");
+    expect(await report.promise).toEqual({ kind: "paths", paths: [path] });
+
+    await watcher.stop(BACKGROUND_CONTEXT);
+    const count = changes.length;
+    const next = Promise.withResolvers<FileChange>();
+    const clock = await disk.watch([{ path }], next.resolve);
+    onTestFinished(() => clock.stop(BACKGROUND_CONTEXT));
+    await writeFile(path, "after");
+    expect(await next.promise).toEqual({ kind: "paths", paths: [path] });
+    expect(changes).toHaveLength(count);
   });
 });
 

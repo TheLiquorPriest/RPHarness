@@ -4,7 +4,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -15,7 +15,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -26,7 +26,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -37,7 +37,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -48,7 +48,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -59,7 +59,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -70,7 +70,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -81,7 +81,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },
@@ -92,7 +92,7 @@
     "method": "POST",
     "headers": {
       "content-type": "application/json",
-      "user-agent": "pi/1.8.0 (<platform>; bun/<runtime-version>; <arch>)",
+      "user-agent": "pi/1.10.0 (<platform>; bun/<runtime-version>; <arch>)",
       "x-goog-api-client": "google-genai-sdk/3.6.1 gl-node/<node-version>",
       "x-goog-api-key": "sk-wire-0123456789abcdefghij"
     },

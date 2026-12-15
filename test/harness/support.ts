@@ -143,6 +143,8 @@ export interface ChatFixture {
 export interface StageOptions {
   /** Lay the drafted guidance over RPH's own files, as RPE's shipped files would be. */
   drafted?: boolean;
+  /** The folder host's files.watchMode in host/config.json. */
+  watchMode?: "native" | "polling";
   /** The global level's config file. */
   config?: string;
   /** Every model call's answer, in order, whichever agent makes it. */
@@ -320,6 +322,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   await writeFile(join(records, "chat.json"), JSON.stringify({ character: CHARACTER, preset: { id: "fixture-preset", name: "Fixture preset" } }));
   if (options.chat !== undefined) await writeFile(join(records, "messages.jsonl"), options.chat.map((message) => JSON.stringify(message)).join("\n"));
   await writeFile(join(dir, "host", "facts.json"), JSON.stringify({ defs: [], values: {} }));
+  if (options.watchMode !== undefined) await writeFile(join(dir, "host", "config.json"), JSON.stringify({ files: { watchMode: options.watchMode } }));
   const handlers: Record<string, ToolHandler> = {};
   const manifest = Object.entries(options.tools ?? {}).map(([name, tool]) => {
     handlers[name] = tool.run;

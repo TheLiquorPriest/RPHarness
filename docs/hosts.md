@@ -97,8 +97,10 @@ so that the host moves to another machine with the environment it is given and n
 folder host's ports are built this way, and any host may build its own on the same means from
 `rp-harness/helpers`:
 
-- `machineEnv({ cwd?, watch? })`: the environment of this machine, Pi's `NodeExecutionEnv`, its
-  commands run in `cwd` and its watch bounded by `watch` (Pi's own bounds where it is left out).
+- `machineEnv({ cwd?, watch? })` creates Pi's `NodeExecutionEnv`. Commands run in `cwd`. On macOS
+  it defaults to polling because opening and closing native watches can block the calling thread.
+  Elsewhere Pi chooses the mode. Set `watch.mode` to `"native"` or `"polling"` to override the choice.
+  Pi's `watch.maxDirectories` and `watch.pollIntervalMs` apply in the usual way.
 - `hostDisk(env, { flushFolders })`: what a file port does on the disk through `env`, each step a
   call of Pi's. Every path is absolute; a failure throws Pi's `FileError` with the system's own words
   and its error as `cause`.
@@ -161,9 +163,10 @@ from then RPH reads every file again before each request, as it does where the h
 until a watch stands again. A watch that can only poll is stopped unless `files.watchPolling` is on.
 
 Every write through the files port is known to RPH as it answers, so another agent's next request
-has it without waiting on the watch. A change made by another program is known when the watch
-reports it, after the time Pi's watch gives itself to settle (about 50 ms), so a request made in
-that time takes the file as it was.
+has it without waiting on the watch. When a watch stands, RPH learns of external changes when Pi
+reports them. Native events settle before the rescan. Polling compares snapshots every two seconds
+by default and can miss a change undone between snapshots. A request before the report can still
+use the previous contents.
 
 ## What a host calls
 

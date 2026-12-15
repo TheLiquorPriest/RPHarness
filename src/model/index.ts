@@ -51,7 +51,9 @@ import { classifierCannot, classify, classifyWhole, kindClassifies } from "./cla
 import { supportedEfforts } from "./effort";
 import { isRecord } from "../contract/json";
 import { type ProviderKind, builtInProviders, embeddingDefaultsOf, kindOf, kinds, offerOf, settingsAddress } from "./kinds";
-import { reportedOf } from "./limits";
+import { own } from "./json";
+import { carriedModel } from "./carried";
+import { limitsOf, reportedOf } from "./limits";
 import { Warmer } from "./warm";
 import { passRequest } from "./pass";
 import { QuotaCooldowns } from "./cooldown";
@@ -663,11 +665,21 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       }
       // Chat models (default / "chat"): none for a provider that writes nothing.
       if (!kind.writes) return [];
-      const withBorrowedEfforts = (m: { id: string; name: string }): ModelChoice => {
-        const borrowed = kind.compatible !== undefined ? calls.pi.getModel(kind.compatible.borrows, m.id) : undefined;
-        return borrowed !== undefined ? { id: m.id, name: m.name, efforts: supportedEfforts(borrowed) } : { id: m.id, name: m.name };
+      // Resolve the same figures as a request, without probing a model or adding retired ids.
+      const saved = target.reuseSavedSecrets ? target.saved : null;
+      const choice = (id: string, name: string, listed?: Model<Api>, reported?: Listed["reported"]) => {
+        const carried = listed === undefined ? carriedModel(kind.compatible?.borrows ?? kind.id, id) : undefined;
+        const { maxTokens } = limitsOf(listed, reported ?? own(saved?.reported, id), own(saved?.limits, id), carried);
+        const maxReplySource: "override" | "provider" | "catalog" = maxTokens?.from === "user" ? "override" : maxTokens?.from === "connection" ? "provider" : "catalog";
+        return {
+          id, name,
+          ...(listed !== undefined ? { efforts: supportedEfforts(listed) } : {}),
+          ...(maxTokens !== null ? { maxReply: maxTokens.tokens, maxReplySource } : {}),
+        };
       };
       if (kind.compatible !== undefined) {
+        const { borrows } = kind.compatible;
+        const withBorrowedEfforts = (m: Listed): ModelChoice => choice(m.id, m.name, calls.pi.getModel(borrows, m.id), m.reported);
         if (!target.isPreview && target.saved !== null) {
           // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
           const id = providerIdOf(target.saved.id);
@@ -711,8 +723,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         catalogModels = calls.pi.getModels(kind.id);
       }
       const merged = new Map<string, ModelChoice>();
-      for (const m of catalogModels) merged.set(m.id, { id: m.id, name: m.name, efforts: supportedEfforts(m) });
       const live = await tryFetchLiveModels(calls, target, catalogModels);
+      const reports = new Map(live.map((item) => [item.id, item.reported]));
+      for (const m of catalogModels) merged.set(m.id, choice(m.id, m.name, m, reports.get(m.id)));
       if (live.length > 0) {
         const nonChat = new Set<string>([
           ...calls.pi.getModelsOfType("image", kind.id).map((m) => m.id),
@@ -720,7 +733,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         ]);
         for (const item of live) {
           if (merged.has(item.id) || nonChat.has(item.id)) continue;
-          merged.set(item.id, { id: item.id, name: item.name });
+          merged.set(item.id, choice(item.id, item.name, undefined, item.reported));
         }
       }
       return [...merged.values()];

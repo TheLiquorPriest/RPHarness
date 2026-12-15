@@ -1,5 +1,5 @@
 // Pi Durable's thread host for pi-images, as this repository's patch gives it to a host of the package
-// (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`, 4.84): the place of the module the worker
+// (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`, 4.84): the place of the module the worker
 // compiles, and of the worker's own file where it is not beside the package (a one-file build); one
 // image's work ended by its signal, which ends the thread and lets the next image start a fresh one;
 // and a word when no thread can start and the images are prepared on the calling thread. Tested as

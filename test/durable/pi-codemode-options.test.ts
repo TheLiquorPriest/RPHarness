@@ -1,5 +1,5 @@
-// What this repository's patches give Pi's code mode (`patches/@earendil-works%2Fpi-codemode@1.8.0.patch` and the code
-// mode's hunks of `patches/@earendil-works%2Fpi-durable@1.8.0.patch`): every message a script's result, its failure, its
+// What this repository's patches give Pi's code mode (`patches/@earendil-works%2Fpi-codemode@1.10.0.patch` and the code
+// mode's hunks of `patches/@earendil-works%2Fpi-durable@1.10.0.patch`): every message a script's result, its failure, its
 // own code and its options line carry is the application's to word; the fixed values of a script (its heap, its output
 // and store, its output budget, its model calls at once, its search's hits) are the application's to set, and a script
 // taken up after a restart runs under the values it began with; and the models a script lists and calls are the ones
@@ -11,8 +11,8 @@ import { describe, expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { type Api, type AssistantMessage, createAssistantMessageEventStream, type Model, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { CodemodeSandbox, parseCodemodeSource } from "@earendil-works/pi-codemode";
-import { createRegistry, defineTool, Harness, MemoryStorage, type Storage, type ToolRegistration } from "@earendil-works/pi-durable";
+import { CodemodeSandbox, InlineCodemodeSandbox, loadQuickJSWasm, parseCodemodeSource } from "@earendil-works/pi-codemode";
+import { createRegistry, defineDoc, defineTool, Harness, MemoryStorage, type Storage, type ToolRegistration } from "@earendil-works/pi-durable";
 import { type CodemodeToolOptions, createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { obj } from "@earendil-works/pi-schema";
 
@@ -105,7 +105,8 @@ describe("the numbers", () => {
     await sandbox.close();
   });
 
-  test("a script taken up after a restart runs under the values it began with", async () => {
+  test.each([2, 3])("restart under version 3 after a version %i start", async (version) => {
+    const doc = defineDoc<{ start?: { version: number } }>({ kind: "pi.codemode.run", scope: "task", version: 1, initial: () => ({}), checkpointWhen: () => false });
     const storage = new MemoryStorage();
     let dead = false;
     const dying = new Proxy(storage, {
@@ -116,28 +117,63 @@ describe("the numbers", () => {
       },
     }) as Storage;
     const reached = Promise.withResolvers<void>();
-    const holding = defineTool({ name: "hold", description: "hold", parameters: obj({}), replay: "safe", execute: async () => {
+    let completed = 0;
+    const extra = defineTool({ name: "other", description: "hold", parameters: obj({}), replay: "safe", execute: async () => {
+      completed++;
+      return { output: [] };
+    } });
+    const holding = defineTool({ name: "hold", description: "hold", parameters: obj({}), replay: "safe", execute: async (_args, api) => {
+      const parent = api.parent!;
+      await api.commit(async (tx) => {
+        const run = await tx.doc(doc, parent.taskId);
+        expect(run.start?.version).toBe(3);
+        if (run.start !== undefined) run.start.version = version;
+      }, context);
       reached.resolve();
       await new Promise(() => {});
       return { output: [] };
     } });
-    const script = `await tools.hold({}); text("w".repeat(40));`;
-    const first = await chat(script, { words: marked, limits: { maxOutputChars: 64 }, memoryLimitBytes: 48 * 1024 * 1024 }, dying, [holding]);
+    const script = `await tools.other({}); const a = await searchTools("hold"); await tools.HOLD({}); const b = await searchTools("hold"); text([a.length,b.length].join(",") + "w".repeat(40));`;
+    const first = await chat(script, { words: marked, searchLimit: 1, limits: { maxOutputChars: 64 }, memoryLimitBytes: 48 * 1024 * 1024 }, dying, [holding, extra]);
     const id = (await first.root.submit({ type: "input", content: "run it" }, context)).id;
     // The script waits on its call of `hold`, whose intent is committed before it runs: the process dies there.
     await reached.promise;
     dead = true;
-    const released = defineTool({ name: "hold", description: "hold", parameters: obj({}), replay: "safe", execute: async () => ({ output: [{ type: "text", text: "go" }] }) });
+    let resumed = 0;
+    const released = defineTool({ name: "hold", description: "hold", parameters: obj({}), replay: "safe", execute: async () => {
+      resumed++;
+      return { output: [{ type: "text", text: "go" }] };
+    } });
     // Under these the script would fail (10 characters) and could not resume (another heap): it runs under its start's.
-    const second = await chat(script, { words: marked, limits: { maxOutputChars: 10 }, memoryLimitBytes: 16 * 1024 * 1024 }, storage, [released]);
+    const second = await chat(script, { words: (key, fields) => key === "cannot_resume_version" ? [fields["was"], fields["now"]].join("/") : marked?.(key, fields), searchLimit: 2, limits: { maxOutputChars: 10 }, memoryLimitBytes: 16 * 1024 * 1024 }, storage, [released, extra]);
     expect((await (await second.harness.submission(id, context))!.wait(context)).status).toBe("done");
-    expect(second.seen.at(-1)).toStartWith("[completed]\n");
-    expect(second.seen.at(-1)).toContain("w".repeat(40));
+    expect(completed).toBe(1);
+    if (version === 2) {
+      expect(second.seen.at(-1)).toBe("2/3");
+    } else {
+      expect(resumed).toBe(1);
+      expect(second.seen.at(-1)).toStartWith("[completed]\n");
+      expect(second.seen.at(-1)).toContain("1,1" + "w".repeat(40));
+    }
     await second.close();
   });
 });
 
 describe("models", () => {
+  test("inline discovery keeps its word callbacks and the disabled model catalog stays absent", async () => {
+    const sandbox = new InlineCodemodeSandbox({ wasm: loadQuickJSWasm() });
+    const script = `text(typeof models); try { await searchTools("x", {limit: 0}); } catch (error) { text(error.message); } text(await api({ query: "zzz" }));`;
+    const { root, seen, close } = await chat(script, { sandbox, models: false, words: (key, fields) => key === "search_bad_limit" || key === "api_no_matches" ? key : marked?.(key, fields) });
+    try {
+      expect((await (await root.submit({ type: "input", content: "run it" }, context)).wait(context)).status).toBe("done");
+      expect(seen[0]).toContain("undefined");
+      expect(seen[0]).toContain("search_bad_limit");
+      expect(seen[0]).toContain("api_no_matches");
+    } finally {
+      await close();
+    }
+  });
+
   test("a script lists and calls the models the application gives it, and no other", async () => {
     const painter = { id: "painter", name: "painter", api: "rig-images", provider: "conn:2", baseUrl: "", input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
     const asked: string[] = [];

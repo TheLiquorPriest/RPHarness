@@ -7,6 +7,10 @@
     {
       "earlier": "1.8.0",
       "pinned": "1.8.0"
+    },
+    {
+      "earlier": "1.8.0",
+      "pinned": "1.10.0"
     }
   ],
   "models": {

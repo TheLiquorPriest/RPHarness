@@ -1,4 +1,4 @@
-// The gate this repository's patch gives Pi Durable 1.8.0 (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`):
+// The gate this repository's patch gives Pi Durable 1.10.0 (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`):
 // the generation's `beforeTurn`, asked at the top of each request's preparation, which may park the run before its
 // request until a signal or a time, as a tool's gate parks a call; a wake, a registry change and an open ask it again.
 // Tested as Pi tests its tool gates (a faux provider, a Harness on memory storage, a signal delivered from outside; SQLite
@@ -11,7 +11,7 @@ import { join } from "node:path";
 
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, type Message } from "@earendil-works/pi-ai";
-import { createRegistry, defineExtension, defineSignal, GenerationTask, Harness, type HookApi, hook, LiveDoc, MemoryStorage, type Registry, type Storage, type TaskId } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineSignal, GenerationTask, Harness, type HookApi, hook, LiveDoc, MemoryStorage, type Registry, section, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { obj } from "@earendil-works/pi-schema";
 // Bun's SQLite under Pi's storage, as the harness opens a seat; Pi's own tests open Node's.
@@ -58,6 +58,30 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 20; i += 1) await Promise.resolve();
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
+
+test("untagged sections accept nonempty keys and emit only changes through reorder, removal and return", async () => {
+  const registry = createRegistry();
+  const part = section("a.b", async () => "a", { tag: false });
+  const other = section("b", async () => "b");
+  expect(() => registry.install({ name: "bad", sections: [section("", part.render, { tag: false })] })).toThrow();
+  expect(() => registry.install({ name: "bad", sections: [section(part.key, part.render)] })).toThrow();
+  registry.install({ name: "test", sections: [part, other] });
+  const { faux, harness, root, requests, answer } = await chat(registry);
+  try {
+    faux.setResponses(Array(4).fill(answer("x")));
+    for (const sections of [[part, other], [other, part], [other], [other, part]]) {
+      registry.install({ name: "test", sections });
+      expect((await (await root.submit({ type: "input", content: "x" }, context)).wait(context)).status).toBe("done");
+    }
+    const changes = requests.map((messages) => messages.flatMap((message) => message.role === "system" && message.sections !== undefined ? [message.sections] : []));
+    expect(changes[0]).toEqual([{ "a.b": "a", b: "<b>\nb\n</b>" }]);
+    expect(changes[1]).toEqual(changes[0]);
+    expect(changes[2]?.at(-1)).toEqual({ "a.b": null });
+    expect(changes[3]?.at(-1)).toEqual({ "a.b": "a" });
+  } finally {
+    await harness.close(context);
+  }
+});
 
 describe("beforeTurn", () => {
   test("parks a run before its first request, holding no process, and its signal lets it make the request", async () => {

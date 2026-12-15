@@ -80,7 +80,7 @@ import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import { cacheAsked, fitMarks, type MarkFit } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
-import { SAMPLING_NAMES, addressFor, kindOf, samplingTaken, speaksResponses, unlistedModel } from "./kinds";
+import { NO_FETCH, SAMPLING_NAMES, addressFor, kindOf, samplingTaken, speaksResponses, unlistedModel } from "./kinds";
 import { carriedModel } from "./carried";
 import { limitsOf } from "./limits";
 import { cooldownKeyOf, type QuotaCooldowns } from "./cooldown";
@@ -983,11 +983,16 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       return going;
     };
     const deferred = ask.deferred !== undefined && ask.deferred !== false && supportsDeferred(deps.pi, kind) ? ask.deferred : undefined;
+    // The SDK owns transport on Bedrock. Strip any inherited fetch too, including on a warm read.
+    const transport = (given: SimpleStreamOptions, trace: Wire, alive: () => void): SimpleStreamOptions => {
+      const { fetch: _fetch, ...options } = given;
+      if (Object.hasOwn(NO_FETCH, model.api)) return options;
+      return { ...options, fetch: callFetch(deps.fetch, trace, alive, model.api === "google-generative-ai" ? deps.now : undefined) };
+    };
     const options: SimpleStreamOptions = {
-      ...ask.carried,
+      ...transport(ask.carried, wire, watching.alive),
       ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
-      fetch: callFetch(deps.fetch, wire, watching.alive, model.api === "google-generative-ai" ? deps.now : undefined),
       onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
@@ -1045,7 +1050,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           let used: number | undefined;
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
-            const answer = await deps.request(sentTo, { messages }, { ...reading, fetch: callFetch(deps.fetch, {}, () => undefined), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
+            const answer = await deps.request(sentTo, { messages }, { ...transport(reading, {}, () => undefined), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
             const { input, cacheRead, cacheWrite, output } = answer.usage;
             if (input + cacheRead + cacheWrite + output > 0) used = input + cacheRead + cacheWrite + output;
             return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer), await secrets(), settings) } : answer;

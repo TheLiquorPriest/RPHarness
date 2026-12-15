@@ -2,7 +2,8 @@
 // answer in: the lines of the prompt part `base-tools`, read through the turn's guidance when a tool
 // is called. Each tool's description and its arguments' are its own file in `.tools/`, read by the
 // harness with its other tools' files (`BASE_TOOLS`).
-import type { AgentRef, Environment, JsonValue, LoreEntry, RunAs, Scope, ToolCtx, WebSearchPort } from "../../contract";
+import type { AgentRef, Environment, JsonValue, LanePermission, LoreEntry, RunAs, Scope, Switchable, ToolAdmission, ToolCtx, WebSearchPort } from "../../contract";
+import type { ExternalTerms } from "../../external/tools";
 import type { Guidance } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
@@ -19,7 +20,20 @@ const NOTICES_PART = "tool-notices";
 /** What the base tools are made with. */
 export interface BaseToolsDeps {
   /** The host's ports they work over. */
-  env: Pick<Environment, "chat" | "lore" | "searchers" | "stores" | "files" | "events" | "log">;
+  env: Pick<Environment, "chat" | "lore" | "searchers" | "stores" | "files" | "events" | "log" | "id" | "approvals" | "switches" | "webFetch" | "bash">;
+  /** The matched run's limits and checkpoint verifier. Without these only legacy search is available. */
+  outside?: {
+    limits: Pick<ExternalTerms, "commandTimeout" | "httpTimeout" | "answerMax">;
+    /** Read-only. Match the live invocation, parent, agent, grant, post-hook arguments and any
+     * required external approval against the authenticated record. Called again before exec. */
+    authorize(call: Pick<ToolCtx, "agent" | "run" | "callId" | "signal"> & {
+      admission: ToolAdmission;
+      tool: "web_search" | "web_fetch" | "bash";
+      args: JsonValue;
+      permission: LanePermission;
+      switchable?: Switchable;
+    }): Promise<boolean>;
+  };
   /** The guidance of the scope the tools serve: the answers' lines, the skills `skill_load` gives, the workflows `workflow` gives, and the definition of the agent that asks for one, read for its run. */
   guidance: Pick<Guidance, "part" | "skill" | "definition" | "workflow" | "workflows">;
   /** The run an agent was made for, which its definition is read for: how skills stand before it is its files' `skills` for that run. The general run for an agent no team of the run made. */

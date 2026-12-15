@@ -7,6 +7,7 @@
 import { join } from "node:path";
 import type { SearchHit, WebSearchCause, WebSearchPort } from "../../contract/index";
 import { isRecord } from "../../contract/json";
+import { readUpTo } from "../../external/http";
 import { REDIRECT_REFUSED } from "../../model/words";
 import { hostLimits } from "./config";
 import { readJson } from "./disk";
@@ -37,19 +38,19 @@ function unanswered(error: unknown, waitMs: number): WebSearchCause {
 export function folderWeb(site: Site, waitMs = WAIT_MS): WebSearchPort {
   return {
     async enabled(scope) {
-      site.serves(scope);
-      return (await addressOf(site)) !== undefined;
+      site.check(scope);
+      const address = await addressOf(site);
+      return address !== undefined && webAddress(address) !== undefined;
     },
 
     async search(scope, query) {
-      site.serves(scope);
+      site.check(scope);
+      const limits = await hostLimits(site);
       const address = await addressOf(site);
       if (address === undefined) return [];
-      const limit = query.limit ?? (await hostLimits(site)).searchHits;
-      let url: URL;
-      try {
-        url = new URL(address);
-      } catch {
+      const limit = query.limit ?? limits.searchHits;
+      const url = webAddress(address);
+      if (!url) {
         throw failure({ kind: "other", words: "The web search address in the host's configuration is not a web address." });
       }
       url.searchParams.set("q", query.text);
@@ -60,10 +61,16 @@ export function folderWeb(site: Site, waitMs = WAIT_MS): WebSearchPort {
       } catch (error) {
         throw failure(unanswered(error, waitMs));
       }
-      if (!response.ok) throw failure({ kind: "status", status: response.status });
+      if (response.redirected || !response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw failure(response.redirected || (response.status >= 300 && response.status < 400) ? { kind: "moved" } : { kind: "status", status: response.status });
+      }
       let body: unknown;
       try {
-        body = await response.json();
+        if (!response.body) throw new SyntaxError();
+        const read = await readUpTo(response.body, limits.answerMax);
+        if (read.cut) throw new SyntaxError();
+        body = JSON.parse(new TextDecoder().decode(read.bytes));
       } catch (error) {
         // An answer that is no JSON is a page; one that stopped coming is one of the others.
         throw failure(error instanceof SyntaxError ? { kind: "page" } : unanswered(error, waitMs));
@@ -72,4 +79,10 @@ export function folderWeb(site: Site, waitMs = WAIT_MS): WebSearchPort {
       return list.slice(0, limit).flatMap((r): SearchHit[] => (isRecord(r) && typeof r.url === "string" ? [{ ref: r.url, title: typeof r.title === "string" ? r.title : r.url, snippet: typeof r.snippet === "string" ? r.snippet : "", how: "words" }] : []));
     },
   };
+}
+
+function webAddress(address: string): URL | undefined {
+  const url = URL.parse(address);
+  if (url && (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) return url;
+  return;
 }

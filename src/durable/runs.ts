@@ -222,7 +222,7 @@ export class RunRecords {
         continue;
       }
       for (const entry of kept as unknown as RunEntry[]) {
-        const interrupted = !here && (this.interrupted?.(owner, entry.run) ?? !this.#port?.readOnly);
+        const interrupted = !here && (this.interrupted?.(owner.chat === undefined ? owner : { ...owner, session: entry.scope.session }, entry.run) ?? !this.#port?.readOnly);
         const wait = waitOf(entry, !interrupted);
         if (wait === undefined || listed.has(entry.run)) continue;
         listed.add(entry.run);

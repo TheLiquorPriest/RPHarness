@@ -56,6 +56,15 @@ function complete(lease: AuthorityLease) {
     !validBasis(scope, basis) || !validLimits(lease.limits) || !(lease.cursorKey instanceof Uint8Array) ||
     lease.cursorKey.length < 32 || (agent && ![agent.id, agent.definition, run].every(named))) return false;
   if ("root" in origin ? !reference(origin.root, path.space) : ![origin.assignment, origin.attempt].every(named)) return false;
+  if (lease.catalog) {
+    const { scope: selected, root: catalogRoot, store: catalogStore } = lease.catalog;
+    if (chat !== undefined || !Object.hasOwn(selected, "chat") || selected.chat !== undefined ||
+        selected.host !== scope.host || selected.principal !== scope.principal || selected.user !== scope.user ||
+        selected.generation !== scope.generation || selected.turn !== undefined || selected.path.turn !== undefined ||
+        ![catalogRoot, catalogStore, selected.path.space, selected.path.epoch, selected.path.branch].every(named) ||
+        !Object.values(selected.path).every(named) || selected.session !== catalogRoot || catalogStore === store ||
+        catalogRoot === root || !reference(selected.grant, selected.path.space) || same(selected.grant, scope.grant)) return false;
+  }
   switch (use.kind) {
     case "recover": return named(use.op) && Number.isSafeInteger(use.index) && use.index >= 0;
     case "effect": {
@@ -86,7 +95,8 @@ export async function withAuthority<T>(env: Environment, scope: TrustedScope, us
   let live = true;
   try {
     const stamp = () => digest([lease.scope, lease.use, lease.root, lease.store, lease.actor, lease.checkpoint, lease.basis,
-      lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits]);
+      lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits, lease.catalog ?? null,
+      lease.catalog ? Object.hasOwn(lease.catalog.scope, "chat") : false]);
     const snapshot = stamp();
     const current = () => {
       try {

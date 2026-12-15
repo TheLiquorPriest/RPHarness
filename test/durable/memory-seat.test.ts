@@ -89,3 +89,43 @@ test("shutdown sees all seats of an authenticated user, durable receipts, concur
   }
   expect(activity.snapshot(scope)).toEqual({ state: "unknown", reason: "closed" });
 });
+
+test("a guarded writer accounts for each hold and keeps recovery with the observed opening", async () => {
+  const scope = { user: OWNER.user, host: "fixture", generation: "1", principal: "owner",
+    grant: { space: "fixture", id: "g", rev: "1", kind: "grant", digest: "d" } };
+  const activity = new Activity("fixture", () => "ready");
+  const seats = new Seats(undefined, LOG, SETTINGS, undefined, { activity });
+  const hold = Promise.withResolvers<void>();
+  let state: "owned" | "held" | "unknown" = "held";
+  seats.guardRecovery({
+    acquire: async () => undefined, inventory: () => "ready",
+    seat: owner => owner.session === OWNER.session && owner.user === OWNER.user && owner.chat === OWNER.chat ? {
+      check: () => state, until: () => hold.promise, interrupted: () => false,
+    } : undefined,
+  });
+  const key = { task: 1, conversation: 2, kind: "listen" } as Parameters<import("../../src/durable/recovery").Recovery["check"]>[0];
+  const policy = seats.recovery!(OWNER);
+  expect(policy.check(key)).toBe("held");
+  expect(policy.until!(key)).toBe(hold.promise);
+  state = "owned";
+  hold.resolve();
+  expect(policy.check(key)).toBe("owned");
+  state = "unknown";
+  expect(policy.check(key)).toBe("unknown");
+  expect(seats.recovery!({ ...OWNER, chat: undefined }).check(key)).toBe("unknown");
+  const a = await seats.hold(OWNER, SETTINGS);
+  try {
+    const b = await seats.hold({ user: OWNER.user, session: "another" }, SETTINGS);
+    try {
+      expect(activity.snapshot(scope)).toMatchObject({ state: "busy", uncheckpointed: 2 });
+      expect(activity.snapshot({ ...scope, user: "elsewhere" }).state).toBe("idle");
+      a.release();
+      a.release();
+      expect(activity.snapshot(scope)).toMatchObject({ state: "busy", uncheckpointed: 1 });
+    } finally { await b.letGo(); }
+    expect(activity.snapshot(scope).state).toBe("idle");
+  } finally {
+    a.release();
+    await seats.close(true);
+  }
+});

@@ -4,6 +4,9 @@
 // message is a run of the live view's and the trace's as a talk, and the thread a talk session that
 // stays open. A host with no place for databases has no talk. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
+import { readUse, talkUse } from "../../src/harness/stock-reads";
 import type { RunScope } from "../../src/contract";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { stamp } from "../../src/durable/spent";
@@ -11,7 +14,7 @@ import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { talkEntries } from "../../src/harness/talk";
 import { beginTalk, noteRun, TalkIndex, talkReads } from "../../src/durable/talk-index";
-import { CHAT, type Stage, stage, USER, WatchedSink } from "../harness/support";
+import { CHAT, gate, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -202,4 +205,180 @@ test("bounded talk replay tracks each conversation independently and leaves a st
 test("a host with no place for databases has no talk", async () => {
   const s = (open = await stage({ durable: false, answers: [] }));
   expect(s.harness.talk).toBeUndefined();
+});
+
+test("factory reads an enrolled talk on the live writer and on a reopened observer with fresh grants", async () => {
+  let controller!: FolderController;
+  let host: FolderHost | undefined;
+  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, around: env => host ?? env,
+    answers: [{ pieces: [{ text: "Amber" }, { text: " light" }] }, { pieces: [{ text: "Violet" }] }, { pieces: [{ text: "Blue" }] }, { pieces: [{ hold: gate() }] }] });
+  const space = "shelf";
+  const run = "first";
+  const generation = "g1";
+  const message = "Beacon";
+  const { session, user, chat } = THREAD;
+  let pin = true;
+  const seen: string[][] = [];
+  const active = await createFolderHost({ dir: s.dir, clock: s.clock, user, durable: true, authority: {
+    key: randomBytes(32), connect(value) { controller = value; },
+    registry: () => ({ rev: "one", actions: [], roles: [], predicates: [] }),
+    limits: () => ({ rows: 30, bytes: 65536, scan: 64, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 65536,
+      pieces: 8, observers: 4, graph: 20, inputBytes: 2048, minCheckMs: 100, maxCheckMs: 500, retryMs: 500 }),
+    async hold() { return { current: () => pin, release() {} }; },
+    async inventory(_, files) { seen.push([...files]); return { current: () => pin, release() {} }; },
+  } });
+  host = active;
+  const input = (grant: string, access: FolderEnrollment["access"]): FolderEnrollment => ({
+    user, chat, session, root: session, space, principal: "owner", generation, grant, revision: "r1", expires: s.clock.now() + 100000,
+    checkpoint: "step", origin: { root: { space, id: "source", kind: "request", rev: "one", digest: "value" } },
+    workflows: [], files: [], access,
+  });
+  try {
+    let h = await s.restart(true);
+    const sink = new WatchedSink();
+    await expect(h.talk!(THREAD, "keeper", message, sink)).rejects.toThrow("forbidden");
+    const sender = await controller.enroll({ ...input("sender", talkUse(space, session, run, "keeper", message)), run,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+    await sender.run(async () => {
+      await expect(h.talk!(THREAD, "keeper", "other", sink)).rejects.toThrow("forbidden");
+      await h.talk!(THREAD, "keeper", message, sink);
+    });
+    expect(sink.text).toBe("Amber light");
+    await sender.run(async () => {
+      await expect(h.talk!(THREAD, "keeper", message, sink)).rejects.toThrow();
+    });
+    expect(s.model.requests).toHaveLength(1);
+    const head = await controller.enroll(input("head", readUse(space, "talk-head", session, generation)));
+    await head.run(async scope => {
+      expect(await h.talks!.head!(scope)).toMatchObject({ latestRun: run, indexState: "ready" });
+      expect(await h.talks!.page!(scope, {})).toMatchObject({ unavailable: "forbidden" });
+      expect(await h.talks!.head!({ ...scope, principal: "other" })).toMatchObject({ unavailable: "forbidden" });
+    });
+    const catalog = await controller.enroll(input("catalog", readUse(space, "talk-heads", head.scope.path.branch, head.scope.path.epoch)));
+    expect((await catalog.run(scope => h.talks!.heads!(user, { scope, chat: chat! }, {}))).items).toHaveLength(1);
+    expect((await head.barrier(scope => h.activity!(scope))).state).toBe("idle");
+    expect(seen[0]?.length).toBeGreaterThan(0);
+    const closed = h;
+    h = await s.restart(true);
+    expect(await head.run(scope => closed.talks!.head!(scope))).toMatchObject({ unavailable: "unavailable" });
+    const page = await controller.enroll(input("page", readUse(space, "talk-page", session, generation)));
+    const newest = await page.run(scope => h.talks!.page!(scope, { limit: 1 }));
+    expect(newest).toMatchObject({ more: true, items: [{ role: "agent", excerpt: "Amber light" }] });
+    expect(await page.run(scope => h.talks!.page!(scope, { signal: AbortSignal.abort() }))).toMatchObject({ unavailable: "cancelled" });
+    const earlier = await page.run(scope => h.talks!.page!(scope, { limit: 1, cursor: newest.next }));
+    expect(earlier.items[0]?.role).toBe("user");
+    const { id, revision } = newest.items[0]!;
+    const detail = await controller.enroll(input("field", readUse(space, "talk-entry", id, revision, "text", session)));
+    expect(await detail.run(scope => h.talks!.entryRange!(scope, id, "text", revision, 0, 11))).toMatchObject({ text: "Amber light" });
+    const events = await controller.enroll({ ...input("trace", readUse(space, "trace-page", run, generation)), run });
+    await events.run(async scope => {
+      const target = { scope, run, generation };
+      const rows = await h.watches.tracePage!(target, {});
+      expect(rows.items.filter(row => row.kind === "run_ended")).toHaveLength(1);
+      expect(await h.watches.tracePage!({ ...target, generation: "other" }, {})).toMatchObject({ unavailable: "forbidden" });
+    });
+    const history = await controller.enroll({ ...input("heads", readUse(space, "run-heads", run, generation)), run });
+    expect((await history.run(scope => h.watches.runHeads!(scope, run, {}))).items[0]?.state).toBe("ended");
+    const stream = await controller.enroll({ ...input("stream", readUse(space, "stream", run, generation, "text", ["keeper-1", 1, 1])), run });
+    expect(await stream.run(scope => h.watches.streamRange!({ scope, run, generation }, "keeper-1", 1, 1, "text", 0, 11))).toMatchObject({ text: "Amber light" });
+    await page.run(async scope => {
+      await page.revoke();
+      expect(await h.talks!.page!(scope, {})).toMatchObject({ unavailable: "forbidden" });
+    });
+    const chatless = (name: string, grant: string, access: FolderEnrollment["access"]): FolderEnrollment => ({
+      ...input(grant, access), session: name, root: name, chat: undefined, turn: undefined,
+    });
+    const shelf = await controller.enroll(chatless("catalog", "shelf", readUse(space, "talk-head", "catalog", generation)));
+    const list = await controller.enroll(chatless("catalog", "list", readUse(space, "talk-heads", shelf.scope.path.branch, generation)));
+    const acquire = active.authority!.acquire.bind(active.authority);
+    const owners: string[] = [];
+    active.authority!.seat = owner => {
+      owners.push(owner.session);
+      return {
+        check: key => owner.user === user && owner.chat === undefined && ["one", "two"].includes(owner.session) &&
+          key.kind === "generation" && key.conversation > 0 && key.task > 0 && pin ? "owned" : "unknown",
+        interrupted: () => false,
+      };
+    };
+    h = await s.restart(true);
+    for (const name of ["one", "two"]) {
+      const grant = await controller.enroll({ ...chatless(name, name, talkUse(space, name, name, "keeper", message)), run: name,
+        agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+      const send = () => grant.run(() => h.talk!({ user, session: name }, "keeper", message, new WatchedSink()));
+      await expect(send()).rejects.toThrow("forbidden");
+      await shelf.run(async () => {
+        const catalog = (await acquire())!;
+        let mismatch = true;
+        active.authority!.acquire = async () => {
+          const source = await acquire();
+          if (!source) return;
+          return { ...source, catalog: { scope: { ...catalog.scope, principal: mismatch ? "other" : catalog.scope.principal },
+            root: catalog.root, store: catalog.store }, current: () => source.current() && catalog.current() };
+        };
+        try {
+          await expect(send()).rejects.toThrow("forbidden");
+          mismatch = false;
+          await send();
+          catalog.release();
+          await expect(send()).rejects.toThrow("forbidden");
+        } finally {
+          active.authority!.acquire = acquire;
+          catalog.release();
+        }
+      });
+    }
+    expect(owners).toEqual(expect.arrayContaining(["one", "two", "catalog"]));
+    h = await s.restart(true);
+    const aggregate = await list.run(scope => h.talks!.heads!(user, { chat: null, scope }, {}));
+    expect(aggregate.items.map(row => row.view.session).sort()).toEqual(["one", "two"]);
+    expect(aggregate.items.every(row => row.indexState === "ready")).toBe(true);
+    expect((await list.barrier(scope => h.activity!(scope))).state).toBe("idle");
+    expect(seen.at(-1)!.length).toBeGreaterThanOrEqual(4);
+    const next = "parked";
+    const parked = await controller.enroll({ ...input("parked", talkUse(space, session, next, "keeper", message)), run: next,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+    const started = Promise.withResolvers<void>();
+    const record = active.trace.record!;
+    const delivered: number[] = [];
+    active.trace.record = value => {
+      record(value);
+      if (value.run === next) {
+        delivered.push(value.seq);
+        if (value.event.kind === "call_started") started.resolve();
+      }
+    };
+    let interrupted = false;
+    active.authority!.seat = owner => owner.chat === chat && owner.session === session && owner.user === user ? {
+      check: key => key.kind === "generation" && pin ? "owned" : "unknown",
+      interrupted: id => id === next && interrupted && pin,
+    } : undefined;
+    const talking = parked.run(() => h.talk!(THREAD, "keeper", message, new WatchedSink()));
+    await Promise.race([started.promise, talking.then(() => { throw new Error("missing-start"); })]);
+    h = await s.restart(true);
+    await talking;
+    const resumed = await controller.enroll({ ...input("retained", readUse(space, "trace-page", next, generation)), run: next });
+    const cut = await resumed.run(scope => h.watches.tracePage!({ scope, run: next, generation }, {}));
+    expect(cut.items.some(row => row.kind === "run_ended")).toBe(false);
+    expect(cut.items.map(row => row.seq)).toEqual(delivered.slice(0, cut.items.length));
+    expect(cut.items.find(row => row.kind === "call_started")).toBeDefined();
+    expect(await head.run(scope => h.talks!.head!(scope))).not.toHaveProperty("stoppable");
+    interrupted = true;
+    expect(await head.run(scope => h.talks!.head!(scope))).toMatchObject({ stoppable: { run: next, generation } });
+    expect(await h.talks!.stop(THREAD)).toBe(false);
+    await expect(h.watches.runRecords(user, { chat, session, run: next })).rejects.toThrow("forbidden");
+    await head.barrier(scope => {
+      pin = false;
+      expect(h.activity!(scope)).toMatchObject({ state: "unknown" });
+    });
+    pin = true;
+    host = { ...active, evidence: undefined };
+    h = await s.restart(true);
+    expect(await head.run(scope => h.talks!.head!(scope))).toMatchObject({ unavailable: "forbidden" });
+    expect(await head.barrier(scope => h.activity!(scope))).toMatchObject({ state: "unknown" });
+    await expect(h.talks!.read(THREAD)).rejects.toThrow("forbidden");
+    await expect(sender.run(() => h.talk!(THREAD, "keeper", message, sink))).rejects.toThrow("forbidden");
+  } finally {
+    await s.harness.close();
+    await active.close();
+  }
 });

@@ -35,6 +35,7 @@
 import type { AgentRef, AttachMoment, AttachmentRef, ChatMessage, ContextBlock, Environment, FilesPort, HistoryRange, RunScope, Scope } from "../contract";
 import type { LinesPart } from "../files/api";
 import { listOnce } from "../files/template";
+import { readLore } from "../tools/base/lore";
 
 /** A name an agent is given, and where it was named: its definition's `given:`, or the call that started it. */
 export interface Wanted {
@@ -311,13 +312,19 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   };
 
   const loreText = async (scope: Scope, id: string): Promise<string | undefined> => {
-    const [entry] = await env.lore.read(scope, [id], reader);
-    if (entry === undefined) return undefined;
-    const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: listOnce(entry.keys) }) ?? "";
-    // Who may know it, as `lore_read` marks it (§9.4: every entry "marked with who may know it").
-    const { knowing } = entry;
-    const known = knowing?.by === "characters" ? lines?.line("lore_known_by", { names: listOnce(knowing.names) }) : knowing?.by === "gate" ? lines?.line("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined;
-    return joined([head, known ?? "", entry.text]);
+    const entries = await readLore(env.lore, scope, [id], reader);
+    if (!Array.isArray(entries)) {
+      env.log.warn("Something an agent was to be given could not be read.", { agent: reader.id, ...entries });
+      return undefined;
+    }
+    if (!entries.length) return undefined;
+    return joined(entries.map((entry) => {
+      const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: listOnce(entry.keys) }) ?? "";
+      // Who may know it, as `lore_read` marks it (§9.4: every entry "marked with who may know it").
+      const { knowing } = entry;
+      const known = knowing?.by === "characters" ? lines?.line("lore_known_by", { names: listOnce(knowing.names) }) : knowing?.by === "gate" ? lines?.line("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined;
+      return joined([head, known ?? "", entry.text]);
+    }));
   };
 
   /** The tool that reads each kind of thing RPH finds itself and a character's own knowledge does not bound. */
@@ -354,6 +361,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: false };
       }
     } catch (error) {
+      if (kind.kind === "lore" && error instanceof Error && error.name === "AbortError") throw error;
       env.log.warn("Something an agent was to be given could not be read.", { agent: reader.id, ref, error: error instanceof Error ? error.message : String(error) });
       return { own: true, text: undefined };
     }

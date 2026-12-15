@@ -92,8 +92,8 @@ export interface LoreHit {
  * an entry it may not know is left out of a read and found by no search, as if the host had none.
  */
 export interface LorePort {
-  /** The entries asked for, in full and in the order asked, as `reader` may read them. An id the host does not know is left out. */
-  read(scope: Scope, ids: string[], reader: AgentRef): Promise<LoreEntry[]>;
+  /** The entries asked for, in full and in the order asked, as `reader` may read them. A group may receive several readings of one id, each with its own knowing and source. Unknown or hidden ids are left out. */
+  read(scope: Scope, ids: string[], reader: AgentRef, signal?: AbortSignal): Promise<LoreEntry[]>;
   /** Searches every source attached to the chat (§9.4) for what `reader` may read. */
   search(scope: Scope, query: LoreQuery, reader: AgentRef): Promise<LoreHit[]>;
   /** The entries that activated for the prompt of `scope.turn` (§4.2); none when the scope names no turn. */

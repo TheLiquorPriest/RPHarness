@@ -6,7 +6,7 @@
 // windows are fakes.
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
-import type { AgentRef } from "../../src/contract";
+import type { AgentRef, Receipt, ToolAdmission } from "../../src/contract";
 import type { Say, SayAnswer, StandingApi } from "../../src/standing/api";
 import type { SharedWindows } from "../../src/windows/api";
 import { definition, type Stage, stage, textOf } from "./support";
@@ -159,7 +159,8 @@ describe("calls that reach a standing session", () => {
         "gm-model": [],
       },
     }));
-    const outcome = await (await s.play("We wait at the gate.")).done;
+    const played = await s.play("We wait at the gate.");
+    const outcome = await played.done;
     expect(outcome.status).toBe("done");
     const lead = s.models["lead-model"]?.requests[1]?.messages.filter((message) => message.role === "toolResult") ?? [];
     expect(textOf(lead[0] ?? { content: "" })).toContain("Which gate?");
@@ -178,5 +179,33 @@ describe("calls that reach a standing session", () => {
     expect(fake.said.find((one) => one.text === "Psst.")).toMatchObject({ to: "character:c-12", from: { helper: expect.objectContaining({ definition: "scout" }) } });
     expect(room.lines).toEqual(["Speak, each of you.", "I see smoke."]);
     expect(intoWindow).toHaveLength(1);
+
+    const admission = { op: "private-operation" } as ToolAdmission;
+    const receipt: Receipt = { op: admission.op, index: 0, seq: "9", attempt: "one", state: "committed",
+      changes: [], resultRefs: [], prior: [] };
+    let replay = false;
+    let allowed = true;
+    room.windows.forCall = actual => {
+      expect(actual).toBe(admission);
+      return { ...room.windows, delivery: async () => allowed, say: async () => ({
+        receipt, replay, line: "l3", hear: ["character:c-12"], members: { owner: "@character:c-12", writers: ["@gm"], readers: [] },
+      }) };
+    };
+    const send = () => played.team.say({ to: "campfire", text: "one", attach: [] }, {
+      scope: { user: "fixture", chat: "chat", session: "s1" }, agent: played.lead, run: played.run, callId: "say",
+      onUpdate() {}, signal: new AbortController().signal, admission,
+    });
+    const before = fake.said.length;
+    expect((await send()).receipts).toEqual([receipt]);
+    expect(fake.said.length).toBe(before + 1);
+    replay = true;
+    const recovered = await send();
+    expect(recovered.receipts).toEqual([receipt]);
+    expect(recovered.error).toBeUndefined();
+    expect(JSON.stringify([recovered.content, recovered.data, recovered.details])).not.toContain(admission.op);
+    replay = false;
+    allowed = false;
+    expect((await send()).receipts).toEqual([receipt]);
+    expect(fake.said.length).toBe(before + 1);
   });
 });

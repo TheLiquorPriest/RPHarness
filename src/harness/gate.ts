@@ -413,7 +413,9 @@ export class TurnGate implements ToolGate {
 
   async after(call: GateCall, given: LoopToolResult, signal?: AbortSignal, added: readonly string[] = [], room?: number): Promise<GateAfter> {
     const d = this.#d;
-    const result = ownAnswer(given);
+    // Receipts stay on the private result. Rules and hooks only see the answer.
+    const { receipts, ...answer } = given;
+    const result = ownAnswer(answer);
     // Every search and read is saved whole beside the gap checks, so another agent, a query, the live view and he can see what was looked at (§5.3).
     const saved = d.tools.get(call.tool)?.tier === "read" ? await this.#saveRead(call, result) : undefined;
     // The rules see the result whole; the model reads it held to the bound, with every rule's text after it.
@@ -452,9 +454,16 @@ export class TurnGate implements ToolGate {
       const put = await this.#into(call, read, into);
       if (put !== undefined && "line" in put) {
         const kept = read.kept ?? saved;
+        const { receipt } = put;
+        const evidence = receipt ? [...(receipts ?? []).filter(r => r.op !== receipt.op || r.index !== receipt.index), receipt] : receipts;
+        // Runner also records the original tool result. A frozen result still
+        // carries its authoritative receipt back through GateAfter.
+        if (receipt) Reflect.set(given, "receipts", evidence);
         this.#laid.set(call.callId, kept !== undefined ? { file: kept } : {});
         const lines = (shown: readonly string[]): ToolContent[] => shown.map((text) => ({ type: "text", text }));
-        return { result: { content: lines([put.line, ...beside]), ...(read.details !== undefined ? { details: read.details } : {}), ...(kept !== undefined ? { kept } : {}) }, read: lines([put.line, ...texts, ...beside]), remind };
+        return { result: { content: lines([put.line, ...beside]), ...(evidence && { receipts: evidence }),
+          ...(read.details !== undefined ? { details: read.details } : {}), ...(kept !== undefined ? { kept } : {}) },
+          read: lines([put.line, ...texts, ...beside]), remind };
       }
       if (put?.not !== undefined) ahead = [{ type: "text", text: put.not }];
     }
@@ -465,6 +474,7 @@ export class TurnGate implements ToolGate {
     const final = bounded.result.kept !== undefined || saved === undefined ? bounded : { ...bounded, result: { ...bounded.result, kept: saved } };
     const path = final.result.kept;
     this.#laid.set(call.callId, path !== undefined ? { file: path } : final.result.notKept === true ? { notKept: true } : {});
+    if (receipts) final.result = { ...final.result, receipts };
     if (ahead.length === 0) return { ...final, remind };
     return { result: { ...final.result, content: [...ahead, ...final.result.content] }, read: [...ahead, ...(final.read ?? final.result.content)], remind };
   }
@@ -488,7 +498,7 @@ export class TurnGate implements ToolGate {
    * is given, or the line that says why it was not written, its cause and no other; undefined where
    * the run has no shared windows (it offers no `into`).
    */
-  async #into(call: GateCall, result: LoopToolResult, into: Into): Promise<{ line: string } | { not: string | undefined } | undefined> {
+  async #into(call: GateCall, result: LoopToolResult, into: Into): Promise<{ line: string; receipt?: WindowAnswer["receipt"] } | { not: string | undefined } | undefined> {
     const d = this.#d;
     const shared = d.shared;
     if (shared === undefined) return undefined;
@@ -516,6 +526,23 @@ export class TurnGate implements ToolGate {
       }
     };
     if (!isWindowName(into.name)) return not({ bad_name: true });
+    if (shared.forCall) {
+      const admission = (call as GateCall & { admission?: import("../contract").ToolAdmission }).admission;
+      if (!admission) return not({ not_yours: true });
+      const bound = shared.forCall(admission);
+      if (!bound.into) return not({ not_yours: true });
+      const life = into.life ?? (d.places.turn ? "turn" : "scene");
+      const put = await bound.into(d.agent, into.name, part, text, life);
+      if (put.receipt?.state === "committed") {
+        try {
+          const notice = written({});
+          return { line: "line" in notice ? notice.line : "", receipt: put.receipt };
+        } catch {
+          return { line: "", receipt: put.receipt };
+        }
+      }
+      return "refused" in put ? refused(put) : not({ failed: true });
+    }
     const read = await shared.read(d.agent, into.name);
     if (!("ok" in read)) {
       if (read.refused !== "no_window") return refused(read);

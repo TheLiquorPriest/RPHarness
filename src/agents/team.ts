@@ -178,6 +178,7 @@ export interface KeptLoop {
 export interface TeamDeps {
   /** Private actor and controls binding for the authenticated factory. */
   speech?: Speech;
+  evidence?: import("../harness/stock-evidence").RunnerEvidence;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log" | "names">;
   /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
   watches?: Watches;
@@ -2191,6 +2192,7 @@ export class Team implements TeamWork {
     const netClose = sizes?.compactAtCloseTokens;
     const runner = new AgentRunner({
       ...options,
+      evidence: this.#d.evidence?.(options, loop),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       ...(stand !== undefined && typeof netWork === "number" && netWork > 0 ? { net: { work: netWork, plan: planNet } } : {}),
@@ -2488,6 +2490,7 @@ export class Team implements TeamWork {
     const conversation = loop.conversation;
     const runner = new AgentRunner({
       ...options,
+      evidence: this.#d.evidence?.(options, loop),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       loop,
@@ -3675,38 +3678,59 @@ export class Team implements TeamWork {
     if (windows === undefined) return answer(lines("said_refused", { window: name, no_window: true }), true);
     const into = await windows.say(ctx.agent, name, words.text);
     const receipt = into.receipt;
-    if ("refused" in into) {
-      const message = receipt?.state === "committed" ? lines("shared_committed_unavailable", { window: name })
-        : lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) });
-      return { ...answer(message, true), ...(receipt ? { receipts: [receipt] } : {}) };
-    }
-    if (!("hear" in into)) return answer(lines("said_refused", { window: name, no_window: true }), true);
-    const { line, members, weighty } = into;
-    const { hear, targets, notices: hearNotices } = await this.#resolveWindowHear(name, words.hear, words.wake, into.hear, members, ctx.agent, scope, standing, loaded);
-    const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
-    const notices = [...hearNotices];
-    const attachedBy = new Map<SessionKey, { name: string; text: string }[]>();
-    if (words.attach.length > 0 && hear.length > 0) {
-      for (const key of hear) {
-        const reader = await this.#sessionRef(targets.get(key) ?? { key });
-        if (reader.plays === undefined) continue;
-        const playedName = targets.get(key)?.plays?.name ?? this.#d.shared?.names?.get(reader.plays) ?? reader.plays;
-        const filtered = await this.#handedFor(words, reader, playedName, ctx, scope, loaded);
-        attachedBy.set(key, filtered.attached);
-        notices.push(...filtered.notices);
+    const withheld = () => answer(lines("said_committed_unavailable", { window: name }));
+    const deliver = async (): Promise<LoopToolResult> => {
+      if ("refused" in into) return answer(lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) }), true);
+      if (!("hear" in into)) return answer(lines("said_refused", { window: name, no_window: true }), true);
+      const { line, members, weighty } = into;
+      const { hear, targets, notices: hearNotices } = await this.#resolveWindowHear(name, words.hear, words.wake, into.hear, members, ctx.agent, scope, standing, loaded);
+      const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
+      const notices = [...hearNotices];
+      const attachedBy = new Map<SessionKey, { name: string; text: string }[]>();
+      if (words.attach.length > 0 && hear.length > 0) {
+        for (const key of hear) {
+          const reader = await this.#sessionRef(targets.get(key) ?? { key });
+          if (reader.plays === undefined) continue;
+          const playedName = targets.get(key)?.plays?.name ?? this.#d.shared?.names?.get(reader.plays) ?? reader.plays;
+          const filtered = await this.#handedFor(words, reader, playedName, ctx, scope, loaded);
+          attachedBy.set(key, filtered.attached);
+          notices.push(...filtered.notices);
+        }
       }
-    }
-    this.#spoke(ctx, name, true, words, attached);
-    const meta = { line, ...(receipt ? { receipt } : {}), ...(notices.length > 0 ? { notices } : {}) };
-    if (hear.length === 0) {
-      return this.#sayAnswer({ kind: "window", window: name, answers: [] }, name, reports, loaded, meta);
-    }
-    const pi = (ctx as LoopToolCtx).pi;
-    const cause = this.#d.cause?.();
-    const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
-    const delivery = await this.#delivery(ctx, scope, standing, words, targets, attached, name, attachedBy);
-    if (words.wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
-      const plan = await standing.prepareParkedSay({
+      if (receipt && !await windows.delivery?.(name, receipt, ctx.agent)) return withheld();
+      this.#spoke(ctx, name, true, words, attached);
+      const meta = { line, ...(notices.length > 0 ? { notices } : {}) };
+      if (hear.length === 0) {
+        return this.#sayAnswer({ kind: "window", window: name, answers: [] }, name, reports, loaded, meta);
+      }
+      const pi = (ctx as LoopToolCtx).pi;
+      const cause = this.#d.cause?.();
+      const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
+      const delivery = await this.#delivery(ctx, scope, standing, words, targets, attached, name, attachedBy);
+      if (words.wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
+        const plan = await standing.prepareParkedSay({
+          scope,
+          ...delivery,
+          ...(cause !== undefined ? { cause } : {}),
+          from: this.#speaker(ctx.agent),
+          to: { window: name, hear },
+          text: words.text,
+          attached,
+          ...(attachedBy.size > 0 ? { attachedBy } : {}),
+          wait: true,
+          wake: words.wake,
+          urgent: words.urgent,
+          ...(weighty === true ? { weighty: true as const } : {}),
+          ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
+          ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
+          ...(words.leave !== undefined ? { leave: words.leave } : {}),
+          callerConversation: pi.api.conversationId,
+          requestId: requestId!,
+          signal: ctx.signal,
+        });
+        return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi, { ...meta, ...(receipt ? { receipt } : {}) });
+      }
+      const saying = standing.say({
         scope,
         ...delivery,
         ...(cause !== undefined ? { cause } : {}),
@@ -3715,41 +3739,28 @@ export class Team implements TeamWork {
         text: words.text,
         attached,
         ...(attachedBy.size > 0 ? { attachedBy } : {}),
-        wait: true,
+        wait: words.wait,
         wake: words.wake,
         urgent: words.urgent,
         ...(weighty === true ? { weighty: true as const } : {}),
         ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
         ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
         ...(words.leave !== undefined ? { leave: words.leave } : {}),
-        callerConversation: pi.api.conversationId,
-        requestId: requestId!,
+        ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
         signal: ctx.signal,
       });
-      return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi, meta);
+      const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
+      return this.#sayAnswer(answered, name, reports, loaded, meta);
+    };
+    if (!receipt || receipt.state !== "committed") return deliver();
+    // A committed line cannot be submitted again after a lost answer or a lost grant.
+    try {
+      const result = into.replay || !("hear" in into) ? withheld() : await deliver();
+      return { ...result, receipts: [...(result.receipts ?? []), receipt] };
+    } catch {
+      return { ...withheld(), receipts: [receipt] };
     }
-    const saying = standing.say({
-      scope,
-      ...delivery,
-      ...(cause !== undefined ? { cause } : {}),
-      from: this.#speaker(ctx.agent),
-      to: { window: name, hear },
-      text: words.text,
-      attached,
-      ...(attachedBy.size > 0 ? { attachedBy } : {}),
-      wait: words.wait,
-      wake: words.wake,
-      urgent: words.urgent,
-      ...(weighty === true ? { weighty: true as const } : {}),
-      ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
-      ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
-      ...(words.leave !== undefined ? { leave: words.leave } : {}),
-      ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}),
-      ...(requestId !== undefined ? { requestId } : {}),
-      signal: ctx.signal,
-    });
-    const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
-    return this.#sayAnswer(answered, name, reports, loaded, meta);
   }
 
   /**
@@ -4978,6 +4989,7 @@ export class Team implements TeamWork {
     const conv = h.conversation as ConversationId;
     const runner = new AgentRunner({
       ...options,
+      evidence: this.#d.evidence?.(options, resumed.loop),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       loop: resumed.loop,

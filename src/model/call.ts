@@ -672,6 +672,7 @@ function silenceWatch(deps: CallDeps, ms: number | undefined, first: number | un
 /** What a call's latest request met: the status its server answered with, that no server was reached, or a redirect refused. */
 interface Wire {
   evidence?: "blocked" | "uncertain";
+  discard?: () => void;
   status?: number;
   unreached?: boolean;
   /** The server answered with a redirect, which is never followed: the call wasn't made. */
@@ -737,7 +738,7 @@ export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () 
       try { await evidence.check(bodySent); }
       catch (error) { wire.evidence = "blocked"; throw error; }
     }
-    let pending: Promise<Response>;
+    let pending: Promise<Response> | undefined;
     try {
       pending = fetch(input, { ...init, redirect: "error" });
       if (evidence) {
@@ -754,6 +755,12 @@ export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () 
       response = await pending;
     } catch (error) {
       if (wire.evidence) throw error;
+      if (pending && evidence) {
+        // A rejected transport promise after dispatch cannot establish that
+        // nothing reached the peer. Do not retry this attempt as unmade.
+        wire.evidence = "uncertain";
+        throw error;
+      }
       const said = error instanceof Error ? `${error.name} ${error.message} ${"code" in error ? String(error.code) : ""}` : String(error);
       const redirected = REDIRECT_REFUSED.test(said);
       if (redirected) wire.redirected = true;
@@ -763,6 +770,8 @@ export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () 
     const asked = now !== undefined && response.status >= 400 ? askedWait(response.headers, now()) : undefined;
     if (asked !== undefined) wire.asked = asked;
     if (response.body === null) return response;
+    const discard = evidence ? new AbortController() : undefined;
+    if (discard) wire.discard = () => discard.abort();
     const body = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(piece, out) {
@@ -770,6 +779,7 @@ export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () 
           out.enqueue(piece);
         },
       }),
+      discard ? { signal: discard.signal } : undefined,
     );
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
@@ -1016,6 +1026,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     let prepared = false;
     const transport = (given: SimpleStreamOptions, trace: Wire, alive: () => void, observe = () => evidence): SimpleStreamOptions => {
       const { fetch: _fetch, ...options } = given;
+      // A provider continuation can restore history outside the verified
+      // ContextView or rewrite the body after onPayload.
+      if (observe()) options.disableContinuation = true;
       if (Object.hasOwn(NO_FETCH, model.api)) return options;
       const clock = model.api === "google-generative-ai" ? deps.now : undefined;
       const fetch = callFetch(deps.fetch, trace, alive, clock);
@@ -1033,7 +1046,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       signal: ended,
       onResponse: responseHook(wire, deps.now, async (response, model) => {
         try { await evidence?.response(); }
-        catch (error) { wire.evidence = "uncertain"; throw error; }
+        catch (error) { wire.evidence = "uncertain"; wire.discard?.(); throw error; }
+        finally { delete wire.discard; }
         await ask.carried.onResponse?.(response, model);
       }),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
@@ -1101,10 +1115,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
             const warmEvidence = await ask.evidence?.repeat();
+            const warmWire: Wire = {};
             const answer = await deps.request(sentTo, { messages }, {
-              ...transport(reading, {}, () => undefined, () => warmEvidence),
+              ...transport(reading, warmWire, () => undefined, () => warmEvidence),
               onResponse: async (response, model) => {
-                await warmEvidence?.response();
+                try { await warmEvidence?.response(); }
+                catch (error) { warmWire.discard?.(); throw error; }
                 await ask.carried.onResponse?.(response, model);
               },
               onProviderStreamEvent: ask.carried.onProviderStreamEvent,

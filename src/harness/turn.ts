@@ -15,6 +15,7 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import { stockRunner, type StockEvidence } from "./stock-evidence";
 import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
@@ -326,6 +327,7 @@ export class LeftStops {
 }
 
 export interface TurnCore {
+  evidence?: StockEvidence;
   env: Environment;
   ids(): string;
   /** The models agents run on: the model layer's, or scripted ones. */
@@ -1109,7 +1111,8 @@ export class Turn {
         trace: this.#trace,
         track: (write) => void this.#tell(write),
         log: env.log,
-        draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn),
+        draft: env.authority || places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn),
+        matched: !!env.authority,
         ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}),
         moves,
         earlierTurns: () => this.#earlierTurns(),
@@ -1355,6 +1358,7 @@ export class Turn {
       },
     });
     const teamDeps: TeamDeps = {
+      evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
       env: this.#env,
       ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
       // A dropped agent's pictures do not go with the reply; their files stay.
@@ -1920,6 +1924,7 @@ export class Turn {
     const parkedListen = resuming !== undefined && (await seat.hasLiveTool(conversation, "listen", seat.own));
     const runner = new AgentRunner({
       ...leadOptions,
+      evidence: teamDeps.evidence?.(leadOptions, loop),
       point,
       compaction: compactor,
       loop,
@@ -3567,6 +3572,7 @@ export class Turn {
             lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
           });
     const runner = new AgentRunner({
+      evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat)?.({ agent: ref, trace: this.#trace, session }, loop),
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: this.#trace,

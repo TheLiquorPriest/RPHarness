@@ -1,0 +1,78 @@
+// §5.revisions. Host-only producer records. These are comparisons against
+// the host's own authenticated operation, never tokens a tool can present.
+import type { AuthorityUse } from "./authority";
+import type { Check, Fence, FenceDecision } from "./contracts";
+import type { Delivery, EffectIntent, Ref, SourceMaterial, Span } from "./evidence";
+import type { JsonValue } from "./json";
+import type { ToolAdmission, ToolResult, ToolTier } from "./tools";
+import type { AgentOperation, CallPermission } from "./trace";
+
+export interface ProducerPart {
+  call: number;
+  fallback: boolean;
+  role: "system" | "assistant" | "toolResult" | "user";
+  id: string;
+  material: SourceMaterial;
+  position: {
+    entry?: number;
+    message: number;
+    block: number;
+    part: string;
+    form: Delivery["form"];
+    span: Span;
+    digest: string;
+    sourceSpan?: Span;
+    alternative?: Ref;
+  };
+  wire?: { path: readonly (string | number)[]; span: Span };
+}
+
+export interface ProducerRecord {
+  session: string;
+  role: AgentOperation;
+  withdrawn: readonly string[];
+  parts: readonly ProducerPart[];
+  proofs?: readonly Ref[];
+}
+
+export interface ProducerCall {
+  name: string;
+  tier: ToolTier;
+  from: "rph" | "host" | "owner";
+  requiredRight?: string;
+  switchable?: import("./switches").Switchable;
+  args: JsonValue;
+  gateArgs?: JsonValue;
+  op: string;
+  invocation: string;
+  parent?: string;
+  permission?: CallPermission;
+  permissions?: Readonly<Record<string, CallPermission>>;
+  right?: string;
+  actions?: readonly string[];
+}
+
+export interface ProducerPlan {
+  approvals: Ref[];
+  units: { action: string; target: Ref; kind: string; resolved: JsonValue;
+    consentRef?: Ref; bindingRev?: string; local?: boolean }[];
+}
+
+type Effect = Extract<AuthorityUse, { kind: "effect" }>;
+export interface ProducerPort {
+  /** Capture at runner construction. Restore only the authenticated operation
+   * for the lifetime of its pin, even across a scheduler callback. */
+  capture(): (<T>(run: () => Promise<T>) => Promise<T>) | undefined;
+  field?(name: string): boolean;
+  record(): ProducerRecord | undefined;
+  /** Resolve against the current actor, effective action and exact destination.
+   * Repeated immediately before dispatch, with the original admission. */
+  authorize(call: ProducerCall, admission?: ToolAdmission): Promise<ProducerPlan | undefined>;
+  recover<T>(op: string, index: number, run: () => Promise<T>): Promise<T>;
+  effect?<T>(use: Effect, run: () => Promise<T>): Promise<T>;
+  prepare?(): Promise<{ prepared: true; fence: Fence; checks: Check[] } | { prepared: false; checks: Check[] }>;
+  refused?(id: string): Promise<boolean>;
+  reconcile?(intent: EffectIntent, action: string, fence: string, mode: "cancel" | "recover"): Promise<FenceDecision>;
+  aborted?(intent: EffectIntent): Promise<boolean>;
+  replay?(admission: ToolAdmission, receipts: NonNullable<ToolResult["receipts"]>): Promise<ToolResult>;
+}

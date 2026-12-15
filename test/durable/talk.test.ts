@@ -4,8 +4,13 @@
 // message is a run of the live view's and the trace's as a talk, and the thread a talk session that
 // stays open. A host with no place for databases has no talk. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { rigModels } from "../../src/testing/rig";
+import { anthropicStream, anthropicTurn } from "../model/support";
 import { randomBytes } from "node:crypto";
 import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
+import { Budget, delivery, effect, key, partition, snapshot } from "../../src/evidence/storage";
+import type { Operation } from "../../src/evidence/operations";
+import { evidenceTarget } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { readUse, talkUse } from "../../src/harness/stock-reads";
 import { createHarness } from "../../src/harness";
@@ -209,10 +214,11 @@ test("a host with no place for databases has no talk", async () => {
   expect(s.harness.talk).toBeUndefined();
 });
 
-async function protectedTalk(answers: StageOptions["answers"]) {
+async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOptions["fetch"]) {
   let controller!: FolderController;
   let host: FolderHost | undefined;
-  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, around: env => host ?? env,
+  let production: ReturnType<typeof createHarness> | undefined;
+  const s = open = await stage({ durable: true, fetch, files: { "Ledger.md": "Amber", ".agents/keeper.md": fetch ? KEEPER.replace("[todo]", "[tool_search, tool_use]") : KEEPER }, around: env => host ?? env,
     answers });
   const space = "shelf";
   const generation = "g1";
@@ -231,25 +237,37 @@ async function protectedTalk(answers: StageOptions["answers"]) {
       async inventory(_, files) { seen.push([...files]); return { current: () => pin.current, release() {} }; },
     } });
     if (observer) active.authority!.seat = observer;
-    try { return await s.restart(true); } finally { await previous?.close(); }
+    try {
+      await (production ?? s.harness).close();
+      return production = createHarness(active, fetch ? { fetch } : { models: {
+        agentModel: async () => s.model.agentModel("off"), models: () => rigModels([s.model]), ended() {},
+      } });
+    } finally { await previous?.close(); }
   };
   const expires = s.clock.now() + 100000;
   const input = (grant: string, access: FolderEnrollment["access"]): FolderEnrollment => ({
     user, chat, session, root: session, space, principal: "owner", generation, grant, revision: "r1", expires,
-    checkpoint: "step", origin: { root: { space, id: "source", kind: "request", rev: "one", digest: "value" } },
+    checkpoint: "step", origin: { assignment: "thread", attempt: "first" },
     workflows: [], files: [], access,
   });
   return { s, space, generation, input, reopen, pin, seen, get active() { return host!; },
     enroll: (input: FolderEnrollment) => controller.enroll(input),
+    sender(input: FolderEnrollment) {
+      const enrolled: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+        ...input, origin: { assignment: "thread", attempt: "first", session: input.session, talk: input.session, run: input.run },
+        producer: { session: input.session, role: "lead", withdrawn: [], parts: [], reads: [] },
+      };
+      return controller.enroll(enrolled);
+    },
     async close() {
-      try { await s.harness.close(); } finally { await host?.close(); }
+      try { await (production ?? s.harness).close(); } finally { await host?.close(); }
     },
   };
 }
 
 test("an existing generation stays parked through an unknown writer and a replacement hold", async () => {
   const fixture = await protectedTalk([{ pieces: [{ hold: gate() }] }, { pieces: [{ text: "Green" }] }]);
-  const { s, space, input, reopen, enroll } = fixture;
+  const { s, space, input, reopen } = fixture;
   const parked = s.harness.talk!(THREAD, "keeper", "Lantern", new WatchedSink());
   await s.trace.seen(r => r.event.kind === "call_started");
   let authority: "owned" | "held" | "unknown" = "unknown";
@@ -265,7 +283,7 @@ test("an existing generation stays parked through an unknown writer and a replac
     } : undefined);
     await parked;
     const run = "take";
-    const sender = await enroll({ ...input(run, talkUse(space, THREAD.session, run, "keeper", "Beacon")), run,
+    const sender = await fixture.sender({ ...input(run, talkUse(space, THREAD.session, run, "keeper", "Beacon")), run,
       agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
     const send = (signal?: AbortSignal) => sender.run(() =>
       h.talk!(THREAD, "keeper", "Beacon", sink, signal, { stored() { stored++; } }));
@@ -320,7 +338,7 @@ test("shutdown closes artifact and talk admission and drains an existing generat
     }));
     await parked;
     const run = "held";
-    const sender = await enroll({ ...input(run, talkUse(space, THREAD.session, run, "keeper", "Beacon")), run,
+    const sender = await fixture.sender({ ...input(run, talkUse(space, THREAD.session, run, "keeper", "Beacon")), run,
       agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
     const artifacts = await enroll(input("list", { kind: "artifact", action: "list", target: artifactTarget(space, generation, "list", [{}]) }));
     const sink = new WatchedSink();
@@ -358,7 +376,7 @@ test("factory reads an enrolled talk on the live writer and on a reopened observ
     expect(h.activity).toBeDefined();
     const sink = new WatchedSink();
     await expect(h.talk!(THREAD, "keeper", message, sink)).rejects.toThrow("forbidden");
-    const sender = await enroll({ ...input("sender", talkUse(space, session, run, "keeper", message)), run,
+    const sender = await fixture.sender({ ...input("sender", talkUse(space, session, run, "keeper", message)), run,
       agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
     await sender.run(async () => {
       await expect(h.talk!(THREAD, "keeper", "other", sink)).rejects.toThrow("forbidden");
@@ -394,11 +412,20 @@ test("factory reads an enrolled talk on the live writer and on a reopened observ
     const detail = await enroll(input("field", readUse(space, "talk-entry", id, revision, "text", session)));
     expect(await detail.run(scope => h.talks!.entryRange!(scope, id, "text", revision, 0, 11))).toMatchObject({ text: "Amber light" });
     const events = await enroll({ ...input("trace", readUse(space, "trace-page", run, generation)), run });
-    await events.run(async scope => {
+    const detailRef = await events.run(async scope => {
       const target = { scope, run, generation };
       const rows = await h.watches.tracePage!(target, {});
       expect(rows.items.filter(row => row.kind === "run_ended")).toHaveLength(1);
       expect(await h.watches.tracePage!({ ...target, generation: "other" }, {})).toMatchObject({ unavailable: "forbidden" });
+      return rows.items.find(row => row.kind === "call_ended")!.detail!;
+    });
+    const access = readUse(space, "trace-detail", run, generation, "text", detailRef);
+    const grant = await enroll({ ...input("detail", access), run });
+    await grant.run(async scope => {
+      const span = { from: 0, to: 11 };
+      expect(await h.evidence!.range(scope, detailRef, "text", span)).toMatchObject({ text: "Amber light" });
+      expect((await h.evidence!.range(scope, detailRef, "event", span)).unavailable).toBe("forbidden");
+      expect((await h.evidence!.range(scope, { ...detailRef, rev: "other" }, "text", span)).unavailable).toBe("forbidden");
     });
     const history = await enroll({ ...input("heads", readUse(space, "run-heads", run, generation)), run });
     expect((await history.run(scope => h.watches.runHeads!(scope, run, {}))).items[0]?.state).toBe("ended");
@@ -425,7 +452,7 @@ test("factory reads an enrolled talk on the live writer and on a reopened observ
     const active = fixture.active;
     const acquire = active.authority!.acquire.bind(active.authority);
     for (const name of ["one", "two"]) {
-      const grant = await enroll({ ...chatless(name, name, talkUse(space, name, name, "keeper", message)), run: name,
+      const grant = await fixture.sender({ ...chatless(name, name, talkUse(space, name, name, "keeper", message)), run: name,
         agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
       const send = () => grant.run(() => h.talk!({ user, session: name }, "keeper", message, new WatchedSink()));
       await expect(send()).rejects.toThrow("forbidden");
@@ -480,7 +507,7 @@ test("factory reads an enrolled talk on the live writer and on a reopened observ
     expect(aggregate.items.every(row => row.indexState === "ready")).toBe(true);
     expect((await list.barrier(scope => h.activity!(scope))).state).toBe("idle");
     expect(seen.at(-1)!.length).toBeGreaterThanOrEqual(4);
-    const parked = await enroll({ ...input("parked", talkUse(space, session, next, "keeper", message)), run: next,
+    const parked = await fixture.sender({ ...input("parked", talkUse(space, session, next, "keeper", message)), run: next,
       agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
     const started = Promise.withResolvers<void>();
     const record = fixture.active.trace.record!;
@@ -518,4 +545,147 @@ test("factory reads an enrolled talk on the live writer and on a reopened observ
   } finally {
     await fixture.close();
   }
+});
+
+test("the factory binds signed talk requests and nested tool calls to the active Pi generation", async () => {
+  const sent: unknown[] = [];
+  const fetch = Object.assign(async (_: unknown, init?: RequestInit) => {
+    sent.push(JSON.parse(String(init?.body)));
+    const turn = sent.length === 1
+      ? { tool: { id: "action1", name: "tool_use", input: { name: "todo", args: { items: [] } } } }
+      : { text: "Green" };
+    return new Response(anthropicStream(anthropicTurn(turn)), { headers: { "content-type": "text/event-stream" } });
+  }, { preconnect() {} });
+  const f = await protectedTalk([], fetch);
+  try {
+    const { space, input, enroll, reopen } = f;
+    const h = await reopen();
+    const saved = await h.models.save(USER, { provider: "anthropic", name: "Fixture", auth: "key", model: "claude-sonnet-4-5" }, "fixture-only");
+    await h.models.setDefault(USER, saved.id);
+    const { session } = THREAD;
+    const run = "morning";
+    const enrolled: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+      ...input("writer", talkUse(space, session, run, "keeper", "Beacon")), run, files: ["@global/Ledger.md"],
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }],
+      origin: { assignment: "thread", attempt: "first", session, talk: session, run },
+      producer: { session, role: "lead", parts: [], withdrawn: [], reads: ["tool_use", "todo"] },
+    };
+    const sink = new WatchedSink();
+    const { producer, ...unsigned } = enrolled;
+    for (const value of [{ ...unsigned, grant: "absent" },
+      { ...enrolled, grant: "root", origin: { root: { space, kind: "request", id: "leaf", rev: "first", digest: "leaf" } } },
+      { ...enrolled, grant: "role", producer: { ...producer, role: "writer" } }]) {
+      const missing = await enroll(value);
+      await expect(missing.run(() => h.talk!(THREAD, "keeper", "Beacon", sink))).rejects.toThrow("forbidden");
+    }
+    expect(sent).toHaveLength(0);
+    const ticket = await enroll(enrolled);
+    const bridge = f.active.authority!.producer!;
+    const authorize = bridge.authorize.bind(bridge);
+    const seen: import("../../src/contract").ToolAdmission[] = [];
+    bridge.authorize = async (call, admission) => {
+      const result = await authorize(call, admission);
+      if (result && admission) seen.push(admission);
+      return result;
+    };
+    await ticket.run(() => h.talk!(THREAD, "keeper", "Beacon", sink));
+    expect(sink.text).toBe("Green");
+    expect(sent).toHaveLength(2);
+    expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(seen[1]!.parent).toBe(seen[0]!.invocation);
+    expect(seen[1]!.op).not.toBe(seen[0]!.op);
+    for (const row of seen) {
+      expect(JSON.stringify(sent)).not.toContain(row.op);
+      expect(JSON.stringify(sent)).not.toContain(row.invocation);
+    }
+    const recipient = "keeper-1";
+    const work = seen[0]!.work;
+    const target = evidenceTarget({ scope: ticket.scope, actor: recipient }, "coverage", [work, recipient, null]);
+    const query = { work, recipient };
+    expect((await h.evidence!.coverage(ticket.scope, query)).unavailable).toBe("forbidden");
+    const next = await reopen();
+    const coverage = await enroll({ ...unsigned, grant: "history", access: { kind: "evidence", action: "coverage", target } });
+    const request = await coverage.run(async scope => {
+      const history = await next.evidence!.coverage(scope, query);
+      expect(history.items.map(row => row.status)).toEqual(["offered", "unknown", "offered", "unknown"]);
+      expect(history.items.every(row => row.source.digest === ticket.basis.sources[0]!.digest)).toBe(true);
+      expect((await next.evidence!.coverage(scope, { ...query, recipient: "other" })).unavailable).toBe("forbidden");
+      expect((await next.evidence!.coverage(scope, { ...query, work: { ...work, attempt: "other" } })).unavailable).toBe("forbidden");
+      await coverage.revoke();
+      expect((await next.evidence!.coverage(scope, query)).unavailable).toBe("forbidden");
+      return history.items.at(-1)!.request;
+    });
+    await next.close();
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const hold = await seats.hold(THREAD, seats.latest);
+    try {
+      const read = snapshot(hold.seat, new Budget({ scan: 8, bytes: 65536 }));
+      const rows = await Promise.all(seen.slice(0, 2).map(a => read<Operation>(effect, key(ticket.store, "operation", a.op))));
+      expect(rows.every(row => row?.phase === "closed" && row.fact.custody && row.answer?.actual)).toBe(true);
+      const root = partition(ticket.scope, ticket.store);
+      const id = key(root, "request", ticket.scope.path, ticket.scope.generation, work, recipient, request);
+      const claim = await read<{ results: { entry: number; op: string }[]; entries: number[] }>(delivery, id);
+      expect(claim!.results.map(item => item.op)).toEqual([seen[0]!.op]);
+      expect(claim!.entries).toContain(claim!.results[0]!.entry);
+    } finally {
+      await hold.letGo();
+      await seats.close(true);
+    }
+  } finally { await f.close(); }
+});
+
+test("revoking the signed producer after planning bars dispatch and leaves only the closed Pi reservation", async () => {
+  let requests = 0;
+  const fetch = Object.assign(async () => {
+    requests++;
+    if (requests > 1) return new Response(anthropicStream(anthropicTurn({ text: "Green" })), { headers: { "content-type": "text/event-stream" } });
+    return new Response(anthropicStream(anthropicTurn({
+      tool: { id: "action1", name: "tool_search", input: { words: "slot" } },
+    })), { headers: { "content-type": "text/event-stream" } });
+  }, { preconnect() {} });
+  const f = await protectedTalk([], fetch);
+  try {
+    const h = await f.reopen();
+    const saved = await h.models.save(USER, { provider: "anthropic", name: "Fixture", auth: "key", model: "claude-sonnet-4-5" }, "fixture-only");
+    await h.models.setDefault(USER, saved.id);
+    const { session } = THREAD;
+    const run = "evening";
+    const enrolled: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+      ...f.input("expired", talkUse(f.space, session, run, "keeper", "Beacon")), run,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }],
+      origin: { assignment: "thread", attempt: "first", session, talk: session, run },
+      producer: { session, role: "lead", parts: [], withdrawn: [], reads: ["tool_search"] },
+    };
+    const grant = await f.enroll(enrolled);
+    const bridge = f.active.authority!.producer!;
+    const authorize = bridge.authorize.bind(bridge);
+    let op: string | undefined;
+    bridge.authorize = async (call, admission) => {
+      const plan = await authorize(call, admission);
+      if (plan && admission) {
+        op = admission.op;
+        await grant.revoke();
+      }
+      return plan;
+    };
+    const sink = new WatchedSink();
+    await grant.run(() => h.talk!(THREAD, "keeper", "Beacon", sink)).catch(error => {
+      expect(error.message).toMatch(/forbidden|talk-authority/);
+    });
+    expect(requests).toBe(1);
+    expect(op).toBeDefined();
+    expect(sink.text).toBe("");
+    await h.close();
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const hold = await seats.hold(THREAD, seats.latest);
+    try {
+      const read = snapshot(hold.seat, new Budget({ scan: 4, bytes: 65536 }));
+      const row = await read<Operation>(effect, key(grant.store, "operation", op));
+      expect(row?.phase).toBe("closed");
+      expect(row?.answer).toBeUndefined();
+    } finally {
+      await hold.letGo();
+      await seats.close(true);
+    }
+  } finally { await f.close(); }
 });

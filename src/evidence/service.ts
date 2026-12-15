@@ -33,7 +33,11 @@ export function createEvidence(host: EvidenceHost) {
     check(valid(host, scope, { action: "record", value: null }), "forbidden");
     return held(host, scope, (seat) => {
       check(!seat.closing, "closed");
-      return seat.harness.commit((tx) => write(transaction(scope, tx), tx), seat.own);
+      return seat.harness.commit(async tx => {
+        const result = await write(transaction(scope, tx), tx);
+        check(valid(host, scope, { action: "record", value: null }), "forbidden");
+        return result;
+      }, seat.own);
     });
   }
 
@@ -41,7 +45,11 @@ export function createEvidence(host: EvidenceHost) {
   // authenticates the original owner even if the grant has since expired.
   async function recover<T>(scope: TrustedScope, op: string, change: (writer: EvidenceTransaction) => Promise<T>) {
     check(valid(host, scope, { action: "recover", op }), "forbidden");
-    return held(host, scope, seat => seat.harness.commit(tx => change(transaction(scope, tx)), seat.own));
+    return held(host, scope, seat => seat.harness.commit(async tx => {
+      const result = await change(transaction(scope, tx));
+      check(valid(host, scope, { action: "recover", op }), "forbidden");
+      return result;
+    }, seat.own));
   }
 
   async function taskOperation(scope: TrustedScope, conversation: ConversationId, task: number) {

@@ -183,21 +183,64 @@ async function lockContent(db: Store, window: Ref, parts: Ref[], proof: Attestat
   await save(db, t, cut);
 }
 
-async function pin(db: Store, window: Ref, fence: string, held: boolean) {
+// Lock and speech advance the inspection head while retaining the original
+// content identity. Neither a historical cut nor its validity proves freshness.
+async function currentContent(db: Store, window: Ref) {
+  check(window.kind === "window" && window.space === db.s.path.space);
   const t = db.target({ id: window.id });
   const h = await db.head(t);
-  check(t.artifact && h && fence);
-  db.require(t, held ? "pin" : "release", window);
+  check(t.artifact && h && same(h.cut.content, window) && same(h.cut.scope, db.s.path));
+  const c = await db.cut(t, window.rev);
+  check(same(c.ref, window) && same(c.content, window) && same(c.scope, db.s.path) && c.membership === t.membership);
+  for (const section of ["members", "parts"] as const) {
+    const index = c.sections[section];
+    check(same(index, h.cut.sections[section]) && Number.isSafeInteger(index.count) && index.count >= 0);
+    let digest = hash([]);
+    for (let n = 1; n <= index.count; n++) {
+      const row = await db.row(c, section, n);
+      db.require(t, "read", row);
+      if (row.section === "parts") {
+        check(row.order === n && row.detail.kind === "window-part" && row.detail.part === row.name);
+        await db.value(await db.body(t, row.detail));
+      }
+      digest = hash([digest, row]);
+    }
+    check(digest === index.digest);
+  }
+  // Snapshot reads are individually consistent. Reject a head change while
+  // walking its immutable rows. During a write both lookups use the same Tx.
+  check(same(h, await db.head(t)));
+  db.require(t, "read", window);
+  db.live();
+}
+
+async function pin(db: Store, window: Ref, fence: string, held: boolean) {
+  const t = db.target({ id: window.id });
+  check(t.artifact && fence && window.kind === "window" && window.space === db.s.path.space);
+  const owner = db.auth.pinOwner(fence);
+  const allowed = () => {
+    db.require(t, held ? "pin" : "release", held ? window : undefined);
+    check(db.auth.pin(t, window, fence, held), "forbidden");
+    db.live();
+  };
+  allowed();
+  // Releasing the exact pin is independent of ordinary content disclosure.
+  // Recovery holds no read grant and cannot inspect an arbitrary window.
+  const h = held ? await db.head(t) : await db.get(heads, t.id);
+  check(h && h.cut.ref.id === t.id && h.cut.artifact === t.artifact &&
+    h.cut.ref.digest === cutDigest(db.namespace, h.cut));
+  const expected = { fence, window, head: h.cut.ref, owner };
   if (held) {
     writable(h, t);
     const cut = await db.cut(t, window.rev);
-    check(same(window, cut.content) && cut.membership === t.membership);
-    h.pin = { fence, window };
+    check(same(window, cut.ref) && same(window, cut.content) && cut.membership === t.membership);
+    h.pin = expected;
   } else {
-    check(same(h.pin, { fence, window }));
+    check(same(h.pin, expected));
     delete h.pin;
   }
   await db.put(heads, h, t.id);
+  allowed();
 }
 
 export type Existing = { tx: Tx; seat: Seat; scope: TrustedScope; auth: WindowAuthority };
@@ -207,7 +250,7 @@ export type Existing = { tx: Tx; seat: Seat; scope: TrustedScope; auth: WindowAu
 export function windowBridge(o: WindowOptions, scope: TrustedScope, auth: WindowAuthority,
   refusal: (code: "stale" | "forbidden" | "unresolved") => Error) {
   const s = structuredClone(scope);
-  async function run<T>(tx: Tx | undefined, fn: (db: Store) => Promise<T>): Promise<T> {
+  async function run<T>(tx: Tx | undefined, fn: (db: Store) => Promise<T>, denied?: () => T): Promise<T> {
     try {
       if (tx) return await fn(new Store(o, s, auth, undefined, tx));
       const held = await o.hold(s);
@@ -215,6 +258,7 @@ export function windowBridge(o: WindowOptions, scope: TrustedScope, auth: Window
       finally { held.release(); }
     } catch (e) {
       if (!(e instanceof WindowError)) throw e;
+      if (denied) return denied();
       throw refusal(e.code === "stale" || e.code === "forbidden" ? e.code : "unresolved");
     }
   }
@@ -227,6 +271,14 @@ export function windowBridge(o: WindowOptions, scope: TrustedScope, auth: Window
     write: (tx: Tx, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref,
       orderedKeys?: readonly string[]) => run(tx, db => write(db, id, previous, changes, reason, orderedKeys)),
     lock: (tx: Tx, window: Ref, parts: Ref[], proof: Attestation) => verify(tx, db => lockContent(db, window, parts, proof)),
+    async current(input: Ref, tx?: Tx) {
+      const window = { ...input };
+      const valid = await run(tx, async db => {
+        await currentContent(db, window);
+        return true;
+      }, () => false);
+      return valid && auth.current();
+    },
     valid: (window: Ref, parts: Ref[], lock: Attestation | undefined, tx?: Tx) =>
       run(tx, async db => {
         try {
@@ -258,6 +310,9 @@ export function windowBridge(o: WindowOptions, scope: TrustedScope, auth: Window
         return db.slice(await db.body(t, part), from, to);
       });
     },
-    pin: (tx: Tx, window: Ref, fence: string, held: boolean) => verify(tx, db => pin(db, window, fence, held)),
+    pin(tx: Tx, input: Ref, fence: string, held: boolean) {
+      const window = { ...input };
+      return verify(tx, db => pin(db, window, fence, held));
+    },
   };
 }

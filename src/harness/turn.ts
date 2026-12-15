@@ -15,6 +15,7 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import { stockSpeech } from "./stock-speech";
 import { stockRunner, type StockEvidence } from "./stock-evidence";
 import { beginControls, endControls, runnerControls } from "./stock-controls";
 import type { Watches } from "./watches";
@@ -1365,6 +1366,7 @@ export class Turn {
       },
     });
     const teamDeps: TeamDeps = {
+      speech: stockSpeech(this.#c.hub),
       evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
       env: this.#env,
       ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),

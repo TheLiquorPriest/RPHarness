@@ -711,6 +711,38 @@ undo. Reconcile uncertain delivery at the destination before retry. Keep source 
 receipt metadata out of tool arguments, tool content and public traces. Project a
 permitted field list at publication.
 
+### Checking a producer plan
+
+The paired harness calls `producer.authorize(call, admission?, proof?)` first with
+an undefined admission, before reserving units or asking a participant to prepare.
+It calls again with the admission before dispatch and when reauthorizing a recorded
+result. Existing hosts can ignore the optional third argument. A writer that needs
+this comparison must refuse when it is missing or differs from the admitted plan.
+The proof contains only `identity`, the opaque Pi task digest, and `argsDigest`, the
+effective argument digest. Keep both private to the authenticated producer. Never
+accept them from tool input or forward them into prompts, results or traces.
+
+Define `K(...parts)` as lowercase hexadecimal SHA-256 of the UTF-8 bytes of the
+compact JSON array `parts`. Use JavaScript `JSON.stringify` with each object rebuilt
+recursively from `Object.keys(object).sort()` in that order. Keep array order,
+the usual JSON integer-key enumeration and explicit nulls. Omit undefined object
+properties. Use finite JSON numbers. Hash a single value in a one-element array.
+
+* Check `proof.argsDigest` against `K(call.args)` when `call.gateArgs` is undefined,
+  otherwise against `K(call.args, call.gateArgs)`. Include both even when they
+  compare equal. These are the actual validated arguments and any separate
+  post-hook arguments held by the gate.
+* For each planned unit, in order, take `action`, `bindingRev`, `target`, `local`
+  and `resolved` from that unit. Use the entire target reference. Omit absent
+  `bindingRev` and `local`, preserving explicit `false`. Keep the approval references
+  in plan order, including the empty array. The exact `EffectIntent.argsDigest` is
+  `K(proof.identity, proof.argsDigest, resolved, { action, bindingRev, target, local }, K(plan.approvals))`.
+* Bind the original operation, unit index, invocation and optional parent invocation
+  to the authenticated actor, work, basis, kind, destination and optional consent
+  reference. Compare the entire intent at prepare and dispatch. Keep one reservation
+  for that operation and index. The two digests supply no permission, receipt or
+  evidence of a participant decision.
+
 ### Bindings and publication
 
 Resolve `ContractWorkflowView.header.contracts` through `definitions.effectiveWorkflows`

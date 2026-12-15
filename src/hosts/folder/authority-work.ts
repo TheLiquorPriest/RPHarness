@@ -2,7 +2,7 @@
 // reusable capability. Only this controller can bind a producer to a Pi cut.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, SubmissionId, Tx } from "@earendil-works/pi-durable";
-import type { AssignmentAuthority, AssignmentLocator, AssignmentMember, AgentRef, AuthorityUse, Ref, SourceMaterial, Start, TrustedRunScope, TrustedScope, WorkAction, WorkLimits } from "../../contract";
+import type { AssignmentAuthority, AssignmentLocator, AssignmentMember, Command, AgentRef, AuthorityUse, Ref, SourceMaterial, Start, TrustedRunScope, TrustedScope, WorkAction, WorkLimits } from "../../contract";
 import type { ExecutorScope } from "../../contract/executor";
 import { KEYS, type Seat } from "../../durable/seat";
 import { digest as textDigest } from "../../evidence/storage";
@@ -10,7 +10,7 @@ import { type Binding, named, sameScope, validLimits, withAuthority } from "../.
 import { base, type createStockWork, type StockWorkDeps } from "../../harness/stock-work";
 import type { Speaker } from "../../standing/api";
 import type { Member } from "../../work/pi";
-import { attempts, clocks, digest, dispatch, domain, heads, identity, inputOf, locate, memos, owners as taskOwners,
+import { narrow, attempts, clocks, digest, dispatch, domain, heads, identity, inputOf, locate, memos, owners as taskOwners,
   packets, same, size, type State } from "../../work/records";
 import type { Phase } from "../../work/runtime";
 import type { journal, Operation } from "./authority-fences";
@@ -61,7 +61,10 @@ interface Roster {
   executor: { key: string; node: string; conversation: ConversationId; peer: boolean; owed: boolean };
 }
 type Subject = Snapshot & { input: FolderEnrollment };
+type Acceptance = { owner: Subject; command: Command; route: Roster["supervisor"] };
 interface Admission {
+  // Populated only in the operation that reads the current Pi head.
+  accepted?: Acceptance[];
   supervisor: Subject;
   executor: Subject;
   lifecycle: Subject;
@@ -97,10 +100,12 @@ function address(store: string, grant: Ref) {
 function actor(a: Admission, id: string) {
   if (a.supervisor.facts.scope.principal === id) return a.supervisor;
   if (a.executor.facts.actor === id) return a.executor;
+  return a.accepted?.find(x => x.owner.facts.scope.principal === id)?.owner;
 }
 function subject(a: Admission, s: TrustedScope) {
   if (sameScope(a.supervisor.facts.scope, s)) return a.supervisor;
   if (sameScope(a.executor.facts.scope, s)) return a.executor;
+  return a.accepted?.find(x => sameScope(x.owner.facts.scope, s))?.owner;
 }
 
 async function taskCut(seat: Seat, writer: Writer, phase: Phase) {
@@ -122,7 +127,10 @@ async function taskCut(seat: Seat, writer: Writer, phase: Phase) {
       const { executor } = packet.dispatch;
       const slot = locate(state, executor.work.piece);
       check(slot?.placement && executor.work.assignment === assignment &&
-        same(await attempts.get(tx, executor.submission), executor) && same(packet.dispatch, dispatch(slot)) &&
+        same(await attempts.get(tx, executor.submission), executor) && same(slot.placement.executor, executor) &&
+        (same(packet.dispatch, dispatch(slot)) || packet.type === "dispatch" &&
+          !sameScope(slot.owner, state.scope) && same(packet.dispatch.basis, slot.basis) &&
+          same(narrow(slot.limits, packet.dispatch.limits), slot.limits)) &&
         packet.peer === slot.placement.peer);
     }
     return state;
@@ -134,13 +142,15 @@ function verifyState(a: Admission, state: State) {
   check(state.source === facts.store && sameScope(state.scope, facts.scope) && same(state.summary.origin, facts.origin) &&
     state.session === facts.scope.session && state.slots.length === a.pieces.length && state.slots.length <= facts.limits.pieces);
   for (const [i, slot] of state.slots.entries()) {
-    check(sameScope(slot.owner, facts.scope) && slot.view.assignment === state.summary.assignment &&
-      slot.input.slot === a.pieces[i].slot && slot.view.slot === slot.input.slot && slot.input.reportTo === facts.scope.principal &&
+    const owner = subject(a, slot.owner);
+    check(owner && owner !== a.executor && slot.view.assignment === state.summary.assignment &&
+      slot.input.slot === a.pieces[i].slot && slot.view.slot === slot.input.slot && slot.input.reportTo === owner.facts.scope.principal &&
       same(slot.basis, facts.basis) && slot.input.target === input.delegation!.recipient.id);
     if (!slot.placement) continue;
     const route = a.roster.executor;
     const { executor: id, work, submission, ...scope } = slot.placement.executor;
-    check(same(slot.grant, a.grant) && sameScope(scope, a.executor.facts.scope) && id === a.executor.facts.actor &&
+    check(same(slot.grant, owner === a.supervisor ? a.grant : owner.facts.scope.grant) &&
+      slot.reported === owner.facts.scope.generation && sameScope(scope, a.executor.facts.scope) && id === a.executor.facts.actor &&
       slot.placement.node === route.node && slot.placement.peer === route.peer && slot.placement.owed === route.owed &&
       slot.placement.expires === Math.min(input.expires, a.executor.input.expires) &&
       work.assignment === state.summary.assignment && work.piece === slot.view.id && work.session === scope.session &&
@@ -149,7 +159,7 @@ function verifyState(a: Admission, state: State) {
   }
 }
 
-function phaseUse(a: Admission, phase: Phase) {
+function phaseUse(a: Admission, phase: Phase, state: State) {
   const { packet, reporting, key } = phase;
   const { supervisor, executor } = a;
   let source = supervisor;
@@ -158,19 +168,23 @@ function phaseUse(a: Admission, phase: Phase) {
   let target = executor.facts.actor;
   if (packet?.type === "record") {
     const { event } = packet;
-    check(sameScope(packet.scope, supervisor.facts.scope) && event.work.assignment === phase.assignment &&
+    const publisher = subject(a, packet.scope);
+    check(publisher && publisher !== executor && event.work.assignment === phase.assignment &&
       event.sourceStore === supervisor.facts.store && event.generation === packet.scope.generation &&
       same(event.scope, packet.scope.path) && event.audience.includes(packet.scope.principal));
     const use: AuthorityUse = { kind: "evidence", action: "record", target: {
       space: event.scope.space, kind: "event", id: event.id, rev: event.rev, digest: digest(event) } };
-    return { source, origin: event.work, use };
+    return { source: publisher, origin: event.work, use };
   }
   if (packet?.type === "dispatch") {
     const call = packet.dispatch;
-    check(same(call.grant, a.grant) && call.supervisor === supervisor.facts.scope.principal &&
+    const slot = locate(state, call.executor.work.piece);
+    const owner = slot && subject(a, slot.owner);
+    check(owner && owner !== executor && same(slot?.placement?.executor, call.executor) &&
       call.executor.executor === target && call.input.target === target && same(call.basis, supervisor.facts.basis));
     action = reporting ? "settle" : "admit";
     if (reporting) { source = executor; origin = call.executor.work; }
+    else source = owner;
   } else if (packet?.type === "notice") {
     const { notice } = packet;
     target = notice.recipient;
@@ -285,6 +299,72 @@ function create(c: Controller, owners: Owners) {
     });
   }
 
+  function acceptedKey(a: Admission, ref: Ref) {
+    return "authority/work-accept/" + digest([a.supervisor.facts.store, a.supervisor.facts.scope.grant, ref]);
+  }
+
+  function verifyAcceptance(a: Admission, proof: Acceptance, ref: Ref) {
+    const { owner, command, route } = proof;
+    const { facts, input } = owner;
+    const { access, delegation } = input;
+    const { scope, store, root, origin, basis, limits } = a.supervisor.facts;
+    const to = facts.scope.principal;
+    check(delegation?.submission && named(command.op) && named(command.piece) && named(command.assignment) &&
+      command.piece === delegation.submission.piece && named(command.expectedRev) &&
+      same(input.delegation?.recipient, a.supervisor.input.delegation!.recipient) &&
+      delegation.generation === a.executor.facts.scope.generation &&
+      same(narrow(delegation.limits, a.supervisor.input.delegation!.limits), delegation.limits) &&
+      !facts.agent && to !== scope.principal && to !== a.executor.facts.actor && facts.actor === to &&
+      same(facts.scope.grant, ref) && same(domain(scope), domain(facts.scope)) &&
+      same(scope.path, facts.scope.path) && store === facts.store && root === facts.root &&
+      same(facts.origin, origin) && same(facts.basis, basis) && same(facts.limits, limits) &&
+      route.key === facts.scope.session && named(route.node) && route.node !== a.roster.executor.node &&
+      route.node !== a.roster.supervisor.node && route.conversation !== a.roster.executor.conversation &&
+      route.conversation !== a.roster.supervisor.conversation && same(route.speaker, { owner: true }) &&
+      access.kind === "work" && access.action === "transfer" && input.revision === command.expectedRev &&
+      same(access.target, workTarget(scope.path.space, delegation.recipient.id, input.revision,
+        "transfer", { command, to, route }, scope.grant)));
+  }
+
+  // Record only the receiving principal's independent consent. The outgoing
+  // request and Pi revision still have to win the original command CAS.
+  async function accept(ticket: FolderGrant, original: Ref, value: Command, destination: Roster["supervisor"]) {
+    const [ref, command, route] = structuredClone([original, value, destination] as const);
+    return ticket.run(async s => {
+      const owner = capture(s);
+      const a = await read(s.user, owner.facts.store, ref);
+      const proof = { owner, command, route };
+      verifyAcceptance(a, proof, s.grant);
+      check(owner.input.access.kind === "work");
+      await withAuthority(host, s, owner.input.access, async binding => {
+        const { seat } = await binding.hold(owners.seats(), await owners.settings(s.user));
+        const state = await originalState(a, seat, command.assignment);
+        const slot = state && locate(state, command.piece!);
+        check(slot?.placement && slot.view.rev === command.expectedRev && !state?.stopped &&
+          same(slot.view.current, owner.input.delegation!.submission) &&
+          sameScope(slot.owner, a.supervisor.facts.scope) &&
+          await seat.find(route.key, seat.own) === route.conversation && binding.current());
+        await records.change<Acceptance>(s.user, acceptedKey(a, s.grant), old => {
+          check(binding.current() && (!old || same(old, proof)));
+          return proof;
+        });
+      });
+      return structuredClone(s.grant);
+    });
+  }
+
+  async function consent(a: Admission, ref: Ref) {
+    const existing = a.accepted?.find(x => same(x.owner.facts.scope.grant, ref));
+    if (existing) return existing;
+    const proof = await records.read<Acceptance>(a.supervisor.facts.scope.user, acceptedKey(a, ref));
+    check(proof);
+    if (!Object.hasOwn(proof.owner.input, "chat")) proof.owner.input.chat = undefined;
+    if (!Object.hasOwn(proof.owner.facts.scope, "chat")) proof.owner.facts.scope.chat = undefined;
+    verifyAcceptance(a, proof, ref);
+    (a.accepted ??= []).push(proof);
+    return proof;
+  }
+
   async function originalState(a: Admission, seat: Seat, assignment?: string) {
     const { scope, limits, checkpoint } = a.supervisor.facts;
     const reader = { seat, reads: limits.nodes, bytes: limits.documentBytes, verify: [] };
@@ -294,6 +374,13 @@ function create(c: Controller, owners: Owners) {
       memo.proof === digest([identity(scope), scope.session, checkpoint]));
     const state = await heads.read(reader, memo.assignment);
     check(state && state.summary.assignment === memo.assignment);
+    check(state.slots.length <= limits.pieces);
+    for (const slot of state.slots) if (!sameScope(slot.owner, scope)) {
+      const proof = await consent(a, slot.owner.grant);
+      check(proof.command.assignment === memo.assignment &&
+        same(proof.owner.input.delegation!.submission, slot.view.current) &&
+        same(proof.owner.input.delegation!.limits, slot.limits) && sameScope(proof.owner.facts.scope, slot.owner));
+    }
     verifyState(a, state);
     return state;
   }
@@ -349,7 +436,13 @@ function create(c: Controller, owners: Owners) {
     }
     try {
       check(await pin(a.lifecycle));
-      const launch = await pin(a.supervisor) && await pin(a.executor);
+      const original = !state || state.slots.some(slot => sameScope(slot.owner, a.supervisor.facts.scope)) ||
+        who === a.supervisor && !extra.phase && !extra.cleanup;
+      let launch = (!original || await pin(a.supervisor)) && await pin(a.executor);
+      for (const proof of a.accepted ?? []) {
+        const { route, owner } = proof;
+        launch = launch && await pin(owner) && await seat.find(route.key, seat.own) === route.conversation;
+      }
       const phase = extra.phase;
       check(launch || phase || extra.cleanup);
       const allow: Ref[][] = [];
@@ -358,10 +451,11 @@ function create(c: Controller, owners: Owners) {
           const { command } = extra.request as { command: Start };
           for (const p of command.pieces) allow.push([p.briefRef, ...p.material]);
         }
-        if (use.action === "admit" && (phase || extra.executor)) {
+        if (use.action === "transfer" || use.action === "admit" && (phase || extra.executor)) {
           const target = phase?.packet?.type === "dispatch" ? phase.packet.dispatch.executor : extra.executor;
-          const slot = state && target && locate(state, target.work.piece);
-          check(slot && same(slot.placement?.executor, target));
+          const piece = use.action === "transfer" ? (extra.request as { command: Command }).command.piece : target?.work.piece;
+          const slot = state && piece ? locate(state, piece) : undefined;
+          check(slot?.placement && (use.action === "transfer" || same(slot.placement.executor, target)));
           const input = await seat.harness.commit(tx => inputOf(tx, slot), seat.own);
           const refs = [input.briefRef, ...input.material];
           check(a.pieces.find(p => p.slot === input.slot)?.material === digest(refs));
@@ -407,15 +501,6 @@ function create(c: Controller, owners: Owners) {
       const { action, target } = use;
       const a = await read(s.user, request.facts.store, ref);
       const wake = action === "admit" && input && typeof input === "object" && "c" in input && "key" in input;
-      const who = action === "admit" && !wake ? a.executor : a.supervisor;
-      const { facts } = who;
-      if (facts.agent && (action === "steer" || action === "answer"))
-        check(same(request.input.delegation, who.input.delegation));
-      check(request.facts.root === facts.root && request.facts.actor === facts.actor &&
-        same({ ...s, grant: facts.scope.grant }, facts.scope) && same(request.facts.origin, facts.origin) &&
-        same(request.facts.basis, facts.basis) && same(request.facts.agent, facts.agent) && request.facts.run === facts.run &&
-        (action !== "start" || same(s.grant, ref)) &&
-        same(target, workTarget(s.path.space, a.grant.id, request.input.revision, action, input, action === "start" ? undefined : ref)));
       return withAuthority(host, s, use, async binding => {
         const { seat } = await binding.hold(owners.seats(), await owners.settings(s.user));
         const payload = input as { command?: { assignment?: string; op: string }; assignment?: string; c?: { assignment: string };
@@ -424,6 +509,26 @@ function create(c: Controller, owners: Owners) {
           Array.isArray(input) ? input[1] : payload.command?.assignment ?? payload.work?.assignment ?? payload.assignment ?? payload.c?.assignment;
         check(named(assignment) || action === "start");
         const state = await originalState(a, seat, assignment);
+        const who = action === "admit" && !wake ? a.executor : actor(a, s.principal);
+        check(who && (who !== a.executor || action === "admit" && !wake));
+        const { facts } = who;
+        if (facts.agent && (action === "steer" || action === "answer"))
+          check(same(request.input.delegation, who.input.delegation));
+        check(request.facts.root === facts.root && request.facts.actor === facts.actor &&
+          same({ ...s, grant: facts.scope.grant }, facts.scope) && same(request.facts.origin, facts.origin) &&
+          same(request.facts.basis, facts.basis) && same(request.facts.agent, facts.agent) && request.facts.run === facts.run &&
+          (action !== "start" || same(s.grant, ref)) &&
+          same(target, workTarget(s.path.space, a.grant.id, request.input.revision, action, input, action === "start" ? undefined : ref)));
+        if (action === "transfer") {
+          const { command, args } = input as { command: Command; args: [string, WorkLimits & { acceptance: Ref }] };
+          check(who === a.supervisor && Array.isArray(args) && args.length === 2 && args[1]?.acceptance);
+          const { acceptance, ...ceilings } = args[1];
+          const proof = await consent(a, acceptance);
+          const slot = state && command.piece && locate(state, command.piece);
+          check(slot && same(command, proof.command) && args[0] === proof.owner.facts.actor &&
+            same(slot.view.current, proof.owner.input.delegation!.submission) &&
+            same(ceilings, proof.owner.input.delegation!.limits) && same(narrow(slot.limits, ceilings), ceilings));
+        }
         let executor: ExecutorScope | undefined;
         if (action === "admit" && !wake) {
           const placed = state?.slots.find(slot => slot.view.current?.submission === payload.submission)?.placement;
@@ -463,14 +568,31 @@ function create(c: Controller, owners: Owners) {
   // Only an independently held lifecycle registration can inspect the
   // original command acknowledgement. No command or reader is installed.
   async function recover<T>(keeper: FolderGrant, original: Ref,
-    inspect: (scope: TrustedRunScope, op: string, index: number) => Promise<T>) {
+    inspect: (scope: TrustedRunScope, op: string, index: number) => Promise<T>, acceptance?: Ref) {
     const index = 0;
     return keeper.run(async s => {
       const ctx = c.operation(s);
       const a = await read(s.user, ctx.facts.store, original);
-      const { op } = a;
       check(sameScope(s, a.lifecycle.facts.scope));
-      const source: Request = { ...a.supervisor, materials: [], use: { kind: "recover", op, index },
+      const { facts } = a.supervisor;
+      let { op } = a;
+      let { checkpoint } = facts;
+      if (acceptance) {
+        const ref = structuredClone(acceptance);
+        const { owner, command } = await consent(a, ref);
+        op = command.op;
+        const input = { command, args: [owner.facts.actor, { ...owner.input.delegation!.limits, acceptance: ref }] };
+        checkpoint = await withAuthority(host, s, ctx.use, async binding => {
+          const { seat } = await binding.hold(owners.seats(), await owners.settings(s.user));
+          const { scope, limits } = facts;
+          const reader = { seat, reads: limits.nodes, bytes: limits.documentBytes, verify: [] };
+          const memo = await memos.read(reader, domain(scope), scope.principal, op);
+          check(memo?.assignment === command.assignment && named(memo.transferCheckpoint) &&
+            memo.hash === digest([identity(scope), "transfer", input, undefined]) && binding.current());
+          return memo.transferCheckpoint;
+        });
+      }
+      const source: Request = { ...a.supervisor, facts: { ...facts, checkpoint }, materials: [], use: { kind: "recover", op, index },
         current: ctx.current, refresh: ctx.refresh };
       return c.execute(source, () => inspect(structuredClone(source.facts.scope), op, index));
     });
@@ -512,7 +634,7 @@ function create(c: Controller, owners: Owners) {
         check(state && sameScope(state.scope, task.scope));
         check(writer.chat === seat.chat && writer.chat === state.scope.chat &&
           (writer.chat !== undefined || writer.root === a.supervisor.facts.root));
-        const { source, use, origin } = phaseUse(a, phase);
+        const { source, use, origin } = phaseUse(a, phase, state);
         const executor = phase.reporting && phase.packet?.type === "dispatch" ? phase.packet.dispatch.executor : undefined;
         await enter(a, seat, state, origin, source, phase.key, use, { phase, executor }, s => execute(s, use));
       });
@@ -524,10 +646,10 @@ function create(c: Controller, owners: Owners) {
       const { use } = source;
       check(use.kind === "work");
       const who = "executor" in edge.scope && same(op.executor, edge.scope) ? a.executor : subject(a, edge.scope);
-      check(who && (who === a.supervisor || sameScope(who.facts.scope, source.facts.scope)));
+      check(who && (who !== a.executor || sameScope(who.facts.scope, source.facts.scope)));
       const delegation = a.supervisor.input.delegation!;
-      const grant = a.grant;
-      const limits = delegation.limits;
+      const grant = who === a.supervisor || who === a.executor ? a.grant : who.facts.scope.grant;
+      const limits = who.input.delegation?.limits ?? delegation.limits;
       // A retired executor can submit its receipt. The independent admit
       // check will reject the result and the service records it as stale.
       const permitted = launch || phase?.reporting === true && (
@@ -537,17 +659,25 @@ function create(c: Controller, owners: Owners) {
       let pin: WorkRequest = { ...structuredClone(edge), grant, limits, permitted };
       if (edge.kind === "authorize") {
         const { action, edge: value } = edge;
-        const second = action === "admit" && who === a.supervisor &&
-          ["admit", "settle", "steer", "answer", "deliver", "effect", "resume", "join"].includes(use.action);
+        const second = action === "admit" && who !== a.executor &&
+          ["transfer", "admit", "settle", "steer", "answer", "deliver", "effect", "resume", "join"].includes(use.action);
         const delivery = action === "deliver" && ["steer", "answer", "deliver"].includes(use.action);
         const slot = value.submission && state && locate(state, value.submission.piece);
-        const original = value.submission ? !!slot && same(slot.view.current, value.submission) &&
-          same(slot.grant, grant) && slot.input.target === value.target : action === "start" && !state;
-        check((action === "admit" ? second : delivery || action === use.action && who.facts.actor === source.facts.actor) &&
+        const accepting = use.action === "transfer" && second && who !== a.supervisor &&
+          same(who.input.delegation?.submission, value.submission);
+        const replay = action === "transfer" && use.action === "transfer" && who === a.supervisor;
+        const initial = !state && use.action === "start" && action === "join" && who === a.supervisor &&
+          !!(op.request as { command: Start }).command.join;
+        const original = value.submission ? initial || !!slot && same(slot.view.current, value.submission) &&
+          slot.input.target === value.target : action === "start" && !state;
+        if (slot && who !== a.executor && !accepting && !replay && !sameScope(slot.owner, who.facts.scope))
+          pin.permitted = false;
+        check((action === "admit" ? second : initial || delivery || action === use.action && who.facts.actor === source.facts.actor) &&
           same(value.origin, a.supervisor.facts.origin) && same(value.basis, a.supervisor.facts.basis) &&
           value.target === delegation.recipient.id && original &&
           (action === "deliver" ? delivery && value.recipient === (phase?.packet?.type === "notice" ?
-            phase.packet.notice.recipient : delegation.recipient.id) : value.recipient === undefined));
+            phase.packet.notice.recipient : delegation.recipient.id) : value.recipient === undefined ||
+            action === "subscribe" && value.recipient === who.facts.scope.principal));
       } else if (edge.kind === "recipient") {
         const member = actor(a, edge.recipient);
         check(member);
@@ -562,7 +692,7 @@ function create(c: Controller, owners: Owners) {
       const origin = sameScope(who.facts.scope, source.facts.scope) ? source.facts.origin : who.facts.origin;
       const access: WorkUse = { kind: "work", action, target: workTarget(grant.space, target, grant.rev, action,
         [edge, source.use, source.facts.checkpoint], grant) };
-      if (permitted) {
+      if (pin.permitted) {
         const request = structuredClone(launch ? who.input : a.lifecycle.input);
         delete request.delegation;
         pin.permitted = await op.hold({ ...request, checkpoint: source.facts.checkpoint, origin, access });
@@ -619,7 +749,8 @@ function create(c: Controller, owners: Owners) {
         if (memo && memo.proof !== digest([identity(s), source.facts.scope.session, source.facts.checkpoint])) return;
       }
       if (tx && state && !sameScope((await heads.get(tx, state.summary.assignment))!.scope, a.supervisor.facts.scope)) return;
-      const route = source.facts.actor === a.executor.facts.actor ? a.roster.executor : a.roster.supervisor;
+      const successor = a.accepted?.find(x => sameScope(x.owner.facts.scope, source.facts.scope));
+      const route = successor?.route ?? (source.facts.actor === a.executor.facts.actor ? a.roster.executor : a.roster.supervisor);
       return { node: route.node, executor };
     },
     async member(binding, tx, id, request) {
@@ -687,6 +818,13 @@ function create(c: Controller, owners: Owners) {
     const { admission: a, launch, phase } = cut(binding);
     const { supervisor, executor } = a.roster;
     const child = by ? executor.node === id : a.executor.facts.actor === id;
+    const receiver = a.accepted?.find(x => (by ? x.route.node : x.owner.facts.actor) === id);
+    if (receiver && launch) {
+      const { owner, route } = receiver;
+      return structuredClone({ ...route, parent: route.conversation, supervisor: a.supervisor.facts.scope,
+        scope: owner.facts.scope, custody: owner.facts.scope.grant, limits: owner.input.delegation!.limits,
+        expires: owner.input.expires, peer: false, owed: false });
+    }
     if (!child && (by ? supervisor.node !== id : a.supervisor.facts.scope.principal !== id)) return;
     if (!launch && !phase?.reporting) return;
     const member = child ? a.executor : a.supervisor;
@@ -698,7 +836,7 @@ function create(c: Controller, owners: Owners) {
       peer: child && executor.peer, owed: child && executor.owed,
       expires: Math.min(a.supervisor.input.expires, a.executor.input.expires) });
   }
-  return { deps, register, run, recover, recheck, takeUp, route };
+  return { deps, register, accept, run, recover, recheck, takeUp, route };
 }
 
 // Only the in-process folder adapter needs Pi context for its signed journal.
@@ -731,9 +869,9 @@ class Installed implements AssignmentAuthority {
 
   #application(): Application {
     check(this.#app && this.#stock);
-    const { register, run, recover, recheck } = this.#app;
+    const { register, accept, run, recover, recheck } = this.#app;
     const stock = this.#stock();
-    return { register, run, recover: (keeper: FolderGrant, ref: Ref) => recover(keeper, ref, stock.recover),
+    return { register, accept, run, recover: (keeper: FolderGrant, ref: Ref, acceptance?: Ref) => recover(keeper, ref, stock.recover, acceptance),
       recheck: (keeper: FolderGrant, ref: Ref, assignment: string) => recheck(keeper, ref, assignment, stock),
       withService: stock.withService };
   }
@@ -803,9 +941,10 @@ export function connectFolderAssignments(port: AssignmentAuthority, owners: Owne
 
 type Application = {
   register: App["register"];
+  accept: App["accept"];
   run: App["run"];
   withService: Stock["withService"];
-  recover(keeper: FolderGrant, original: Ref): ReturnType<Stock["recover"]>;
+  recover(keeper: FolderGrant, original: Ref, acceptance?: Ref): ReturnType<Stock["recover"]>;
   recheck(keeper: FolderGrant, original: Ref, assignment: string): Promise<void>;
 };
 

@@ -10,17 +10,19 @@ import { randomBytes } from "node:crypto";
 import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
 import { Budget, delivery, effect, key, partition, snapshot } from "../../src/evidence/storage";
 import type { Operation } from "../../src/evidence/operations";
-import { evidenceTarget } from "../../src/harness/stock-producer";
+import { EvidenceTransaction } from "../../src/evidence/transaction";
+import { createStockEvidence } from "../../src/harness/stock-evidence";
+import { evidenceTarget, stockProducer } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { readUse, talkUse } from "../../src/harness/stock-reads";
 import { createHarness } from "../../src/harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { artifactUnit } from "../../src/harness/stock-contract-tools";
 import { definitionRef, hash } from "../../src/artifacts/declarations";
-import { same } from "../../src/harness/authority";
+import { digest, same } from "../../src/harness/authority";
 import { windowUnit } from "../../src/windows/checkpoint";
 import type { ContractFacet, ProducerPort, WindowDirectoryEntry as Entry, WindowPlan } from "rp-harness/contract";
-import type { AuthorityLease, AuthorityPort, AuthorityUse, FenceDecision, Receipt, Ref, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
+import type { AuthorityLease, AuthorityPort, AuthorityUse, DeliveryOutbox, DeliveryPacket, TrustedRunScope, FenceDecision, Receipt, Ref, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { stamp } from "../../src/durable/spent";
 import { Seats } from "../../src/durable/seats";
@@ -786,7 +788,25 @@ test("the factory binds signed talk requests and nested tool calls to the active
     const bridge = f.active.authority!.producer!;
     const authorize = bridge.authorize.bind(bridge);
     const seen: import("../../src/contract").ToolAdmission[] = [];
-    bridge.authorize = async (call, admission) => {
+    const emitted: unknown[] = [];
+    const record = f.active.trace.record!;
+    f.active.trace.record = value => { emitted.push(structuredClone(value)); return record(value); };
+    const verified = new Map<string, { identity: string; argsDigest: string }[]>();
+    bridge.authorize = async (call, admission, proof) => {
+      if (!proof) throw new Error("missing-proof");
+      expect(Object.keys(proof).sort()).toEqual(["argsDigest", "identity"]);
+      expect(proof.argsDigest).toBe(hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs]));
+      expect(call).not.toHaveProperty("identity");
+      expect(call).not.toHaveProperty("argsDigest");
+      if (call.parent) {
+        expect(call.parent).toBe(seen[0]!.invocation);
+        expect(call.gateArgs).toBeDefined();
+      }
+      const facts = verified.get(call.op) ?? [];
+      facts.push({ ...proof });
+      verified.set(call.op, facts);
+      // The host cannot substitute its copy for the original Pi fact.
+      proof.identity = proof.argsDigest = "changed";
       const result = await authorize(call, admission);
       if (result && admission) seen.push(admission);
       return result;
@@ -794,9 +814,12 @@ test("the factory binds signed talk requests and nested tool calls to the active
     await ticket.run(() => h.talk!(THREAD, "keeper", "Beacon", sink));
     expect(sink.text).toBe("Green");
     expect(sent).toHaveLength(2);
+    expect(emitted.length).toBeGreaterThan(0);
     expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(verified.size).toBe(2);
     expect(seen[1]!.parent).toBe(seen[0]!.invocation);
     expect(seen[1]!.op).not.toBe(seen[0]!.op);
+    expect(verified.get(seen[0]!.op)![0]!.identity).not.toBe(verified.get(seen[1]!.op)![0]!.identity);
     for (const row of seen) {
       expect(JSON.stringify(sent)).not.toContain(row.op);
       expect(JSON.stringify(sent)).not.toContain(row.invocation);
@@ -825,6 +848,15 @@ test("the factory binds signed talk requests and nested tool calls to the active
       const read = snapshot(hold.seat, new Budget({ scan: 8, bytes: 65536 }));
       const rows = await Promise.all(seen.slice(0, 2).map(a => read<Operation>(effect, key(ticket.store, "operation", a.op))));
       expect(rows.every(row => row?.phase === "closed" && row.fact.custody && row.answer?.actual)).toBe(true);
+      for (const row of rows) {
+        const { identity, argsDigest } = row!.fact;
+        const passes = seen.filter(admission => admission.op === row!.admission.op);
+        expect(verified.get(row!.admission.op)).toEqual(Array(1 + passes.length).fill({ identity, argsDigest }));
+        if (!row!.fact.parent) expect(passes.length).toBeGreaterThan(1);
+        for (const digest of [identity, argsDigest]) {
+          expect(JSON.stringify([sent, emitted, row!.admission, sink])).not.toContain(digest);
+        }
+      }
       const root = partition(ticket.scope, ticket.store);
       const id = key(root, "request", ticket.scope.path, ticket.scope.generation, work, recipient, request);
       const claim = await read<{ results: { entry: number; op: string }[]; entries: number[] }>(delivery, id);
@@ -837,7 +869,8 @@ test("the factory binds signed talk requests and nested tool calls to the active
   } finally { await f.close(); }
 });
 
-test("revoking the signed producer after planning bars dispatch and leaves only the closed Pi reservation", async () => {
+for (const change of ["revocation", "identity", "argsDigest", "denial"] as const)
+test(`a signed producer change after planning bars dispatch and closes the Pi reservation on ${change}`, async () => {
   let requests = 0;
   const fetch = Object.assign(async () => {
     requests++;
@@ -863,21 +896,33 @@ test("revoking the signed producer after planning bars dispatch and leaves only 
     const bridge = f.active.authority!.producer!;
     const authorize = bridge.authorize.bind(bridge);
     let op: string | undefined;
-    bridge.authorize = async (call, admission) => {
+    const corrupt = change === "identity" || change === "argsDigest";
+    const insert = EvidenceTransaction.prototype.invocation;
+    const reservation = spyOn(EvidenceTransaction.prototype, "invocation").mockImplementation(function (this: EvidenceTransaction, row) {
+      return insert.call(this, corrupt ? { ...row, fact: { ...row.fact, [change]: hash("changed") } } : row);
+    });
+    let dispatches = 0;
+    bridge.authorize = async (call, admission, proof) => {
+      if (!proof) throw new Error("missing-proof");
+      op = call.op;
       const plan = await authorize(call, admission);
       if (plan && admission) {
-        op = admission.op;
+        dispatches++;
+        if (change === "denial") return;
         await grant.revoke();
       }
       return plan;
     };
     const sink = new WatchedSink();
-    await grant.run(() => h.talk!(THREAD, "keeper", "Beacon", sink)).catch(error => {
-      expect(error.message).toMatch(/forbidden|talk-authority/);
-    });
-    expect(requests).toBe(1);
+    try {
+      await grant.run(() => h.talk!(THREAD, "keeper", "Beacon", sink)).catch(error => {
+        expect(error.message).toMatch(/forbidden|talk-authority/);
+      });
+    } finally { reservation.mockRestore(); }
+    expect(dispatches).toBe(corrupt ? 0 : 1);
+    expect(requests).toBe(change === "revocation" ? 1 : 2);
     expect(op).toBeDefined();
-    expect(sink.text).toBe("");
+    expect(sink.text).toBe(change === "revocation" ? "" : "Green");
     await h.close();
     const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
     const hold = await seats.hold(THREAD, seats.latest);
@@ -893,7 +938,8 @@ test("revoking the signed producer after planning bars dispatch and leaves only 
   } finally { await f.close(); }
 });
 
-test("the authenticated job registry commits exact window and artifact destinations once and reopens their original receipts", async () => {
+for (const carried of [false, true])
+test(`the authenticated job registry commits exact ${carried ? "nested" : "direct"} window and artifact destinations once and reopens their original receipts`, async () => {
   const session = THREAD.session;
   const run = "morning";
   const agent = { id: "keeper-1", definition: "keeper" };
@@ -923,6 +969,8 @@ test("the authenticated job registry commits exact window and artifact destinati
     artifact_sign: lane("sign"), artifact_share: lane("share"), artifact_bind: lane("bind"), contract_rebind: lane("rebind") } };
   const nested = new AsyncLocalStorage<AuthorityUse>();
   const operations = new Map<string, ToolAdmission>();
+  const planned = new Map<string, { identity: string; argsDigest: string; intent: string }>();
+  const prepared: string[] = [];
   const plans = new Map<string, WindowPlan>();
   const sent: string[] = [];
   const make = { name, life: "scene" as const, parts: [{ name: "row", text: "one" }] };
@@ -930,7 +978,7 @@ test("the authenticated job registry commits exact window and artifact destinati
   const steps: { name: string; input: Record<string, unknown> }[] = [
     { name: "contract_check", input: { mode: "resolve", name: "roster" } },
     { name: "window", input: { make } },
-    { name: "window_write", input: write },
+    carried ? { name: "tool_use", input: { name: "window_write", args: write } } : { name: "window_write", input: write },
   ];
   let expected: string | null = null;
   let readHead!: () => Promise<string>;
@@ -964,6 +1012,8 @@ test("the authenticated job registry commits exact window and artifact destinati
     const peer = host.contracts!;
     peer.prepare = async (scope, intent, action, proof) => {
       if (action !== "record" || proof.bindingRev !== bindingRev || decision) throw new Error("conflict");
+      if (planned.get(intent.op)?.intent !== intent.argsDigest || operations.has(intent.op)) throw new Error("unbound");
+      prepared.push(intent.op);
       const { op, index, basis } = intent;
       const id = key(scope, intent, action, proof.bindingRev);
       decision = { state: "unresolved", fence: id };
@@ -1016,7 +1066,8 @@ test("the authenticated job registry commits exact window and artifact destinati
       },
     };
     Object.assign(producer, { contractTools: facet } satisfies Pick<ProducerPort, "contractTools">);
-    producer.authorize = async (call, admission) => {
+    producer.authorize = async (call, admission, proof) => {
+      if (carried && call.name === "tool_use" && call.from === "rph") return { approvals: [], units: [] };
       if (!held?.current() || call.requiredRight !== "start" || call.from !== "rph") return;
       const { scope } = held;
       const { op } = call;
@@ -1038,11 +1089,18 @@ test("the authenticated job registry commits exact window and artifact destinati
       const plan: WindowPlan = { actionId: "record", action, expected, index: 0, id: "book", sources: [] };
       plans.set(op, plan);
       const unit = windowUnit(scope, op, plan);
-      return { approvals: action.kind === "write" ? [approval] : [], units: [action.kind === "write" ? { ...unit, local: true, bindingRev } : unit] };
+      if (action.kind !== "write") return { approvals: [], units: [unit] };
+      if (!proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
+      const target = { target: unit.target, action: unit.action, local: true, bindingRev };
+      const intent = hash([proof.identity, proof.argsDigest, unit.resolved, target, hash([[approval]])]);
+      if (!admission) planned.set(op, { ...proof, intent });
+      else if (!same(planned.get(op), { ...proof, intent }) || admission.intents[0]?.argsDigest !== intent) return;
+      return { approvals: [approval], units: [{ ...unit, local: true, bindingRev }] };
     };
   };
   const f = await protectedTalk([], fetch, { install, files: {
-    ".agents/keeper.md": KEEPER.replace("[todo]", "[contract_check, window, window_write, artifact_create, artifact_list]"),
+    ".agents/keeper.md": KEEPER.replace("[todo]", carried ? "[contract_check, window, tool_search, tool_use, artifact_create, artifact_list]" :
+      "[contract_check, window, window_write, artifact_create, artifact_list]"),
     ".workflows/roster.md": "---\ncontracts: " + JSON.stringify(header) + "\n---\n",
   } });
   try {
@@ -1123,6 +1181,11 @@ test("the authenticated job registry commits exact window and artifact destinati
     expect(finishes).toBe(1);
     const writes = [...operations.values()].filter(a => a.intents.length);
     expect(writes).toHaveLength(4);
+    const bound = writes.find(a => a.fences.length)!;
+    expect(prepared).toEqual([bound.op]);
+    expect(!!bound.parent).toBe(carried);
+    expect(planned.size).toBe(1);
+    for (const digest of Object.values(planned.get(bound.op)!)) expect(sent.join("")).not.toContain(digest);
     expect(drift).toBe(writes[3]!.op);
     for (const a of writes) expect(sent.join("")).not.toContain(a.op);
     const next = await f.reopen();
@@ -1293,5 +1356,167 @@ test("a failed protected Talk start writes no request even when the recorder fai
     expect(f.s.model.requests).toHaveLength(0);
     expect(sink.text).toBe("");
     expect(sink.errors).toMatchObject([{ detail: "stale" }]);
+  } finally { await f.close(); }
+});
+
+test("the private delivery outbox requires the exact signed head and reopens after a lost stage acknowledgement", async () => {
+  let outbox!: DeliveryOutbox;
+  const access = new AsyncLocalStorage<{ lease: AuthorityLease; packet?: DeliveryPacket }>();
+  const attempts: string[] = [];
+  let action = "lost";
+  let revoke = async () => {};
+  const install = (host: FolderHost) => {
+    const authority = host.authority!;
+    const acquire = authority.acquire.bind(authority);
+    // Pin the original signed writer and the independent operation together.
+    authority.acquire = async () => {
+      const original = await acquire();
+      const permit = access.getStore()?.lease;
+      if (!original || !permit) return original;
+      return { ...original, use: permit.use, current: () => original.current() && permit.current() };
+    };
+    host.evidence!.connectOutbox = handle => { outbox = handle; };
+    host.evidence!.publish = async (scope, event) => {
+      const permit = access.getStore();
+      if (!permit?.lease.current() || !permit.packet || !same(event, permit.packet.event) ||
+        permit.packet.delivery.recipient !== permit.lease.actor || event.audience.includes(scope.principal)) throw new Error("forbidden");
+      const packet = permit.packet;
+      const { id, seq, sourceStore, generation } = event;
+      let duplicate = false;
+      // The destination fixture retains the event and its original stage together.
+      await host.store.update(scope, "fixture/" + key(sourceStore, id), old => {
+        if (!permit.lease.current() || old && old !== JSON.stringify(packet)) throw new Error("conflict");
+        duplicate = !!old;
+        return JSON.stringify(packet);
+      });
+      attempts.push((duplicate ? "duplicate-" : "recorded-") + packet.delivery.status);
+      if (action === "lost") throw new Error("interrupted");
+      if (action === "revoke") await revoke();
+      return { id, seq: action === "wrong-seq" ? "0" : seq, generation, sourceStore, status: duplicate ? "duplicate" : "recorded",
+        deliveryDigest: action === "absent" ? undefined : action === "different" ? digest(event) : digest(packet) };
+    };
+  };
+  const fetch = Object.assign(async (_: unknown, init?: RequestInit) => {
+    const sent = JSON.parse(String(init?.body)).messages;
+    expect(sent[0].content).toBe("Amber");
+    return new Response(anthropicStream(anthropicTurn({ text: "Green" })), { headers: { "content-type": "text/event-stream" } });
+  }, { preconnect() {} });
+  const f = await protectedTalk([], fetch, { files: {}, install });
+  try {
+    const h = await f.reopen();
+    expect(h.evidence).not.toHaveProperty("flush");
+    const saved = await h.models.save(USER, { provider: "anthropic", name: "Fixture", auth: "key", model: "claude-sonnet-4-5" }, "fixture-only");
+    await h.models.setDefault(USER, saved.id);
+    const { session } = THREAD;
+    const run = "delivery";
+    const agent = { id: "keeper-1", definition: "keeper" };
+    const origin = { assignment: "thread", attempt: "first", session, talk: session, run };
+    const use = talkUse(f.space, session, run, "keeper", "Beacon");
+    const base = { ...f.input("seed", use), run, agent, origin, rights: [{ right: "start", state: "yes" }], files: ["@global/Ledger.md"] };
+    const seed = await f.sender(base);
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const stock = createStockEvidence({ env: f.active, producer: stockProducer(f.active, () => false).producer,
+      seats, settings: () => DEFAULT_SETTINGS.durable });
+    const part = await seed.run(async scope => stock.record(scope, use.target, async ({ seat, service }) => {
+      const sources = await f.active.evidence!.resolve(scope, seed.basis.sources, agent.id);
+      if (sources.status !== "resolved") throw new Error("unknown");
+      const material = sources.sources[0]!;
+      const id = await seat.conversation("talk:" + session + ":keeper", seat.own);
+      return service.commit(scope, async (w, tx) => {
+        const entry = await tx.appendEntry(id, { kind: "rph.input", model: [{ role: "user", content: "Amber", timestamp: 1 }] });
+        await w.part(id, entry.id, "body", material, "Amber");
+        const span = { from: 0, to: 5 };
+        return { call: 1, fallback: false, role: "user" as const, id: "leaf", material,
+          position: { message: 1, block: 0, entry: entry.id, span, part: "body", digest: material.source.digest, form: "whole" as const },
+          wire: { path: ["messages", 0, "content"], span } };
+      });
+    })).finally(() => seats.close(true));
+    const writer: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+      ...base, grant: "writer", producer: { session, role: "lead", parts: [part], withdrawn: [], reads: [] },
+    };
+    let ticket = await f.enroll(writer);
+    const sink = new WatchedSink();
+    await ticket.run(() => h.talk!(THREAD, "keeper", "Beacon", sink));
+    expect(sink.errors).toEqual([]);
+    expect(sink.text).toBe("Green");
+    const query = evidenceTarget({ scope: ticket.scope, actor: agent.id }, "coverage", [origin, agent.id, null]);
+    let n = 0;
+    const under = async <T>(use: Extract<AuthorityUse, { kind: "evidence" }>, fn: (s: TrustedRunScope) => Promise<T>, packet?: DeliveryPacket) => {
+      const permit = await f.enroll({ ...base, grant: "action-" + (++n), access: use });
+      const run = async () => {
+        const lease = (await f.active.authority!.acquire())!;
+        revoke = permit.revoke;
+        try { return await ticket.run(scope => access.run({ lease, packet }, () => fn(scope))); }
+        finally { lease.release(); }
+      };
+      return packet ? permit.publish(packet.event, run) : permit.run(run);
+    };
+    const read = { kind: "evidence" as const, action: "coverage" as const, target: query };
+    const pending = () => under(read, outbox.pending);
+    const send = (packet: DeliveryPacket) => under({ kind: "evidence", action: "publish", target: {
+      space: f.space, kind: "delivery", id: packet.event.id, rev: packet.event.rev,
+      digest: digest(packet.event), part: digest(packet),
+    } }, outbox.flush, packet);
+    await expect(ticket.run(outbox.flush)).rejects.toThrow("forbidden");
+    await expect(under(read, outbox.flush)).rejects.toThrow("forbidden");
+    const other = await f.enroll({ ...base, grant: "another", access: read });
+    await expect(other.run(outbox.pending)).rejects.toThrow("forbidden");
+    const owner = await f.enroll({ ...base, agent: undefined, rights: undefined, grant: "owner", access: { ...read,
+      target: evidenceTarget({ scope: ticket.scope, actor: ticket.scope.principal }, "coverage", [origin, ticket.scope.principal, null]) } });
+    await expect(owner.run(outbox.pending)).rejects.toThrow("forbidden");
+    const first = (await pending())!;
+    expect(first.delivery.status).toBe("offered");
+    expect(first.task).toBeGreaterThan(0);
+    expect(first.input).toBeGreaterThan(0);
+    expect(first.event.audience).toEqual([agent.id]);
+    await expect(send({ ...first, event: { ...first.event, audience: [ticket.scope.principal] } })).rejects.toThrow("forbidden");
+    await expect(send({ ...first, delivery: { ...first.delivery, recipient: ticket.scope.principal } })).rejects.toThrow("forbidden");
+    await expect(send({ ...first, task: first.task + 1 })).rejects.toThrow("forbidden");
+    await expect(send({ ...first, input: first.input + 1 })).rejects.toThrow("forbidden");
+    for (const change of [{ sourceStore: "other" }, { generation: "other" }, { work: { ...origin, attempt: "other" } }]) {
+      await expect(send({ ...first, event: { ...first.event, ...change } })).rejects.toThrow("forbidden");
+    }
+    expect(attempts).toEqual([]);
+    await expect(send(first)).rejects.toThrow("interrupted");
+    const closed = outbox;
+    const reopened = await f.reopen();
+    ticket = await f.enroll(writer);
+    await expect(under(read, closed.pending)).rejects.toThrow("forbidden");
+    expect(await pending()).toEqual(first);
+    for (action of ["absent", "different", "wrong-seq", "revoke"]) {
+      await expect(send(first)).rejects.toThrow();
+      expect(await pending()).toEqual(first);
+    }
+    action = "accept";
+    expect(await send(first)).toBe(1);
+    const second = (await pending())!;
+    expect(second.delivery.status).toBe("admitted");
+    expect(second.delivery.id).toBe(first.delivery.id);
+    expect(second.event.id).not.toBe(first.event.id);
+    await expect(send(first)).rejects.toThrow("forbidden");
+    expect(await send(second)).toBe(1);
+    for (const status of ["request-visible", "transport", "response"] as const) {
+      const packet = (await pending())!;
+      expect(packet.delivery.status).toBe(status);
+      expect(await send(packet)).toBe(1);
+    }
+    expect(await pending()).toBeUndefined();
+    expect(attempts).toEqual(["recorded-offered", ...Array(5).fill("duplicate-offered"),
+      "recorded-admitted", "recorded-request-visible", "recorded-transport", "recorded-response"]);
+
+    // The next genuine request has no binding for its reference. The offer
+    // survives, but no observer may promote the unproved stage or skip it.
+    base.run = origin.run = "unmapped";
+    ticket = await f.sender({ ...base, grant: "unmapped", access: talkUse(f.space, session, base.run, "keeper", "Dawn") });
+    const later = new WatchedSink();
+    await ticket.run(() => reopened.talk!(THREAD, "keeper", "Dawn", later));
+    expect(later.errors).toEqual([]);
+    read.target = evidenceTarget({ scope: ticket.scope, actor: agent.id }, "coverage", [origin, agent.id, null]);
+    const offered = (await pending())!;
+    expect(offered.delivery.status).toBe("offered");
+    expect(await send(offered)).toBe(1);
+    await expect(pending()).rejects.toThrow("unknown");
+    await expect(send(offered)).rejects.toThrow("forbidden");
+    await expect(pending()).rejects.toThrow("unknown");
   } finally { await f.close(); }
 });

@@ -21,6 +21,8 @@ export type Service = ReturnType<typeof createWork>;
 export interface Member {
   actor: string;
   role?: string;
+  run?: string;
+  job?: string;
   scope: TrustedRunScope;
   conversation: ConversationId;
   key: string;
@@ -40,6 +42,9 @@ export interface QueueFacts {
   // Resolve an existing Team member and its remaining aggregate allowance at
   // this cut. These are local, read-only lookups under the host pin.
   member(binding: Binding, tx: Tx, actor: string, request?: Request): Promise<Member | undefined>;
+  // A saved Team role must still match when the asynchronous reporter runs,
+  // even after the last call has consumed the remaining budget.
+  reporter?(binding: Binding, tx: Tx, executor: ExecutorScope, role: string): Promise<boolean>;
   // Charge against the owning run's existing aggregate budget. A denial
   // leaves no draft. A successful pin commits with the attempt.
   charge(binding: Binding, tx: Tx, member: Member, request: Request): Promise<boolean>;
@@ -97,7 +102,7 @@ export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now
     if (!refs.length || refs.length > scan || refs.some(ref => !reference(ref, lease.scope.path.space))) return;
     const access = await resolveSources(lease.scope, refs, target);
     if (access.status !== "resolved" || access.sources.length !== refs.length ||
-        access.sources.some(m => m.unit !== "tokens" && m.size > inputBytes)) return;
+        access.sources.some(m => !["utf16", "bytes"].includes(m.unit) || m.size > inputBytes)) return;
     const permitted = new Map(access.sources.map(item => [digest(item.source), item]));
     const contents = await deps.material(binding, tx, target, refs, inputBytes);
     if (!contents || contents.length !== refs.length || size(contents) > inputBytes) return;
@@ -119,7 +124,7 @@ export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now
         existing && existing.conversation !== member.conversation || await custody.get(tx, submission)) return null;
     if (!await deps.charge(binding, tx, member, { work, submission, limits, prior, existing })) return null;
     const executor: ExecutorScope = { ...member.scope, executor: member.actor, submission,
-      work: { ...work, session: member.scope.session, conversation: String(member.conversation), job: existing?.job } };
+      work: { ...work, session: member.scope.session, conversation: String(member.conversation), run: member.run, job: existing?.job ?? member.job } };
     await custody.put(tx, pinned(member), submission);
     return { executor, peer: member.peer, owed: member.owed, node: member.node, expires: member.expires };
   };
@@ -128,7 +133,8 @@ export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now
     if (!reference(acceptance, scope.path.space) || !same(narrow(limits, call.limits), limits)) return null;
     const current = await deps.member(binding, tx, call.executor.executor);
     if (!matches(binding, current, call.executor.executor, now()) ||
-        !same(await custody.get(tx, call.executor.submission), pinned(current))) return null;
+        !same(await custody.get(tx, call.executor.submission), pinned(current)) ||
+        !await resolve(tx, current.actor, [call.input.briefRef, ...call.input.material])) return null;
     const owner = await deps.acceptance(binding, tx, call, to, acceptance, limits);
     return owner && trusted(owner) && named(owner.session) && owner.principal === to &&
       same(domain(owner), domain(scope)) && reference(owner.grant, scope.path.space) ? owner : null;
@@ -271,7 +277,7 @@ export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now
   };
 
   const evidence = deps.evidence(binding, seat);
-  async function placed(tx: Tx, slot: Slot, member: Member, entry: EntryId, request: string) {
+  async function placed(tx: Tx, slot: Slot, member: Member, entry: EntryId, request: string, verifyOnly = false) {
     const input = await inputOf(tx, slot);
     const body = await resolve(tx, member.actor, [input.briefRef, ...input.material]);
     const data = saidDataOf(await tx.entry(entry));
@@ -281,7 +287,7 @@ export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now
     const parts = [];
     for (const [index, item] of body.entries()) {
       const name = index === 0 ? "brief" : "material-" + index;
-      await writer.part(member.conversation, entry, name, item.source, item.text);
+      if (!verifyOnly) await writer.part(member.conversation, entry, name, item.source, item.text);
       parts.push({ name, entry, material: item.source });
     }
     check();
@@ -313,6 +319,12 @@ export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now
     if (!slot || !same(slot.placement?.executor, executor) || state?.stopped ||
       ["completed", "failed", "cancelled"].includes(slot.view.state)) return;
     const complete = service.inTransaction(tx).executor.settle;
+    const pin = await custody.get(tx, request);
+    if (!pin || !exact(executor, pin.scope) || pin.conversation !== link.conversation ||
+        ((pin.role || deps.reporter) && (!pin.role || !await deps.reporter?.(binding, tx, executor, pin.role)))) {
+      await complete(executor, work.piece, work.attempt, { state: "interrupted", cause: "stale" });
+      return;
+    }
     if (outcome.state === "completed") {
       if (Buffer.byteLength(outcome.text) > documentBytes) {
         await complete(executor, work.piece, work.attempt, { state: "interrupted", cause: "overloaded" });
@@ -336,7 +348,7 @@ export async function ownedInput(tx: Tx, conversation: ConversationId, request: 
 
 /** Existing run take-up uses its placed input, never a supplied actor name. */
 export async function rejoin(tx: Tx, binding: Binding, service: Service, deps: QueueFacts,
-  placed: ReturnType<typeof queueAdapter>["placed"], conversation: ConversationId, id: SubmissionId) {
+  placed: ReturnType<typeof queueAdapter>["placed"], conversation: ConversationId, id: SubmissionId, verifyOnly = false) {
   const input = await tx.submission(id);
   if (input?.type !== "input" || !input.requestId || input.conversationId !== conversation ||
     input.status !== "placed" || !input.notify || input.notify.key !== binding.lease.checkpoint ||
@@ -363,8 +375,8 @@ export async function rejoin(tx: Tx, binding: Binding, service: Service, deps: Q
       !same(narrow(slot.limits, member.limits), slot.limits) || !same(slot.basis, binding.lease.basis) ||
       state.source !== binding.lease.store || !inputs || inputs.length > binding.lease.limits.scan || !inputs.includes(id) ||
       !["running", "waiting"].includes(slot.view.state) || !await service.runtime.valid(state, slot) || !binding.current()) return;
-  const parts = await placed(tx, slot, member, input.entry, link.request);
+  const parts = await placed(tx, slot, member, input.entry, link.request, verifyOnly);
   if (!parts) return;
-  return { executor, parts, limits: slot.limits, basis: slot.basis, custody: pin.custody, request: link.request,
+  return { executor, parts, owner: slot.owner, grant: slot.grant, limits: slot.limits, basis: slot.basis, custody: pin.custody, request: link.request,
     notify: input.notify, id };
 }

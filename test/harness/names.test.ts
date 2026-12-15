@@ -125,6 +125,30 @@ test("a host that gives no nearest names: the answers carry none, and still no s
   expect(await s.harness.sessions.standing(USER, CHAT)).toEqual([]);
 });
 
+test("a typed miss cannot become a local piece through a second lookup", async () => {
+  const lookups: string[] = [];
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
+    names: {
+      agent: () => ({}),
+      played: async (_scope, plays) => {
+        lookups.push(plays);
+        return lookups.length === 1 ? undefined : { id: "c-7", name: "Tamsin" };
+      },
+    },
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "character", plays: "c-7", brief: "A" }, id: "invalid-start" }] },
+      { pieces: [{ text: "<reply>one</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(lookups).toEqual(["c-7"]);
+  expect(resultOf(s, "invalid-start")).toContain("@character:c-7");
+  expect(s.trace.of("agent_started")).toHaveLength(1);
+  expect(await s.harness.sessions.standing(USER, CHAT)).toEqual([]);
+});
+
 test("a speaks: line that names a character by name lets words to that character's session by its id through, and a session of a definition that plays nobody keeps its name as its key", async () => {
   const s = (open = await stage({
     durable: true,

@@ -6,7 +6,7 @@ import { type Authority, pins } from "../../src/artifacts/store";
 import { definitionRef, hash } from "../../src/artifacts/declarations";
 import { loadGuidance } from "../../src/files";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -16,6 +16,7 @@ import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { digest, inventory, same, sameScope, withAuthority } from "../../src/harness/authority";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { createHarness } from "../../src/harness";
+import { observeWriter } from "../../src/index";
 import { stockArtifacts } from "../../src/harness/stock-artifacts";
 import { createFolderHost, type FolderController, type FolderEnrollment, type FolderHost } from "../../src/hosts/folder";
 import { folderReceipt } from "../../src/hosts/folder/authority-receipts";
@@ -811,16 +812,43 @@ test("a real committed Pi receipt reconciles after revocation and a lost finish 
     await expect(f.start(async () => { replayed = true; })).rejects.toThrow();
     expect(replayed).toBe(false);
     await f.restart();
+    const inventory = async (original: TrustedRunScope) => {
+      const { scope, store } = f.grant;
+      const next = await controller.enroll({ ...request("new"), chat: undefined, turn: undefined, generation: "g2", principal: "next" });
+      const port = host.durable!;
+      const { dev, ino } = await stat(await port.file({ user, session }), { bigint: true });
+      const signal = new AbortController().signal;
+      const held = await observeWriter(port, {
+        current: () => ({ scope: next.scope, chat: undefined, session,
+          store, writer: "primary", file: { dev, ino }, history: [scope.generation], barred: true }),
+        original: (op, index) => op === f.intent.op && index === f.intent.index ? original : undefined,
+      }, signal);
+      try {
+        expect(await held.pending("g2", undefined, 1, 65536, signal)).toEqual({ done: true, items: [] });
+        const page = await held.pending(scope.generation, undefined, 1, 65536, signal);
+        if (!page.done) {
+          const last = page.items.at(-1)!;
+          await expect(held.pending(scope.generation, { ...last, index: last.index + 1 }, 1, 65536, signal)).rejects.toThrow();
+          expect(await held.pending(scope.generation, last, 1, 65536, signal)).toEqual({ done: true, items: [] });
+        }
+        return page;
+      } finally { held.close(); }
+    };
+    await expect(inventory({ ...f.grant.scope, generation: "g2" })).rejects.toThrow("unavailable");
+    expect(await inventory(f.grant.scope)).toEqual({ done: false, items: [{ op: "save", index: 2 }] });
     await expect(f.inventoryState()).rejects.toThrow();
     const finish = f.port.finish;
     f.port.finish = async (...args) => { await finish(...args); throw new Error("lost finish"); };
     await expect(f.recover()).rejects.toThrow("lost finish");
     await f.restart();
+    expect(await inventory(f.grant.scope)).toEqual({ done: false, items: [{ op: "save", index: 2 }] });
     expect(await f.pending()).toBe(true);
     expect(await pendingFor(f.grant.store)).toEqual([{ op: "save", index: 2 }]);
     await expect(f.inventoryState()).rejects.toThrow();
     expect(await f.recover()).toMatchObject({ state: "committed", receipt: { op: "save", index: 2 } });
     expect(await pendingFor(f.grant.store)).toEqual([]);
+    await f.restart();
+    expect(await inventory(f.grant.scope)).toEqual({ done: true, items: [] });
     expect(await f.inventoryState()).toBe("ready");
     expect(await f.writes()).toBe(1);
   } finally { await f.close(); }

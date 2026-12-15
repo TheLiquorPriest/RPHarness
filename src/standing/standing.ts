@@ -2650,6 +2650,10 @@ export class Standing implements StandingApi {
           if (begun.hand !== undefined && begun.hand.length > 0) await record.clearHand?.(begun.hand.map((item) => item.id));
           if (purposed?.purpose === "tidy") await record.markTidy?.(this.#d.now());
         }
+        if (isLeft()) {
+          stretch.left = true;
+          return { kind: "off", why: "stopped" };
+        }
         if (first === undefined || stretch.stopped) status = "stopped";
         else {
           // Begun and heard where its input is laid, in the same step: a stretch stopped before it is never shown to have heard the words it gives back.

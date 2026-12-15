@@ -104,8 +104,9 @@ export interface ProducerPort {
   field?(name: string): boolean;
   record(): ProducerRecord | undefined;
   /** Resolve against the current actor, effective action and exact destination.
-   * Repeated immediately before dispatch, with the original admission. */
-  authorize(call: ProducerCall, admission?: ToolAdmission): Promise<ProducerPlan | undefined>;
+   * Repeated immediately before dispatch, with the original admission.
+   * The private Pi digests are comparisons only and confer no authority. */
+  authorize(call: ProducerCall, admission?: ToolAdmission, proof?: { identity: string; argsDigest: string }): Promise<ProducerPlan | undefined>;
   recover<T>(op: string, index: number, run: () => Promise<T>): Promise<T>;
   effect?<T>(use: Effect, run: () => Promise<T>): Promise<T>;
   prepare?(): Promise<{ prepared: true; fence: Fence; checks: Check[] } | { prepared: false; checks: Check[] }>;

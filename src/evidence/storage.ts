@@ -2,7 +2,7 @@
 // A reader uses snapshots only. A writer always uses the caller's Pi transaction.
 import { createHash } from "node:crypto";
 import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
-import type { Receipt, ReleaseCut, Sequence, TrustedScope, Ref, Basis, SourceNote, ScopeRef, EvidencePort, EffectIntent, Delivery } from "../contract/evidence";
+import type { Receipt, ReleaseCut, Sequence, TrustedScope, Ref, Basis, SourceNote, ScopeRef, EvidencePort, EffectIntent, Delivery, DeliveryPacket } from "../contract/evidence";
 import type { Fence, FenceDecision } from "../contract/contracts";
 import type { WorkEvent, WorkRef } from "../contract/work";
 import type { HeldSeat } from "../durable/seats";
@@ -18,7 +18,9 @@ export type Access =
   | { action: "note"; reader: string; note: SourceNote }
   | { action: "record"; value: unknown }
   | { action: "effect" | "receipt"; intent: EffectIntent }
-  | { action: "publish" | "receive"; event: WorkEvent }
+  | { action: "outbox"; publish: boolean; event?: WorkEvent }
+  | { action: "publish"; event: WorkEvent; packet?: DeliveryPacket }
+  | { action: "receive"; event: WorkEvent }
   | { action: "recover"; op: string }
   | { action: "inspect"; ref: Ref };
 

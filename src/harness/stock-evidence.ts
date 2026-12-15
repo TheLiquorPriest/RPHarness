@@ -2,8 +2,9 @@
 // the host's authenticated context and holds its root only for that operation.
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import type {
-  AgentRef, AuthorityUse, Delivery, Environment, EvidenceApi, Ref, RunScope, ToolAdmission, TrustedRunScope, TrustedScope,
+  AgentRef, AuthorityUse, Delivery, DeliveryOutbox, Environment, EvidenceApi, Ref, RunScope, ToolAdmission, TrustedRunScope, TrustedScope,
 } from "../contract";
+import type { ChildPin } from "../work/children";
 import type { Seat } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
 import { playerSpeaker } from "../agents/say";
@@ -15,8 +16,9 @@ import { readerInput, type ReaderSelection } from "../evidence/reader";
 import { missing, unavailable } from "../evidence/reads";
 import { requestHooks, type BeginRequest, type RequestPart } from "../evidence/request";
 import { createEvidence } from "../evidence/service";
+import type { DeliveryHost } from "../evidence/transaction";
 import { common, type Target } from "../evidence/operations";
-import { bounded, check, key, type EvidenceHost } from "../evidence/storage";
+import { bounded, check, key } from "../evidence/storage";
 import { recoverTool, toolAdmission, type ProtectedCall, type ToolEvidence } from "../evidence/tools";
 import { same, sameScope, withAuthority, type Binding } from "./authority";
 
@@ -34,15 +36,15 @@ type Stage =
   | { kind: "result"; admission: ToolAdmission }
   | { kind: "edit" | "reader" | "cancel" };
 
-export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker) => Hooks;
+export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker, child?: ChildPin) => Hooks;
 
-type Active = { binding: Binding; seat: Seat; service: Service };
-type Proofs = Pick<EvidenceHost, "allows" | "current" | "lineage" | "confirms" | "decide">;
+type Active = { binding: Binding; seat: Seat; service: Service; prepareChild?: DeliveryHost["prepareChild"] };
+type Proofs = Pick<DeliveryHost, "prepareChild" | "placement" | "child" | "allows" | "current" | "lineage" | "confirms" | "decide">;
 type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
   // The owning coordinator must attest an exact durable negative. An empty
   // checks list or a failed peer call is never proof of refusal.
   refused?(use: Effect, id: string): Promise<boolean>;
-  dispatch(call: ProtectedCall, admission: ToolAdmission): Promise<boolean>;
+  dispatch(call: ProtectedCall, admission: ToolAdmission, phase: "dispatched" | "closed"): Promise<boolean>;
 };
 
 // The host resolves these from verified producer checkpoints, never from
@@ -56,8 +58,8 @@ export interface EvidenceProducer {
   effect<T>(scope: TrustedRunScope, use: Effect, run: () => Promise<T>): Promise<T>;
   recovery<T>(source: { caller: Caller; task: TaskId } | { scope: TrustedRunScope; op: string; index: number },
     run: (scope: TrustedRunScope, use: Recovery) => Promise<T>): Promise<T>;
-  proofs(binding: Binding, seat: Seat): Proofs;
-  tools(binding: Binding, seat: Seat): Tools;
+  proofs(binding: Binding, seat: Seat, launch?: ChildPin): Proofs;
+  tools(binding: Binding, seat: Seat, execution?: { service: Service; stamp: string }): Tools;
   // For a separately held Talk or window, prove ownership of this exact loop.
   owns?(binding: Binding, caller: Caller, loop: WorkMaker, seat: Seat): boolean | Promise<boolean>;
   withdrawn(binding: Binding, caller: Caller): readonly string[];
@@ -65,7 +67,7 @@ export interface EvidenceProducer {
     request: string; parts: readonly RequestPart[];
   }>;
   // Targets of queries are independently authenticated by the host.
-  target(scope: TrustedScope, action: "coverage" | "refresh"): Ref | Promise<Ref>;
+  target(scope: TrustedScope, action: "coverage" | "refresh" | "publish"): Ref | Promise<Ref>;
   reader?(binding: Binding): ReaderSelection;
   edit?(active: Active, ...args: Parameters<NonNullable<Hooks["edit"]>>): Promise<void>;
   result?(active: Active, ...args: Parameters<NonNullable<Hooks["result"]>>): Promise<void>;
@@ -91,13 +93,13 @@ export function createStockEvidence(deps: {
   const { env, producer, seats } = deps;
 
   async function bound<T>(scope: TrustedScope, use: Recording | Effect | Recovery,
-    run: (active: Active) => Promise<T>, signal?: AbortSignal) {
+    run: (active: Active) => Promise<T>, signal?: AbortSignal, launch?: ChildPin) {
     return withAuthority(env, scope, use, async binding => {
       const { lease } = binding;
       const held = await binding.hold(seats, await deps.settings(lease.scope), signal);
       const { seat } = held;
       const current = (s: TrustedScope) => binding.current() && sameScope(s, lease.scope) && !seat.closing;
-      const proofs = producer.proofs(binding, seat);
+      const proofs = producer.proofs(binding, seat, launch);
       const service = createEvidence({
         port: env.evidence!, cursorKey: lease.cursorKey, now: () => env.clock.now(),
         limits: () => lease.limits, store: () => lease.store,
@@ -107,13 +109,16 @@ export function createStockEvidence(deps: {
           return { seat, release() {}, async letGo() {}, close: async () => { throw new Error("forbidden"); } };
         },
         custody: producer.custody?.(lease),
+        prepareChild: proofs.prepareChild,
+        placement: proofs.placement,
+        child: lease.agent?.parent && env.evidence?.connectOutbox ? proofs.child : undefined,
         allows(s, access) {
           if (!current(s)) return false;
           if (use.kind === "recover" && (access.action !== "recover" || access.op !== use.op)) return false;
           if (use.kind === "effect" && ((access.action === "effect" || access.action === "receipt") && !same(use.intent, access.intent)
             || access.action === "recover" && access.op !== use.intent.op)) return false;
           if (use.kind === "evidence" && use.action !== "record") {
-            if (access.action === "record" && use.action !== "publish" && use.action !== "refresh") return false;
+            if (access.action === "record" && use.action !== "refresh") return false;
             if (["effect", "receipt", "recover", "receive"].includes(access.action)) return false;
             if (access.action === "range" && (use.action !== "range" || !same(access.ref, use.target))) return false;
             if (access.action === "publish" && use.action !== "publish") return false;
@@ -133,7 +138,7 @@ export function createStockEvidence(deps: {
           check(current(s), "forbidden");
         },
       });
-      const result = await run({ binding, seat, service });
+      const result = await run({ binding, seat, service, prepareChild: proofs.prepareChild });
       check(current(scope), "forbidden");
       return result;
     });
@@ -232,7 +237,7 @@ export function createStockEvidence(deps: {
     producer.effect(scope, use, () => bound(scope, use, run));
 
   function runner(holding: () => Seat | undefined, talk = false): RunnerEvidence {
-    return ({ agent, trace, session, operation }, loop) => {
+    return ({ agent, trace, session, operation }, loop, child) => {
       const captured = producer.capture?.() ?? (<T>(run: () => Promise<T>) => run());
       const conversation = loop.conversation;
       check(conversation !== undefined, "forbidden");
@@ -246,14 +251,18 @@ export function createStockEvidence(deps: {
           const { user, chat, session, turn } = caller.scope;
           check(!owner || owner === producer.custody?.(lease), "forbidden");
           const held = holding();
-          const owned = held ? held === a.seat : await producer.owns?.(a.binding, caller, loop, a.seat);
+          const owned = child
+            ? owner === child.custody && attached?.onSeat(a.seat) && (!held || held === a.seat) && child.run === caller.run &&
+              child.session === caller.session && child.role === caller.role && same(child.agent, caller.agent) &&
+              child.conversation === conversation && lease.origin.assignment && lease.origin.conversation === String(conversation)
+            : held ? held === a.seat : await producer.owns?.(a.binding, caller, loop, a.seat);
           const proof = await producer.authenticate?.(a, caller, stage);
           const identity = key(scope, target, lease.checkpoint, lease.root, lease.store, lease.basis, lease.origin, lease.actor, proof ?? null);
           check((stamp === undefined || stamp === identity) && same(agent, caller.agent) && same(caller.agent, lease.agent) &&
             lease.run === caller.run && lease.actor === caller.agent.id && scope.user === user && scope.turn === turn &&
             scope.session === session && scope.chat === chat && owned && a.binding.current(), "forbidden");
           return run(a, identity);
-        })));
+        }, undefined, stage.kind === "request" ? child : undefined)));
       }
 
       const cancel = (task: TaskId) => captured(() => recoverTask(caller, task));
@@ -357,7 +366,7 @@ export function createStockEvidence(deps: {
               ctx.right = right;
             }
             const original = identity();
-            const tools = producer.tools(binding, seat);
+            const tools = producer.tools(binding, seat, { service, stamp });
             let targets: Target[] = [];
             const decision = await toolAdmission(service, scope, {
               producer: stamp,
@@ -371,7 +380,7 @@ export function createStockEvidence(deps: {
                 return plan;
               },
               async replay(admission, receipts) {
-                if (producer.authenticate) check(await tools.dispatch(call, structuredClone(admission)) && binding.current() &&
+                if (producer.authenticate) check(await tools.dispatch(call, structuredClone(admission), "closed") && binding.current() &&
                   handler === tool.run && original === identity(), "forbidden");
                 return tools.replay(admission, receipts);
               },
@@ -420,13 +429,14 @@ export function createStockEvidence(deps: {
                   await w.verify({ scope: scope.path, reads: [], contracts: [],
                     sources: [...admission.approvals, ...admission.intents.flatMap(i => i.consentRef ? [i.consentRef] : [])] });
                 });
-                check(await producer.tools(a.binding, seat).dispatch(call, structuredClone(admission)) &&
+                const owner = producer.tools(a.binding, seat, { service: a.service, stamp });
+                check(await owner.dispatch(call, structuredClone(admission), "dispatched") &&
                   a.binding.current() && handler === tool.run && tool === call.tool && original === identity(), "forbidden");
                 ctx.signal.throwIfAborted();
                 return invoke();
               }, stamp),
               execute: invoke => enter(next, async a => {
-                const owner = producer.tools(a.binding, seat);
+                const owner = producer.tools(a.binding, seat, { service: a.service, stamp });
                 await a.service.verify(scope, admission.basis);
                 for (const fence of ctx.pi?.api.wake ? [] : admission.fences) {
                   const intent = admission.intents[fence.index]!;
@@ -437,7 +447,7 @@ export function createStockEvidence(deps: {
                     check(sameOwner(a.binding, pin.binding) && pin.seat === seat && pin.binding.lease.store === store && pin.binding.lease.held(fence), "forbidden");
                   });
                 }
-                check(await owner.dispatch(call, structuredClone(admission)) && a.binding.current() &&
+                check(await owner.dispatch(call, structuredClone(admission), "dispatched") && a.binding.current() &&
                   handler === tool.run && tool === call.tool && original === identity(), "forbidden");
                 return invoke();
               }, stamp),
@@ -487,5 +497,18 @@ export function createStockEvidence(deps: {
     bound(scope, { kind: "evidence", action: "record", target }, run);
   const flush = (scope: TrustedRunScope, target: Ref, signal?: AbortSignal) =>
     bound(scope, { kind: "evidence", action: "publish", target }, a => a.service.flush(scope, signal), signal);
-  return { env, talkEnv: deps.talkEnv, api, runner, record, effect, recover, recoverTask, flush };
+  const outbox: DeliveryOutbox = {
+    async pending(scope, signal) {
+      const target = await producer.target(scope, "coverage");
+      return bound(scope, { kind: "evidence", action: "coverage", target }, async ({ service, binding }) => {
+        const packet = await service.pending(scope, signal);
+        if (packet) bounded(packet, binding.lease.limits.inputBytes);
+        return packet;
+      }, signal);
+    },
+    async flush(scope, signal) {
+      return flush(scope, await producer.target(scope, "publish"), signal);
+    },
+  };
+  return { env, talkEnv: deps.talkEnv, api, runner, record, effect, recover, recoverTask, flush, outbox };
 }

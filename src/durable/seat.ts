@@ -104,6 +104,7 @@ import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
 import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, saidReporter, SAID_SIGNAL, SAID_UPDATE, type ParkedSpeech, type ReverseGuard, type SaidReporterInput, type SaidData, saidDataOf, saidDraft } from "./said";
 import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
 import { isDeepStrictEqual } from "node:util";
+import { unclaimedOpening } from "./standing";
 import type { DirectAnswer, ReverseMatch, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
@@ -512,7 +513,7 @@ function isMessage(message: Message): message is Message {
 type Begin = ({ from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] }) & { resumedTalk?: (previousRun: string) => void };
 
 /** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
-export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
+export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy"> & { inspect?: true };
 
 /**
  * The one place a seat's database is opened: the file through Pi's SQLite adapter, prepared as the
@@ -524,6 +525,7 @@ export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "s
  */
 export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: NodeSqliteDatabase; storage: Storage }> {
   const readOnly = options.readOnly === true;
+  if (options.inspect && !readOnly) throw new Error("unavailable");
   const opened = openSeatDatabase(options.file, {
     synchronous: options.synchronous ?? "normal",
     ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
@@ -533,7 +535,14 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: No
   });
   let behind: number | undefined;
   try {
-    if (options.ownCopy === true) {
+    if (options.inspect) {
+      // Pi checks its schema on open. An inspection must never initialize
+      // missing metadata, run a migration or trigger a user write.
+      if (await schemaVersion(opened) !== CURRENT_SQLITE_SCHEMA_VERSION ||
+          !await opened.get("SELECT 1 FROM pragma_table_info('durable_schema') WHERE name = 'singleton' AND type = 'INTEGER' AND pk = 1") ||
+          await opened.get("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'durable_schema' COLLATE NOCASE LIMIT 1"))
+        throw new Error("unavailable");
+    } else if (options.ownCopy === true) {
       const version = await schemaVersion(opened);
       behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
     } else behind = await keepBeforeMigration(opened, options.file, readOnly);
@@ -546,7 +555,10 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: No
     throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
   });
   // A reader changes nothing past the storage's own check of its schema.
-  if (readOnly) await opened.exec("PRAGMA query_only = 1");
+  if (readOnly) {
+    try { await opened.exec("PRAGMA query_only = 1"); }
+    catch (error) { await storage.close(BACKGROUND_CONTEXT); throw error; }
+  }
   return { db: opened, storage };
 }
 
@@ -633,6 +645,8 @@ export class Seat {
   readonly #claiming = new Set<ConversationId>();
   /** Surviving runs (`pi.live.run.inputs[0]`) found at `#recover()`: they stay parked until explicitly taken up, never triggering `#unclaimedListeners`. */
   readonly #fromRestart = new Set<SubmissionId>();
+  /** Untouched standing openings whose reset this writer could not authorize. */
+  readonly #deferredOpenings = new Set<ConversationId>();
   /** Newly created unclaimed runs already announced to `#unclaimedListeners`. */
   readonly #notifiedUnclaimed = new Set<SubmissionId>();
   /** Listeners notified when a newly created run (not from a restart) parks unclaimed at `beforeTurn`. */
@@ -708,6 +722,11 @@ export class Seat {
   /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
   readonly #turnDead: DeadRun[] = [];
   readonly #storage: Storage;
+  async pendingRecovery(request: import("./inventory").Inspection) {
+    const { inspectPending } = await import("./inventory");
+    if (this.closing || this.#readOnly) throw new Error("unavailable");
+    return inspectPending(this.#storage, request);
+  }
   readonly standingReader: StandingReader;
   #closing = false;
   /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
@@ -907,16 +926,12 @@ export class Seat {
     const deferred: { generation: (typeof generations)[number]; owner: TaskId | undefined; kind: string | undefined }[] = [];
     const parkedJobRuns = new Set<string>();
     const preAborted: PreAbortCapture[] = [];
-    const capture = async (conversation: ConversationId, generation: (typeof generations)[number], earlier: boolean): Promise<PreAbortCapture | undefined> => {
-      if (earlier) return undefined;
-      return await this.#captureState(conversation, generation.record);
-    };
     // Re-read after every asynchronous classification. Opening owns the writer
     // exclusively and has yet to hand out a hold. Pi alone records the abort.
-    const endGeneration = async (generation: (typeof generations)[number], earlier: boolean) => {
+    const endGeneration = async (generation: (typeof generations)[number], skipCapture: boolean) => {
       const { id: task, conversationId: conversation } = generation.record;
       const key: RecoveryKey = { task, conversation, kind: "generation" };
-      const snap = await capture(conversation, generation, earlier);
+      const snap = skipCapture ? undefined : await this.#captureState(conversation, generation.record);
       const same = await this.harness.commit(async tx => {
         const current = await tx.task(task);
         const run = (await tx.doc(LiveDoc, conversation)).run;
@@ -966,18 +981,42 @@ export class Seat {
       if (owner !== undefined && parkedTools.has(owner)) return true;
       return notify.get(conversation)?.some(id => parkedTools.has(id)) === true;
     };
+    const interruptedOpening = async (generation: (typeof generations)[number], active: Awaited<ReturnType<Seat["liveGeneration"]>>) => {
+      const { conversationId: conversation, state, id } = generation.record;
+      if (active?.taskId !== id || !active.first || !active.inputs[0] || state.status !== "sleeping" ||
+          owners.has(conversation) || !named.has(conversation) || awaitedByParked(conversation)) return false;
+      const cp = state.checkpoint as { phase?: unknown; gated?: unknown; attempt?: unknown } | undefined;
+      if (cp?.phase !== "prepare" || cp.gated !== true || cp.attempt !== 1 || state.signals?.length !== 1 ||
+          state.signals[0]?.signal !== TAKEN_UP.name || await this.#earlier(conversation, context) ||
+          (await this.harness.snapshot(SIDES, String(conversation), context)) !== undefined) return false;
+      const prior = await this.about(conversation, context);
+      return await unclaimedOpening(this, conversation, active.first, active.inputs, prior?.run) &&
+        !(await this.workTeams?.owns(conversation, active.inputs[0]));
+    };
     for (const generation of generations) {
       const conversation = generation.record.conversationId;
       const key: RecoveryKey = { task: generation.record.id, conversation, kind: "generation" };
       const active = (await this.harness.snapshot(LiveDoc, conversation, context))?.run;
       const permission = this.#authority(key);
+      // An untouched standing input has no runner. ABOUT (and any Stop naming
+      // it) belongs to the preceding stretch. If ownership is missing or lost,
+      // preserve the opening proof for the next authenticated writer.
+      const opening = await interruptedOpening(generation, active);
       if (permission !== "owned" || active?.taskId !== generation.record.id || generation.state.kind === "blocked" ||
           generation.record.state.status === "completing" || generation.record.abortRequested) {
         this.#reportRecovery(key, permission === "held" ? permission : "unknown");
         surviving.add(conversation);
+        if (opening) {
+          this.#deferredOpenings.add(conversation);
+          continue;
+        }
         const held = await this.harness.snapshot(ABOUT, String(conversation), context);
         if (held) this.#entries.set(conversation, { ...held as unknown as RunAbout, conversation, since: now,
           wait: permission === "held" ? { on: "hold", reason: "paused" } : { on: "taken-up" } });
+        continue;
+      }
+      if (opening) {
+        if (!(await endGeneration(generation, true))) this.#deferredOpenings.add(conversation);
         continue;
       }
       const owner = owners.get(conversation);
@@ -1327,6 +1366,7 @@ export class Seat {
 
   /** Live run (`pi.live.run.inputs[0]`) of `conversation` left parked from a restart (and not yet taken up); none otherwise. */
   async fromRestart(conversation: ConversationId, context: Context): Promise<SubmissionId | undefined> {
+    if (this.#deferredOpenings.has(conversation)) return undefined;
     const live = await this.harness.snapshot(LiveDoc, conversation, context);
     const runKey = live?.run?.inputs[0];
     if (runKey === undefined || !this.#fromRestart.has(runKey)) return undefined;
@@ -1336,6 +1376,9 @@ export class Seat {
 
   /** Live generation run info on `conversation` (`pi.live.run`), if any. */
   async liveGeneration(conversation: ConversationId, context: Context): Promise<{ taskId: TaskId; inputs: readonly SubmissionId[]; first?: EntryId } | undefined> {
+    // Settling a stretch while this input is still placed would mark it cut
+    // and destroy the proof needed to return its words on a later open.
+    if (this.#deferredOpenings.has(conversation)) throw new StandingRefusal("unresolved");
     return (await this.harness.snapshot(LiveDoc, conversation, context))?.run;
   }
 
@@ -1572,6 +1615,7 @@ export class Seat {
     context: Context,
     predicate: (item: { submissionId: SubmissionId; startsRun: boolean; data: SaidData }) => boolean = (item) => item.startsRun || item.data.wake,
   ): Promise<boolean> {
+    if (this.#deferredOpenings.has(conversation)) return false;
     const queued = await this.queuedSaid(conversation, context);
     let disarmed = false;
     for (const one of queued) {
@@ -2930,6 +2974,7 @@ export class Seat {
     current(): boolean;
     matches(tx: Tx): Promise<boolean>;
   }): Promise<boolean> {
+    if (this.#deferredOpenings.has(conversation)) return false;
     const under = this.#stopping.get(conversation);
     if (under !== undefined) {
       await awaitWithContext(under, context);
@@ -3103,6 +3148,7 @@ export class Seat {
    */
   async parked(conversation: ConversationId, context: Context): Promise<boolean> {
     await awaitWithContext(this.#recovered, context);
+    if (this.#deferredOpenings.has(conversation)) return false;
     for (;;) {
       if (this.#taken.has(conversation)) return false;
       if (this.#parks.has(conversation)) return true;
@@ -3185,6 +3231,7 @@ export class Seat {
   async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit, checkpoint?: () => void): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
+    if (this.#deferredOpenings.has(conversation)) throw new StandingRefusal("unresolved");
     if (this.workTeams) await this.workTeams.require(conversation, this.#placements.get(loop));
     // Re-register loop in case a previously evicted unkept conversation is explicitly continued.
     this.#loops.set(conversation, loop);

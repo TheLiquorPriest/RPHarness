@@ -7,6 +7,7 @@ import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
 import { PROMPT_TOOLS, promptMapWrite, promptTool, type SceneMap, type TurnPrompt } from "../prompt";
 import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyEdit, replyRelease, type ReplyWork, SESSION, sessionTool, type SessionToolDeps, todo, type TodoDeps, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
+import { WORK_TOOLS, workTools } from "../tools/work";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
@@ -50,9 +51,9 @@ export async function unheldTools(tools: ToolsPort, log: Log, missing: readonly 
 export const ABSENT_TOOLS = "Tools an agent's definition lists are not given to this kind of run; it holds the rest.";
 
 /** Each own tool's file as it is in force, by the tool's name: a tool whose file is not there has none. */
-export async function ownTexts(guidance: Pick<Guidance, "tool">, contracts?: ContractMount): Promise<Map<string, ToolText>> {
+export async function ownTexts(guidance: Pick<Guidance, "tool">, contracts?: ContractMount, assignments = false): Promise<Map<string, ToolText>> {
   const texts = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all([...OWN_TOOLS, ...(contracts ? CONTRACT_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...OWN_TOOLS, ...(contracts ? CONTRACT_TOOLS : []), ...(assignments ? WORK_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) texts.set(name, text);
   }
@@ -61,6 +62,7 @@ export async function ownTexts(guidance: Pick<Guidance, "tool">, contracts?: Con
 
 /** What RPH's own tools work through, for one turn. */
 export interface OwnToolsDeps {
+  assignmentTools?: OwnTool[];
   contractTools?: ContractMount;
   env: Environment;
   guidance: Guidance;
@@ -158,6 +160,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     ...(d.session !== undefined ? [sessionTool({ ...d.session, text: texts.get(SESSION) })] : []),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team, d.rootOf),
     ...jobTools(d.jobs, texts, settings.perCall),
+    ...d.assignmentTools ?? [],
     ...baseTools({ env, guidance, texts, runOf: d.runOf, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),
     promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, reading, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
@@ -194,7 +197,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
  * its family's guide): their names, families and descriptions as a turn would make them. Nothing a
  * page does runs one, so what a run would work through is not there.
  */
-export function listedTools(env: Environment, guidance: Guidance, texts: ReadonlyMap<string, ToolText>, settings: Settings, jobs: JobsWork, scripts?: Scripts, contractTools?: ContractMount): OwnTool[] {
+export function listedTools(env: Environment, guidance: Guidance, texts: ReadonlyMap<string, ToolText>, settings: Settings, jobs: JobsWork, scripts?: Scripts, contractTools?: ContractMount, assignments = false): OwnTool[] {
   const never = (): never => {
     throw new Error("A tool made for a page's list was run.");
   };
@@ -204,6 +207,7 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     guidance,
     texts,
     settings,
+    assignmentTools: assignments ? workTools({ texts }) : undefined,
     words: () => undefined,
     todoChanged: () => undefined,
     written: async () => undefined,

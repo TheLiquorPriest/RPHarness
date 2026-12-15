@@ -13,6 +13,7 @@ import { contentText, type Message } from "@earendil-works/pi-ai";
 import type { RequestPartKind, SentItem } from "../contract";
 import type { Wanted } from "../agents/attachments";
 import type { DescribeMessage, PartSize } from "../loop";
+import { countRanges } from "../loop/window-source";
 import { tokensOf } from "../model/tokens";
 import type { TurnPrompt } from "../prompt/prompt";
 import { placedAs } from "./requests";
@@ -55,10 +56,13 @@ export function partsOf(of: PartsOf): DescribeMessage {
   const kindsAt = (index: number): PartSize[] => {
     if (kinds === undefined) {
       kinds = new Map();
+      const counts = new Map<number, ReturnType<typeof countRanges>>();
       for (const slice of of.prompt?.turn?.slices ?? []) {
         for (const span of slice.spans) {
           const byKind = kinds.get(span.message) ?? new Map<string, number>();
-          byKind.set(slice.kind, (byKind.get(slice.kind) ?? 0) + Math.max(0, span.end - span.start));
+          const count = counts.get(span.message) ?? countRanges();
+          counts.set(span.message, count);
+          byKind.set(slice.kind, (byKind.get(slice.kind) ?? 0) + count(span.start, span.end));
           kinds.set(span.message, byKind);
         }
       }

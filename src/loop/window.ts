@@ -41,7 +41,8 @@
 // it stands and shows only what changed after.
 // Every word a model reads here comes from the words its builder gives (`.prompts/window.md`,
 // `.prompts/window-kept.md`, `.prompts/window-changed.md`).
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, JsonValue, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
 import { refusedTokens } from "../model/failure";
@@ -50,6 +51,7 @@ import type { MemberRole, SharedWindows, WindowAnswer, WindowChange, WindowLife 
 import { laidOut, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
 import type { RunTrace } from "./trace";
+import { countRanges, type CopyCheck, type SourceCheck, type WindowPart, type WindowSource } from "./window-source";
 import type { AnswerSize, Described, KeptHeld, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
 
 /** What a thing of a window is. */
@@ -85,6 +87,7 @@ export interface PlacedHome {
 
 /** A thing a builder placed as text: its name, what it is, and where its text stands. */
 export interface PlacedThing {
+  source?: WindowSource;
   name: string;
   kind: Exclude<ThingKind, "call" | "work">;
   /** What a line and the ledger say it is beside its name and size: the fields its words are filled with. */
@@ -132,6 +135,7 @@ export interface KeptWindow {
 }
 
 export interface KeptThing {
+  source?: WindowSource;
   name: string;
   kind: ThingKind;
   what: JsonObject;
@@ -174,6 +178,8 @@ export interface WorkBreakdown {
 }
 
 export interface WindowDeps {
+  checkSource?: SourceCheck;
+  sourceCopy?: CopyCheck;
   agent: AgentRef;
   trace: RunTrace;
   /** The characters to a token every size the window gives is counted at: its agent's connection's ratio (`model/ratio.ts`), else `tokens.charsPerToken`. */
@@ -269,7 +275,7 @@ export interface Asked {
  * A shared window opened (`open`, as it was read, with the role it gave the agent and the newest change it was then shown) or closed; one held open before a restart (`reopen`), read again at the next request.
  */
 type Change =
-  | { op: "let_go"; name: string; note?: string; quiet?: true }
+  | { op: "let_go"; name: string; note?: string; call?: string; quiet?: true }
   | { op: "bring_back"; name: string; quiet?: true; after?: string }
   | { op: "handoff"; note: string; keep: readonly string[]; after: string; text?: string; quiet?: true }
   | { op: "open"; name: string; view: SharedWindowView; role: MemberRole | undefined; seen: number; quiet?: true }
@@ -278,6 +284,7 @@ type Change =
 
 /** A cut of a message's text: its stretch, and what stands there in its place. */
 interface Cut {
+  owner?: string;
   start: number;
   end: number;
   text: string;
@@ -310,6 +317,7 @@ interface Place {
 }
 
 interface Thing {
+  source?: WindowSource;
   name: string;
   kind: ThingKind;
   what: JsonObject;
@@ -388,7 +396,7 @@ function cutText(text: string, at: number, cuts: readonly Cut[]): string {
   return out + text.slice(from);
 }
 
-/** A copy of `message` with each cut put in its text (cuts in order, none overlapping); its pictures, calls and every other part as they were. */
+/** A copy of `message` with each cut put in its text (cuts in order); its pictures, calls and every other part as they were. */
 function cutMessage(message: Message, cuts: readonly Cut[]): Message {
   const m = message as Message;
   if (typeof m.content === "string") return { ...m, content: cutText(m.content, 0, cuts) } as Message;
@@ -574,16 +582,18 @@ function hashOf(text: string): string {
 }
 
 /**
- * Where the stretch `start` to `end` of a text stands once `cuts` (in order, none overlapping) are put
+ * Where the stretch `start` to `end` of a text stands once `cuts` (in start order) are put
  * in it: moved by what each cut before it took away or added; where it is a cut's own stretch, where
  * that cut's text stands. Undefined where a cut covers part of it.
  */
 function movedBy(cuts: readonly Cut[], start: number, end: number): [number, number] | undefined {
   let shift = 0;
+  let consumed = 0;
   for (const cut of cuts) {
     if (cut.start === start && cut.end === end) return [start + shift, start + shift + cut.text.length];
     if (cut.end <= start) {
-      shift += cut.text.length - (cut.end - cut.start);
+      shift += cut.text.length - Math.max(0, cut.end - Math.max(consumed, cut.start));
+      consumed = Math.max(consumed, cut.end);
       continue;
     }
     if (cut.start >= end) break;
@@ -594,6 +604,7 @@ function movedBy(cuts: readonly Cut[], start: number, end: number): [number, num
 
 export class Window {
   readonly #d: WindowDeps;
+  readonly #accepted = new Map<Thing, NonNullable<WindowPart["accepted"]>>();
   readonly #things = new Map<string, Thing>();
   readonly #homes: Home[] = [];
   /** The changes asked since the last request, put in place at the next one. */
@@ -771,9 +782,85 @@ export class Window {
     if (home === undefined) return message;
     const words = await this.#d.words();
     this.#words = words;
+    this.#checkSources();
     this.#remade(home, words);
     if (home.things.some((thing) => thing.hash !== undefined)) this.#keep(this.kept());
     return home.current;
+  }
+
+  /** Lay the authenticated opening once, before the first request and its measurements. */
+  async layOpening(messages: readonly Message[]): Promise<Message[]> {
+    const words = await this.#d.words();
+    this.#words = words;
+    this.#checkSources();
+    const laid = [...messages];
+    for (const home of this.#homes) {
+      if (!home.things.some(t => t.source)) continue;
+      const index = messages.indexOf(home.placed);
+      if (index < 0 || messages.lastIndexOf(home.placed) !== index || home.cuts) throw new Error("unknown");
+      laid[index] = this.#remade(home, words);
+    }
+    // During replay the accepted state includes work the first check has yet to rebind.
+    if (!this.#unkept) this.#keep(this.kept());
+    return laid;
+  }
+
+  #checkSource(source: WindowSource, text: string, name: string): void {
+    if (source.name !== name || !text.isWellFormed() || hashOf(text) !== source.material.source.digest ||
+      this.#d.checkSource?.(source) !== true) throw new Error("stale");
+  }
+
+  #checkSources(): void {
+    if (!this.#d.checkSource) return;
+    for (const thing of this.#things.values()) {
+      if (thing.source && (!this.#d.checkSource(thing.source) || (thing.source.whole && thing.state !== "carried" && !this.#unkept))) throw new Error("stale");
+    }
+    for (const saved of this.#backs) {
+      if (saved.source && !this.#d.checkSource(saved.source)) throw new Error("stale");
+    }
+  }
+
+  /** Positions in the window's projection only. The request hook still matches the actual Pi entries. */
+  sourceParts(): WindowPart[] {
+    this.#checkSources();
+    const parts = new Map<string, WindowPart>();
+    const active = this.#last && new Set(this.#last.messages);
+    for (const thing of this.#things.values()) {
+      if (!thing.source) continue;
+      const { name, source, text } = thing;
+      const accepted = this.#accepted.get(thing);
+      const visible: WindowPart["visible"] = [];
+      parts.set(name, { name, source, text, visible, ...(accepted ? { accepted } : {}) });
+      if (thing.state !== "carried") continue;
+      const whole: string[] = [];
+      for (const { home, ranges } of thing.places ?? []) {
+        for (const [start, end] of ranges) {
+          const at = movedBy(home.cuts ?? [], start, end);
+          if (!at) throw new Error("unknown");
+          whole.push(textOf(home.current).slice(...at));
+          if (!active || active.has(home.current)) visible.push({ message: home.current, span: { from: at[0], to: at[1] }, pointer: false });
+        }
+      }
+      if (whole.join("\n\n") !== text) throw new Error("stale");
+    }
+    // Frozen pointers survive bringing a separate copy back after the work.
+    for (const home of this.#homes) {
+      if (!home.cuts || active && !active.has(home.current)) continue;
+      let consumed = 0;
+      let sent = 0;
+      for (const cut of home.cuts ?? []) {
+        sent += Math.max(0, cut.start - consumed);
+        const part = cut.owner && parts.get(cut.owner);
+        const to = sent + cut.text.length;
+        if (part && sent < to) {
+          if (textOf(home.current).slice(sent, to) !== cut.text) throw new Error("stale");
+          part.visible.push({ message: home.current, span: { from: sent, to }, pointer: true });
+        }
+        sent = to;
+        consumed = Math.max(consumed, cut.end);
+      }
+    }
+    return [...parts.values()];
   }
 
   #placeAll(homes: readonly PlacedHome[], things: readonly PlacedThing[], since: number, later: boolean): void {
@@ -783,6 +870,7 @@ export class Window {
       // An item handed to a stretch again takes the name of an older copy gone from the window; a name the window holds otherwise is that thing.
       // One that takes the place of the copy before it (`replaces`) leaves that copy for the `replaced` line at the next request.
       const held = this.#things.get(declared.name);
+      if (held && (declared.source || held.source)) throw new Error("conflict");
       // One whose copies add keeps the copy before it, under an `earlier:` name of its own.
       const earlier = held !== undefined && declared.adds === true && (declared.replaces === true || declared.hash !== undefined);
       const replaces = held !== undefined && !earlier && declared.replaces === true && held.state !== "gone";
@@ -800,6 +888,11 @@ export class Window {
         .join("\n\n");
       // One given at hand is let go from the first, its line the at-hand line, or the door's where it came past the door.
       const thing: Thing = { name: declared.name, kind: declared.kind, what: declared.what ?? {}, since, text, tokens: tokensOf(text, later ? this.#d.ratio() : this.#laidAt), state: declared.atHand !== undefined ? "let_go" : "carried", places, ...(declared.piece !== undefined ? { piece: declared.piece } : {}), ...(declared.atHand !== undefined ? { atHand: declared.atHand } : {}), ...(declared.atHand !== undefined && declared.line !== undefined ? { door: declared.line } : {}), ...(declared.hash !== undefined ? { hash: declared.hash } : {}), ...(declared.adds === true ? { adds: true as const } : {}) };
+      if (declared.source) {
+        this.#checkSource(declared.source, text, declared.name);
+        thing.source = declared.source;
+        if (declared.atHand && declared.source.prior) thing.note = declared.source.prior.text;
+      }
       this.#things.set(thing.name, thing);
       for (const place of places) place.home.things.push(thing);
     }
@@ -807,6 +900,8 @@ export class Window {
     // with it, and its own size counts in it. Of two with the very same text, the later one is inside.
     for (const home of added) {
       home.things.forEach((thing, index) => {
+        // Exact opening parts are independent even where their spans overlap.
+        if (thing.source) return;
         const own = this.#rangesIn(thing, home);
         const same = (start: number, end: number): boolean => own.every(([s, e]) => s === start && e === end);
         thing.outer ??= home.things.find((other, at) => other !== thing && this.#rangesIn(other, home).some(([start, end]) => own.every(([s, e]) => start <= s && e <= end) && (at < index || !same(start, end))));
@@ -822,6 +917,7 @@ export class Window {
    * the next request) takes the name when it comes.
    */
   name(alias: string, target: string, what: () => JsonObject, earlier: JsonObject): void {
+    if (this.#things.get(alias)?.source || this.#things.get(target)?.source) return;
     const before = this.#aliases.get(alias);
     if (before !== undefined && before !== target) this.#named.set(before, { what: () => earlier });
     this.#aliases.set(alias, target);
@@ -832,7 +928,7 @@ export class Window {
   #resolve(name: string): string {
     const trimmed = name.trim();
     const aliased = this.#aliases.get(trimmed);
-    if (aliased !== undefined) return aliased;
+    if (aliased !== undefined && !this.#things.get(aliased)?.source && !this.#things.get(trimmed)?.source) return aliased;
     if (trimmed.startsWith("thinking:piece:")) {
       const normalized = `thinking:${trimmed.slice("thinking:piece:".length)}`;
       if (this.#things.has(normalized)) return normalized;
@@ -1007,6 +1103,14 @@ export class Window {
     const home = this.#homes.find((candidate) => candidate.current === replaces);
     if (home === undefined || home.things.length !== 1 || home.things[0]?.state !== "carried") return;
     const thing = home.things[0];
+    if (thing.source) {
+      thing.state = "gone";
+      thing.left = "summary";
+      delete thing.places;
+      home.things.length = 0;
+      this.#keep(this.kept());
+      return;
+    }
     const text = textOf(message);
     home.placed = message;
     home.current = message;
@@ -1041,6 +1145,10 @@ export class Window {
    * so, at most one in the fixed context and one in the agent's work.
    */
   async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
+    this.#checkSources();
+    this.#accepted.clear();
+    if (this.#d.checkSource && this.#homes.some(home =>
+      !home.cuts && !home.made && home.things.some(t => t.source && t.atHand))) throw new Error("unknown");
     this.#seen(request);
     await this.#reopened();
     const { from, to } = request.context;
@@ -1079,6 +1187,7 @@ export class Window {
     if (compacted) this.#followed(asked, inner);
     const now = compacted ? spliced(asked, inner, (messages) => this.#tokens(messages)) : asked;
     // What the request holds from here, for what the window says of it until the next.
+    this.#checkSources();
     this.#last = now;
     if (!moved) {
       if (compacted || this.#seenMoved || this.#sized || this.#unkept) this.#keep(this.kept(), !compacted && !this.#seenMoved && !this.#unkept);
@@ -1109,7 +1218,15 @@ export class Window {
   async #putAll(queued: readonly Change[], scene: Scene, calls: number): Promise<Done[]> {
     const words = await this.#d.words();
     this.#words = words;
-    return queued.flatMap((change) => this.#put(change, scene, words, calls));
+    this.#checkSources();
+    return queued.flatMap(change => {
+      const done = this.#put(change, scene, words, calls);
+      if (change.op === "let_go" && change.call && change.note && done[0]?.action === "note") {
+        const thing = this.#things.get(change.name);
+        if (thing?.source) this.#accepted.set(thing, { call: change.call, text: change.note });
+      }
+      return done;
+    });
   }
 
   /**
@@ -1268,7 +1385,7 @@ export class Window {
       if (span.to <= request.context.to && replaced.length === 1 && span.messages.length === 1) {
         const home = this.#homes.find((candidate) => candidate.current === replaced[0]);
         const message = span.messages[0];
-        if (home !== undefined && message !== undefined && home.things.length === 1 && home.things[0]?.state === "carried") {
+        if (home !== undefined && message !== undefined && home.things.length === 1 && !home.things[0]?.source && home.things[0]?.state === "carried") {
           const thing = home.things[0];
           const text = textOf(message);
           home.placed = message;
@@ -1319,6 +1436,7 @@ export class Window {
    * breakdown of work currently under way (`underWay`).
    */
   ledger(): { rows: LedgerRow[]; tokens: number; underWay: WorkBreakdown } {
+    this.#checkSources();
     const last = this.#last;
     const calls = last?.call ?? 0;
     const within = this.#within();
@@ -1473,6 +1591,15 @@ export class Window {
   /** A thing's text whole, as it came into the window, whatever stands in its place now: what a start the agent makes can be handed by its name. */
   text(name: string): string | undefined {
     const thing = this.#things.get(this.#resolve(name));
+    // This synchronous attachment lookup has no authenticated recipient. A
+    // caller's marker, alias or encompassing work range cannot confer access.
+    if (thing?.source || (this.#d.checkSource && (!thing || thing.work || thing.pieceRef || thing.sceneRef ||
+      thing.thinkingRef || thing.kind === "prompt" || thing.kind === "lore"))) return undefined;
+    return this.#ownText(name);
+  }
+
+  #ownText(name: string): string | undefined {
+    const thing = this.#things.get(this.#resolve(name));
     if (thing !== undefined) return thing.text;
     const stretch = stretchOf(name);
     const work = this.#last?.messages.slice(this.#last.context.to);
@@ -1490,7 +1617,7 @@ export class Window {
   carried(name: string): Message | undefined {
     const thing = this.#things.get(this.#resolve(name));
     const home = thing?.places?.[0]?.home;
-    return thing?.state === "carried" && home !== undefined && home.made === undefined && home.current === home.placed ? home.current : undefined;
+    return !thing?.source && thing?.state === "carried" && home !== undefined && home.made === undefined && home.current === home.placed ? home.current : undefined;
   }
 
   /**
@@ -1528,11 +1655,12 @@ export class Window {
    * still carried whole in it by its own part, its line and the rest by the message's own.
    */
   describe(message: Message): Described | undefined {
-    const home = this.#homes.find((candidate) => candidate.current === message && candidate.current !== candidate.placed);
+    const home = this.#homes.find((candidate) => candidate.current === message && (candidate.current !== candidate.placed || candidate.things.some(thing => thing.source)));
     if (home === undefined) return undefined;
+    const count = countRanges();
     const pieces: PartSize[] = home.things.flatMap((thing) => {
       if (thing.piece === undefined || thing.outer !== undefined || !this.#shown(thing)) return [];
-      const own = this.#rangesIn(thing, home).reduce((chars, [start, end]) => chars + (end - start), 0);
+      const own = this.#rangesIn(thing, home).reduce((chars, [start, end]) => chars + (thing.source ? count(start, end) : end - start), 0);
       const less = home.things.filter((inner) => inner.outer === thing && inner.state === "let_go").reduce((chars, inner) => chars + this.#rangesIn(inner, home).reduce((sum, [start, end]) => sum + (end - start), 0), 0);
       return [{ part: thing.piece.part, name: thing.piece.name, chars: Math.max(0, own - less) }];
     });
@@ -1550,9 +1678,11 @@ export class Window {
    * messages the agent starts from, before its first request: those messages as they then are.
    */
   async start(names: readonly string[], context: readonly Message[]): Promise<Message[]> {
+    this.#checkSources();
     const wanted = names.filter((name) => this.#things.get(name.trim())?.state === "carried");
     if (wanted.length === 0) return [...context];
     const words = await this.#d.words();
+    this.#checkSources();
     const scene: Scene = { fixed: [...context], work: [] };
     const done = wanted.flatMap((name) => this.#put({ op: "let_go", name: name.trim() }, scene, words, 0));
     for (const step of done) this.#d.trace.event(this.#d.agent, undefined, { kind: "window", action: step.action, items: step.items, sparedTokens: step.spared, costTokens: 0 });
@@ -1566,6 +1696,7 @@ export class Window {
    * it hands its agent's work to, as its engine's own handoff. None where none is asked.
    */
   handedText(): string | undefined {
+    this.#checkSources();
     const change = this.#queued.findLast((one) => one.op === "handoff");
     if (change?.op !== "handoff" || change.quiet === true) return undefined;
     if (change.text !== undefined) return change.text;
@@ -1584,6 +1715,7 @@ export class Window {
   async ask(asked: WindowAsk, callId: string): Promise<Asked> {
     const words = await this.#d.words();
     this.#words = words;
+    this.#checkSources();
     const last = this.#last;
     const ratio = this.#d.ratio();
     const calls = last?.call ?? 0;
@@ -1650,7 +1782,7 @@ export class Window {
             continue;
           }
         }
-        const done = tried({ op: "let_go", name, ...(note !== undefined ? { note } : {}) });
+        const done = tried({ op: "let_go", name, call: callId, ...(note !== undefined ? { note } : {}) });
         const letGo = this.#things.get(name);
         if (done === undefined || letGo === undefined) {
           refused("unknown");
@@ -1698,9 +1830,10 @@ export class Window {
         changes.push({ op: "bring_back", name: shown, ok: true, tokens: after ? tokens : line - done.spared, spared: done.spared, ...(after ? { after: true as const } : {}), ...(still.length > 0 ? { still } : {}) });
       }
       if (asked.handoff !== undefined) {
-        const keep = [...new Set(asked.handoff.keep.map((name) => name.trim()))];
+        const required = [...this.#things.values()].filter(t => t.source?.whole).map(t => t.name);
+        const keep = [...new Set([...asked.handoff.keep.map((name) => name.trim()), ...required])];
         // A name is kept where the window can give its text whole: a thing of it, or a stretch of the agent's own work.
-        const known = keep.filter((name) => this.text(name) !== undefined);
+        const known = keep.filter((name) => this.#ownText(name) !== undefined);
         handoff = { keep: known, unknown: keep.filter((name) => !known.includes(name)) };
         const change: Extract<Change, { op: "handoff" }> = { op: "handoff", note: asked.handoff.note, keep: known.map((name) => this.#resolve(name)), after: callId };
         if (tried(change) !== undefined && scene.fixed[0] !== undefined) change.text = textOf(scene.fixed[0]);
@@ -1795,7 +1928,7 @@ export class Window {
 
   /** What a thing kept by a handoff is laid out as: its name and its text whole. */
   #keptOf(name: string): { name: string; text: string }[] {
-    const text = this.text(name);
+    const text = this.#ownText(name);
     return text === undefined ? [] : [{ name, text }];
   }
 
@@ -1806,6 +1939,17 @@ export class Window {
    * so that what is kept is kept whatever the layout; with no layout, that is all of it.
    */
   #laid(words: WindowWords, note: string | undefined, things: readonly { name: string; text: string }[]): { text: string; at: Map<string, [number, number]> } {
+    // Locate each protected field in the template before substituting its
+    // bytes. Identical titles, notes and other bodies cannot claim its span,
+    // and trimming the template cannot trim source whitespace.
+    const protectedText = new Map<string, string>();
+    if (things.some(t => this.#things.get(t.name)?.source)) {
+      things = things.map(({ name, text }) => {
+        if (protectedText.has(name)) throw new Error("conflict");
+        protectedText.set(name, text);
+        return { name, text: randomUUID() };
+      });
+    }
     let text = words.kept({ ...(note !== undefined ? { note } : {}), ...(things.length > 0 ? { things: things.map((thing) => ({ ...thing })) } : {}) }) ?? "";
     const at = new Map<string, [number, number]>();
     const taken: [number, number][] = [];
@@ -1819,6 +1963,7 @@ export class Window {
     let from = 0;
     for (const thing of things) {
       const whole = thing.text.trim();
+      if (protectedText.size && text.indexOf(whole) !== text.lastIndexOf(whole)) throw new Error("conflict");
       const found = whole === "" ? -1 : placeIn(text, whole, from, taken);
       if (found < 0) {
         lacking.push({ name: thing.name, text: whole });
@@ -1832,6 +1977,16 @@ export class Window {
       if (piece.text !== "") text = `${text.trimEnd()}${text.trim() === "" ? "" : "\n\n"}${piece.text}`;
       if (piece.name !== undefined) at.set(piece.name, [text.length - piece.text.length, text.length]);
     }
+    if (protectedText.size) {
+      let delta = 0;
+      for (const [name, [start, end]] of [...at].sort((a, b) => a[1][0] - b[1][0])) {
+        const body = protectedText.get(name)!;
+        const from = start + delta;
+        text = text.slice(0, from) + body + text.slice(end + delta);
+        at.set(name, [from, from + body.length]);
+        delta += body.length - (end - start);
+      }
+    }
     return { text, at };
   }
 
@@ -1841,7 +1996,7 @@ export class Window {
     if (thing.door !== undefined && note === undefined) return thing.door;
     const fields: JsonObject = { name: this.#named.get(thing.name)?.alias ?? thing.name, tokens: thing.tokens, ...this.#whatOf(thing), [thing.kind]: true, ...(note !== undefined ? { note } : {}) };
     // Given at hand and never brought back: the at-hand line, which says whether it changed since the agent last held it.
-    if (thing.atHand !== undefined) return words.line("at_hand", { ...fields, ...(thing.atHand.changed === true ? { changed: true } : {}) }) ?? "";
+    if (thing.atHand !== undefined && note === undefined) return words.line("at_hand", { ...fields, ...(thing.atHand.changed === true ? { changed: true } : {}) }) ?? "";
     return words.line(note !== undefined ? "note_line" : "line", fields) ?? "";
   }
 
@@ -1862,6 +2017,7 @@ export class Window {
     const measure = (action: Done["action"]): Done[] => [{ action, items: [{ id: thing.name, tokens: thing.tokens }], spared: before - this.#tokens([...scene.fixed, ...scene.work]), quiet }];
     if (change.op === "let_go") {
       if (thing.state !== "carried") return [];
+      if (thing.source?.whole) return [];
       if (thing.places !== undefined) {
         thing.state = "let_go";
         if (change.note !== undefined) thing.note = change.note;
@@ -1979,7 +2135,7 @@ export class Window {
         for (const place of thing.places) {
           const cuts: Cut[] = [];
           for (const [start, end] of place.ranges) {
-            cuts.push({ start, end, text: first ? this.#line(words, thing, thing.note) : "" });
+            cuts.push({ start, end, text: first ? this.#line(words, thing, thing.note) : "", owner: thing.name });
             first = false;
           }
           place.home.frozen = [...(place.home.frozen ?? []), ...cuts];
@@ -2251,11 +2407,12 @@ export class Window {
       let first = true;
       for (const place of thing.places ?? []) {
         for (const [start, end] of place.ranges) {
-          if (place.home === home) cuts.push({ start, end, text: first ? this.#line(words, thing, thing.note) : "" });
+          if (place.home === home) cuts.push({ start, end, text: first ? this.#line(words, thing, thing.note) : "", owner: thing.name });
           first = false;
         }
       }
     }
+    // cutText advances over the union while emitting each overlapping pointer.
     return cuts.sort((a, b) => a.start - b.start);
   }
 
@@ -2403,10 +2560,13 @@ export class Window {
     const done: Done[] = [];
     for (const saved of backs) {
       const at = saved.at;
-      const index = at === undefined ? -1 : scene.work.findIndex((message, place) => !taken.has(place) && message.role === "user" && hashOf(textOf(message)) === at.message && hashOf(textOf(message).slice(at.start, at.end)) === at.hash);
+      const copy = saved.source ? this.#d.sourceCopy?.(saved.source, scene.work) ?? "unknown" : undefined;
+      if (copy === "unknown") throw new Error("unknown");
+      const index = copy === "absent" || at === undefined ? -1 : scene.work.findIndex((message, place) => (!copy || copy === message) && !taken.has(place) && message.role === "user" && hashOf(textOf(message)) === at.message && hashOf(textOf(message).slice(at.start, at.end)) === at.hash);
       const message = scene.work[index];
+      if (copy && copy !== "absent" && !message) throw new Error("stale");
       if (at === undefined || message === undefined) {
-        if (!this.#things.has(saved.name) && (saved.text !== undefined || saved.unreadable === true)) this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? "", tokens: saved.tokens, state: "gone", ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) });
+        if (!this.#things.has(saved.name) && (saved.text !== undefined || saved.unreadable === true)) this.#things.set(saved.name, { name: saved.name, kind: saved.kind, ...(saved.source ? { source: saved.source } : {}), what: saved.what, since: saved.since, text: saved.text ?? "", tokens: saved.tokens, state: "gone", ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) });
         this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back?.after !== undefined ? { after: saved.back.after } : {}) });
         if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
         continue;
@@ -2421,8 +2581,8 @@ export class Window {
         if (mark !== undefined) madeAs(placed, mark);
         this.#d.copied?.(message, placed);
       }
-      const home: Home = { placed, current: message, part: "brief", things: [], made: "back", ...(saved.back?.after !== undefined ? { after: saved.back.after } : {}), ...(letGo ? { cuts: [{ start: range[0], end: range[1], text: textOf(message).slice(at.start, at.end) }] } : {}) };
-      const thing: Thing = { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? textOf(message).slice(at.start, at.end), tokens: saved.tokens, state: letGo ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(saved.note !== undefined && letGo ? { note: saved.note } : {}), ...(saved.door !== undefined && letGo ? { door: saved.door } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) };
+      const home: Home = { placed, current: message, part: "brief", things: [], made: "back", ...(saved.back?.after !== undefined ? { after: saved.back.after } : {}), ...(letGo ? { cuts: [{ owner: saved.name, start: range[0], end: range[1], text: textOf(message).slice(at.start, at.end) }] } : {}) };
+      const thing: Thing = { name: saved.name, kind: saved.kind, ...(saved.source ? { source: saved.source } : {}), what: saved.what, since: saved.since, text: saved.text ?? textOf(message).slice(at.start, at.end), tokens: saved.tokens, state: letGo ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(saved.note !== undefined && letGo ? { note: saved.note } : {}), ...(saved.door !== undefined && letGo ? { door: saved.door } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) };
       this.#homes.push(home);
       const existing = this.#things.get(saved.name);
       // A newer copy of an item handed to a standing session's next stretch: one whose copies add keeps this one under `earlier:`; any other replaces it for good.
@@ -2631,6 +2791,7 @@ export class Window {
    * in place. A thing brought back after the work keeps the call whose results it came after.
    */
   kept(): KeptWindow {
+    this.#checkSources();
     const things: KeptThing[] = [];
     for (const thing of this.#things.values()) {
       const home = thing.places?.[0]?.home;
@@ -2643,12 +2804,13 @@ export class Window {
       const at = handed !== undefined ? this.#sentAt(thing, handed) : line !== undefined ? { message: hashOf(textOf(line)), start: 0, end: textOf(line).length, hash: hashOf(textOf(line)) } : back !== undefined ? this.#sentAt(thing, back) : undefined;
       const pastRef = thing.pieceRef !== undefined || thing.sceneRef !== undefined || thing.thinkingRef !== undefined;
       const keepThinkingBack = thing.thinkingRef?.broughtBack === true && thing.state === "carried";
-      if (thing.state === "carried" && at === undefined && !keepThinkingBack && (home?.made === undefined || home.made === "open")) continue;
+      if (!thing.source && thing.state === "carried" && at === undefined && !keepThinkingBack && (home?.made === undefined || home.made === "open")) continue;
       // Past pieces/scenes/thinking come from Pi's immutable entry log on each stretch: keep their state only when let go, explicitly brought back, or brought back after work.
       if (pastRef && thing.state === "gone") continue;
       things.push({
         name: thing.name,
         kind: thing.kind,
+        ...(thing.source ? { source: thing.source } : {}),
         what: thing.what,
         // An item handed to a stretch and held whole is found by where it stands, its text not kept; past pieces/scenes/thinking are restored from Pi's entry log (no need to duplicate their transcript in `KeptWindow`); one brought back after the work keeps its text, for a work that holds none of the window's own messages.
         ...((handed !== undefined && thing.state === "carried" && at !== undefined) || (pastRef && back === undefined) ? {} : thing.unreadable === true ? { unreadable: true as const, ...(thing.textHash !== undefined ? { textHash: thing.textHash } : {}) } : { text: thing.text }),
@@ -2660,7 +2822,7 @@ export class Window {
         ...(home?.made === "back" ? { back: home.after !== undefined ? { after: home.after } : {} } : {}),
         ...(thing.hash !== undefined ? { hash: thing.hash } : {}),
         ...(at !== undefined ? { at } : {}),
-        ...(handed !== undefined && thing.atHand !== undefined ? { atHand: thing.atHand } : {}),
+        ...((handed !== undefined || thing.source) && thing.atHand !== undefined ? { atHand: thing.atHand } : {}),
         ...(handed !== undefined && thing.piece !== undefined ? { piece: thing.piece } : {}),
         ...(thing.adds === true ? { adds: true as const } : {}),
         // A custom line (the rescue's door, or another's hand `let_go_by`): laid again after a restart, whatever the work comes back holding.
@@ -2687,6 +2849,22 @@ export class Window {
     for (const open of kept.opened ?? []) this.#queued.push({ op: "reopen", name: open.name, seen: open.seen });
     const handed = new Set(kept.handoff?.keep ?? []);
     for (const saved of kept.things) {
+      const placed = this.#things.get(saved.name);
+      if (this.#d.checkSource && !saved.source && ["prompt", "lore", "briefing", "carry"].includes(saved.kind)) throw new Error("unknown");
+      if (saved.source || placed?.source) {
+        if (!saved.source || !saved.text || saved.unreadable || (saved.back && !saved.at)) throw new Error("unknown");
+        this.#checkSource(saved.source, saved.text, saved.name);
+        if (placed && (!isDeepStrictEqual(placed.source, saved.source) || placed.text !== saved.text)) throw new Error("stale");
+        if (placed) {
+          placed.tokens = saved.tokens;
+          if (saved.state === "gone" || saved.back || handed.has(saved.name)) {
+            this.#things.delete(saved.name);
+          } else {
+            if (!!saved.atHand !== !!placed.atHand || saved.note !== placed.note) throw new Error("stale");
+            if (saved.atHand) continue;
+          }
+        } else if (saved.state !== "gone" && !saved.back && !handed.has(saved.name)) throw new Error("unknown");
+      }
       // Past pieces/scenes/thinking (`piece:`, `scene:`, `thinking:`) are reconciled against Pi's `view.contributions` in `#bindPast`.
       if ((saved.kind === "piece" || saved.kind === "scene" || saved.kind === "thinking") && saved.back === undefined) {
         this.#restoredPast.set(saved.name, saved);
@@ -2703,7 +2881,7 @@ export class Window {
         continue;
       }
       if ((saved.state === "gone" || saved.back !== undefined || handed.has(saved.name)) && !this.#things.has(saved.name) && (saved.text !== undefined || saved.unreadable === true)) {
-        this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? "", tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) });
+        this.#things.set(saved.name, { name: saved.name, kind: saved.kind, ...(saved.source ? { source: saved.source } : {}), what: saved.what, since: saved.since, text: saved.text ?? "", tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) });
       }
       if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
       if (saved.state === "let_go" && (saved.kind === "call" || saved.kind === "work") && (saved.text !== undefined || saved.unreadable === true)) this.#restored.set(saved.name, saved);

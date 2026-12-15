@@ -152,10 +152,25 @@ test("a lore attachment keeps each group reading under its own marks and never f
     expect(given.blocks[0]?.text).toMatch(/East.*Reed.*Flood.*West.*Slate.*Ebb/s);
     expect((await attach(d, MARA, wanted)).missing).toEqual(["lore:e-9"]);
     d.env.lore.read = async () => [{ ...entry, id: "other" }];
-    expect((await attach(d, SCOUT, wanted)).blocks).toEqual([]);
+    await expect(attach(d, SCOUT, wanted)).rejects.toMatchObject({ name: "ReadRefused", fields: { reason: "unavailable", retryable: true } });
     expect(asked.flat().every((ref) => ref.own)).toBe(true);
+    const stop = new AbortController();
+    d.signal = stop.signal;
+    const requests: string[][] = [];
+    d.env.lore.read = async (_, ids, reader, signal, purpose) => {
+      expect(signal).toBe(stop.signal);
+      expect(purpose).toBe("activation");
+      expect(reader).toEqual(SCOUT);
+      requests.push(ids);
+      return [entry];
+    };
+    const mixed = await attach(d, SCOUT, [...wanted, { ref: "first:lore:e-9", from: "definition" }, { ref: "lore:e-10", from: "delegate" }]);
+    expect(requests).toEqual([["e-9", "e-10"]]);
+    expect(mixed.missing).toEqual(["lore:e-10"]);
     d.env.lore.read = async () => { throw new DOMException("private-detail", "AbortError"); };
     await expect(attach(d, SCOUT, wanted)).rejects.toMatchObject({ name: "AbortError", message: "" });
+    d.env.lore.read = async () => { stop.abort(); return [entry]; };
+    await expect(attach(d, SCOUT, wanted)).rejects.toMatchObject({ name: "AbortError" });
   } finally {
     await b.close();
   }

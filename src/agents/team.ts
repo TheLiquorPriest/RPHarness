@@ -227,7 +227,7 @@ export interface TeamDeps {
   /** An agent's writes were dropped (`agent_drop`): what the run holds of that agent's that follows its writes goes with them, its pictures off the reply's list (`Release.pictures`). Without it, nothing else follows. */
   dropped?(agent: AgentRef): void;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map. Without it, such a name is not found. */
-  slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
+  slice?(ref: string, reader: AgentRef, signal?: AbortSignal): Promise<string | undefined>;
   /** Each slice of a kind by itself, from the prompt map, for `at-hand:prompt:kind(<kind>)`. Without it, such a name gives the kind's slices as one text. */
   slices?(kind: string, reader: AgentRef): Promise<KindSlice[]>;
   /** A part of the turn's reply draft (`reply:<part>`), or the whole draft (`reply:*`), as it stands now. Without it, such a name is not found. */
@@ -1049,7 +1049,7 @@ export class Team implements TeamWork {
     const asyncSpec = isAsync ? this.#asyncSpec(ctx, pi, parent, "delegate", "sub", level, call, loaded, 0) : undefined;
     try {
       const hands = await this.#hands(ctx.agent);
-      made = await this.#make(call, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : pi !== undefined ? { slot: 0 } : {}) }, loaded);
+      made = await this.#make(call, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : pi !== undefined ? { slot: 0 } : {}) }, loaded, ctx.signal);
     } catch (error) {
       this.#started -= 1;
       throw error;
@@ -1148,7 +1148,7 @@ export class Team implements TeamWork {
     const loaded = await this.#load(by.definition);
     this.#started += 1;
     const hands = await this.#hands(by);
-    const made = await this.#make(call, { agent: by.id, parent, startedBy: by, operation: "sub", session: was.session, id: was.id, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
+    const made = await this.#make(call, { agent: by.id, parent, startedBy: by, operation: "sub", session: was.session, id: was.id, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded, signal);
     if (!("runner" in made)) {
       this.#started -= 1;
       // Refused for its size, its call is answered with the sizes, as a new one's is; else it stays cut off.
@@ -1269,7 +1269,7 @@ export class Team implements TeamWork {
         const asyncSpec = isAsync && pi !== undefined && slot !== undefined ? this.#asyncSpec(ctx, pi, parent, "task", "task", level, { brief: piece.brief, ...(piece.keep !== undefined ? { keep: piece.keep } : {}), ...(piece.for !== undefined ? { for: piece.for } : {}) }, loaded, slot, piece.name) : undefined;
         try {
           const hands = await this.#hands(ctx.agent);
-          const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded, slot, asyncSpec) : await this.#make(start, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : slot !== undefined ? { slot } : {}) }, loaded);
+          const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded, slot, asyncSpec) : await this.#make(start, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}), ...(asyncSpec !== undefined ? { async: asyncSpec } : slot !== undefined ? { slot } : {}) }, loaded, ctx.signal);
           if ("runner" in one) {
             const notice = redirected !== undefined ? words("started_as_own", { plays: ownPlays, agent: one.ref.id, asked: redirected }) : undefined;
             return { piece, agent, askedAgent, ...(notice !== undefined ? { notice } : {}), made: one };
@@ -1564,7 +1564,7 @@ export class Team implements TeamWork {
       const sourcePath = fileReadSource(ctx);
       let made: Made | LoopToolResult;
       try {
-        made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(sourcePath !== undefined ? { sourcePaths: [sourcePath] } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded);
+        made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(sourcePath !== undefined ? { sourcePaths: [sourcePath] } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, startedBy: ctx.agent, operation: "reader", ...(pi !== undefined ? { slot: 0 } : {}) }, loaded, ctx.signal);
       } catch (error) {
         releaseCounters();
         throw error;
@@ -1793,7 +1793,7 @@ export class Team implements TeamWork {
   }
 
   /** An agent made from its definition and ready to start, or the answer that says why none can be. */
-  async #make(call: Start, origin: Origin, loaded: Loaded): Promise<Made | LoopToolResult> {
+  async #make(call: Start, origin: Origin, loaded: Loaded, signal?: AbortSignal): Promise<Made | LoopToolResult> {
     const d = this.#d;
     const on = origin.on;
     let playsUser: boolean;
@@ -1906,7 +1906,7 @@ export class Team implements TeamWork {
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
-    const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
+    const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own, signal);
     const fixed = stand?.fixed;
     const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(fixed?.contract !== undefined ? { contract: fixed.contract } : {}), ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}), run });
     origin.opening?.(block);
@@ -1937,7 +1937,7 @@ export class Team implements TeamWork {
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
     // What it is given at hand stays a line in its window until it brings it back, where it holds `window` and has a window to hold it in; else it is given whole.
     const holds = tools.some((tool) => tool.name === "window") && (stand !== undefined ? d.stretchWindows !== undefined : d.windows !== undefined);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    const given = await attach({ signal, env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
     // A stretch is handed what its session's work on its line does not hold already with the same text: an item it holds as it stands now is not laid again; one whose text changed is laid as it stands, and its window puts it in the place of the copy before it.
     // What the work holds is each item its window kept, as it kept it, over what its record says each stretch was handed, by the thing of the window each is.
     const holding: HandedItems | undefined = stand === undefined ? undefined : { ...(stand.held ?? {}), ...heldBy(stand.window.kept) };
@@ -2280,10 +2280,10 @@ export class Team implements TeamWork {
   }
 
   /** What a definition's `opening:` names, found for the agent's moment (a stretch's, or its call's), each under its name as the definition writes it, so that its opening block finds it. */
-  async #opened(definition: AgentDefinition, ref: AgentRef, moment: AttachMoment, own: Loaded): Promise<Given> {
+  async #opened(definition: AgentDefinition, ref: AgentRef, moment: AttachMoment, own: Loaded, signal?: AbortSignal): Promise<Given> {
     const d = this.#d;
     const slice = d.slice?.bind(d);
-    return attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, definition.opening.map((name) => ({ ref: name, from: "opening" as const })));
+    return attach({ signal, env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, definition.opening.map((name) => ({ ref: name, from: "opening" as const })));
   }
 
   /** How an item named `window:<name>` or `window:<name>/<part>` is found: as the agent given it may read that shared window, where the team was given the run's windows. */
@@ -2407,7 +2407,7 @@ export class Team implements TeamWork {
     const callers = d.windows?.of({ id: ctx.agent.id });
     const hands = await this.#hands(ctx.agent);
     const holds = tools.some((tool) => tool.name === "window") && d.windows !== undefined;
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
+    const given = await attach({ signal: ctx.signal, env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
     const attachments = await doored(gate, given.blocks.map((block) => handedText(block, undefined)), holds);
     const found: NamedText[] = [...attachments];
     const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments: headed(attachments), ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...attachments.map((block) => block.text)]);
@@ -2720,7 +2720,7 @@ export class Team implements TeamWork {
     // What it would be given at hand is measured as it would be laid, where it would hold `window`.
     const holds = definition.tools.includes("window") && d.windows !== undefined;
     const slices = d.slices?.bind(d);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    const given = await attach({ signal: ctx.signal, env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     // Measured as the agent it would make would be laid them: at the ratio its connection's reports show.
     const ratio = ratioOn(d.terms(), (await d.means(definition.name, previewRun)).connection.label);
     const laidText = await this.#laidTexts(given.blocks.map((block) => handedText(block, undefined)), ratio);
@@ -3801,7 +3801,7 @@ export class Team implements TeamWork {
     const hands = await this.#hands(ctx.agent);
     const callers = d.windows?.of({ id: ctx.agent.id });
     const moment: AttachMoment = { task: words.text, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}) };
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, reader, words.attach.map((ref) => ({ ref, from: "delegate" as const })));
+    const given = await attach({ signal: ctx.signal, env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, reader, words.attach.map((ref) => ({ ref, from: "delegate" as const })));
     return { attached: given.blocks.map((block) => ({ name: block.name, text: block.text })), reports: this.#lost(given, fieldsOf(reader), loaded) };
   }
 
@@ -3934,7 +3934,7 @@ export class Team implements TeamWork {
       let again: Again;
       let input: WorkInput;
       try {
-        again = await this.#again(member, call, loaded);
+        again = await this.#again(member, call, loaded, ctx.signal);
         if (ctx.signal.aborted) {
           member.messages -= 1;
           return said("");
@@ -3994,7 +3994,7 @@ export class Team implements TeamWork {
     let again: Again = { text: "", sent: [], reports: [] };
     try {
       free = await this.#place(ctx, "agent_message", signal);
-      if (free !== undefined && !signal.aborted) again = await this.#again(member, call, loaded);
+      if (free !== undefined && !signal.aborted) again = await this.#again(member, call, loaded, signal);
     } catch (error) {
       free?.();
       throw error;
@@ -4039,7 +4039,7 @@ export class Team implements TeamWork {
    * Empty where nothing is. With it, each item given, with its size, which its requests' parts find
    * in them from then on; and the line for a purpose its definition does not have.
    */
-  async #again(member: Member, call: MessageCall, loaded: Loaded): Promise<Again> {
+  async #again(member: Member, call: MessageCall, loaded: Loaded, signal: AbortSignal): Promise<Again> {
     // What it is given is laid out as its own definition words it.
     const own = await this.#load(member.ref.definition);
     const d = this.#d;
@@ -4060,7 +4060,7 @@ export class Team implements TeamWork {
     const moment: AttachMoment = { task: member.task, message: call.message, ...(member.for !== undefined ? { purpose: member.for } : {}) };
     // What it is given at hand stays at hand: a member that holds a window is given it as its line, saying whether it changed.
     const holds = member.holds === true;
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText() }, member.ref, asked);
+    const given = await attach({ signal, env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText() }, member.ref, asked);
     // Each text by the name it was found under: each slice of a kind given at hand by its own, so one unchanged is not given again.
     const before = member.texts ?? new Map([...member.again].flatMap(([name, text]) => (text !== undefined ? [[name, text] as const] : [])));
     // One given at hand waits while it is asking: the answer to its question is the message, which holds no thing of its window.

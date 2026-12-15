@@ -4,6 +4,7 @@
 // neither needs learning. RPH reads the facts from the host's prompt port once per turn and keeps
 // them here, for the `prompt` tool, for what an agent is given by name, and for the turn's views.
 import type { ActivatedLore, Environment, PresetRef, PromptMap, PromptMessage, PromptNotice, PromptRole, RawLayout, Scope, SliceBehaviour, SliceKind } from "../contract";
+import { checkedLore, LoreRefused } from "../tools/base/lore";
 import { type Cut, cut, namePlaces, type Piece } from "./cut";
 import { SLICE_KINDS } from "./names";
 import { type How, locate } from "./locate";
@@ -64,7 +65,7 @@ export class TurnPrompt {
   /** What the turn this one follows held of its prompt, once compared with it. */
   #before: PromptRecord | undefined;
 
-  /** Reads the layout, the map and the lore that activated from the host, and finds the slices. What the host cannot give is logged and taken as none. */
+  /** Reads the layout, the map and the lore that activated from the host, and finds the slices. Layout and map failures are optional. A refused activation cannot stand for an empty list. */
   static async read(sources: PromptSources): Promise<TurnPrompt> {
     const { env, scope } = sources;
     const warn = (what: string) => (error: unknown) => {
@@ -74,9 +75,10 @@ export class TurnPrompt {
     const [layout, map, activated] = await Promise.all([
       env.prompt.layout(scope).catch(warn("The host could not give the prompt's layout.")),
       env.prompt.map(scope).catch(warn("The host could not give the prompt map.")),
-      env.lore.activated(scope).catch(warn("The host could not say which lore activated.")),
+      checkedLore(undefined, () => env.lore.activated(scope), (item) => item.carried === undefined || typeof item.carried === "string"),
     ]);
-    return new TurnPrompt(sources, { layout, map, activated: activated ?? [] });
+    if (!Array.isArray(activated)) throw new LoreRefused(activated);
+    return new TurnPrompt(sources, { layout, map, activated });
   }
 
   constructor(sources: PromptSources, facts: PromptFacts) {

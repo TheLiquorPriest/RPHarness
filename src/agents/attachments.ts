@@ -35,7 +35,7 @@
 import type { AgentRef, AttachMoment, AttachmentRef, ChatMessage, ContextBlock, Environment, FilesPort, HistoryRange, RunScope, Scope } from "../contract";
 import type { LinesPart } from "../files/api";
 import { listOnce } from "../files/template";
-import { readLore } from "../tools/base/lore";
+import { checkLoreAbort, loreBatch, LoreRefused } from "../tools/base/lore";
 
 /** A name an agent is given, and where it was named: its definition's `given:`, or the call that started it. */
 export interface Wanted {
@@ -93,13 +93,15 @@ export interface Hands {
 }
 
 export interface AttachDeps {
+  /** Cancellation for direct and prompt lore lookups. */
+  signal?: AbortSignal;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log">;
   /** Where the agent works: a chat's scope, or a job's of no chat (C-23), where a stretch of the chat or a lore entry is not found. */
   scope: RunScope;
   /** The lines a chat message (`chat_message`) and a lore entry's head (`lore_entry`) are laid out by. */
   lines: LinesPart | undefined;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map; none: such a name is not found. */
-  slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
+  slice?(ref: string, reader: AgentRef, signal?: AbortSignal): Promise<string | undefined>;
   /** Each slice of a kind (`style`), in order, from the prompt map, for `at-hand:prompt:kind(<kind>)`; none: such a name gives the kind's slices as one text, as `slice` does. */
   slices?(kind: string, reader: AgentRef): Promise<KindSlice[]>;
   /** Set where the agent can bring back what is given at hand (it holds `window`): an item written `at-hand:` is given so. Else it is given whole. */
@@ -311,13 +313,16 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     return joined(laid);
   };
 
-  const loreText = async (scope: Scope, id: string): Promise<string | undefined> => {
-    const entries = await readLore(env.lore, scope, [id], reader);
-    if (!Array.isArray(entries)) {
-      env.log.warn("Something an agent was to be given could not be read.", { agent: reader.id, ...entries });
-      return undefined;
-    }
-    if (!entries.length) return undefined;
+  // A list of explicit lore references is a single bounded request, even with first/at-hand aliases.
+  const loreIds = list.flatMap(({ ref }) => {
+    const kind = kindOf(marksOff(ref));
+    return kind.kind === "lore" ? [kind.id] : [];
+  });
+  const lore = scope.chat === undefined || !loreIds.length ? undefined
+    : await loreBatch(env.lore, scope, loreIds, reader, deps.signal);
+  const loreText = (id: string): string | undefined => {
+    const entries = lore?.get(id);
+    if (!entries?.length) return undefined;
     return joined(entries.map((entry) => {
       const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: listOnce(entry.keys) }) ?? "";
       // Who may know it, as `lore_read` marks it (§9.4: every entry "marked with who may know it").
@@ -341,9 +346,9 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
         case "chat":
           return { own: true, text: scope.chat === undefined ? undefined : await chatText(scope, kind.stretch) };
         case "lore":
-          return { own: true, text: scope.chat === undefined ? undefined : await loreText(scope, kind.id) };
+          return { own: true, text: loreText(kind.id) };
         case "prompt":
-          return { own: true, text: await deps.slice?.(ref, reader) };
+          return { own: true, text: await deps.slice?.(ref, reader, deps.signal) };
         case "reply": {
           const text = deps.draft?.(ref);
           if (text === undefined && ref === "reply:part") return { own: false };
@@ -361,7 +366,11 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: false };
       }
     } catch (error) {
-      if (kind.kind === "lore" && error instanceof Error && error.name === "AbortError") throw error;
+      if (error instanceof LoreRefused) throw error;
+      if (kind.kind === "lore" || (kind.kind === "prompt" && /^prompt:(?:kind\(\s*lore\s*\)|lore\[)/i.test(ref))) {
+        checkLoreAbort(deps.signal, error);
+        throw new LoreRefused({ reason: "unavailable", retryable: true });
+      }
       env.log.warn("Something an agent was to be given could not be read.", { agent: reader.id, ref, error: error instanceof Error ? error.message : String(error) });
       return { own: true, text: undefined };
     }
@@ -371,10 +380,12 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   const kinds = await Promise.all(
     list.map(async (item) => {
       const kind = deps.atHand === true && atHandOf(item.ref) ? KIND_SLICES.exec(marksOff(item.ref))?.[1]?.toLowerCase() : undefined;
-      return kind === undefined || deps.slices === undefined ? undefined : { kind, slices: await deps.slices(kind, reader) };
+      // Resolve lore by reader, never by the raw prompt span carrying the lead's version.
+      return kind === undefined || kind === "lore" || deps.slices === undefined ? undefined : { kind, slices: await deps.slices(kind, reader) };
     }),
   );
   const found = await Promise.all(list.map((item, at) => (kinds[at] !== undefined ? Promise.resolve<Own>({ own: true, text: undefined }) : own(item))));
+  if (lore) checkLoreAbort(deps.signal);
   const refs: AttachmentRef[] = list.map((item, at) => ({ ref: marksOff(item.ref), from: item.from, own: found[at]?.own ?? false }));
   // The host is told where the call's names come from an agent that plays a character, so that it gives only what that character may hold.
   const moment: AttachMoment = deps.hands !== undefined && list.some((item) => item.from === "delegate") ? { ...deps.moment, handedBy: deps.hands.plays } : deps.moment;

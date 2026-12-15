@@ -84,6 +84,8 @@ export class SeatWork implements AgentWork {
   cancelParked: ((callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>) | undefined;
   /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid` and adopting externally steered `rph.said` entries. */
   inboxPart: PromptPart | undefined;
+  /** The session recorder's outstanding start marker for a protected request. */
+  sessionStart?: () => Promise<void>;
   /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
   onExternalSaid: ((items: readonly SaidData[]) => void) | undefined;
   /** `rph.said` entry ids already accounted for in `this.#messages`. */
@@ -734,6 +736,7 @@ export class SeatWork implements AgentWork {
     this.#emit({ type: "agent_start" });
     let thrown: { error: unknown } | undefined;
     try {
+      if (this.sessionStart) await this.sessionStart();
       await this.#seat.run(this, messages, submit, checkpoint);
     } catch (error) {
       thrown = { error };

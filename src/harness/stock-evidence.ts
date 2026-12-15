@@ -76,13 +76,13 @@ export type StockEvidence = ReturnType<typeof createStockEvidence>;
 export function stockRunner(env: Environment, stock: StockEvidence | undefined, seat: () => Seat | undefined): RunnerEvidence | undefined {
   if (!stock && !env.authority && !env.evidence && !env.contracts && !env.owner && !env.work) return;
   if (stock?.env === env) return stock.runner(seat);
-  if (stock?.talkEnv?.(env)) return stock.runner(() => undefined);
+  if (stock?.talkEnv?.(env)) return stock.runner(() => undefined, true);
   const denied = async (): Promise<never> => { throw new Error("forbidden"); };
   return () => ({ begin: denied, admit: denied, edit: denied, privateTool: () => true });
 }
 
 export function createStockEvidence(deps: {
-  env: Environment; seats: Pick<Seats, "hold">; settings(scope: TrustedRunScope): Promise<SeatSettings> | SeatSettings;
+  env: Environment; seats: Pick<Seats, "hold"> & Partial<Pick<Seats, "watchTalkStart">>; settings(scope: TrustedRunScope): Promise<SeatSettings> | SeatSettings;
   producer: EvidenceProducer;
   talkEnv?(env: Environment): boolean;
   traceDetail?(scope: TrustedScope, ref: Ref, field: string, req: import("../contract").RangeRequest): Promise<import("../contract").ReadRange>;
@@ -230,7 +230,7 @@ export function createStockEvidence(deps: {
   const effect = <T>(scope: TrustedRunScope, use: Effect, run: (active: Active) => Promise<T>) =>
     producer.effect(scope, use, () => bound(scope, use, run));
 
-  function runner(holding: () => Seat | undefined): RunnerEvidence {
+  function runner(holding: () => Seat | undefined, talk = false): RunnerEvidence {
     return ({ agent, trace, session, operation }, loop) => {
       const captured = producer.capture?.() ?? (<T>(run: () => Promise<T>) => run());
       const conversation = loop.conversation;
@@ -263,6 +263,23 @@ export function createStockEvidence(deps: {
           check(!attached && work instanceof SeatWork && work.conversation === conversation && work.stamp &&
             (!operation || operation === work.stamp.operation), "forbidden");
           caller.role = work.stamp.operation;
+          if (talk && caller.role === "lead") {
+            const watch = seats.watchTalkStart?.bind(seats);
+            check(watch, "forbidden");
+            let start: ReturnType<typeof watch>;
+            trace.watch(record => {
+              if (record.agent.id !== caller.agent.id) return;
+              if (record.event.kind === "agent_started") start ??= watch(caller.scope, caller.scope.turn ?? caller.run, conversation);
+              if (record.event.kind === "agent_ended") {
+                start?.release();
+                start = undefined;
+              }
+            });
+            work.sessionStart = () => {
+              check(start, "stale");
+              return start.ready();
+            };
+          }
           attached = work;
         },
         begin(input) {

@@ -3,7 +3,7 @@
 // work at its next call; the next message goes on from the thread's work, after a restart too; each
 // message is a run of the live view's and the trace's as a talk, and the thread a talk session that
 // stays open. A host with no place for databases has no talk. Every text is invented.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { rigModels } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { randomBytes } from "node:crypto";
@@ -687,5 +687,125 @@ test("revoking the signed producer after planning bars dispatch and leaves only 
       await hold.letGo();
       await seats.close(true);
     }
+  } finally { await f.close(); }
+});
+
+test("consecutive chat and chatless Talk requests use their own SQLite conversation and Pi view", async () => {
+  const f = await protectedTalk([{ pieces: [{ text: "Amber" }] }, { pieces: [{ text: "Blue" }] }]);
+  const { space, generation, input, enroll } = f;
+  try {
+    const h = await f.reopen(owner => ({
+      check: key => owner.user === USER && key.kind === "generation" && key.conversation > 0 && key.task > 0 ? "owned" : "unknown",
+      interrupted: () => false,
+    }));
+    const authority = f.active.authority!;
+    const acquire = authority.acquire.bind(authority);
+    const send = async ({ chat, session }: RunScope, run: string, message: string) => {
+      const grant = await f.sender({ ...input(run, talkUse(space, session, run, "keeper", message)), run,
+        session, root: session, ...(chat === undefined ? { chat, turn: undefined } : { chat }), agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+      const sink = new WatchedSink();
+      await grant.run(() => h.talk!({ user: USER, chat, session }, "keeper", message, sink));
+      expect(sink.errors).toEqual([]);
+      return sink.text;
+    };
+    expect(await send(THREAD, "first", "Beacon")).toBe("Amber");
+    const shelf = await enroll({ ...input("shelf", readUse(space, "talk-head", "catalog", generation)),
+      session: "catalog", root: "catalog", chat: undefined, turn: undefined });
+    await shelf.run(async () => {
+      const catalog = (await acquire())!;
+      const release = Promise.withResolvers<void>();
+      const order: string[] = [];
+      const store = f.active.store;
+      const set = store.set.bind(store);
+      let held = false;
+      store.set = async (scope, key, value) => {
+        if (key.startsWith("durable/roots/") && value === "alone") {
+          held = true;
+          await release.promise;
+        }
+        return set(scope, key, value);
+      };
+      // Stop the real recorder inside its root write. Release it when the
+      // second Pi work reaches the start marker, without a timer or retry.
+      const watch = Seats.prototype.watchTalkStart;
+      const join = spyOn(Seats.prototype, "watchTalkStart").mockImplementation(function (this: Seats, ...args) {
+        const start = watch.apply(this, args);
+        if (!start) return;
+        return { ...start, async ready() {
+          if (held) order.push("held");
+          release.resolve();
+          await start.ready();
+          order.push("committed");
+        } };
+      });
+      const record = f.active.trace.record!;
+      f.active.trace.record = item => {
+        if (item.event.kind === "call_started") {
+          order.push("request");
+          release.resolve();
+        }
+        record(item);
+      };
+      authority.acquire = async () => {
+        const source = await acquire();
+        if (source) return { ...source, catalog: { scope: catalog.scope, root: catalog.root, store: catalog.store },
+          current: () => source.current() && catalog.current() };
+      };
+      try {
+        expect(await send({ user: USER, session: "alone" }, "second", "Harbor")).toBe("Blue");
+        expect(order).toEqual(["held", "committed", "request"]);
+      } finally {
+        release.resolve();
+        join.mockRestore();
+        store.set = set;
+        f.active.trace.record = record;
+        authority.acquire = acquire;
+        catalog.release();
+      }
+    });
+    expect(f.s.model.requests).toHaveLength(2);
+    expect(JSON.stringify(f.s.model.requests[1]!.messages)).not.toContain("Beacon");
+    await h.close();
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const hold = await seats.hold({ user: USER, session: "alone" }, seats.latest);
+    try {
+      const { seat } = hold;
+      const id = await seat.find("talk:keeper", seat.own);
+      const conversation = await seat.harness.conversation(id!, seat.own);
+      const view = await conversation!.context(seat.own);
+      expect(view.entries.map(e => e.kind).slice(0, 3)).toEqual(["rph.turn", "pi.system", "rph.input"]);
+      expect(view.contributions[0]).toEqual([]);
+      expect(view.entries.filter(e => e.kind === "rph.turn")).toHaveLength(1);
+    } finally {
+      await hold.letGo();
+      await seats.close(true);
+    }
+  } finally { await f.close(); }
+});
+
+test("a failed protected Talk start writes no request even when the recorder fails before Pi starts", async () => {
+  const f = await protectedTalk([]);
+  try {
+    const h = await f.reopen();
+    const run = "missing";
+    const sender = await f.sender({ ...f.input(run, talkUse(f.space, THREAD.session, run, "keeper", "Beacon")), run,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+    const store = f.active.store;
+    const set = store.set.bind(store);
+    let rejected = false;
+    store.set = async (scope, key, value) => {
+      if (key.startsWith("durable/roots/") && value === THREAD.session) {
+        rejected = true;
+        throw new Error("private-fixture-failure");
+      }
+      return set(scope, key, value);
+    };
+    const sink = new WatchedSink();
+    try { await sender.run(() => h.talk!(THREAD, "keeper", "Beacon", sink)); }
+    finally { store.set = set; }
+    expect(rejected).toBe(true);
+    expect(f.s.model.requests).toHaveLength(0);
+    expect(sink.text).toBe("");
+    expect(sink.errors).toMatchObject([{ detail: "stale" }]);
   } finally { await f.close(); }
 });

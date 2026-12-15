@@ -49,6 +49,8 @@ import { statSync } from "node:fs";
 import { defineDocFamily, InboxDoc, type ConversationId, type Cursor, type JsonObject, type SessionDocumentAddress, type SubmissionId } from "@earendil-works/pi-durable";
 import type { CompactView, ForgetView, Log, SeatUnkept } from "../contract";
 import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
+import { useStanding } from "./forget-intent";
+import { StandingRefusal, type StandingReader } from "./forget-standing";
 import { JOBS } from "./jobs";
 import { LEFT_SAID } from "./said";
 import { KEYS, type Seat, TOOLS } from "./seat";
@@ -102,6 +104,11 @@ const FORGETTING = defineDocFamily<JsonObject, null>({
   initial: () => ({}),
   checkpointWhen: () => true,
 });
+
+/** An unfinished root removal may still own this key. */
+export async function rootForgetPending(seat: Seat, reader: StandingReader) {
+  return (await reader.keys(seat, FORGETTING.definition.kind, 1)).items.length !== 0;
+}
 
 /** A forget's note (`rph.forgetting`): ids and keys alone. `earlier`: the records of the earlier databases of the sessions it takes, carried or not, as the records that they were forgotten keep them. `sessions` and `jobs`: what it takes, whose records outside the database go too. */
 interface Note {
@@ -507,6 +514,15 @@ export interface ForgetOptions extends ForgetHooks {
 
 /** Forgets the session in its chat's database on `seat`, with every session and job it takes (`takenBy`), or with `plan` answers what that would take and takes nothing. */
 export async function forgetSession(seat: Seat, options: ForgetOptions): Promise<ForgetView> {
+  try {
+    return await useStanding(seat, [], () => forgetRoot(seat, options));
+  } catch (error) {
+    if (error instanceof StandingRefusal) return working(options.session, [options.session], options.owners);
+    throw error;
+  }
+}
+
+async function forgetRoot(seat: Seat, options: ForgetOptions): Promise<ForgetView> {
   const { session } = options;
   const taken = options.taken.sessions;
   const paths = [...options.earlier.values()];
@@ -601,8 +617,19 @@ function working(session: string, at: readonly string[], owners: Owners): { sess
   return { session, refused: "working", sessions, jobs };
 }
 
+type CompactOptions = ForgetHooks & { user: string; chat: string; working: readonly string[]; owners: Owners; bytes: () => number };
+
 /** Compacts the chat's database whole on `seat`, unless anything of the chat is at work; a forget not yet whole is finished first. */
-export async function compactChat(seat: Seat, options: ForgetHooks & { user: string; chat: string; working: readonly string[]; owners: Owners; bytes: () => number }): Promise<CompactView> {
+export async function compactChat(seat: Seat, options: CompactOptions): Promise<CompactView> {
+  try {
+    return await useStanding(seat, [], () => compact(seat, options));
+  } catch (error) {
+    if (error instanceof StandingRefusal) return { refused: "working", sessions: [], jobs: [] };
+    throw error;
+  }
+}
+
+async function compact(seat: Seat, options: CompactOptions): Promise<CompactView> {
   const work = await atWork(seat, await keyed(seat, options.owners));
   if (options.working.length > 0 || work.any) {
     const { sessions, jobs } = working("", [...options.working, ...work.sessions], options.owners);

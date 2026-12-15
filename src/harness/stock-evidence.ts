@@ -2,7 +2,7 @@
 // the host's authenticated context and holds its root only for that operation.
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import type {
-  AgentRef, AuthorityUse, Delivery, Environment, EvidenceApi, Ref, RunScope, ToolAdmission, TrustedRunScope, TrustedScope,
+  AgentRef, AuthorityUse, Delivery, DeliveryOutbox, Environment, EvidenceApi, Ref, RunScope, ToolAdmission, TrustedRunScope, TrustedScope,
 } from "../contract";
 import type { Seat } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
@@ -64,7 +64,7 @@ export interface EvidenceProducer {
     request: string; parts: readonly RequestPart[];
   }>;
   // Targets of queries are independently authenticated by the host.
-  target(scope: TrustedScope, action: "coverage" | "refresh"): Ref | Promise<Ref>;
+  target(scope: TrustedScope, action: "coverage" | "refresh" | "publish"): Ref | Promise<Ref>;
   reader?(binding: Binding): ReaderSelection;
   edit?(active: Active, ...args: Parameters<NonNullable<Hooks["edit"]>>): Promise<void>;
   result?(active: Active, ...args: Parameters<NonNullable<Hooks["result"]>>): Promise<void>;
@@ -112,7 +112,7 @@ export function createStockEvidence(deps: {
           if (use.kind === "effect" && ((access.action === "effect" || access.action === "receipt") && !same(use.intent, access.intent)
             || access.action === "recover" && access.op !== use.intent.op)) return false;
           if (use.kind === "evidence" && use.action !== "record") {
-            if (access.action === "record" && use.action !== "publish" && use.action !== "refresh") return false;
+            if (access.action === "record" && use.action !== "refresh") return false;
             if (["effect", "receipt", "recover", "receive"].includes(access.action)) return false;
             if (access.action === "range" && (use.action !== "range" || !same(access.ref, use.target))) return false;
             if (access.action === "publish" && use.action !== "publish") return false;
@@ -476,5 +476,18 @@ export function createStockEvidence(deps: {
     bound(scope, { kind: "evidence", action: "record", target }, run);
   const flush = (scope: TrustedRunScope, target: Ref, signal?: AbortSignal) =>
     bound(scope, { kind: "evidence", action: "publish", target }, a => a.service.flush(scope, signal), signal);
-  return { env, talkEnv: deps.talkEnv, api, runner, record, effect, recover, recoverTask, flush };
+  const outbox: DeliveryOutbox = {
+    async pending(scope, signal) {
+      const target = await producer.target(scope, "coverage");
+      return bound(scope, { kind: "evidence", action: "coverage", target }, async ({ service, binding }) => {
+        const packet = await service.pending(scope, signal);
+        if (packet) bounded(packet, binding.lease.limits.inputBytes);
+        return packet;
+      }, signal);
+    },
+    async flush(scope, signal) {
+      return flush(scope, await producer.target(scope, "publish"), signal);
+    },
+  };
+  return { env, talkEnv: deps.talkEnv, api, runner, record, effect, recover, recoverTask, flush, outbox };
 }

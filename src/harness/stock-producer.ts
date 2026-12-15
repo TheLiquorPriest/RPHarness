@@ -7,7 +7,7 @@ import { get, key as indexKey, source } from "../durable/read-index";
 import { bounded, check, key } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
 import type { ProtectedCall } from "../evidence/tools";
-import { refsOf } from "../evidence/transaction";
+import { refsOf, requestGeneration } from "../evidence/transaction";
 import { digest, named, reference, same, sameScope, validBasis } from "./authority";
 import type { EvidenceProducer } from "./stock-evidence";
 import type { StockReads } from "./stock-reads";
@@ -135,14 +135,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         (work.conversation === String(conversation) || !work.conversation && work.talk === lease.scope.session &&
           lease.use.kind === "evidence" && lease.use.target.kind === "talk"), "forbidden");
       return seat.harness.commit(async tx => {
-        const live = (await tx.doc(LiveDoc, conversation)).run;
-        const first = live?.inputs[0];
-        check(live && first !== undefined && !live.afterRun, "unknown");
-        const generation = await tx.task(live.taskId);
-        const input = await tx.submission(first);
-        check(generation?.kind === "pi.generation" && generation.conversationId === conversation && !generation.abortRequested &&
-          generation.state.status !== "terminal" && generation.state.status !== "completing" &&
-          input?.conversationId === conversation && input.status === "placed", "forbidden");
+        const generation = await requestGeneration(tx, conversation);
         if (stage.kind === "tool") {
           const { api } = stage.call.ctx.pi!;
           const parent = api.parent;
@@ -155,7 +148,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           if (named(op)) await destination?.(binding, seat).inspect?.(tx, service.transaction(lease.scope, tx), op);
         }
         check(binding.current(), "forbidden");
-        return key(custody(lease), record, conversation, live.taskId, first);
+        return key(custody(lease), record, conversation, generation.task, generation.input);
       }, seat.own);
     },
     effect(scope, use, run) {
@@ -237,8 +230,31 @@ export function stockProducer(env: Environment, closing: () => boolean,
               same(use.target, evidenceTarget(lease, "refresh", access.changed));
             case "range": return use.action === "range" ? same(use.target, access.ref) &&
               port?.field?.(access.field) === true : fields.has(key(access.ref, access.field));
-            case "publish": return use.action === "publish" && use.target.id === access.event.id &&
-              use.target.rev === access.event.rev && use.target.digest === digest(access.event);
+            case "outbox": {
+              const { event, publish } = access;
+              if (event && (!same(event.work, origin) || !event.audience.includes(actor))) return false;
+              if (publish && use.action === "publish" && use.target.kind === "event") return event?.kind !== "delivery";
+              if (!lease.agent || actor !== lease.agent.id || actor === scope.principal) return false;
+              if (event && (event.kind !== "delivery" || event.audience.length !== 1)) return false;
+              return publish ? use.action === "publish" && use.target.kind === "delivery" && named(use.target.part) &&
+                (!event || use.target.id === event.id && use.target.rev === event.rev && use.target.digest === digest(event)) :
+                use.action === "coverage" && same(use.target, evidenceTarget(lease, "coverage", [origin, actor, null]));
+            }
+            case "publish": {
+              const { event, packet } = access;
+              if (use.action !== "publish" || !same(event.work, origin) || event.sourceStore !== lease.store ||
+                event.generation !== scope.generation || !same(event.scope, scope.path)) return false;
+              if (packet) {
+                const work = assignment(lease);
+                const conversation = work.conversation === undefined ? work.talk === scope.session :
+                  work.conversation === packet.delivery.conversation;
+                if (event.kind !== "delivery" || actor === scope.principal || packet.delivery.recipient !== actor ||
+                  !conversation || !visible(packet.delivery.source)) return false;
+                bounded(packet, lease.limits.inputBytes);
+              } else if (event.kind === "delivery" || !event.audience.includes(actor)) return false;
+              return same(use.target, { space: scope.path.space, kind: packet ? "delivery" : "event",
+                id: event.id, rev: event.rev, digest: digest(event), part: packet && digest(packet) });
+            }
             default: return false;
           }
         },

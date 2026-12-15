@@ -10,17 +10,18 @@ import { randomBytes } from "node:crypto";
 import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
 import { Budget, delivery, effect, key, partition, snapshot } from "../../src/evidence/storage";
 import type { Operation } from "../../src/evidence/operations";
-import { evidenceTarget } from "../../src/harness/stock-producer";
+import { createStockEvidence } from "../../src/harness/stock-evidence";
+import { evidenceTarget, stockProducer } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { readUse, talkUse } from "../../src/harness/stock-reads";
 import { createHarness } from "../../src/harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { artifactUnit, type ContractFacet } from "../../src/harness/stock-contract-tools";
 import { definitionRef, hash } from "../../src/artifacts/declarations";
-import { same } from "../../src/harness/authority";
+import { digest, same } from "../../src/harness/authority";
 import { windowUnit, type WindowPlan } from "../../src/windows/checkpoint";
 import type { Entry } from "../../src/windows/authority";
-import type { AuthorityLease, AuthorityPort, AuthorityUse, FenceDecision, Receipt, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
+import type { AuthorityLease, AuthorityPort, AuthorityUse, DeliveryOutbox, DeliveryPacket, TrustedRunScope, FenceDecision, Receipt, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { stamp } from "../../src/durable/spent";
 import { Seats } from "../../src/durable/seats";
@@ -1099,5 +1100,167 @@ test("a failed protected Talk start writes no request even when the recorder fai
     expect(f.s.model.requests).toHaveLength(0);
     expect(sink.text).toBe("");
     expect(sink.errors).toMatchObject([{ detail: "stale" }]);
+  } finally { await f.close(); }
+});
+
+test("the private delivery outbox requires the exact signed head and reopens after a lost stage acknowledgement", async () => {
+  let outbox!: DeliveryOutbox;
+  const access = new AsyncLocalStorage<{ lease: AuthorityLease; packet?: DeliveryPacket }>();
+  const attempts: string[] = [];
+  let action = "lost";
+  let revoke = async () => {};
+  const install = (host: FolderHost) => {
+    const authority = host.authority!;
+    const acquire = authority.acquire.bind(authority);
+    // Pin the original signed writer and the independent operation together.
+    authority.acquire = async () => {
+      const original = await acquire();
+      const permit = access.getStore()?.lease;
+      if (!original || !permit) return original;
+      return { ...original, use: permit.use, current: () => original.current() && permit.current() };
+    };
+    host.evidence!.connectOutbox = handle => { outbox = handle; };
+    host.evidence!.publish = async (scope, event) => {
+      const permit = access.getStore();
+      if (!permit?.lease.current() || !permit.packet || !same(event, permit.packet.event) ||
+        permit.packet.delivery.recipient !== permit.lease.actor || event.audience.includes(scope.principal)) throw new Error("forbidden");
+      const packet = permit.packet;
+      const { id, seq, sourceStore, generation } = event;
+      let duplicate = false;
+      // The destination fixture retains the event and its original stage together.
+      await host.store.update(scope, "fixture/" + key(sourceStore, id), old => {
+        if (!permit.lease.current() || old && old !== JSON.stringify(packet)) throw new Error("conflict");
+        duplicate = !!old;
+        return JSON.stringify(packet);
+      });
+      attempts.push((duplicate ? "duplicate-" : "recorded-") + packet.delivery.status);
+      if (action === "lost") throw new Error("interrupted");
+      if (action === "revoke") await revoke();
+      return { id, seq: action === "wrong-seq" ? "0" : seq, generation, sourceStore, status: duplicate ? "duplicate" : "recorded",
+        deliveryDigest: action === "absent" ? undefined : action === "different" ? digest(event) : digest(packet) };
+    };
+  };
+  const fetch = Object.assign(async (_: unknown, init?: RequestInit) => {
+    const sent = JSON.parse(String(init?.body)).messages;
+    expect(sent[0].content).toBe("Amber");
+    return new Response(anthropicStream(anthropicTurn({ text: "Green" })), { headers: { "content-type": "text/event-stream" } });
+  }, { preconnect() {} });
+  const f = await protectedTalk([], fetch, { files: {}, install });
+  try {
+    const h = await f.reopen();
+    expect(h.evidence).not.toHaveProperty("flush");
+    const saved = await h.models.save(USER, { provider: "anthropic", name: "Fixture", auth: "key", model: "claude-sonnet-4-5" }, "fixture-only");
+    await h.models.setDefault(USER, saved.id);
+    const { session } = THREAD;
+    const run = "delivery";
+    const agent = { id: "keeper-1", definition: "keeper" };
+    const origin = { assignment: "thread", attempt: "first", session, talk: session, run };
+    const use = talkUse(f.space, session, run, "keeper", "Beacon");
+    const base = { ...f.input("seed", use), run, agent, origin, rights: [{ right: "start", state: "yes" }], files: ["@global/Ledger.md"] };
+    const seed = await f.sender(base);
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const stock = createStockEvidence({ env: f.active, producer: stockProducer(f.active, () => false).producer,
+      seats, settings: () => DEFAULT_SETTINGS.durable });
+    const part = await seed.run(async scope => stock.record(scope, use.target, async ({ seat, service }) => {
+      const sources = await f.active.evidence!.resolve(scope, seed.basis.sources, agent.id);
+      if (sources.status !== "resolved") throw new Error("unknown");
+      const material = sources.sources[0]!;
+      const id = await seat.conversation("talk:" + session + ":keeper", seat.own);
+      return service.commit(scope, async (w, tx) => {
+        const entry = await tx.appendEntry(id, { kind: "rph.input", model: [{ role: "user", content: "Amber", timestamp: 1 }] });
+        await w.part(id, entry.id, "body", material, "Amber");
+        const span = { from: 0, to: 5 };
+        return { call: 1, fallback: false, role: "user" as const, id: "leaf", material,
+          position: { message: 1, block: 0, entry: entry.id, span, part: "body", digest: material.source.digest, form: "whole" as const },
+          wire: { path: ["messages", 0, "content"], span } };
+      });
+    })).finally(() => seats.close(true));
+    const writer: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+      ...base, grant: "writer", producer: { session, role: "lead", parts: [part], withdrawn: [], reads: [] },
+    };
+    let ticket = await f.enroll(writer);
+    const sink = new WatchedSink();
+    await ticket.run(() => h.talk!(THREAD, "keeper", "Beacon", sink));
+    expect(sink.errors).toEqual([]);
+    expect(sink.text).toBe("Green");
+    const query = evidenceTarget({ scope: ticket.scope, actor: agent.id }, "coverage", [origin, agent.id, null]);
+    let n = 0;
+    const under = async <T>(use: Extract<AuthorityUse, { kind: "evidence" }>, fn: (s: TrustedRunScope) => Promise<T>, packet?: DeliveryPacket) => {
+      const permit = await f.enroll({ ...base, grant: "action-" + (++n), access: use });
+      const run = async () => {
+        const lease = (await f.active.authority!.acquire())!;
+        revoke = permit.revoke;
+        try { return await ticket.run(scope => access.run({ lease, packet }, () => fn(scope))); }
+        finally { lease.release(); }
+      };
+      return packet ? permit.publish(packet.event, run) : permit.run(run);
+    };
+    const read = { kind: "evidence" as const, action: "coverage" as const, target: query };
+    const pending = () => under(read, outbox.pending);
+    const send = (packet: DeliveryPacket) => under({ kind: "evidence", action: "publish", target: {
+      space: f.space, kind: "delivery", id: packet.event.id, rev: packet.event.rev,
+      digest: digest(packet.event), part: digest(packet),
+    } }, outbox.flush, packet);
+    await expect(ticket.run(outbox.flush)).rejects.toThrow("forbidden");
+    await expect(under(read, outbox.flush)).rejects.toThrow("forbidden");
+    const other = await f.enroll({ ...base, grant: "another", access: read });
+    await expect(other.run(outbox.pending)).rejects.toThrow("forbidden");
+    const owner = await f.enroll({ ...base, agent: undefined, rights: undefined, grant: "owner", access: { ...read,
+      target: evidenceTarget({ scope: ticket.scope, actor: ticket.scope.principal }, "coverage", [origin, ticket.scope.principal, null]) } });
+    await expect(owner.run(outbox.pending)).rejects.toThrow("forbidden");
+    const first = (await pending())!;
+    expect(first.delivery.status).toBe("offered");
+    expect(first.task).toBeGreaterThan(0);
+    expect(first.input).toBeGreaterThan(0);
+    expect(first.event.audience).toEqual([agent.id]);
+    await expect(send({ ...first, event: { ...first.event, audience: [ticket.scope.principal] } })).rejects.toThrow("forbidden");
+    await expect(send({ ...first, delivery: { ...first.delivery, recipient: ticket.scope.principal } })).rejects.toThrow("forbidden");
+    await expect(send({ ...first, task: first.task + 1 })).rejects.toThrow("forbidden");
+    await expect(send({ ...first, input: first.input + 1 })).rejects.toThrow("forbidden");
+    for (const change of [{ sourceStore: "other" }, { generation: "other" }, { work: { ...origin, attempt: "other" } }]) {
+      await expect(send({ ...first, event: { ...first.event, ...change } })).rejects.toThrow("forbidden");
+    }
+    expect(attempts).toEqual([]);
+    await expect(send(first)).rejects.toThrow("interrupted");
+    const closed = outbox;
+    const reopened = await f.reopen();
+    ticket = await f.enroll(writer);
+    await expect(under(read, closed.pending)).rejects.toThrow("forbidden");
+    expect(await pending()).toEqual(first);
+    for (action of ["absent", "different", "wrong-seq", "revoke"]) {
+      await expect(send(first)).rejects.toThrow();
+      expect(await pending()).toEqual(first);
+    }
+    action = "accept";
+    expect(await send(first)).toBe(1);
+    const second = (await pending())!;
+    expect(second.delivery.status).toBe("admitted");
+    expect(second.delivery.id).toBe(first.delivery.id);
+    expect(second.event.id).not.toBe(first.event.id);
+    await expect(send(first)).rejects.toThrow("forbidden");
+    expect(await send(second)).toBe(1);
+    for (const status of ["request-visible", "transport", "response"] as const) {
+      const packet = (await pending())!;
+      expect(packet.delivery.status).toBe(status);
+      expect(await send(packet)).toBe(1);
+    }
+    expect(await pending()).toBeUndefined();
+    expect(attempts).toEqual(["recorded-offered", ...Array(5).fill("duplicate-offered"),
+      "recorded-admitted", "recorded-request-visible", "recorded-transport", "recorded-response"]);
+
+    // The next genuine request has no binding for its reference. The offer
+    // survives, but no observer may promote the unproved stage or skip it.
+    base.run = origin.run = "unmapped";
+    ticket = await f.sender({ ...base, grant: "unmapped", access: talkUse(f.space, session, base.run, "keeper", "Dawn") });
+    const later = new WatchedSink();
+    await ticket.run(() => reopened.talk!(THREAD, "keeper", "Dawn", later));
+    expect(later.errors).toEqual([]);
+    read.target = evidenceTarget({ scope: ticket.scope, actor: agent.id }, "coverage", [origin, agent.id, null]);
+    const offered = (await pending())!;
+    expect(offered.delivery.status).toBe("offered");
+    expect(await send(offered)).toBe(1);
+    await expect(pending()).rejects.toThrow("unknown");
+    await expect(send(offered)).rejects.toThrow("forbidden");
+    await expect(pending()).rejects.toThrow("unknown");
   } finally { await f.close(); }
 });

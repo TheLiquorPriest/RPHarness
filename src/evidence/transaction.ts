@@ -1,14 +1,14 @@
 // §5.delivery, §5.revisions, §5.recovery. These writes join the Pi checkpoint or effect.
 // Pi orders commits. Source identity, negative reads and recipients belong to the host.
-import type { ContextView, ConversationId, EntryId, Tx } from "@earendil-works/pi-durable";
-import type { Basis, Delivery, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
+import { LiveDoc, type ContextView, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
+import type { Basis, Delivery, DeliveryPacket, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
 import { range } from "./reads";
 import type { RequestPart } from "./request";
 import { checkView, replaceAtView, type LaidRequest } from "../durable/edits";
 import type { Fence } from "../contract/contracts";
 import { matchFence, matchReceipt, type Operation } from "./operations";
 import type { WorkEvent, WorkRef } from "../contract/work";
-import { bounded, Budget, isRef, sequence, check, cut, delivery, dependency, digest, Documents, effect, field, inbox, index, key, note, noteList, outbox, partition, revision, valid, type Access, type EvidenceHost, type Read } from "./storage";
+import { bounded, Budget, isRef, sequence, check, canonical, cut, delivery, dependency, digest, Documents, effect, field, inbox, index, key, note, noteList, outbox, partition, revision, valid, type Access, type EvidenceHost, type Read } from "./storage";
 
 export type StoredSource = { source: Ref; basis: Basis; dependencies: Ref[] };
 export type Effect = { intent: EffectIntent; target: Ref; receipt: Receipt };
@@ -52,12 +52,51 @@ export async function fresh(read: Read, root: string, host: EvidenceHost, scope:
   return true;
 }
 
+export async function requestGeneration(tx: Tx, conversation: ConversationId) {
+  const live = (await tx.doc(LiveDoc, conversation)).run;
+  const first = live?.inputs[0];
+  check(live && !live.afterRun && first !== undefined, "unknown");
+  const task = await tx.task(live.taskId);
+  const input = await tx.submission(first);
+  check(task?.kind === "pi.generation" && task.conversationId === conversation && !task.abortRequested &&
+    task.state.status !== "terminal" && task.state.status !== "completing" &&
+    input?.conversationId === conversation && input.status === "placed", "forbidden");
+  return { task: live.taskId, input: first };
+}
+
+// Only the immutable status row belongs to an event. The rolling delivery
+// and the latest generation of this conversation may already have changed.
+export async function packetOf(read: Read, host: EvidenceHost, scope: TrustedScope, event: WorkEvent): Promise<DeliveryPacket> {
+  const root = partition(scope, host.store(scope));
+  const id = key(event.sourceStore, "event", event.id);
+  const row = await read<Delivery>(delivery, event.id);
+  check(row && row.status !== "unknown" && row.recipient && row.request && row.id && event.kind === "delivery" &&
+    row.recipient !== scope.principal && event.audience.length === 1 && event.audience[0] === row.recipient &&
+    event.causeId === row.id && event.rev === row.source.rev && key(event.payloadRef) === key(row.source), "unknown");
+  const group = key(root, scope.path, scope.generation, event.work, row.recipient);
+  check(event.id === key(key(group, row.request, row.id), row.status), "conflict");
+  const mark = { offered: row.offeredSeq, admitted: row.placedSeq, "request-visible": row.visibleSeq,
+    transport: row.sentSeq, response: row.responseSeq, acknowledged: row.acknowledgedSeq }[row.status];
+  check(sequence(mark) && mark !== "0" && BigInt(mark) < BigInt(event.seq) &&
+    (row.status === "offered" || row.form !== "unknown"), "unknown");
+  const claim = await read<{ conversation: number; custody: string; task: number; input: number }>(delivery,
+    key(root, "request", scope.path, scope.generation, event.work, row.recipient, row.request));
+  check(claim && host.custody && claim.custody === host.custody && String(claim.conversation) === row.conversation &&
+    [claim.conversation, claim.task, claim.input].every(n => Number.isSafeInteger(n) && n > 0), "forbidden");
+  const identity = await read<{ seal?: string }>(outbox, key(id, "identity"));
+  const packet = { event, delivery: row, task: claim.task, input: claim.input };
+  check(identity?.seal === key(packet, claim.custody), "conflict");
+  read.budget.consume(packet);
+  return packet;
+}
+
 export class EvidenceTransaction {
   readonly #docs: Documents;
   readonly #root: string;
   readonly #store: string;
   readonly #branch: string;
   readonly #scan: number;
+  #claim?: { id: string; conversation: ConversationId; task: number; input: number };
 
   constructor(private host: EvidenceHost, private scope: TrustedScope, tx: Tx) {
     this.#docs = new Documents(tx, new Budget(host.limits(scope)));
@@ -323,7 +362,25 @@ export class EvidenceTransaction {
         results.push({ entry: entry.id, op: item.op, digest });
     }
     const entries = view.entries.map(entry => entry.id);
-    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results }), "uncertain");
+    const generation = await requestGeneration(this.#docs.tx, conversation);
+    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, ...generation }), "uncertain");
+    this.#claim = { id, conversation, ...generation };
+  }
+
+  // A later stage must still be produced by the original Pi task. Cache the
+  // checked request only for this transaction, across its immutable parts.
+  async #seal(event: WorkEvent, row: Delivery, custody: string) {
+    const id = key(this.#root, "request", this.scope.path, this.scope.generation, event.work, row.recipient, row.request);
+    if (this.#claim?.id !== id) {
+      const claim = await this.#docs.read<{ conversation: ConversationId; custody: string; task: number; input: number }>(delivery, id);
+      check(claim && claim.custody === custody, "forbidden");
+      const generation = await requestGeneration(this.#docs.tx, claim.conversation);
+      check(claim.task === generation.task && claim.input === generation.input, "stale");
+      this.#claim = { id, conversation: claim.conversation, ...generation };
+    }
+    const { task, input, conversation } = this.#claim;
+    check(String(conversation) === row.conversation, "forbidden");
+    return key({ event, delivery: row, task, input }, custody);
   }
 
   async observe(work: WorkRef, item: Observation): Promise<Delivery> {
@@ -363,20 +420,21 @@ export class EvidenceTransaction {
     await this.#docs.put(delivery, id, row, true);
     await this.#docs.append(group, row);
     await this.#docs.append(key(group, item.request), row);
-    await this.enqueue({ id: stage, work, kind: "delivery", rev: item.source.rev, audience: [item.recipient], causeId: item.id, payloadRef: item.source });
+    await this.enqueue({ id: stage, work, kind: "delivery", rev: item.source.rev, audience: [item.recipient], causeId: item.id, payloadRef: item.source }, row);
     return row;
   }
 
-  async enqueue(input: Pick<WorkEvent, "id" | "work" | "kind" | "rev" | "audience" | "causeId" | "payloadRef">): Promise<WorkEvent> {
+  async enqueue(input: Pick<WorkEvent, "id" | "work" | "kind" | "rev" | "audience" | "causeId" | "payloadRef">, row?: Delivery): Promise<WorkEvent> {
     this.#record(input);
     const { generation, path } = this.scope;
     check(input.id && input.work.assignment && input.work.attempt && input.rev && input.audience.length &&
       (!input.payloadRef || isRef(input.payloadRef, path.space)));
     const id = key(this.#store, "event", input.id);
-    await this.#docs.put(outbox, key(id, "identity"), { input, generation, path, root: this.#root });
     const previous = await this.#docs.read<WorkEvent>(outbox, id);
+    const event: WorkEvent = previous ?? { ...input, scope: path, generation, sourceStore: this.#store, seq: await this.#next(), at: this.host.now() };
+    const seal = row && this.host.custody ? await this.#seal(event, row, this.host.custody) : undefined;
+    await this.#docs.put(outbox, key(id, "identity"), { input, generation, path, root: this.#root, seal });
     if (previous) return previous;
-    const event: WorkEvent = { ...input, scope: path, generation, sourceStore: this.#store, seq: await this.#next(), at: this.host.now() };
     await this.#docs.put(outbox, id, event);
     await this.#docs.put(outbox, key(this.#store, "event", event.id, "root"), this.#root);
     await this.#docs.append(key(this.#root, path, generation, "pending"), event);
@@ -384,7 +442,17 @@ export class EvidenceTransaction {
   }
 
   async acknowledge(event: WorkEvent, ack: EventAck, position: number): Promise<void> {
-    this.#allow({ action: "publish", event });
+    const packet = event.kind === "delivery" ? await packetOf(this.#docs.read, this.host, this.scope, event) : undefined;
+    const access = { action: "publish", event, packet } as const;
+    this.#allow(access);
+    if (packet) {
+      check(ack.deliveryDigest === digest(canonical(packet)), "conflict");
+      const { source, requiredBy, recoveryRef } = packet.delivery;
+      const seen = new Set<string>();
+      for (const ref of [this.scope.grant, source, requiredBy, recoveryRef]) {
+        if (ref) check(await fresh(this.#docs.read, this.#root, this.host, this.scope, ref, seen), "stale");
+      }
+    }
     check(event.sourceStore === this.#store && sequence(event.seq) && event.generation === this.scope.generation &&
       key(event.scope) === key(this.scope.path) && event.id === ack.id && event.seq === ack.seq && event.sourceStore === ack.sourceStore &&
       event.generation === ack.generation && (ack.status === "recorded" || ack.status === "duplicate"));
@@ -392,9 +460,11 @@ export class EvidenceTransaction {
     check(key(await this.#docs.read(index, key(list, position))) === key(event));
     const id = key(list, "ack");
     const last = await this.#docs.read<number>(outbox, id) ?? 0;
-    if (position <= last) return;
-    check(position === last + 1);
-    await this.#docs.put(outbox, id, position, true);
+    if (position > last) {
+      check(position === last + 1);
+      await this.#docs.put(outbox, id, position, true);
+    }
+    this.#allow(access);
   }
 
   // Return the ack to the producer only after the enclosing commit resolves.

@@ -136,15 +136,34 @@ export type BasisCheck =
   | { status: "conflict"; changed: Ref[] }
   | { status: "unknown" | "forbidden"; cause: string };
 
+/** Host-only. The stage belongs to this generation task and its first placed input. */
+export interface DeliveryPacket {
+  event: WorkEvent;
+  delivery: Delivery;
+  task: number;
+  input: number;
+}
+
+export interface DeliveryOutbox {
+  pending(scope: TrustedRunScope, signal?: AbortSignal): Promise<DeliveryPacket | undefined>;
+  flush(scope: TrustedRunScope, signal?: AbortSignal): Promise<number>;
+}
+
 export interface EventAck {
   generation: Id;
   sourceStore: Id;
   id: Id;
   seq: Sequence;
   status: "recorded" | "duplicate";
+  /** Required for private deliveries after verifying the durable stage and work link.
+   * SHA-256 hex of the canonical DeliveryPacket, including the original event. */
+  deliveryDigest?: string;
 }
 
 export interface EvidencePort {
+  /** The original agent's coverage hold can inspect the head. A separate
+   * publish hold for that exact event and packet can advance it by one. */
+  connectOutbox?(outbox: DeliveryOutbox): void;
   resolve(scope: TrustedScope, refs: readonly Ref[], recipient: Id): Promise<
     { status: "resolved"; sources: SourceMaterial[] } | { status: "missing" | "forbidden" | "unknown" }
   >;

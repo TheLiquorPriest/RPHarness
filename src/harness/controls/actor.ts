@@ -29,6 +29,8 @@ export type Setup = {
   placement?: {
     placed: Placement;
     previous?: AgentRunner;
+    retire(): void;
+    start(): void;
     current(): boolean;
     validate(): Promise<boolean>;
   };
@@ -196,7 +198,7 @@ export async function enroll(o: Options): Promise<Actor> {
       check(current() && !seat.isTaken(conversation));
       check(parent?.current());
       await o.retire(seat, member);
-      check(current() && !seat.isTaken(conversation));
+      check(current() && parent?.current() && !seat.isTaken(conversation));
     }
     detach = hooks.actor({
       seat, trace, runner, scope, current, resolve: route.resolve,

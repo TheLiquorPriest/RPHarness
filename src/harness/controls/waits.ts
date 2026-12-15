@@ -1,11 +1,12 @@
 // §5.1. A Pi session document per cause, shared by registration, progress,
 // question delivery and termination. The order index carries no second wait.
-import { createHmac } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { withAbortSignal } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { Page, PageRequest, PlayerAsk, RunView, RunWait, TrustedScope, WaitRecord, WaitView } from "../../contract";
 import type { Seat } from "../../durable/seat";
 import { plainJson } from "../../durable/said";
-import { digest, execution, family, named } from "./identity";
+import { digest, execution, family, fields, named, scopeOf, validScope } from "./identity";
 
 const WAIT = family("rph.live-wait");
 const INDEX = family("rph.live-wait-index");
@@ -28,14 +29,36 @@ export async function questionId(seat: Seat, scope: TrustedScope, run: string, a
   return typeof link?.id === "string" ? link.id : undefined;
 }
 
-export async function readWait(seat: Seat, scope: TrustedScope, id: string): Promise<WaitState | undefined> {
+export interface WaitProjection {
+  state: WaitState;
+  change: number;
+  source: string;
+}
+
+export async function readWait(seat: Seat, scope: TrustedScope, id: string) {
+  const doc = await seat.harness.snapshot(WAIT, digest([execution(scope), id]), seat.own);
+  const state = doc?.state as unknown as WaitState | undefined;
+  if (!state || state.record.id !== id) return;
+  // Preserve an older recorded outcome even when it cannot prove the order
+  // required for live publication.
+  if (state.outcome || state.record.reason.on !== "player") return state;
+  return (await readProjection(seat, scope, id))?.state;
+}
+
+/** The committed revision and original source are read together. A delayed
+ * open notification has no authority to resurrect an answered question. */
+export async function readProjection(seat: Seat, scope: TrustedScope, id: string): Promise<WaitProjection | undefined> {
   const doc = await seat.harness.snapshot(WAIT, digest([execution(scope), id]), seat.own);
   const state = doc?.state as unknown as WaitState | undefined;
   const w = state?.record;
-  if (!w || w.ended !== undefined || w.reason.on !== "player" || !w.agent) return state;
+  if (!state || !w || w.id !== id || typeof doc?.source !== "string" || typeof doc.change !== "number") return;
+  const proof = { state, change: doc.change, source: doc.source };
+  if (w.ended !== undefined || w.reason.on !== "player" || !w.agent) return proof;
   const link = await seat.harness.snapshot(QUESTION, questionKey(scope, w.run, w.agent.id, w.reason.call, w.rev), seat.own);
   if (!link?.ask || link.id !== w.id) return undefined;
-  return { record: w, ask: link.ask as unknown as PlayerAsk };
+  const latest = await seat.harness.snapshot(WAIT, digest([execution(scope), id]), seat.own);
+  if (latest?.change !== doc.change) return;
+  return { ...proof, state: { record: w, ask: link.ask as unknown as PlayerAsk } };
 }
 
 function sameCause(a: WaitRecord, b: WaitRecord) {
@@ -56,7 +79,8 @@ export async function putWait(tx: Tx, scope: TrustedScope, state: WaitState, exp
   if (ask && outcome) return false;
   if (w.reason.on === "player") {
     if (!w.agent || w.id !== w.reason.question || (w.ended === undefined && (!ask || ask.id !== w.id || ask.run !== w.run
-      || ask.rev !== w.rev || ask.at !== w.since || ask.call !== w.reason.call || ask.agent.id !== w.agent.id || ask.state !== "open"))) return false;
+      || ask.rev !== w.rev || ask.at !== w.since || ask.call !== w.reason.call || digest(ask.agent) !== digest(w.agent)
+      || digest(ask.work ?? null) !== digest(w.work ?? null) || typeof ask.text !== "string" || ask.state !== "open"))) return false;
   } else if (ask) return false;
   const root = execution(scope);
   const doc = await tx.doc(WAIT, digest([root, w.id]), null);
@@ -76,13 +100,17 @@ export async function putWait(tx: Tx, scope: TrustedScope, state: WaitState, exp
     link.ask = plainJson(ask);
   }
   const index = await tx.doc(INDEX, root, null);
-  if (!was) index.high = doc.position = Number(index.high ?? 0) + 1;
+  if (!was) {
+    index.high = doc.position = Number(index.high ?? 0) + 1;
+    doc.source = w.rev;
+  }
   // Locate/filter without loading potentially large joins or player text.
   const position = await tx.doc(POSITION, digest([root, doc.position]), null);
   position.key = digest([root, w.id]);
   position.agent = w.agent ? digest(w.agent.id) : null;
   position.bytes = Buffer.byteLength(JSON.stringify(w));
-  index.change = Number(index.change ?? 0) + 1;
+  index.change = doc.change = Number(index.change ?? 0) + 1;
+  position.change = doc.change;
   doc.state = stored;
   return true;
 }
@@ -127,34 +155,89 @@ export function emptyPage(scope: TrustedScope, unavailable?: Page<WaitRecord>["u
     high: null, through: null, oldest: null, items: [], gaps: [], more: false, ...(unavailable ? { unavailable } : {}) };
 }
 
-function position(text: string | undefined, fallback: number) {
-  if (text === undefined) return fallback;
-  const n = Number(text);
-  return Number.isSafeInteger(n) && n >= 0 && String(n) === text ? n : NaN;
+const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
+const decimal = (s: string) => typeof s === "string" && s.length <= String(Number.MAX_SAFE_INTEGER).length
+  && Number.isSafeInteger(Number(s)) && Number(s) >= 0 && String(Number(s)) === s;
+const macLength = createHmac("sha256", "").digest("base64url").length;
+
+/** Reject an impossible envelope before opening a seat. An unavailable page
+ * still has identity fields, so no Page fits an arbitrarily small byte cap. */
+export function boundedPage(page: Page<WaitRecord>, bytes: number) {
+  if (size(page) > bytes) throw new RangeError("wait_bytes");
+  return page;
 }
 
-/** Fail stale on a concurrent change rather than mixing cuts. Positions count
- * visited causes, including filtered and individually oversized records. */
-export async function waitPage(seat: Seat, scope: TrustedScope, request: PageRequest, limits: WaitLimits): Promise<Page<WaitRecord>> {
+interface WaitQuery {
+  scope: TrustedScope;
+  request: PageRequest;
+  limits: WaitLimits;
+}
+
+export function prepareWait(input: TrustedScope, raw: PageRequest, limits: WaitLimits): WaitQuery | Page<WaitRecord> {
+  if (!positive(limits.bytes) || !validScope(input, limits.bytes) || size(input) > limits.bytes) throw new RangeError("wait_scope");
+  if (raw.bytes !== undefined && !positive(raw.bytes)) throw new RangeError("wait_bytes");
+  const bytes = Math.min(limits.bytes, raw.bytes ?? limits.bytes);
+  const scope = scopeOf(input);
+  const fail = (reason: Page<WaitRecord>["unavailable"]) => boundedPage(emptyPage(scope, reason), bytes);
+  if (raw.signal?.aborted) return fail("cancelled");
+  if (!fields(raw, ["signal", "cursor", "bytes", "scan", "limit", "fields", "after", "before", "at", "agent", "seqs"])
+    || !positive(limits.limit) || !positive(limits.scan)
+    || (raw.limit !== undefined && !positive(raw.limit)) || (raw.scan !== undefined && !positive(raw.scan))
+    || !limits.cursorKey.byteLength) return fail("overloaded");
+  const scan = Math.min(limits.scan, raw.scan ?? limits.scan);
+  const limit = Math.min(limits.limit, raw.limit ?? limits.limit);
+  const { signal, cursor, agent, seqs, after, before, at } = raw;
+  if (signal !== undefined && !(signal instanceof AbortSignal)) return fail("unknown");
+  if (raw.fields !== undefined && raw.fields !== "all") return fail("unknown");
+  if (agent !== undefined && (typeof agent !== "string" || agent.length > bytes || !named(agent))) return fail("overloaded");
+  if ([after, before, at].some((s) => s !== undefined && !decimal(s))) return fail("stale");
+  if (cursor !== undefined) {
+    if (typeof cursor !== "string" || cursor.length > Math.min(bytes, String(Number.MAX_SAFE_INTEGER).length + 1 + macLength))
+      return fail("stale");
+    const dot = cursor.length - macLength - 1;
+    if (dot <= 0 || cursor[dot] !== "." || !decimal(cursor.slice(0, dot)) || !/^[\w-]+$/.test(cursor.slice(dot + 1))) return fail("stale");
+  }
+  const positions: number[] = [];
+  if (seqs !== undefined) {
+    if (!Array.isArray(seqs) || seqs.length > Math.min(scan, bytes)) return fail("overloaded");
+    for (let i = 0; i < seqs.length; i++) {
+      const n = seqs[i]!;
+      if (!positive(n)) return fail("stale");
+      positions.push(n);
+    }
+  }
+  const request = { after, before, at, agent, cursor, seqs: seqs && positions, fields: raw.fields, limit: raw.limit, bytes: raw.bytes, scan: raw.scan };
+  if (size(request) > bytes) return fail("overloaded");
+  return { scope, request: { ...request, signal }, limits: { bytes, scan, limit, cursorKey: limits.cursorKey } };
+}
+
+/** Positions count visited causes. The signed query includes caller budgets,
+ * effective budgets, authorization, cut and filters. Check the actual serialized
+ * envelope as the continuation changes width or disappears on the last row. */
+export async function waitPage(seat: Seat, prepared: WaitQuery): Promise<Page<WaitRecord>> {
+  const { scope, request, limits } = prepared;
+  const { bytes, scan, limit } = limits;
   const { signal, cursor, ...query } = request;
-  const fail = (why: Page<WaitRecord>["unavailable"]) => emptyPage(scope, why);
+  const fail = (reason: Page<WaitRecord>["unavailable"]) => boundedPage(emptyPage(scope, reason), bytes);
+  if (signal?.aborted) return fail("cancelled");
+  const context = signal ? withAbortSignal(signal, seat.own) : seat.own;
   const root = execution(scope);
-  const head = () => seat.harness.snapshot(INDEX, root, seat.own);
+  const head = () => seat.harness.snapshot(INDEX, root, context);
   const index = await head();
-  if (!index?.change) return fail(cursor ? "stale" : "unknown");
+  if (signal?.aborted) return fail("cancelled");
+  const high = Number(index?.high);
+  if (!index || !positive(high) || !positive(Number(index.change))) return fail(cursor ? "stale" : "unknown");
   const asOf = String(index.change);
-  const high = Number(index.high);
-  const scan = Math.min(limits.scan, request.scan ?? limits.scan);
-  const limit = Math.min(limits.limit, request.limit ?? limits.limit);
-  const bytes = Math.min(limits.bytes, request.bytes ?? limits.bytes);
-  if (![scan, limit, bytes].every((n) => Number.isSafeInteger(n) && n > 0) || !limits.cursorKey.byteLength) return fail("overloaded");
   if (query.at !== undefined && query.at !== asOf) return fail("stale");
-  if (query.seqs && query.seqs.length > scan) return fail("overloaded");
-  const binding = digest([scope, query, asOf]);
+  const binding = digest([scope, query, { bytes, scan, limit, asOf, high }]);
   const sign = (at: number) => at + "." + createHmac("sha256", limits.cursorKey).update(binding + "." + at).digest("base64url");
-  let at = position(cursor?.split(".")[0] ?? query.after, 0);
-  const last = Math.min(high, position(query.before, high + 1) - 1);
-  if (!Number.isSafeInteger(at) || !Number.isSafeInteger(last) || (cursor !== undefined && cursor !== sign(at))) return fail("stale");
+  const start = Number(query.after ?? 0);
+  const last = query.before === undefined ? high : Number(query.before) - 1;
+  const initial = cursor === undefined ? start : Number(cursor.slice(0, -macLength - 1));
+  let at = initial;
+  if (start > last || last > high || (cursor !== undefined &&
+    (at <= start || at >= last || !timingSafeEqual(Buffer.from(cursor), Buffer.from(sign(at)))))) return fail("stale");
   const { next: _next, more: _more, ...base } = emptyPage(scope);
   const page = { ...base, asOf, oldest: "1", high: String(high) };
   const result = (through: number): Page<WaitRecord> => ({
@@ -163,23 +246,29 @@ export async function waitPage(seat: Seat, scope: TrustedScope, request: PageReq
   });
   const seqs = query.seqs && new Set(query.seqs);
   const agent = query.agent === undefined ? undefined : digest(query.agent);
-  let room = bytes - Buffer.byteLength(JSON.stringify(result(at))) - 2 * String(high).length;
-  if (room <= 0) return fail("overloaded");
+  let used = 0;
+  const room = () => bytes - used - size({ ...result(at + 1), items: [], gaps: [] });
   for (let visited = 0; at < last && visited < scan && page.items.length < limit; visited++) {
     if (signal?.aborted) return fail("cancelled");
-    const link = await seat.harness.snapshot(POSITION, digest([root, at + 1]), seat.own);
+    const link = await seat.harness.snapshot(POSITION, digest([root, at + 1]), context);
+    if (signal?.aborted) return fail("cancelled");
+    const free = room();
     let reason: "unknown" | "overloaded" = "unknown";
-    if (typeof link?.key === "string" && typeof link.bytes === "number") {
+    if (typeof link?.key === "string" && typeof link.bytes === "number" && positive(link.bytes)) {
       if ((agent !== undefined && link.agent !== agent) || (seqs && !seqs.has(at + 1))) {
+        if (free < 0) break;
         at++;
         continue;
       }
-      if (link.bytes + 1 <= room) {
-        const doc = await seat.harness.snapshot(WAIT, link.key, seat.own);
+      const cost = link.bytes + (page.items.length ? 1 : 0);
+      if (cost <= free) {
+        const doc = await seat.harness.snapshot(WAIT, link.key, context);
+        if (signal?.aborted) return fail("cancelled");
         const row = (doc?.state as unknown as WaitState | undefined)?.record;
         if (row) {
+          if (doc?.change !== link.change || doc?.position !== at + 1 || size(row) !== link.bytes) return fail("stale");
+          used += cost;
           page.items.push(row);
-          room -= link.bytes + 1;
           at++;
           continue;
         }
@@ -189,15 +278,17 @@ export async function waitPage(seat: Seat, scope: TrustedScope, request: PageReq
       }
     }
     const gap = { from: String(at + 1), to: String(at + 1), reason };
-    const cost = Buffer.byteLength(JSON.stringify(gap)) + 1;
-    if (cost > room) {
-      if (!page.items.length && !page.gaps.length) return fail("overloaded");
-      break;
-    }
-    room -= cost;
+    const cost = size(gap) + (page.gaps.length ? 1 : 0);
+    if (cost > free) break;
+    used += cost;
     page.gaps.push(gap);
     at++;
   }
   if (signal?.aborted) return fail("cancelled");
-  return (await head())?.change === index.change ? result(at) : fail("stale");
+  if (at < last && at === initial) return fail("overloaded");
+  const confirmed = await head();
+  if (signal?.aborted) return fail("cancelled");
+  if (confirmed?.change !== index.change || confirmed?.high !== high) return fail("stale");
+  const out = result(at);
+  return size(out) <= bytes ? out : fail("overloaded");
 }

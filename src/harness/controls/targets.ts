@@ -65,7 +65,7 @@ export function selector(c: OwnerCandidate): HoldSelector | undefined {
     case "pauseLane": case "letGoLane": return { kind: "lane", id: v.lane, chat: scope.chat! };
     case "pauseSession": case "letGoSession": return { kind: "session", id: v.key, chat: scope.chat!, incarnation: v.incarnation };
     case "pauseTurn": case "letGoTurn": return { kind: "turn", id: v.turn, chat: scope.chat! };
-    case "pauseJob": case "letGoJob": return { kind: "job", id: v.target.job };
+    case "pauseJob": case "letGoJob": return { kind: "job", id: v.target.job, generation: v.target.generation };
     case "pause": case "letGo": return { kind: "run", id: v.run, generation: scope.generation };
   }
 }

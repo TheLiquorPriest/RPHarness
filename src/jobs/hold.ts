@@ -55,13 +55,29 @@ export type HoldSelector =
   | { kind: "lane" | "turn"; chat: string; id: string }
   | { kind: "session"; chat: string; id: string; incarnation: string }
   | { kind: "run"; id: string; generation: string }
-  | { kind: "job"; id: string };
+  | { kind: "job"; id: string; generation: string };
+
+/** The host aborts this binding synchronously before reusing the live address.
+ * lifetime is stable across a restart of the same branch and selector. */
+export interface Activation {
+  readonly lifetime: string;
+  readonly signal: AbortSignal;
+}
+
+interface Publication {
+  address: string;
+  signal: AbortSignal;
+  revision: number;
+  held: boolean;
+  pending: Set<number>;
+  retire(): void;
+}
 
 function laneHold(user: string, chat: string, lane: string): string {
   return `lane ${JSON.stringify([user, chat, lane])}`;
 }
 
-function holdId(user: string, selector: HoldSelector) {
+function liveAlias(user: string, selector: HoldSelector) {
   switch (selector.kind) {
     case "lane": return laneHold(user, selector.chat, selector.id);
     case "session": return sessionHold(user, selector.chat, selector.id);
@@ -81,11 +97,66 @@ export class Holds {
       id.startsWith("turn ") ? "turn" : id.startsWith("job-cause ") ? "job" : "run");
   }
 
-  /** Project a committed Pi hold. Releasing one must never release an internal pause. */
-  project(user: string, selector: HoldSelector, held: boolean): void {
-    const id = holdId(user, selector);
-    if (held) this.add(id, "owner");
-    else if (this.drop(id, "owner") && selector.kind !== "run" && !this.held(id)) this.close(id);
+  // Only the active publication owns the legacy gate. The Pi address includes
+  // the lifetime, branch and full selector. Old completions retain their own
+  // publication object and cannot acquire a replacement's gate.
+  readonly #owners = new Map<string, Publication>();
+
+  #bind(user: string, selector: HoldSelector, address: string, signal: AbortSignal) {
+    const id = liveAlias(user, selector);
+    if (signal.aborted) throw new Error("hold_retired");
+    const active = this.#owners.get(id);
+    if (active) {
+      if (active.address !== address || active.signal !== signal) throw new Error("hold_binding");
+      return active;
+    }
+    const publication: Publication = {
+      address, signal, revision: -1, held: false, pending: new Set(),
+      retire: () => {
+        signal.removeEventListener("abort", publication.retire);
+        if (this.#owners.get(id) !== publication) return;
+        this.#owners.delete(id);
+        this.drop(id, "owner");
+      },
+    };
+    this.#owners.set(id, publication);
+    signal.addEventListener("abort", publication.retire, { once: true });
+    return publication;
+  }
+
+  /** A pending pause blocks the existing request gate before Pi can publish
+   * its commit. A release cannot wake work until the commit has succeeded. */
+  publication(user: string, selector: HoldSelector, address: string, signal: AbortSignal) {
+    const id = liveAlias(user, selector);
+    const state = this.#bind(user, selector, address, signal);
+    const active = () => !signal.aborted && this.#owners.get(id) === state;
+    const refresh = () => {
+      if (state.held || state.pending.size) this.add(id, "owner");
+      else this.drop(id, "owner");
+    };
+    const publish = (revision: number, held: boolean) => {
+      if (!active() || revision <= state.revision) return false;
+      state.revision = revision;
+      state.held = held;
+      for (const n of state.pending) if (n <= revision) state.pending.delete(n);
+      refresh();
+      return true;
+    };
+    return {
+      active, publish,
+      stage(revision: number, held: boolean) {
+        if (!active() || revision <= state.revision) throw new Error("hold_retired");
+        if (held) {
+          state.pending.add(revision);
+          refresh();
+        }
+        return (committed: boolean) => {
+          if (committed) return publish(revision, held);
+          if (active() && state.pending.delete(revision)) refresh();
+          return false;
+        };
+      },
+    };
   }
 
   laneHeld(user: string, chat: string, lane: string): boolean {
@@ -193,7 +264,7 @@ export class Holds {
   letGoSession(user: string, chat: string, key: string): boolean {
     const id = sessionHold(user, chat, key);
     const dropped = this.drop(id, "paused");
-    if (dropped && !this.held(id)) this.close(id);
+    if (dropped && !this.held(id) && !this.#owners.has(id)) this.close(id);
     return dropped;
   }
 
@@ -211,7 +282,7 @@ export class Holds {
   letGoTurn(user: string, chat: string, turn: string): boolean {
     const id = turnHold(user, chat, turn);
     const dropped = this.drop(id, "paused");
-    if (dropped && !this.held(id)) this.close(id);
+    if (dropped && !this.held(id) && !this.#owners.has(id)) this.close(id);
     return dropped;
   }
 
@@ -229,7 +300,7 @@ export class Holds {
   letGoJobCause(user: string, job: string): boolean {
     const id = jobCauseHold(user, job);
     const dropped = this.drop(id, "paused");
-    if (dropped && !this.held(id)) this.close(id);
+    if (dropped && !this.held(id) && !this.#owners.has(id)) this.close(id);
     return dropped;
   }
 
@@ -282,6 +353,7 @@ export class Holds {
 
   /** The run ended: nothing of it is kept, and a runner still waiting on it is let go. */
   close(run: string): void {
+    this.#owners.get(run)?.retire();
     this.#also.delete(run);
     const state = this.#runs.get(run);
     if (state === undefined) return;

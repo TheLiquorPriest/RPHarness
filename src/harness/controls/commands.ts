@@ -1,18 +1,19 @@
 // §5.1. LiveHub's owner boundary. The same Pi Durable commit compares the
 // head, admits the local effect (or its conditional destination) and saves the
 // result. Nothing on the read or duplicate path dispatches an effect.
+import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { JsonObject, Tx } from "@earendil-works/pi-durable";
 import type {
   ApprovalDelivery, CommandReceipt, CommandResult, Control, LiveCommand, OwnerCandidate, OwnerScope, PageRequest,
-  OwnerPort, RunOnChange, TrustedScope,
+  RunOnChange, TrustedScope,
 } from "../../contract";
 import type { Seat } from "../../durable/seat";
 import { plainJson } from "../../durable/said";
-import type { HoldSelector, Holds } from "../../jobs/hold";
+import type { Activation, HoldSelector, Holds } from "../../jobs/hold";
 import { candidateOf, digest, execution, family, named, scopeOf, spaceOf, validCommand, validScope } from "./identity";
 import type { ControlHooks, ControlPorts, Decision, Forgot, ForgetReason } from "./ports";
 import { matches, selection, selector, type ControlHead } from "./targets";
-import { emptyPage, endedWait, openQuestion, putWait, questionId, waitPage, type WaitState } from "./waits";
+import { boundedPage, emptyPage, endedWait, openQuestion, prepareWait, putWait, questionId, readProjection, waitPage, type WaitState, type WaitProjection } from "./waits";
 
 const OP = family("rph.live-command");
 const HELD = family("rph.live-hold");
@@ -26,8 +27,8 @@ function address(scope: OwnerScope, op: string) {
   return digest([spaceOf(scope), scope.principal, op]);
 }
 
-function holdKey(scope: TrustedScope, key: HoldSelector) {
-  return digest([spaceOf(scope), key]);
+function holdKey(scope: TrustedScope, key: HoldSelector, lifetime: string) {
+  return digest([spaceOf(scope), scope.path.branch, scope.path.epoch, lifetime, key]);
 }
 
 function modelKey(scope: TrustedScope, run: string, agent: string) {
@@ -82,26 +83,85 @@ export async function finishEffect<C extends LiveCommand>(tx: Tx, c: OwnerCandid
   return true;
 }
 
+class AuthorityLost extends Error {
+  constructor() { super("control_lost"); }
+}
+
+function live(ports: ControlPorts, c: OwnerCandidate, head: ControlHead) {
+  return !ports.closing() && ports.current(structuredClone(c), structuredClone(head)) === true;
+}
+
+async function permitted(ports: ControlPorts, c: OwnerCandidate, head: ControlHead) {
+  return !ports.closing() && await ports.access(structuredClone(c.scope), "command") === true
+    && await ports.owner.authorize(structuredClone(c), "effect") === true && live(ports, c, head);
+}
+
+async function freshHead(ports: ControlPorts, tx: Tx, c: OwnerCandidate) {
+  const scan = ports.limits(c.scope).scan;
+  if (!Number.isSafeInteger(scan) || scan <= 0 || ports.closing()) return;
+  const head = await ports.head(tx, structuredClone(c), scan);
+  if (!head || head.members.length > scan || (head.items?.length ?? 0) > scan || !matches(c, head)) return;
+  return JSON.parse(JSON.stringify(head)) as ControlHead;
+}
+
+function validChoice(c: OwnerCandidate, on: Required<RunOnChange>) {
+  return c.variant.kind === "runOn" && !!on && [on.connection, on.model, on.effort].every(named)
+    && validCommand({ ...c, variant: { ...c.variant, on } })
+    && (c.variant.on.connection === undefined || c.variant.on.connection === on.connection)
+    && (c.variant.on.model === undefined || c.variant.on.model === on.model)
+    && (c.variant.on.effort === undefined || c.variant.on.effort === on.effort);
+}
+
 type Choice = { candidate: OwnerCandidate & { variant: Extract<LiveCommand, { kind: "runOn" }> }; on: Required<RunOnChange> };
 
 /** Called by the private request gate. Return the override thereafter, once per
  * request. Only the first successful application changes the receipt. */
-export async function useRunOn(tx: Tx, scope: TrustedScope, run: string, agent: string, owner: OwnerPort,
-  apply: (choice: Choice, first: boolean) => Promise<boolean>, at: number): Promise<boolean> {
+export async function useRunOn(tx: Tx, scope: TrustedScope, run: string, agent: string, ports: ControlPorts,
+  apply: (choice: Choice, first: boolean, current: () => boolean) => Promise<boolean>, at: number): Promise<boolean> {
   const doc = await tx.doc(MODEL, modelKey(scope, run, agent), null);
   if (!doc.choice) return false;
   const choice = JSON.parse(JSON.stringify(doc.choice)) as Choice;
   if (!Object.hasOwn(choice.candidate.scope, "chat")) Object.assign(choice.candidate.scope, { chat: undefined });
   const first = doc.used !== true;
   const c = choice.candidate;
-  if (c.variant.run !== run || c.variant.agent !== agent || execution(c.scope) !== execution(scope)
-    || candidateOf(c.scope, c.control, c.variant).argsDigest !== c.argsDigest || await owner.authorize(structuredClone(c), "effect") !== true) return false;
-  if (await apply(structuredClone(choice), first) !== true) return false;
+  if (c.variant.kind !== "runOn" || c.variant.run !== run || c.variant.agent !== agent || execution(c.scope) !== execution(scope)
+    || c.scope.principal !== scope.principal || digest(c.scope.grant) !== digest(scope.grant)
+    || !validCommand(c) || !validChoice(c, choice.on) || candidateOf(c.scope, c.control, c.variant).argsDigest !== c.argsDigest) throw new AuthorityLost();
+  const saved = operation(await tx.doc(OP, address(c.scope, c.control.op), null));
+  if (saved?.candidate.argsDigest !== c.argsDigest || saved.result.receipt.event !== c.argsDigest
+    || saved.result.receipt.state !== (first ? "pending" : "effective")) throw new AuthorityLost();
+  const head = await freshHead(ports, tx, c);
+  if (!head || !await permitted(ports, c, head)) throw new AuthorityLost();
+  const current = () => live(ports, c, head);
+  const checked = await ports.resolveModel?.({ candidate: structuredClone(c), command: structuredClone(c.variant),
+    head: structuredClone(head), current }, structuredClone(choice.on));
+  if (!checked || digest(checked) !== digest(choice.on) || !await permitted(ports, c, head)) throw new AuthorityLost();
+  if (!current() || await apply(structuredClone(choice), first, current) !== true || !current()) throw new AuthorityLost();
   if (first) {
     if (!await finishEffect(tx, choice.candidate, choice.candidate.argsDigest, { state: "effective", value: true }, at))
       throw new Error("run_on_conflict");
+    if (!current()) throw new AuthorityLost();
     doc.used = true;
   }
+  return true;
+}
+
+/** Only the original parked retry may consume a pending decision. A proved
+ * historical outcome can still be reconciled by finishEffect without dispatch. */
+export async function useRetry(tx: Tx, c: OwnerCandidate & { variant: Extract<LiveCommand, { kind: "retry" }> },
+  event: string, ports: ControlPorts, resume: (current: () => boolean) => Promise<"now" | "again">, at: number) {
+  c = structuredClone(c);
+  if (c.variant.kind !== "retry" || !validCommand(c) || candidateOf(c.scope, c.control, c.variant).argsDigest !== c.argsDigest) return false;
+  const saved = operation(await tx.doc(OP, address(c.scope, c.control.op), null));
+  if (saved?.candidate.argsDigest !== c.argsDigest || saved.result.receipt.state !== "pending"
+    || saved.result.receipt.event !== event) return false;
+  const head = await freshHead(ports, tx, c);
+  if (!head || !await permitted(ports, c, head)) return false;
+  const current = () => live(ports, c, head);
+  if (!current()) return false;
+  const value = await resume(current);
+  if ((value !== "now" && value !== "again") || !current()
+    || !await finishEffect(tx, c, event, { state: "effective", value }, at) || !current()) throw new AuthorityLost();
   return true;
 }
 
@@ -118,17 +178,32 @@ export async function endRunOn(tx: Tx, scope: TrustedScope, run: string, agent: 
   await tx.retireDoc(MODEL, key);
 }
 
-type Projection = { wait?: WaitState; hold?: { key: HoldSelector; held: boolean } };
+type Binding = { address: string; signal: AbortSignal; current(): boolean };
+type Projection = { wait?: WaitState; finish?: (committed: boolean) => boolean; release?: boolean; current?: () => boolean };
 
-export function liveControls(ports: ControlPorts, holds: Holds, closing: () => boolean, projected: ControlHooks["projected"],
-  wake: () => void, track: <T>(promise: Promise<T>) => Promise<T>) {
+export function liveControls(ports: ControlPorts, holds: Holds, closing: () => boolean, publishWait: (scope: TrustedScope, projection: WaitProjection, activation: Activation) => void,
+  wake: () => void, track: <T>(promise: Promise<T>) => Promise<T>,
+  compatible: (scope: TrustedScope, key: HoldSelector) => boolean) {
   const authorize = async (c: OwnerCandidate, phase: "admission" | "effect") =>
     await ports.owner.authorize(structuredClone(c), phase) === true;
   const access = async (scope: TrustedScope, mode: Parameters<ControlPorts["access"]>[1]) =>
     await ports.access(structuredClone(scope), mode) === true;
 
-  async function withSeat<T>(scope: TrustedScope, read: (seat: Seat) => Promise<T>) {
-    const held = await ports.seat(structuredClone(scope));
+  function binding(scope: TrustedScope, key: HoldSelector): Binding | undefined {
+    const pin = ports.activation(scope, key);
+    if (!pin || !named(pin.lifetime) || pin.signal.aborted || !compatible(scope, key)) return;
+    const { lifetime, signal } = pin;
+    return {
+      address: holdKey(scope, key, lifetime), signal,
+      current() {
+        const next = ports.activation(scope, key);
+        return !closing() && !signal.aborted && next?.signal === signal && next.lifetime === lifetime && compatible(scope, key);
+      },
+    };
+  }
+
+  async function withSeat<T>(scope: TrustedScope, read: (seat: Seat) => Promise<T>, signal?: AbortSignal) {
+    const held = await ports.seat(structuredClone(scope), signal);
     try {
       return await read(held.seat);
     } finally {
@@ -136,28 +211,46 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     }
   }
 
+  async function projected(input: TrustedScope, state: WaitState, held?: Seat) {
+    const scope = scopeOf(input);
+    const id = state.record.id;
+    const pin = ports.activation(scope);
+    if (!pin || pin.signal.aborted || !await access(scope, "restore")) return;
+    async function read(seat: Seat) {
+      const proof = await readProjection(seat, scope, id);
+      if (!proof || !await access(scope, "restore") || !pin || pin.signal.aborted || ports.activation(scope)?.signal !== pin.signal) return;
+      publishWait(scope, proof, pin);
+    }
+    if (held) await read(held);
+    else await withSeat(scope, read);
+  }
+
   async function lookup(input: OwnerScope, op: string) {
     const scope = scopeOf(input);
-    if (!validScope(scope) || !named(op) || !await access(scope, "receipt")) return;
+    if (!validScope(scope) || !scope.intent || !named(op) || !await access(scope, "receipt")) return;
     return withSeat(scope, async (seat) => {
+      if (!await access(scope, "receipt")) return;
       const saved = operation(await seat.harness.snapshot(OP, address(scope, op), seat.own));
       if (!saved || digest(scope) !== digest(saved.candidate.scope) || !await authorize(saved.candidate, "admission") || !await access(scope, "receipt")) return;
       return saved;
     });
   }
 
-  async function enact(tx: Tx, candidate: OwnerCandidate, head: ControlHead, projection: Projection, scan: number): Promise<Result> {
-    const { scope, variant: v, control } = candidate;
-    const base = { tx, candidate, head };
+  async function enact(tx: Tx, candidate: OwnerCandidate, head: ControlHead, projection: Projection, pin?: Binding): Promise<Result> {
+    const { scope, control } = candidate;
+    const v = structuredClone(candidate.variant);
+    const current = () => !closing() && (!pin || pin.current()) && live(ports, candidate, head);
+    const base = { tx, candidate: structuredClone(candidate), head: structuredClone(head), current };
     const now = () => ports.clock.now();
     const deny = (why: string) => result(candidate, refused(why), now(), head);
     // The Pi writer pins durable facts. Volatile membership and permission
     // can change while the host checks the mandate. Never retarget a press.
     const pinned = digest(head);
-    const permitted = async () => {
-      if (closing() || !await authorize(candidate, "effect") || !await access(scope, "command") || closing()) return false;
-      const latest = await ports.head(tx, structuredClone(candidate), scan);
-      return !!latest && latest.members.length <= scan && (latest.items?.length ?? 0) <= scan && digest(latest) === pinned && !closing();
+    const allowed = async () => {
+      const latest = await freshHead(ports, tx, candidate);
+      if (!latest || digest(latest) !== pinned || !await permitted(ports, candidate, head) || !current()) return false;
+      projection.current = current;
+      return true;
     };
     const key = selector(candidate);
     if (key || v.kind === "stopLane" || v.kind === "stopSession" || v.kind === "stopTurn") {
@@ -165,28 +258,35 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
       if (!chosen) return deny("unresolved");
       let answer: Decision<boolean>;
       if (key) {
-        const doc = await tx.doc(HELD, holdKey(scope, key), null);
+        if (!pin || !pin.current()) return deny("stale");
+        const doc = await tx.doc(HELD, pin.address, null);
         const held = v.kind.startsWith("pause");
         if ((doc.held === true) === held) return deny("unchanged");
-        if (!await permitted()) return deny("forbidden");
+        if (!await allowed() || !current()) return deny("forbidden");
+        const revision = Number(doc.revision ?? 0) + 1;
+        if (!Number.isSafeInteger(revision)) return deny("unavailable");
+        const publication = holds.publication(scope.user, key, pin.address, pin.signal);
+        projection.current = () => publication.active() && current();
+        projection.finish = publication.stage(revision, held);
+        projection.release = !held;
+        doc.revision = revision;
         doc.held = held;
-        projection.hold = { key, held };
         answer = { state: "effective", value: true };
       } else if (v.kind === "stopLane" || v.kind === "stopSession" || v.kind === "stopTurn") {
-        if (!await permitted()) return deny("forbidden");
+        if (!await allowed() || !current()) return deny("forbidden");
         answer = await ports.stop?.({ ...base, command: v }, chosen.selected) ?? refused("unavailable");
       } else return deny("unavailable");
       return result(candidate, answer, now(), head, chosen.selected.map((m) => m.id), chosen.survivors);
     }
 
     let decision: Decision<Value> | undefined;
-    if (v.kind !== "answer" && v.kind !== "runOn" && !await permitted()) return deny("forbidden");
+    if (v.kind !== "answer" && v.kind !== "runOn" && (!await allowed() || !current())) return deny("forbidden");
     switch (v.kind) {
       case "answer": {
         const question = await openQuestion(tx, scope, v.question);
         if (!question || question.ask.agent.id !== v.agent || question.ask.run !== v.run || question.ask.call !== v.call
           || question.ask.rev !== control.expectedRev || closing()) return deny("stale");
-        if (!await permitted()) return deny("forbidden");
+        if (!await allowed() || !current()) return deny("forbidden");
         decision = await ports.answer?.({ ...base, command: v }, question.ask);
         if (decision?.state === "effective") {
           const state = endedWait(question.record, "answered", now());
@@ -198,14 +298,12 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
       case "runOn": {
         const doc = await tx.doc(MODEL, modelKey(scope, v.run, v.agent), null);
         const prior = doc.choice ? JSON.parse(JSON.stringify(doc.choice)) as Choice : undefined;
-        const on = await ports.resolveModel?.({ ...base, command: v }, prior?.on);
-        if (!on || ![on.connection, on.model, on.effort].every(named)
-          || (v.on.connection !== undefined && v.on.connection !== on.connection)
-          || (v.on.model !== undefined && v.on.model !== on.model)
-          || (v.on.effort !== undefined && v.on.effort !== on.effort)) return deny("unsupported");
-        if (!await permitted()) return deny("forbidden");
+        const on = await ports.resolveModel?.({ candidate: base.candidate, head: base.head, current, command: v }, prior?.on);
+        if (!on || !validChoice(candidate, on)) return deny("unsupported");
+        if (!await allowed() || !current()) return deny("forbidden");
         if (prior && !doc.used && !await finishEffect(tx, prior.candidate, prior.candidate.argsDigest,
           { state: "refused", reason: "superseded" }, now())) return deny("conflict");
+        if (!current()) throw new AuthorityLost();
         doc.choice = plainJson({ candidate, on });
         doc.used = false;
         decision = { state: "pending", event: candidate.argsDigest };
@@ -229,51 +327,69 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     const { scope, control } = c;
     const deny = (why: string) => result(c, refused(why), ports.clock.now());
     if (closing()) return deny("closed");
-    if (!validCommand(c) || !await access(scope, "command") || !await authorize(c, "admission")) return deny("forbidden");
+    if (!validCommand(c)) return deny("forbidden");
+    const key = selector(c);
+    const pin = key && binding(scope, key);
+    if (!await access(scope, "command") || !await authorize(c, "admission")) return deny("forbidden");
     if (closing()) return deny("closed");
     if (!await access(scope, "command")) return deny("forbidden");
     return withSeat(scope, async (seat) => {
       const projection: Projection = {};
-      const outcome = await seat.harness.commit(async (tx) => {
-        if (!await access(scope, "command")) return deny("forbidden");
-        if (closing()) return deny("closed");
-        const doc = await tx.doc(OP, address(scope, control.op), null);
-        const prior = operation(doc);
-        if (prior) return prior.candidate.argsDigest === c.argsDigest ? prior.result : deny("conflict");
-        const scan = ports.limits(scope).scan;
-        if (!Number.isSafeInteger(scan) || scan <= 0) return deny("unavailable");
-        const current = await ports.head(tx, structuredClone(c), scan);
-        const head = current && current.members.length <= scan && (current.items?.length ?? 0) <= scan
-          ? JSON.parse(JSON.stringify(current)) as ControlHead : undefined;
-        let saved: Result;
-        if (closing()) saved = deny("closed");
-        else if (!head || !matches(c, head)) saved = deny("stale");
-        else saved = await enact(tx, c, head, projection, scan);
-        doc.operation = plainJson({ candidate: c, result: saved });
-        return JSON.parse(JSON.stringify(saved)) as Result;
-      }, seat.own);
-      if (projection.hold) {
-        holds.project(scope.user, projection.hold.key, projection.hold.held);
-        if (!projection.hold.held && !closing()) wake();
+      let outcome: Result;
+      try {
+        outcome = await seat.harness.commit(async (tx) => {
+          if (!await access(scope, "command")) return deny("forbidden");
+          if (closing()) return deny("closed");
+          const doc = await tx.doc(OP, address(scope, control.op), null);
+          const prior = operation(doc);
+          if (prior) {
+            if (!await access(scope, "receipt") || !await authorize(c, "admission") || !await access(scope, "command"))
+              return deny("forbidden");
+            return prior.candidate.argsDigest === c.argsDigest ? prior.result : deny("conflict");
+          }
+          const head = await freshHead(ports, tx, c);
+          if (closing()) return deny("closed");
+          const saved = !head ? deny("stale") : await enact(tx, c, head, projection, pin);
+          if (!await access(scope, "command") || closing() || (projection.current && !projection.current()))
+            throw new AuthorityLost();
+          doc.operation = plainJson({ candidate: c, result: saved });
+          return JSON.parse(JSON.stringify(saved)) as Result;
+        }, seat.own);
+      } catch (error) {
+        projection.finish?.(false);
+        if (error instanceof AuthorityLost) return deny(closing() ? "closed" : "forbidden");
+        throw error;
       }
-      if (projection.wait) projected(scope, projection.wait);
+      if (projection.finish?.(true) && projection.release && !closing()) wake();
+      if (projection.wait) await projected(scope, projection.wait, seat);
+      if (!await access(scope, "receipt") || !await authorize(c, "admission") || !await access(scope, "receipt"))
+        return { receipt: { ...deny("forbidden").receipt, state: "uncertain" as const }, value: null };
       return outcome;
     });
   }
 
   ports.connect?.({
-    projected,
-    async restore(scope, selectors) {
-      if (!validScope(scope) || !await access(scope, "restore")) throw new Error("hold_scope");
+    projected: (scope, state) => track(projected(scope, state)),
+    async restore(input, selectors) {
+      const scope = scopeOf(input);
       const scan = ports.limits(scope).scan;
       if (!Number.isSafeInteger(scan) || selectors.length > scan) throw new Error("hold_limit");
+      const bindings = structuredClone(selectors).map((key) => {
+        const pin = binding(scope, key);
+        if (!pin || ("chat" in key && key.chat !== scope.chat) || ("generation" in key && scope.generation !== key.generation))
+          throw new Error("hold_scope");
+        return { key, pin };
+      });
+      if (!validScope(scope) || !await access(scope, "restore")) throw new Error("hold_scope");
       await withSeat(scope, async (seat) => {
-        for (const key of selectors) {
-          if (("chat" in key && key.chat !== scope.chat) || ("generation" in key && scope.generation !== key.generation))
-            throw new Error("hold_scope");
-          const doc = await seat.harness.snapshot(HELD, holdKey(scope, key), seat.own);
-          if (!await access(scope, "restore")) throw new Error("hold_scope");
-          holds.project(scope.user, key, doc?.held === true);
+        for (const { key, pin } of bindings) {
+          if (!pin.current()) throw new Error("hold_retired");
+          const publication = holds.publication(scope.user, key, pin.address, pin.signal);
+          const doc = await seat.harness.snapshot(HELD, pin.address, seat.own);
+          if (!await access(scope, "restore") || !pin.current() || !publication.active()) throw new Error("hold_retired");
+          const revision = Number(doc?.revision ?? 0);
+          if (!Number.isSafeInteger(revision) || revision < 0) throw new Error("hold_revision");
+          publication.publish(revision, doc?.held === true);
         }
       });
     },
@@ -309,22 +425,35 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     async answer(input: OwnerScope, raw: Control, run: string, agent: string, call: string, text: string) {
       const scope = scopeOf(input);
       const control = structuredClone(raw);
-      if (closing() || !validScope(scope) || !await access(scope, "command")) return false;
-      const question = await withSeat(scope, (seat) => questionId(seat, scope, run, agent, call, control.expectedRev));
+      if (closing() || !validScope(scope) || ![run, agent, call, control.expectedRev, control.op].every(named)
+        || control.run !== run || control.epoch !== scope.path.epoch || typeof text !== "string" || !await access(scope, "command")) return false;
+      const question = await withSeat(scope, async (seat) => {
+        if (closing() || !await access(scope, "command")) return;
+        return questionId(seat, scope, run, agent, call, control.expectedRev);
+      });
       if (!question) return false;
       const answer = await submit(candidateOf(scope, control, { kind: "answer", run, agent, call, text, question }));
       return answer.value === true || answer.receipt.state === "pending";
     },
     async waitRecords(input: TrustedScope, request: PageRequest) {
-      const scope = scopeOf(input);
-      const { signal, ...fields } = request;
-      const query = { ...structuredClone(fields), signal };
-      if (!validScope(scope) || !await access(scope, "waits")) return emptyPage(scope, "forbidden");
-      if (signal?.aborted) return emptyPage(scope, "cancelled");
-      return withSeat(scope, async (seat) => {
-        const page = await waitPage(seat, scope, query, ports.limits(scope));
-        return await access(scope, "waits") ? page : emptyPage(scope, "forbidden");
-      });
+      const prepared = prepareWait(input, request, ports.limits(input));
+      if (!("request" in prepared)) return prepared;
+      const { scope, limits, request: { signal } } = prepared;
+      const fail = () => boundedPage(emptyPage(scope, signal?.aborted ? "cancelled" : "forbidden"), limits.bytes);
+      const context = signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+      const readable = () => awaitWithContext(access(scope, "waits"), context);
+      try {
+        if (!await readable() || signal?.aborted) return fail();
+        return await withSeat(scope, async (seat) => {
+          if (signal?.aborted || !await readable()) return fail();
+          const page = await waitPage(seat, prepared);
+          if (signal?.aborted || !await readable() || signal?.aborted) return fail();
+          return page;
+        }, signal);
+      } catch (error) {
+        if (signal?.aborted) return fail();
+        throw error;
+      }
     },
   };
 }

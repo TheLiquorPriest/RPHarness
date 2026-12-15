@@ -6,7 +6,7 @@ import type {
   OwnerScope, PlayerAsk, RunOnChange, TrustedScope,
 } from "../../contract";
 import type { HeldSeat } from "../../durable/seats";
-import type { HoldSelector } from "../../jobs/hold";
+import type { Activation, HoldSelector } from "../../jobs/hold";
 import type { ControlHead, LiveMember } from "./targets";
 import type { WaitLimits, WaitState } from "./waits";
 
@@ -19,7 +19,7 @@ export type Decision<T> =
 export type Forgot = Omit<Extract<ForgetStandingResult, { forgot: true }>, "receipt">;
 export type ForgetReason = Extract<ForgetStandingResult, { forgot: false }>["why"];
 type LocalDecision<T> = Extract<Decision<T>, { state: "effective" | "refused" }>;
-export type Action<C> = { tx: Tx; candidate: OwnerCandidate; head: ControlHead; command: C };
+export type Action<C> = { tx: Tx; current(): boolean; candidate: OwnerCandidate; head: ControlHead; command: C };
 type Apply<K extends LiveCommand["kind"]> = (action: Action<Command<K>>) =>
   Promise<Decision<NonNullable<CommandResult<Command<K>>["value"]>>>;
 
@@ -27,7 +27,13 @@ export interface ControlPorts {
   closing(): boolean;
   clock: Pick<Clock, "now">;
   owner: OwnerPort;
-  seat(scope: TrustedScope): Promise<HeldSeat>;
+  seat(scope: TrustedScope, signal?: AbortSignal): Promise<HeldSeat>;
+  /** Exact active branch and selector only. Abort before replacing an alias.
+   * Without a selector, return the current execution lifetime for live waits. */
+  activation(scope: TrustedScope, selector?: HoldSelector): Activation | undefined;
+  /** Synchronous final comparison against the authenticated grant and pinned
+   * destination. Call again after awaiting and just before the local write. */
+  current(candidate: OwnerCandidate, head: ControlHead): boolean;
   /** Verify the current authenticated scope, allowed projection and root before opening it. */
   access(scope: TrustedScope, mode: "waits" | "receipt" | "command" | "restore"): Promise<boolean>;
   limits(scope: TrustedScope): WaitLimits;
@@ -40,7 +46,7 @@ export interface ControlPorts {
   answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true>>;
   retry?: Apply<"retry">;
   /** Resolve a complete allowed selection, including defaults for a changed connection. */
-  resolveModel?(action: Action<Command<"runOn">>, prior?: RunOnChange): Promise<Required<RunOnChange> | undefined>;
+  resolveModel?(action: Omit<Action<Command<"runOn">>, "tx">, prior?: RunOnChange): Promise<Required<RunOnChange> | undefined>;
   say?: Apply<"say">;
   tell?: Apply<"tell">;
   answerJob?: Apply<"answerJob">;
@@ -61,7 +67,7 @@ export interface ControlHooks {
   /** Restore the exact selectors at run/agent admission, before the first Pi request. */
   restore(scope: TrustedScope, selectors: readonly HoldSelector[]): Promise<void>;
   /** Publish only committed records. Use the same hook on authenticated recovery. */
-  projected(scope: TrustedScope, state: WaitState): void;
+  projected(scope: TrustedScope, state: WaitState): Promise<void>;
   /** For original destination recovery. Never dispatch pending work on read. */
   pending(scope: OwnerScope, op: string): Promise<OwnerCandidate | undefined>;
 }

@@ -2,13 +2,15 @@
 // Its header holds what RPH reads (WORKFLOW_FIELDS): `when:`, when it fits, which lists it in an
 // agent's index to choose; `situations:`, which hand it to the briefing whole when one holds;
 // `phases:`, its phases in order, each a name and one line, or `{ line, skills }` where entering the
-// phase gives skills whole. Any other field is a host's (the swipe control's `modes:`): kept in
+// phase gives skills whole. §5.contracts checks an effective declaration through Pi Schema.
+// Any other field is a host's (the swipe control's `modes:`): kept in
 // `header`, never reported, never sent. The body is what an agent is sent. An agent chooses a
 // workflow and follows it; code runs no step of one. A malformed `when`, `situations` or `phases` is
 // a problem at its line, and what of it does not read is left out; a header that does not parse
 // leaves the file out.
 
-import type { FileText, JsonObject, WorkflowPhase, WorkflowView } from "../contract/index";
+import type { Check, ContractWorkflowView, FileText, JsonObject, Ref, WorkflowPhase, WorkflowView } from "../contract/index";
+import { hash, resolveHeader, type Library, type Limits, type Registry } from "../artifacts/declarations";
 import type { Problem, Replaced, Workflow, WorkflowEntry } from "./api";
 import { NAME, WORKFLOW_FIELDS } from "./api";
 import { fieldLine, isMapping, nameList, problemAt, splitHeader, WrittenItems } from "./header";
@@ -29,6 +31,9 @@ export function parseWorkflow(file: FileText, name: string, replaces: Replaced[]
   // A file with no header is a workflow with none of the three: listed nowhere and handed for nothing, loaded by name alone.
   const h = split.has ? split.header : {};
   if (h === undefined) return { problems };
+  if (Object.hasOwn(h, "contracts") && ambiguousKeys(split.lines, h.contracts)) {
+    return { problems: [...problems, problemAt(at, fieldLine(split.lines, "contracts"), "contracts.duplicate")] };
+  }
   const line = (key: (typeof WORKFLOW_FIELDS)[number]): number | undefined => fieldLine(split.lines, key);
 
   let when: string | undefined;
@@ -105,4 +110,54 @@ export function workflowView(workflow: WorkflowEntry): WorkflowView {
     phases: workflow.phases.map((p) => ({ name: p.name, line: p.line, ...(p.skills !== undefined ? { skills: [...p.skills] } : {}) })),
     header: workflow.header,
   };
+}
+
+// Bun YAML retains only the last occurrence of a mapping key. Number the keys before a
+// second parse and require a lossless projection back to the original contracts subtree.
+function ambiguousKeys(lines: string[], original: unknown): boolean {
+  const keys = new Map<string, string>();
+  const seen = new Set<object>();
+  function restore(value: unknown): unknown {
+    if (!value || typeof value !== "object") return value;
+    if (seen.has(value)) throw new Error("cycle");
+    seen.add(value);
+    if (Array.isArray(value)) return value.map(restore);
+    const fields = new Map<string, unknown>();
+    for (const [token, item] of Object.entries(value)) {
+      const key = keys.get(token);
+      if (!key || fields.has(key)) throw new Error("duplicate");
+      fields.set(key, restore(item));
+    }
+    return Object.fromEntries(fields);
+  }
+  try {
+    const marked = lines.join("\n").replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|#[^\n]*|[\w.-]+/g, (word, at, text) => {
+      if (word.startsWith("#") || !/^[ \t]*:/.test(text.slice(at + word.length))) return word;
+      const token = "key" + keys.size;
+      keys.set(token, /^["']/.test(word) ? String(Bun.YAML.parse(word)) : word);
+      return JSON.stringify(token);
+    });
+    const parsed = Bun.YAML.parse(marked);
+    if (!isMapping(parsed)) return true;
+    const matches = Object.keys(parsed).filter(k => keys.get(k) === "contracts");
+    return matches.length !== 1 || hash(restore(parsed[matches[0]!])) !== hash(original);
+  } catch {
+    return true;
+  }
+}
+
+export function workflowRef(space: string, entry: WorkflowEntry): Ref {
+  return { space, kind: "workflow", id: entry.name, rev: entry.source.hash, digest: hash(entry.source) };
+}
+
+/** §5.contracts. Call on the nearest enabled entry, including on save/import previews. */
+export function effectiveWorkflow(space: string, entry: WorkflowEntry, registry: Registry, library: Library,
+  limits: Limits, checks: Check[] = []): ContractWorkflowView {
+  const view = workflowView(entry);
+  const resolution = resolveHeader(workflowRef(space, entry), view.header.contracts, registry, library, limits);
+  const { contracts: _, ...header } = view.header;
+  if (resolution.status === "resolved" && Object.hasOwn(view.header, "contracts")) {
+    header.contracts = resolution.effective as unknown as JsonObject;
+  }
+  return { ...view, header, resolution, checks };
 }

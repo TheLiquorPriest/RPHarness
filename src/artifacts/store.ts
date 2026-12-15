@@ -3,7 +3,7 @@
 import { copyJson } from "@earendil-works/chord/json";
 import { defineDocFamily, type SessionDocFamilyToken, type Tx } from "@earendil-works/pi-durable";
 import type { ArtifactRevision, ArtifactRight, Attestation, Basis, Binding, CheckStatus, ContractsPort, Definition,
-  EffectIntent, Fence, FenceDecision, JsonValue, PartChange, Ref, Resolution, Selection, TrustedScope, WorkRef } from "../contract";
+  EffectIntent, Fence, FenceDecision, JsonValue, PartChange, Receipt, Ref, Resolution, Selection, TrustedScope, WorkRef } from "../contract";
 import type { HeldSeat } from "../durable/seats";
 import type { WorkflowEntry } from "../files/api";
 import { hash, type Library, type Limits, type Scalar } from "./declarations";
@@ -20,7 +20,7 @@ export type Stored = { revision: ArtifactRevision; definition: Definition; parts
 export type Witness = { proof: Attestation; authority: Ref; membership: string };
 export type Marks = { count: number; lock?: Witness; signatures: Witness[] };
 export type Reservation = { fence: Fence; identity: string; intent: EffectIntent; decision: FenceDecision; local: boolean;
-  confirmed: boolean; targets: Ref[]; release?: { part: Ref; order: number } };
+  confirmed: boolean; paired?: boolean; targets: Ref[]; release?: { part: Ref; order: number } };
 
 export interface WindowBridge {
   // All writes join the supplied Tx. The adapter checks real membership, version and namespace.
@@ -52,6 +52,8 @@ export interface Authority extends Library {
   // Independent checkpoint lookup comparing every intent field, action and expected binding.
   checkpoint(intent: EffectIntent, action: string): { bindingRev: string; local: boolean } | undefined;
   held(fence: Fence): boolean;
+  // Verify exact destination and revision against the writer's Tx or the peer's durable record.
+  confirmed(intent: EffectIntent, receipt: Receipt, tx?: Tx): Promise<boolean>;
   windows?: WindowBridge;
 }
 
@@ -115,6 +117,7 @@ export const selected = family<string>("selected");
 export const counters = family<number>("counter");
 export const pins = family<string | null>("pin");
 export const reservations = family<Reservation>("fence");
+export const negatives = family<string>("refusal");
 export const receipts = family<{ digest: string; reply: JsonValue }>("receipt");
 
 export class Context {
@@ -144,7 +147,7 @@ export class Context {
 }
 
 export type Existing = { tx: Tx; seat: HeldSeat["seat"]; auth: Authority; scope: TrustedScope };
-export async function access<T>(options: Options, scope: TrustedScope, mode: "read" | "write" | "recover",
+export async function access<T>(options: Options, scope: TrustedScope, mode: "read" | "write" | "recover" | "lookup",
   run: (ctx: Context) => Promise<T>, existing?: Existing): Promise<T> {
   const s = structuredClone(scope);
   requireThat(Object.hasOwn(s, "chat") && s.host && s.user && s.principal && s.path.space && s.path.branch && s.path.epoch && s.generation && s.grant, "forbidden");
@@ -154,11 +157,11 @@ export async function access<T>(options: Options, scope: TrustedScope, mode: "re
     requireThat(same(s, existing.scope), "forbidden");
     return run(new Context(options, s, existing.auth, limits, existing.seat, existing.tx));
   }
-  return options.withAuthority(s, mode, async auth => {
+  return options.withAuthority(s, mode === "lookup" ? "recover" : mode, async auth => {
     const held = await options.hold(s);
     try {
       const perform = (tx?: Tx) => run(new Context(options, s, auth, limits, held.seat, tx));
-      return mode === "read" ? await perform() : await held.seat.harness.commit(perform, held.seat.own);
+      return mode === "read" || mode === "lookup" ? await perform() : await held.seat.harness.commit(perform, held.seat.own);
     } finally {
       held.release();
     }

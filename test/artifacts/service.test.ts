@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { ContractFences, ContractHeader, EffectIntent, FenceDecision, JsonObject, Receipt, Ref, Selection, TrustedScope } from "../../src/contract";
 import { bench } from "../files/support";
 import { createArtifactService } from "../../src/artifacts/service";
-import { artifactRef, type Authority, type Options, same } from "../../src/artifacts/store";
+import { artifactRef, type Authority, type Existing, type Options, same } from "../../src/artifacts/store";
 import { definitionRef, hash } from "../../src/artifacts/declarations";
 import { workflowRef } from "../../src/files/workflows";
 import type { WorkflowEntry } from "../../src/files/api";
@@ -49,8 +49,9 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
     header: { contracts: structuredClone(header) as unknown as JsonObject }, phases: [], replaces: [] };
   const workflow = workflowRef(space, entry);
   const peer = new Map<string, FenceDecision>();
+  const denied = new Set<string>();
   let internal: ContractFences;
-  const state = { role: true, held: true, local: true, bindingRev: "", count: 2, valid: true };
+  const state = { role: true, held: true, local: true, refuse: false, lose: false, lostFinish: false, recoveryOnly: false, bindingRev: "", count: 2, valid: true };
   const auth: Authority = {
     lookup: (name, version) => name === "record" && version === 2 ? { origin: reference, definition: schema } : undefined,
     scope: n => n === "day", predicate: n => n === "count" ? "number" : undefined,
@@ -62,21 +63,45 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
     review: (rows, sel) => same(sel.comparison, ref(rows[0]?.rev ?? "none")) && (sel.state !== "empty" || same(sel.proof, ref("empty"))),
     appliesTo: () => true, basis: () => state.valid ? "current" : "stale",
     predicateValue: () => ({ value: state.count, proof: ref(String(state.count)) }),
+    async confirmed(intent, receipt, tx) {
+      if (tx && (await tx.doc(windowDoc, intent.op, null)).rev !== receipt.seq) return false;
+      return [receipt.destinationRef, ...receipt.changes, ...receipt.resultRefs].some(r => r?.id === intent.target && r.rev === "1");
+    },
     checkpoint: () => ({ bindingRev: state.bindingRev, local: state.local }), held: () => state.held,
   };
   const options: Options = {
     releaseAction: "release",
     now: () => 10, cursorKey: new Uint8Array([1, 2, 3]), limits: () => ({ chunk: 4, rows: 10, bytes: 8192, nodes: 1000, depth: 30, documentBytes: 65536, scan: 20 }),
-    hold: () => seats.hold(owner, settings), withAuthority: (_, __, run) => run(auth),
+    hold: () => seats.hold(owner, settings), withAuthority: (_, mode, run) => {
+      if (state.recoveryOnly && mode !== "recover") throw new Error("revoked");
+      return run(auth);
+    },
     port: {
       registry: async () => ({ rev: "1", actions: ["release"], roles: ["maker", "judge"], predicates: ["count"] }),
       connect(h) { internal = h; },
       async prepare(scope, intent, action) {
-        const r = await internal.prepare(scope, intent, action);
-        if (r.prepared) peer.set(intent.op, { state: "unresolved", fence: r.fence.id });
-        return r;
+        const { op, index, basis } = intent;
+        const bindingRev = state.bindingRev;
+        const id = createHash("sha256").update(JSON.stringify([scope, intent, action, bindingRev], (_, v) =>
+          v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)
+            .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : v)).digest("hex");
+        const old = peer.get(op);
+        if (old && (old.fence !== id || old.state !== "unresolved")) throw new Error("conflict");
+        if (!old && (state.refuse || denied.has(id))) {
+          denied.add(id);
+          return { prepared: false, checks: [] };
+        }
+        peer.set(op, { state: "unresolved", fence: id });
+        if (state.lose) throw new Error("timeout");
+        return { prepared: true, checks: [], fence: { id, op, index, action, basis, scope: scope.path, bindingRev,
+          grant: scope.grant, pinned: [ref("private")] } };
       },
-      async finish(_, op, __, decision) { peer.set(op, decision); return decision; },
+      async finish(_, op, __, decision) {
+        if (peer.get(op)?.fence !== decision.fence) throw new Error("conflict");
+        peer.set(op, decision);
+        if (state.lostFinish) throw new Error("timeout");
+        return decision;
+      },
       async decision(_, op) { return peer.get(op); },
     },
   };
@@ -93,6 +118,16 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
     return result.bindingRev;
   };
   return { state, auth, selection, declared, choose, entry, peer, options,
+    async writer(op: string, run: (existing: Existing) => Promise<unknown>, rollBack = false) {
+      const held = await options.hold(s);
+      try {
+        await held.seat.harness.commit(async tx => {
+          (await tx.doc(windowDoc, op, null)).rev = "1";
+          await run({ scope: s, seat: held.seat, tx, auth });
+          if (rollBack) throw new Error("rollback");
+        }, held.seat.own);
+      } finally { held.release(); }
+    },
     get internal() { return internal; },
     get service() { return service; },
     async reopen() {
@@ -258,19 +293,23 @@ test("no release before selection or a required lock, and invalidation after pre
   const receipt: Receipt & { state: "committed" } = { op: intent.op, index: 1, state: "committed", changes: [], prior: [],
     resultRefs: [partRef], seq: "1", attempt: work.attempt };
   const prepare = () => commits.preEmission(s, intent, partRef, 1);
-  expect((await prepare()).prepared).toBe(false);
+  await expect(commits.preEmission(s, { ...intent, op: "unselected" }, partRef, 1)).rejects.toThrow();
   const { revision } = ok(await a.create(s, create));
   const base = { ...create, expectedRev: revision.rev };
   await f.choose("pick", artifactRef(revision));
   f.state.count = 1;
   expect(await f.check()).toBe("satisfied");
   f.state.count = 2;
-  expect((await prepare()).prepared).toBe(false);
+  const unlocked = { ...intent, op: "unlocked" };
+  expect((await commits.preEmission(s, unlocked, partRef, 1)).prepared).toBe(false);
   const locked = ok(await a.lock(s, { ...base, op: "lock", parts: revision.parts, role: "maker" }));
+  expect((await commits.preEmission(s, unlocked, partRef, 1)).prepared).toBe(false);
   const p = await prepare();
   if (!p.prepared) throw new Error(JSON.stringify(p));
   f.state.held = false;
-  await expect(commits.accept(s, p.fence, receipt, partRef, 1)).rejects.toThrow();
+  const accept = (existing: Existing) => f.service.commits.accept(s, p.fence, receipt, partRef, 1, existing);
+  await expect(f.writer(intent.op, accept)).rejects.toThrow();
+  await expect(accept(undefined as unknown as Existing)).rejects.toThrow();
   await f.reopen();
   expect((await f.service.commits.recover(s, intent.op, 1))?.state).toBe("unresolved");
   const amend = { ...base, op: "amend", lock: locked.attestation.ref, parts: [part("red")] as [ReturnType<typeof part>], reasonRef: ref("reason") };
@@ -280,7 +319,10 @@ test("no release before selection or a required lock, and invalidation after pre
     async accepted() { throw new Error("unexpected"); },
   })).toBe("uncertain");
   f.state.held = true;
-  await f.service.commits.accept(s, p.fence, receipt, partRef, 1);
+  await expect(f.writer(intent.op, e => f.service.commits.accept(s, p.fence, receipt, partRef, 2, e))).rejects.toThrow();
+  await f.writer(intent.op, accept);
+  f.state.lostFinish = true;
+  await expect(f.service.commits.recover(s, intent.op, 1)).rejects.toThrow("timeout");
   await f.reopen();
   const placed: string[] = [];
   const sink = { accepted: async (_: unknown, __: unknown, delta: string) => { placed.push(delta); return "placed" as const; } };
@@ -350,4 +392,98 @@ test("a standalone document needs no workflow, and pagination never changes the 
   expect((await a.list(reader, { scan: 1, cursor: first.next })).unavailable).toBe("stale");
   f.service.commits.close();
   expect(await a.create(s, { ...create, artifact: "third", op: "third" })).toMatchObject({ ok: false });
+});
+
+const deferred: EffectIntent = { op: "paired", index: 3, actor: s.principal, kind: "deferred", origin: work, basis,
+  target: "note", argsDigest: hash(["blue"]) };
+const destination = { state: "committed" as const, op: deferred.op, index: deferred.index, attempt: work.attempt,
+  changes: [], resultRefs: [], prior: [], seq: "1" as const, destinationRef: ref("note") };
+
+async function paired(local: boolean) {
+  const f = await fixture(true, { ...data, uses: [] });
+  f.state.local = local;
+  f.state.bindingRev = ok(await f.service.contracts.rebind(s, "empty", null, { ...f.selection, comparison: ref("none"),
+    state: "empty", proof: ref("empty") })).bindingRev;
+  f.options.port.registry = async () => ({ rev: "1", actions: ["release", "note"], predicates: [], roles: [] });
+  return f;
+}
+
+test("an independent refusal unwinds the first pin and a delayed retry cannot acquire it", async () => {
+  const f = await paired(true);
+  const prepare = () => f.service.commits.prepare(s, deferred, "note");
+  f.state.refuse = true;
+  expect((await prepare()).prepared).toBe(false);
+  f.state.refuse = false;
+  await f.reopen();
+  expect(await f.internal.decision(s, deferred.op, 3)).toMatchObject({ state: "aborted" });
+  await expect(prepare()).rejects.toThrow();
+  expect((await f.service.commits.prepare(s, { ...deferred, op: "other" }, "note")).prepared).toBe(true);
+});
+
+test("only the coordinator can abort after a lost prepare and a rolled back effect", async () => {
+  const f = await paired(true);
+  const prepare = () => f.service.commits.prepare(s, deferred, "note");
+  f.state.lose = true;
+  await expect(prepare()).rejects.toThrow("timeout");
+  await f.reopen();
+  f.state.lose = false;
+  const result = await prepare();
+  if (!result.prepared) throw new Error("refused");
+  const { fence } = result;
+  expect(fence.pinned).not.toContainEqual(ref("private"));
+  expect(await prepare()).toEqual(result);
+  const decision = { fence: fence.id, state: "committed" as const, receipt: destination };
+  await expect(f.writer(deferred.op, e => f.service.commits.decide(s, fence, decision, e), true)).rejects.toThrow("rollback");
+  expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("unresolved");
+  f.peer.set(deferred.op, { state: "aborted", fence: fence.id, cause: "wrong" });
+  await expect(f.service.commits.recover(s, deferred.op, 3)).rejects.toThrow();
+  f.peer.set(deferred.op, { state: "unresolved", fence: fence.id });
+  f.state.recoveryOnly = true;
+  const abort = await f.service.commits.abort(s, deferred.op, 3, "rollback");
+  expect(abort).toEqual({ state: "aborted", fence: fence.id, cause: "rollback" });
+  expect(f.peer.get(deferred.op)).toEqual(abort);
+});
+
+test("existing peer pins survive stale proof, mismatched requests and invalid receipts under the same key", async () => {
+  const f = await paired(false);
+  const prepare = () => f.internal.prepare(s, deferred, "note");
+  const result = await prepare();
+  if (!result.prepared) throw new Error("refused");
+  expect(await prepare()).toEqual(result);
+  await expect(f.internal.prepare(s, { ...deferred, target: "other" }, "note")).rejects.toThrow();
+  await expect(f.internal.prepare({ ...s, generation: "other" }, deferred, "note")).rejects.toThrow();
+  f.state.valid = false;
+  await expect(prepare()).rejects.toThrow();
+  await f.reopen();
+  f.state.recoveryOnly = true;
+  const decision = { fence: result.fence.id, state: "committed" as const, receipt: destination };
+  for (const bad of [{ seq: "" }, { seq: "01" }, { seq: 2 }, { attempt: "different" }, { index: 1 },
+    { destinationRef: ref("wrong") }, { destinationRef: { ...ref("note"), rev: "2" } },
+    { destinationRef: { ...ref("note"), space: "other" } }]) {
+    f.peer.set(deferred.op, { ...decision, receipt: { ...destination, ...bad } } as FenceDecision);
+    await expect(f.service.commits.recover(s, deferred.op, 3)).rejects.toThrow();
+    expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("unresolved");
+  }
+  f.peer.set(deferred.op, decision);
+  expect(await f.internal.finish(s, deferred.op, 3, decision)).toEqual(decision);
+  expect(await f.service.commits.recover(s, deferred.op, 3)).toEqual(decision);
+  f.state.recoveryOnly = false;
+  f.state.valid = true;
+  await expect(prepare()).rejects.toThrow();
+});
+
+test("a peer refusal is durable and cannot turn positive when the missing lock arrives", async () => {
+  const f = await fixture(true);
+  const { revision } = ok(await f.service.artifacts.create(s, create));
+  await f.choose("pick", artifactRef(revision));
+  f.state.local = false;
+  const prepare = () => f.internal.prepare(s, deferred, "release");
+  expect((await prepare()).prepared).toBe(false);
+  await f.reopen();
+  ok(await f.service.artifacts.lock(s, { ...create, op: "lock", expectedRev: revision.rev, parts: revision.parts, role: "maker" }));
+  f.state.recoveryOnly = true;
+  expect((await prepare()).prepared).toBe(false);
+  f.state.recoveryOnly = false;
+  await expect(f.internal.prepare(s, { ...deferred, kind: "other" }, "release")).rejects.toThrow();
+  expect((await f.internal.prepare(s, { ...deferred, index: 4 }, "release")).prepared).toBe(true);
 });

@@ -14,10 +14,16 @@ export interface Library {
   scope(name: string): boolean;
 }
 
+export function encode(value: unknown): string {
+  return JSON.stringify(value, (_, v) => {
+    if (typeof v === "number" && !Number.isFinite(v)) throw new TypeError("invalid");
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v;
+  });
+}
+
 export function hash(value: unknown): string {
-  return createHash("sha256").update(JSON.stringify(value, (_, v) =>
-    v && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v)).digest("hex");
+  return createHash("sha256").update(encode(value)).digest("hex");
 }
 
 export function fits(value: unknown, limits: Limits): boolean {
@@ -32,7 +38,7 @@ export function fits(value: unknown, limits: Limits): boolean {
     seen.add(v);
     const ok = Array.isArray(v) ? v.length <= left && v.every(item => visit(item, depth + 1))
       : (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
-        && Object.keys(v).every(k => safe(k) && visit((v as Record<string, unknown>)[k], depth + 1));
+        && Object.entries(v).every(([k, item]) => safe(k) && (item === undefined || visit(item, depth + 1)));
     seen.delete(v);
     return ok;
   }

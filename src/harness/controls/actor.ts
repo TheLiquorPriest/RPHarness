@@ -8,6 +8,9 @@ import { generationPin, type GenerationPin } from "../../durable/retry";
 import type { Seats, HeldSeat } from "../../durable/seats";
 import type { Seat } from "../../durable/seat";
 import { plainJson } from "../../durable/said";
+import type { ChildPin } from "../../work/children";
+import type { Placement } from "../../work/team";
+import { custody } from "../stock-producer";
 import type { HoldSelector } from "../../jobs/hold";
 import type { AgentRunner } from "../../loop/runner";
 import type { RunTrace } from "../../loop/trace";
@@ -22,6 +25,13 @@ import { endedWait, putWait, type WaitState } from "./waits";
 
 export type Setup = {
   runner: AgentRunner; connection: Connection; model: AgentModel;
+  child?: ChildPin;
+  placement?: {
+    placed: Placement;
+    previous?: AgentRunner;
+    current(): boolean;
+    validate(): Promise<boolean>;
+  };
   turn?: { current(selected: ReadonlySet<AgentRunner>): boolean; stop(): void };
 };
 export interface Enrollment { add(setup: Setup): Promise<void>; end(): Promise<void> }
@@ -31,6 +41,8 @@ export interface Producer {
   borrow(): HeldSeat;
 }
 export interface Actor extends Producer {
+  child?: ChildPin;
+  completed(): boolean;
   member: LiveSelection;
   seat: Seat;
   runner: AgentRunner;
@@ -54,6 +66,8 @@ interface Options {
   models: ModelSource;
   current(): boolean;
   run<T>(producer: Producer, call: () => Promise<T>): Promise<T>;
+  parent?: Actor;
+  retire(seat: Seat, member: LiveSelection): Promise<void>;
   admit(scope: AuthorityLease["scope"], revision: string): boolean;
 }
 
@@ -78,7 +92,10 @@ const PAUSED = family("rph.live-paused");
 
 export async function enroll(o: Options): Promise<Actor> {
   const { live, trace, setup: { runner, model, connection }, seats, hooks, env, what } = o;
+  const { child, placement } = o.setup;
   const { run } = trace;
+  let sponsored = !!placement;
+  let completed = false;
   const { agent, conversation } = runner;
   const host = live.actor(run, structuredClone(agent));
   check(host);
@@ -116,6 +133,14 @@ export async function enroll(o: Options): Promise<Actor> {
       (!o.setup.turn || member.kind === "lead") &&
       (member.tag === undefined || member.tag === scope.turn) && (!agent.job || member.job === agent.job) &&
       (what !== "turn" || member.tag === scope.turn) && (what !== "job" || member.job === run));
+    if (child) check(member.kind === "helper" && child.run === run && same(child.agent, agent) &&
+      child.conversation === conversation && lease.origin.conversation === String(conversation) &&
+      child.custody === custody(lease) && same(child.scope, trace.scope));
+    if (placement) check(child?.kept && placement.current());
+    const parent = o.parent;
+    if (child?.kept) check(parent && parent.member.run === run && parent.member.agent.id === agent.parent &&
+      parent.runner.conversation === child.parent && parent.lease.root === lease.root && parent.lease.store === lease.store &&
+      parent.member.generation === member.generation && (member.ownedBy === undefined || member.ownedBy === parent.member.id));
     const keys = selectors(member);
     const pins = [...keys, undefined].map(key => {
       const binding = live.activation(scope, key);
@@ -125,7 +150,7 @@ export async function enroll(o: Options): Promise<Actor> {
     const stamp = () => digest([lease.use, lease.scope, lease.store, lease.root, lease.actor, lease.run, lease.agent, lease.basis,
       lease.origin, lease.checkpoint, lease.limits, host.member]);
     const saved = stamp();
-    const current = () => !closed && o.current() && !held?.seat.closing && lease.current() && stamp() === saved &&
+    const current = () => !closed && (!sponsored || placement?.current() === true) && o.current() && !held?.seat.closing && lease.current() && stamp() === saved &&
       pins.every(({ key, lifetime, signal }) => {
         const now = live.activation(scope, key);
         return !signal.aborted && now?.signal === signal && now.lifetime === lifetime;
@@ -137,6 +162,7 @@ export async function enroll(o: Options): Promise<Actor> {
     held = await seats.hold({ user: scope.user, chat: scope.chat, session: lease.root }, settings, "step");
     const { seat } = held;
     check(current() && seat.chat === scope.chat && !seat.readOnly && o.admit(scope, lease.use.target.rev));
+    if (child?.kept) check(parent?.seat === seat && parent.current());
     const producer: Producer = {
       lease, current,
       borrow() {
@@ -145,8 +171,9 @@ export async function enroll(o: Options): Promise<Actor> {
         return { seat, release() {}, async letGo() {}, async close() { throw new Error("control_actor"); } };
       },
     };
-    // The talk producer has already claimed its lead before restoring it.
-    const claim = member.kind === "talk" ? undefined : seats.claimRecovery(seat, conversation, current);
+    // Talk owns its lead's claim. A sponsored take-up holds one claim from
+    // placement validation through settlement, including on a new opening.
+    const claim = member.kind === "talk" || placement ? undefined : seats.claimRecovery(seat, conversation, current);
     releaseClaim = claim?.release;
     await o.run(producer, () => hooks.restore(scope, keys));
     check(current());
@@ -163,6 +190,14 @@ export async function enroll(o: Options): Promise<Actor> {
     const approved = (c: OwnerCandidate, on?: Required<RunOnChange>) => original(c) &&
       host.approved(structuredClone(c), on && { ...on }) === true && current();
     const route = routes(o.models, connection, model, approved);
+    if (placement) {
+      check(seat.workTeams && await placement.validate() && current());
+      await seat.workTeams.require(conversation, placement.placed);
+      check(current() && !seat.isTaken(conversation));
+      check(parent?.current());
+      await o.retire(seat, member);
+      check(current() && !seat.isTaken(conversation));
+    }
     detach = hooks.actor({
       seat, trace, runner, scope, current, resolve: route.resolve,
       async deferred(c, pi, on) {
@@ -183,6 +218,8 @@ export async function enroll(o: Options): Promise<Actor> {
       return pi && current() && seat.requestGate(pi)?.current() ? attempt(pi) : undefined;
     });
     check(current());
+    if (placement) check(await placement.validate() && current() && !seat.isTaken(conversation));
+    if (child?.kept) check(parent?.current());
     claim?.admit();
     // Preserve a held request's cause id across reopening and distinguish
     // another pause of the same call after release.
@@ -217,12 +254,28 @@ export async function enroll(o: Options): Promise<Actor> {
     };
     trace.watch(({ agent: who, event, at }) => {
       if (who !== agent || !current()) return;
+      if (child?.kept && event.kind === "agent_started") {
+        completed = false;
+        // A regular message can continue a kept runner between placements.
+        if (!sponsored && !releaseClaim) {
+          const next = seats.claimRecovery(seat, conversation, current);
+          releaseClaim = next.release;
+          next.admit();
+        }
+      }
+      if (child?.kept && event.kind === "agent_ended" && !runner.working) {
+        completed = event.status === "done";
+        sponsored = false;
+        releaseClaim?.();
+        releaseClaim = undefined;
+      }
       if (event.kind === "paused") wait(true, at);
       if (event.kind === "resumed" && "call" in event) wait(false, at);
       if (event.kind === "agent_ended") wait(false, at, event.status === "stopped" ? "stopped" : "ended");
     });
     return {
       ...producer, seat, member, runner, pin, attempt, routes: route, destination, turn: o.setup.turn,
+      child, completed: () => completed && runner.idle && !runner.working && !runner.asking && !seat.isTaken(conversation),
       approved: c => current() && host.approved(structuredClone(c)) === true && current(),
       matches: (other, c) => destination(other) && other.actor === lease.actor && other.scope.session === scope.session &&
         same(other.agent, agent) && same(other.origin, lease.origin) && same(other.basis, lease.basis) &&

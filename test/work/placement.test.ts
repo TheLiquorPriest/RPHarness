@@ -2,8 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { expect, onTestFinished, test } from "bun:test";
 import type { AgentRef, AssignmentChild, AssignmentMember, AuthorityLease, AuthorityLimits, AuthorityUse, Environment,
-  Ref, Start, TrustedRunScope, WorkAction, WorkRef } from "../../src/contract";
+  LiveSelection, LiveObservation, OwnerCandidate, Ref, Start, TrustedRunScope, WorkAction, WorkRef } from "../../src/contract";
 import { digest, key } from "../../src/evidence/storage";
+import { candidateOf } from "../../src/harness/controls/identity";
 import { createHarness } from "../../src/harness";
 import { talkUse } from "../../src/harness/stock-reads";
 import { machineClock } from "../../src/hosts/folder/basics";
@@ -25,8 +26,9 @@ const lead = { id: "keeper-1", definition: "keeper" };
 const run = "take";
 const args = { pieces: [{ agent: "helper", brief: "Amber", keep: true }] };
 
-type Fault = "absent" | "late" | "twice" | "mismatch" | "stale" | "rotated" | "changed" | "missing";
-async function fixture(job = false, fault?: Fault) {
+type Fault = "absent" | "late" | "twice" | "mismatch" | "stale" | "rotated" | "changed" | "missing" |
+  "writer" | "parent" | "grant" | "role" | "conversation" | "scope" | "revocation" | "withdrawal";
+async function fixture(job = false, fault?: Fault, live = false) {
   const traced = new Set<string | undefined>();
   let late: (() => void) | undefined;
   const delivered = Promise.withResolvers<void>();
@@ -38,23 +40,32 @@ async function fixture(job = false, fault?: Fault) {
   const release = gate();
   const jobEnd = Promise.withResolvers<string>();
   let reopened = false;
-  let ownerConversation: number | undefined;
+  // The synthetic job issuer pre-approves one lead on this fresh Pi database.
+  // jobPin verifies that appointment against the actual owned conversation.
+  let ownerConversation: number | undefined = job ? 10 : undefined;
   let generation: number | undefined;
   let placement: string | undefined;
   let reporter: string | undefined;
   const hold = gate();
+  const first = gate();
+  const placed = gate();
+  const repeat = gate();
+  const waiting = gate();
+  const proceed = gate();
+  const releaseAll = () => { repeat.open(); waiting.open(); proceed.open(); first.open(); placed.open(); hold.open(); };
   const stageAgent = (name: string, tools: string) => LEAD_FILE.replace("name: lead", "name: " + name)
     .replace(/tools: .+/, "tools: [" + tools + "]").replace(/reads:[\s\S]+?---/, "---");
   let close: (() => Promise<void>) | undefined;
-  onTestFinished(async () => { hold.open(); await close?.(); });
+  onTestFinished(async () => { releaseAll(); await close?.(); });
   const s = await stage({ durable: true, files: {
     ".agents/keeper.md": stageAgent("keeper", "task"), ".agents/helper.md": stageAgent("helper", "todo")
   }, answers: [
     { pieces: [{ call: "task", id: "t-1", args }] },
-    { pieces: [{ text: "Blue" }] },
+    { pieces: [...(live ? [{ hold: first }] : []), { text: "Blue" }] },
     { pieces: [{ hold }, { text: "Green" }] },
     ...(job ? [{ pieces: [{ hold }, { text: "Green" }] }] : []),
-    { pieces: [{ text: "Gold" }] },
+    { pieces: [...(live ? [{ hold: placed }] : []), { text: "Gold" }] },
+    ...(live ? [{ pieces: [{ hold: repeat }, { text: "Teal" }] }] : []),
   ] });
   let h = s.harness;
   close = () => h.close();
@@ -82,11 +93,70 @@ async function fixture(job = false, fault?: Fault) {
   let operation: string | undefined;
 
   const calls: string[] = [];
-  const issued = Promise.withResolvers<{ work: WorkRef; submission: string }>();
-  const settled = Promise.withResolvers<void>();
+  let issued = Promise.withResolvers<{ work: WorkRef; submission: string }>();
+  let settled = Promise.withResolvers<void>();
+  const activation = new AbortController();
+  const readers: Array<() => Promise<string | undefined>> = [];
+  const observed = new Set<string>();
+  let helper: Pin | undefined;
+  let selected: LiveSelection | undefined;
+  let head: LiveObservation | undefined;
+  let withdrawn = false;
+  let releases = 0;
+  const approvals = new Map<string, string>();
+  const approved = (c: OwnerCandidate) => approvals.get(c.control.op) === c.argsDigest;
+  function lease(pin: Pin): AuthorityLease {
+    let valid = true;
+    const origin = job && !pin.child && pin.agent?.id === lead.id ?
+      { ...ticket.origin, conversation: String(ownerConversation) } : pin.origin;
+    return { ...pin, origin, actor: pin.agent?.id ?? pin.scope.principal, run, basis,
+      store: "store", root: thread.session, cursorKey, limits,
+      current: () => valid, held: () => false, confirmed: () => false, release() { valid = false; } };
+  }
   const env: Environment = {
     ...s.env, clock: machineClock,
-    owner: { authorize: async () => false },
+    owner: {
+      async authorize(c, phase) {
+        if (c.control.op === "delayed" && phase === "admission") { waiting.open(); await proceed.opened; }
+        return approved(c);
+      },
+      live: live ? {
+        activation: () => ({ lifetime: "live", signal: activation.signal }),
+        head: () => head,
+        actor(actual, agent) {
+          const pin = agent.parent ? helper : ticket;
+          if (actual !== run || !pin || !same(pin.agent, agent)) return;
+          const member: LiveSelection = { id: agent.id, run, scope: thread, generation: supervisor.generation,
+            agent, kind: agent.parent ? "helper" : job ? "job" : "talk", job: agent.job, ownedBy: agent.parent };
+          const replacement = agent.parent && readers.length === 1;
+          const record = lease(pin);
+          if (replacement) {
+            if (fault === "writer") Object.assign(record, { store: "other" });
+            if (fault === "grant") Object.assign(record, { scope: { ...record.scope, grant: ref("other") } });
+            if (fault === "scope") Object.assign(record, { scope: { ...record.scope, principal: "other" } });
+            if (fault === "conversation") Object.assign(record, { origin: { ...pin.origin, conversation: "0" } });
+            if (fault === "parent") member.ownedBy = "other";
+            if (fault === "role") member.kind = job ? "job" : "talk";
+          }
+          return {
+            member, lease: { ...record,
+              current: () => record.current() && !(agent.parent && !replacement && fault === "revocation" && readers.length > 0 && calls.includes("take")),
+              release() { if (agent.parent) releases++; record.release(); }
+            }, approved,
+            observe(read) {
+              if (observed.has(agent.id)) throw Error("duplicate");
+              observed.add(agent.id);
+              if (agent.parent) {
+                if (replacement && fault === "withdrawal") withdrawn = true;
+                selected = member;
+                readers.push(read);
+              }
+              return () => { observed.delete(agent.id); };
+            }
+          };
+        }
+      } : undefined
+    },
     events: { ...s.env.events, async job(_, event) {
       if (["failed", "cancelled", "done"].includes(event.state)) jobEnd.resolve(event.state);
     } },
@@ -108,13 +178,7 @@ async function fixture(job = false, fault?: Fault) {
       },
       async acquire() {
         const pin = storage.getStore();
-        if (!pin) return;
-        let live = true;
-        const origin = job && !pin.child && pin.agent?.id === lead.id ?
-          { ...ticket.origin, conversation: String(ownerConversation) } : pin.origin;
-        return { ...pin, origin, actor: pin.agent?.id ?? pin.scope.principal, run, basis,
-          store: "store", root: thread.session, cursorKey, limits,
-          current: () => live, held: () => false, confirmed: () => false, release() { live = false; } };
+        return pin && lease(pin);
       },
       producer: {
         capture() {
@@ -168,6 +232,7 @@ async function fixture(job = false, fault?: Fault) {
             agent, scope: { ...supervisor, principal: agent.id, grant: ref(fault === "rotated" && reopened ? "other" : "child") }, child,
             origin: { assignment: "task", job: agent.job, attempt: "first", session: thread.session, run, conversation: String(facts.conversation) }
           }, () => {
+            helper = storage.getStore();
             capture();
             if (fault === "twice") { try { capture(); } catch {} }
           });
@@ -189,7 +254,7 @@ async function fixture(job = false, fault?: Fault) {
         edge: (_s, _action, callback) => callback(),
         async invocation(s) { return { node: s.principal }; },
         member: async actor => actor === lead.id ? parent :
-          actor !== child?.agent.id || !member || fault === "missing" ? undefined :
+          actor !== child?.agent.id || !member || withdrawn || fault === "missing" ? undefined :
           fault === "changed" ? { ...member, custody: ref("changed"), agent: { ...child.agent, parent: "other" } } : member,
         material: async (_, refs) => refs.map(r => ({ name: r.id, text: r.id, source: source(r) })),
         async producer(locator, callback) {
@@ -219,7 +284,7 @@ async function fixture(job = false, fault?: Fault) {
           const pin = { use, scope, checkpoint, agent: executor ? member.agent : undefined,
             origin: executor ? placed.work : event?.work ?? root };
           const result = await storage.run(pin, () => callback(scope, use)).catch(error => {
-            if (reopened && locator.input) denied.resolve();
+            if ((reopened || live) && locator.input) denied.resolve();
             throw error;
           });
           if (action === "deliver") (locator.reporting ? reported : delivered).resolve();
@@ -239,8 +304,8 @@ async function fixture(job = false, fault?: Fault) {
   const start: Start = { op: "launch", origin: root, basis, pieces: [
     { ...ceiling, slot: 0, target: "helper-1", reportTo: lead.id, briefRef, material: [] }
   ] };
-  const begin = async () => {
-    const r = await storage.run(sponsor("start", "launch"), () => h.work!.start(supervisor, start));
+  const begin = async (op = "launch") => {
+    const r = await storage.run(sponsor("start", op), () => h.work!.start(supervisor, { ...start, op }));
     if (!r.ok) throw Error(r.cause);
     const input = r.pieces.items[0].current;
     if (!input && r.pieces.items[0].state === "refused") {
@@ -271,6 +336,24 @@ async function fixture(job = false, fault?: Fault) {
     await delivered.promise;
     expect(await send()).toEqual(response);
   };
+  const another = async () => {
+    await settled.promise;
+    reporter = placement = generation = undefined;
+    issued = Promise.withResolvers();
+    settled = Promise.withResolvers();
+    return begin("next");
+  };
+  const route = (op: string, attempt: string) => {
+    if (!helper || !selected) throw Error("child");
+    const scope = { ...helper.scope, intent: ref(op) };
+    const agent = selected.agent.id;
+    const variant = { kind: "runOn", run, agent, on: { connection: "rig", model: "scripted", effort: "off" } } as const;
+    const control = { op, run, epoch: scope.path.epoch, expectedRev: "now", attempt };
+    approvals.set(op, candidateOf(scope, control, variant).argsDigest);
+    head = { run, epoch: control.epoch, generation: scope.generation, rev: control.expectedRev, target: agent, members: [selected], attempt };
+    const use: AuthorityUse = { kind: "command", action: variant.kind, target: { ...ref(agent, "now"), kind: "agent" }, op };
+    return storage.run({ ...helper, scope, use }, () => h.live.command!(scope, control, variant));
+  };
   const startJob = () => storage.run(ticket, () => h.jobs.start(thread, { agent: "keeper", brief: "Amber" }));
   const restart = async () => {
     await h.close();
@@ -278,7 +361,9 @@ async function fixture(job = false, fault?: Fault) {
     open();
     await storage.run(ticket, () => h.jobs.list({ user: USER }));
   };
-  return { s, talk, begin, steer, view, settled, calls, hold, traced, startJob, entered, restart, jobEnd,
+  return { s, talk, begin, steer, view, get settled() { return settled; }, calls, hold, traced, startJob, entered, restart, jobEnd,
+    another, repeat,
+    first, placed, readers, observed, waiting, proceed, route, releases: () => releases, busy: () => h.activity!(supervisor).state,
     denied, reported, late: () => late?.() };
 }
 
@@ -363,4 +448,96 @@ for (const fault of ["stale", "rotated"] as const) test("reopen rejects a " + fa
   f.hold.open();
   expect(await f.jobEnd.promise).toBe("done");
   expect(f.s.model.requests).toHaveLength(4);
+});
+
+for (const job of [false, true]) test("Live follows an enrolled child on " + (job ? "job reopen" : "the same Talk"), async () => {
+  const f = await fixture(job, undefined, true);
+  const done = job ? f.startJob().then(() => f.jobEnd.promise) : f.talk();
+  await Promise.race([f.s.model.received(2), done]);
+  expect(f.readers).toHaveLength(1);
+  const prior = await f.readers[0]!();
+  expect(prior).toBeDefined();
+  const delayed = !job && f.route("delayed", prior!);
+  if (delayed) await f.waiting.opened;
+  f.first.open();
+  await f.s.model.received(3);
+  const start = await f.begin();
+  if (job) {
+    await Promise.race([f.entered.promise, f.denied.promise]);
+    await f.restart();
+  }
+  await Promise.race([f.s.model.received(job ? 5 : 4), f.denied.promise]);
+  expect(f.readers).toHaveLength(2);
+  expect(await f.readers[0]!()).toBeUndefined();
+  const current = await f.readers[1]!();
+  expect(current).toBeDefined();
+  expect(current).not.toBe(prior);
+  expect(f.releases()).toBe(1);
+  expect(f.busy()).toBe("busy");
+  if (delayed) {
+    f.proceed.open();
+    expect((await delayed).receipt.state).toBe("refused");
+  }
+  expect((await f.route("stale", prior!)).receipt.state).toBe("refused");
+  expect((await f.route("live", current!)).receipt.state).toBe("pending");
+  expect(await f.readers[1]!()).toBe(current);
+  f.placed.open();
+  await f.settled.promise;
+  expect((await f.view(start.assignment)).state).toBe("completed");
+  f.hold.open();
+  await done;
+  expect(f.calls.filter(c => c === "settle")).toHaveLength(1);
+  expect(f.observed.size).toBe(0);
+  expect(f.releases()).toBe(2);
+});
+
+for (const fault of ["writer", "parent", "grant", "role", "conversation", "scope", "revocation", "withdrawal"] as const)
+  test("Live refuses a replacement with invalid custody for " + fault, async () => {
+    const f = await fixture(false, fault, true);
+    const done = f.talk();
+    await f.s.model.received(2);
+    f.first.open();
+    await f.s.model.received(3);
+    const start = await f.begin();
+    await Promise.race([f.denied.promise, f.s.model.received(4)]);
+    expect(f.s.model.requests).toHaveLength(3);
+    expect(f.calls).not.toContain("settle");
+    expect(f.readers).toHaveLength(fault === "withdrawal" ? 2 : 1);
+    expect(await f.readers[0]!()).toBeUndefined();
+    if (fault === "withdrawal") expect(await f.readers[1]!()).toBeUndefined();
+    expect((await f.view(start.assignment)).current).toEqual(start.pieces.items[0].current);
+    f.hold.open();
+    await done;
+    expect(f.observed.size).toBe(0);
+    expect(f.releases()).toBe(fault === "revocation" ? 1 : 2);
+  });
+
+test("two sponsored submissions retire only their own Live bindings", async () => {
+  const f = await fixture(false, undefined, true);
+  const done = f.talk();
+  f.first.open();
+  await f.s.model.received(3);
+  const first = await f.begin();
+  await f.s.model.received(4);
+  const prior = await f.readers[1]!();
+  expect(prior).toBeDefined();
+  expect(await f.begin()).toEqual(first);
+  expect(f.readers).toHaveLength(2);
+  expect(await f.readers[1]!()).toBe(prior);
+  f.placed.open();
+  const second = await f.another();
+  expect(second.assignment).not.toBe(first.assignment);
+  await Promise.race([f.s.model.received(5), f.denied.promise]);
+  expect(f.readers).toHaveLength(3);
+  expect(await f.readers[1]!()).toBeUndefined();
+  expect(await f.readers[2]!()).toBeDefined();
+  expect((await f.route("retired", prior!)).receipt.state).toBe("refused");
+  f.repeat.open();
+  await f.settled.promise;
+  expect((await f.view(second.assignment)).state).toBe("completed");
+  f.hold.open();
+  await done;
+  expect(f.calls.filter(c => c === "settle")).toHaveLength(2);
+  expect(f.releases()).toBe(3);
+  expect(f.observed.size).toBe(0);
 });

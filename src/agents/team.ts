@@ -344,6 +344,8 @@ interface Member {
   messages: number;
   /** A message to it waits for a place: another is answered as one to an agent at work. */
   waiting: boolean;
+  /** A sponsored placement is taking custody of this idle runner. */
+  replacing?: boolean;
   /** The agent that started it asked to keep it past the turn's reply (`keep`). */
   kept: boolean;
   /** It ends once the stretch of work under way does: the reply went out while it worked. */
@@ -2222,7 +2224,7 @@ export class Team implements TeamWork {
       loop,
       placeAt: () => placeHolder.gate?.(),
     });
-    const enrolled = runnerControls(d.trace, { runner, connection, model });
+    const enrolled = runnerControls(d.trace, { runner, connection, model, child: this.#children.get(ref.id) });
     if (enrolled) await enrolled;
     const compactAtClose =
       stand !== undefined && typeof netClose === "number" && netClose > 0
@@ -2520,7 +2522,7 @@ export class Team implements TeamWork {
       placeAt: () => placeHolder.gate?.(),
     });
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
-    const enrolled = runnerControls(d.trace, { runner, connection, model });
+    const enrolled = runnerControls(d.trace, { runner, connection, model, child: this.#children.get(ref.id) });
     if (enrolled) await enrolled;
     const laidText = await this.#laidTexts(attachments, ratio());
     return {
@@ -4150,7 +4152,8 @@ export class Team implements TeamWork {
       }
     }
     // Nothing is awaited between this and its place in line, so two messages to one agent cannot both begin.
-    if (member.runner.working || member.waiting) return answer(loaded.words("busy", fieldsOf(member.ref)), true);
+    if (member.replacing || member.runner.working || member.waiting || this.#members.get(call.agent) !== member)
+      return answer(loaded.words("busy", fieldsOf(member.ref)), true);
     if (ctx.signal.aborted) return said("");
     // A message past its definition's count after its first answer is answered, and the agent is not run.
     if (member.most !== undefined && member.messages >= member.most) return answer((await d.texts(ctx.agent.definition)).pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
@@ -4178,6 +4181,7 @@ export class Team implements TeamWork {
       await this.#saveMember(pi.api.conversationId, member, "sub", false);
       const room = this.#room(member.ref, member.ref.definition, member.limits, again.atHand ?? [], () => member.door?.ratio() ?? this.#ratioOf(member.ref), loaded);
       if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
+      if (member.replacing || this.#members.get(call.agent) !== member) return answer(loaded.words("busy", fieldsOf(member.ref)), true);
       this.#parkAway(pi.api.taskId, ctx, "agent_message");
       const key = "helper:0";
       const requestId = `message:${pi.api.taskId}:${ctx.callId}:0`;
@@ -5116,7 +5120,10 @@ export class Team implements TeamWork {
     assignment?: { placement: Placement; limits: Placement["limits"]; loops: TeamLoops; current(): boolean; validate(): Promise<boolean> }): Promise<Member | undefined> {
     const existing = this.#members.get(h.agent.id);
     if (existing !== undefined && !assignment) return existing;
-    if (assignment && (existing?.runner.working || !assignment.current())) return;
+    const available = () => this.#members.get(h.agent.id) === existing &&
+      (!existing || existing.kept && !existing.over && !existing.ending && !existing.waiting && !existing.placing &&
+        !existing.runner.working && existing.runner.idle && !existing.runner.asking);
+    if (assignment && (existing?.replacing || !available() || !assignment.current())) return;
     const d = this.#d;
     const loops = assignment?.loops ?? this.#loopsOf(cp.parent.agent);
     const resumed = await loops.resume?.(h.conversation as ConversationId, assignment?.placement);
@@ -5238,7 +5245,8 @@ export class Team implements TeamWork {
     const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
     const conv = h.conversation as ConversationId;
     const hooks = await this.#hooks(options, resumed.loop, loops, cp.parent);
-    if (assignment && (!await assignment.validate() || !assignment.current() || loops.isTaken?.(conv) || existing?.runner.working)) return;
+    const current = () => !!assignment && assignment.current() && available() && !loops.isTaken?.(conv);
+    if (assignment && (!await assignment.validate() || existing?.replacing || !current())) return;
     const runner = new AgentRunner({
       ...options,
       ...hooks,
@@ -5247,8 +5255,18 @@ export class Team implements TeamWork {
       loop: resumed.loop,
       placeAt: () => placeHolder.gate?.(),
     });
-    const enrolled = runnerControls(d.trace, { runner, connection, model });
-    if (enrolled) await enrolled;
+    if (assignment && existing) existing.replacing = true;
+    try {
+      const enrolled = runnerControls(d.trace, {
+        runner, connection, model, child: this.#children.get(ref.id),
+        placement: assignment && { placed: assignment.placement, previous: existing?.runner, validate: assignment.validate,
+          current: assignment.current },
+      });
+      if (enrolled) await enrolled;
+      if (assignment && !current()) return;
+    } finally {
+      if (assignment && existing) existing.replacing = false;
+    }
     const holds = tools.some((tool) => tool.name === "window") && agentWindow !== undefined;
     const member: Member = {
       ref,

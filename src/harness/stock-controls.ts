@@ -52,6 +52,7 @@ type Operation = {
   current(): boolean;
   held?: HeldSeat;
   stop?: Map<string, StopPin>;
+  selected?: Actor;
   original?: LiveObservation;
   route?: () => boolean;
 };
@@ -103,7 +104,7 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
     const selected = members.filter(m => m.run === v.run && m.agent.id === v.agent);
     const actor = selected.length === 1 && exact(selected[0]!);
     const ctx = calls.getStore();
-    if (!actor || !ctx || !("binding" in ctx) || ctx.held?.seat !== actor.seat ||
+    if (!actor || !ctx || !("binding" in ctx) || ctx.selected !== actor || ctx.held?.seat !== actor.seat ||
         !actor.matches(ctx.binding.lease, c)) return;
     return actor;
   };
@@ -137,6 +138,11 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
           };
           const ctx: Operation = { binding, current };
           return calls.run(ctx, () => {
+            if ("variant" in request && (request.variant.kind === "retry" || request.variant.kind === "runOn")) {
+              const { agent, run } = request.variant;
+              const selected = receive(request)?.members.filter(m => m.run === run && m.agent.id === agent);
+              if (selected?.length === 1) ctx.selected = exact(selected[0]!);
+            }
             // Pin the physical stretches before the first asynchronous owner
             // check. Even an identical member on a kept runner may be newer.
             if ("variant" in request && ["stopSession", "stopLane", "stopTurn", "stopTalk"].includes(request.variant.kind)) {
@@ -361,26 +367,21 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
     begin(trace: RunTrace, what: RunView["what"]) {
       if (!live) return;
       const enrolled = new Set<Actor>();
+      const registering = new Map<string, Promise<void>>();
       let ending = false;
       const run: Enrollment = {
         async add(setup) {
           const id = key(trace.run, setup.runner.agent.id);
-          const current = () => active() && executions.get(trace) === run;
-          if (ending || !current() || actors.has(id)) throw new Error("control_actor");
-          const actor = await enroll({ env, live, trace, setup, what, hooks, models, seats: seats(), current,
-            run: (ctx, call) => calls.run(ctx, call), admit: (scope, rev) => hub.admit(trace.run, trace.scope, scope.generation, rev) });
-          if (ending || !current() || actors.has(id)) {
-            await actor.close(false);
-            throw new Error("control_actor");
-          }
-          try { approvals?.add(actor); }
-          catch (error) { await actor.close(false); throw error; }
-          actors.set(id, actor);
-          enrolled.add(actor);
+          if (ending || registering.has(id)) throw new Error("control_actor");
+          const done = Promise.withResolvers<void>();
+          registering.set(id, done.promise);
+          try { await register(id, setup); }
+          finally { registering.delete(id); done.resolve(); }
         },
         async end() {
           ending = true;
           try {
+            await Promise.all(registering.values());
             await Promise.all([...enrolled].map(async actor => {
               try { await actor.close(!closing()); }
               catch { seats().activity?.uncertain(actor.member.scope.user); }
@@ -389,6 +390,40 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
           } finally { executions.delete(trace); }
         },
       };
+      async function register(id: string, setup: Setup) {
+        const current = () => active() && executions.get(trace) === run;
+        const prior = actors.get(id);
+        const placement = setup.placement;
+        const replaceable = () => prior && enrolled.has(prior) && actors.get(id) === prior &&
+          placement?.previous === prior.runner && placement.current() && prior.child?.kept &&
+          same(prior.child, setup.child) && prior.current() && prior.completed();
+        const parentId = setup.child?.agent.parent;
+        const parent = parentId ? actors.get(key(trace.run, parentId)) : undefined;
+        if (!live || !current() || (prior ? !replaceable() : placement?.previous) ||
+          setup.child?.kept && (!parent || !enrolled.has(parent))) throw new Error("control_actor");
+        const actor = await enroll({ env, live, trace, setup, what, hooks, models, seats: seats(), current, parent,
+          run: (ctx, call) => calls.run(ctx, call), admit: (scope, rev) => hub.admit(trace.run, trace.scope, scope.generation, rev),
+          async retire(seat, member) {
+            if (ending || !current() || actors.get(id) !== prior) throw new Error("control_actor");
+            if (!prior) return;
+            if (prior.seat !== seat || !same(prior.member, member) || !replaceable()) throw new Error("control_actor");
+            // Keep run-scoped decisions. Only the old runner's observer,
+            // gate and approval routing are retired at this boundary.
+            enrolled.delete(prior);
+            approvals?.remove(prior);
+            actors.delete(id);
+            await prior.close(false);
+          },
+        });
+        if (ending || !current() || actors.has(id)) {
+          await actor.close(false);
+          throw new Error("control_actor");
+        }
+        try { approvals?.add(actor); }
+        catch (error) { await actor.close(false); throw error; }
+        actors.set(id, actor);
+        enrolled.add(actor);
+      }
       executions.set(trace, run);
     },
   };

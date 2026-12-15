@@ -114,10 +114,23 @@ Register `right: "records.world"` and `rightStates: ["merge"]` together only on
 host tools that can enforce this restriction. Other tools requiring that right
 stay closed. Tool manifests and call arguments cannot opt in.
 
-In `run`, check `ctx.right` before making changes. For `"merge"`, validate the
-entire batch and reject it if any operation is outside the permitted merge.
-Fail closed on missing or unknown rights. Lane approvals still apply. Existing
-`"yes"`, `"no"` and whole-file rules are unchanged.
+Check `ctx.right` in both `lanes` and `run`. For `"merge"`, validate the entire
+batch before preview and again before making changes. Reject the batch if any
+operation falls outside the permitted merge. Fail closed on missing or unknown
+rights. Lane approvals still apply. Existing `"yes"`, `"no"` and whole-file
+rules are unchanged.
+
+RPH checks the current definition and host registration before preview and
+again at execution. Keep `tools.all(scope)` current. A waiting call keeps its
+original preview and lane settings only for the same caller, purpose, grant
+and effective arguments. Even a change from `"merge"` to `"yes"` requires a
+new call. If a before-tool hook changes the effective arguments, submit the
+revised operation as a new call for its own preview and authorization.
+
+RPH refuses a world write if it cannot verify the original authorization,
+including a pending approval from a version without this check. A host write
+that has begun execution cannot use that approval to run again after parking.
+Check the outcome of the original operation before authorizing another.
 
 ## A host's files on Pi's environment
 

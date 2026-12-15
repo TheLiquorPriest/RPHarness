@@ -21,9 +21,12 @@
 // for the whole (`whole: true`); a reading tool's answer may go into a window of the caller's own in
 // place of its context (`into`), the context given a line that says where it is and how large.
 import { createHash } from "node:crypto";
-import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, JsonObject, JsonValue, LanePermission, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
+import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, HostTool, JsonObject, JsonValue, LanePermission, Log, Places, RunAs, RunScope, SwitchesPort, ToolContent, ToolsPort, Writer } from "../contract";
+import { key } from "../evidence/storage";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
+import { loadGuidance } from "../files/guidance";
+import { rightState } from "../files/rights";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { AnswerSize, Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
@@ -31,6 +34,7 @@ import { contentTokens, scaledTokens, tokensOf } from "../model/tokens";
 import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
+import { toolState } from "../tools/search/reach";
 import { answer, type Words } from "../tools/kit";
 import { allowReaderPath, keptReaches, pictureEnding } from "../tools/files";
 import type { SharedWindows, WindowAnswer, WindowLife } from "../windows/api";
@@ -138,6 +142,35 @@ export interface GateDeps {
   shared?: SharedWindows;
   /** Resolves a tool's declared `right` (`permissions.yml` key) for the calling agent (`4.01-definitions.md`, section 5): returns its state string when open, or `undefined` when closed. */
   resolveRight?(tool: HeldTool): Promise<string | undefined>;
+  /** Trusted scenario and live host registrations, independent of the session's cached declaration. */
+  runAs?(): RunAs | undefined;
+  hostTools?: ToolsPort;
+}
+
+// Keep the digest beside Pi's lane/answer memos. The seat still needs the original
+// lane array to take down outstanding questions.
+const WRITE_BINDING = "rph.writeBinding";
+
+function registration(tool: HostTool | HeldTool): string {
+  // Compare the host schema before session wording or harness arguments.
+  const parameters = "general" in tool && tool.general ? tool.general.parameters : tool.parameters;
+  return key(tool.name, tool.family, tool.tier, tool.right, tool.rightStates, tool.lane, !!tool.lanes,
+    tool.switchable, tool.admission, tool.reading, tool.replay, parameters);
+}
+
+// A watch may still be reporting an edit. Give each check a distinct view so neither
+// a cached definition nor an earlier in-flight tree read supplies the grant.
+function currentFiles(files: FilesPort): FilesPort {
+  return {
+    layers: files.layers.bind(files),
+    places: files.places.bind(files),
+    read: files.read.bind(files),
+    readBytes: files.readBytes.bind(files),
+    find: files.find.bind(files),
+    write: files.write.bind(files),
+    moved: files.moved?.bind(files),
+    carried: files.carried?.bind(files),
+  };
 }
 
 /** Where a call asked its answer to go (`into`): a window of the caller's own, a part of it, and the life of a window it makes. */
@@ -184,6 +217,31 @@ export class TurnGate implements ToolGate {
     this.#failing = deps.failing ?? new FailingWrites(deps.log);
   }
 
+  /** Bind the exact scenario and write to the live grant, including an unrestricted grant
+   * on a tool that can also write under a restricted one. Never upgrade a waiting call. */
+  async #writeBinding(tool: HeldTool, call: GateCall, right: string): Promise<string | undefined> {
+    const d = this.#d;
+    if (!d.runAs || !d.hostTools || !tool.right) return;
+    const scenario = d.runAs();
+    if (!scenario) return;
+    const stamp = key(scenario);
+    const [definition, tools] = await Promise.all([
+      loadGuidance(currentFiles(d.files), d.scope).definition(d.agent.definition, scenario),
+      d.hostTools.all(d.scope),
+    ]);
+    const current = tools.filter((t) => t.name === tool.name);
+    const registered = registration(tool);
+    if (!definition || current.length !== 1 || registration(current[0]!) !== registered) return;
+    if (definition.toolStates && toolState(definition.toolStates, tool) === "off") return;
+    if (rightState(definition, tool.right, { tool, played: d.agent.plays !== undefined }) !== right) return;
+    if (stamp !== key(d.runAs()) || key(call.agent) !== key(d.agent)) return;
+    // A resumed lead gets a new run and handle. The same Pi conversation/task,
+    // scoped session key and definition identify it across a restart.
+    const task = call.pass?.question(QUESTION);
+    const caller = task && d.agent.key && d.agent.parent === undefined ? { ...d.agent, id: undefined } : [d.trace.run, d.agent];
+    return key(d.scope, caller, task, stamp, call.callId, registered, !!d.approvals, right, call.args);
+  }
+
   async before(call: GateCall, signal: AbortSignal): Promise<GateBefore> {
     const d = this.#d;
     const tool = d.tools.get(call.tool);
@@ -205,12 +263,33 @@ export class TurnGate implements ToolGate {
         return { refuse: answer(d.words("not_switched_on", { tool: call.tool, name: thing.name, kind: thing.kind, ...(state === "waiting" ? { waiting: true } : {}) }), true), refused: { by: "switch", thing, state }, remind: [], ...(would !== undefined ? { permission: would } : {}) };
       }
     }
+    let recheck: GateBefore["recheck"];
+    const prior = await call.pass?.kept<string>(WRITE_BINDING);
+    if (prior !== undefined || (tool?.from === "host" && tool.tier === "write" && tool.right === "records.world")) {
+      const closed = (): GateBefore => ({ refuse: answer(d.words("not_held", { tool: call.tool }), true), refused: { by: "right", right: "records.world" }, remind: [] });
+      if (tool?.from !== "host" || tool.tier !== "write" || tool.right !== "records.world" || !call.pass || right === undefined) return closed();
+      const binding = await this.#writeBinding(tool, call, right).catch(() => undefined);
+      if (!binding || (prior !== undefined && prior !== binding)) return closed();
+      if (prior === undefined) {
+        // Older previews and questions have no proof of their original grant.
+        if (await call.pass.kept(LANES) !== undefined || await call.pass.kept(`${ASKED}:${QUESTION}`) !== undefined) return closed();
+        await call.pass.keep(WRITE_BINDING, binding);
+      }
+      recheck = async (args, ctx) => {
+        if (ctx.right !== right || ctx.run !== d.trace.run || key(ctx.scope) !== key(d.scope)) return false;
+        // A provider call id alone does not identify a Pi task or its nested calls.
+        if (!ctx.pi || await ctx.pi.api.memo<string>(WRITE_BINDING, ctx.pi.context) !== binding) return false;
+        if (thing && await d.switches?.state(d.scope.user, thing) !== "on") return false;
+        if (await d.resolveRight?.(tool) !== right) return false;
+        return await this.#writeBinding(tool, { ...call, agent: ctx.agent, callId: ctx.callId, args }, right) === binding;
+      };
+    }
     let permission: CallPermission | undefined;
     let permissions: CallPermission[] | undefined;
     const lanes = tool?.tier === "write" ? tool.lanes : undefined;
     if (lanes !== undefined) {
       // A tool that gives its lanes: each lane's setting, and his word on each set to Confirm, for the tool to act on; nothing refuses the call.
-      const given = await this.#lanesOf(call, lanes, signal);
+      const given = await this.#lanesOf(call, lanes, signal, right);
       const waits: string[] = [];
       permissions = [];
       for (const one of given) {
@@ -250,7 +329,7 @@ export class TurnGate implements ToolGate {
       if (hooked.added.length > 0) this.#added.set(call.callId, hooked.added);
     }
     const fired = await d.rules.toolCall(d.agent, { id: call.callId, tool: call.tool, args });
-    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(permissions !== undefined ? { permissions } : {}), ...(args !== call.args ? { args } : {}), ...(right !== undefined ? { right } : {}) };
+    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(permissions !== undefined ? { permissions } : {}), ...(args !== call.args ? { args } : {}), ...(right !== undefined ? { right } : {}), ...(recheck ? { recheck } : {}) };
   }
 
   /**
@@ -271,11 +350,11 @@ export class TurnGate implements ToolGate {
    * earlier pass's answer stands, so the question asked is the question answered even where what
    * the host keeps changed meanwhile.
    */
-  async #lanesOf(call: GateCall, lanes: NonNullable<HeldTool["lanes"]>, signal: AbortSignal): Promise<readonly CallLane[]> {
+  async #lanesOf(call: GateCall, lanes: NonNullable<HeldTool["lanes"]>, signal: AbortSignal, right?: string): Promise<readonly CallLane[]> {
     const kept = await call.pass?.kept<JsonValue>(LANES);
     if (Array.isArray(kept)) return kept.flatMap((one) => (typeof one === "object" && one !== null && !Array.isArray(one) && typeof one["lane"] === "string" ? [{ lane: one["lane"], args: one["args"] ?? null }] : []));
     const d = this.#d;
-    const given = await lanes(call.args, { scope: d.scope, agent: d.agent, run: d.trace.run, callId: call.callId, signal, onUpdate: () => undefined });
+    const given = await lanes(call.args, { scope: d.scope, agent: d.agent, run: d.trace.run, callId: call.callId, signal, onUpdate: () => undefined, ...(right !== undefined ? { right } : {}) });
     // A lane named twice is the tool's fault, as lanes that throw are: one question per lane, and one outcome.
     const twice = given.find((one, at) => given.findIndex((other) => other.lane === one.lane) !== at);
     if (twice !== undefined) throw new Error(`Tool ${call.tool} gave the lane ${twice.lane} twice for one call.`);

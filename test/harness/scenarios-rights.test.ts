@@ -399,6 +399,7 @@ describe("RPH 4.49 scenarios and rights", () => {
 
   test("records.world merge requires a matching registered host tool and preserves purpose overrides", async () => {
     const ran: (string | undefined)[] = [];
+    const previews: (string | undefined)[] = [];
     const s = await stage({
       files: {
         ".agents/warden/agent.yml": 'description: "Multi-scenario warden."\n',
@@ -424,6 +425,10 @@ describe("RPH 4.49 scenarios and rights", () => {
           right: "records.world",
           rightStates: ["merge"],
           description: "Apply world patch.",
+          lanes: async (args, ctx) => {
+            previews.push(ctx.right);
+            return [{ lane: "ledger", args }];
+          },
           run: async (_args, ctx) => {
             ran.push(ctx.right);
             return said("");
@@ -468,6 +473,7 @@ describe("RPH 4.49 scenarios and rights", () => {
       }
       expect(toolCalls(s, "tool_use").find((c) => c.callId === "closed")?.isError).toBe(true);
       expect(ran).toEqual(["merge", "yes"]);
+      expect(previews).toEqual(ran);
     } finally {
       await s.close();
     }
@@ -475,7 +481,7 @@ describe("RPH 4.49 scenarios and rights", () => {
 
   test("the gate preserves merge for direct, found and script calls and checks a reopened declaration before lanes", async () => {
     const ran: [string, string | undefined][] = [];
-    const previews: string[] = [];
+    const previews: [string, string | undefined][] = [];
     const states = ["merge"];
     const record = (name: string, rightStates?: readonly string[]): HostToolFixture => ({
       tier: "write",
@@ -483,8 +489,8 @@ describe("RPH 4.49 scenarios and rights", () => {
       description: "Apply world patch.",
       right: "records.world",
       rightStates,
-      lanes: async () => {
-        previews.push(name);
+      lanes: async (_args, ctx) => {
+        previews.push([name, ctx.right]);
         return [{ lane: "ledger", args: {} }];
       },
       run: async (_args, ctx) => {
@@ -540,7 +546,7 @@ describe("RPH 4.49 scenarios and rights", () => {
       states.length = 0;
       expect((await s.turn(request("t2", { lead: "warden" }))).outcome.status).toBe("released");
       expect(s.model.requests.at(-1)!.tools.map((tool) => tool.name)).toContain("ledger_join");
-      expect(previews).toEqual(["join", "found", "join"]);
+      expect(previews).toEqual(ran);
       expect(ran).toHaveLength(3);
       for (const callId of ["revoked", "revoked-found"]) {
         expect(s.trace.of("tool_ended").find((r) => r.event.callId === callId)?.event.refused).toEqual({ by: "right", right: "records.world" });

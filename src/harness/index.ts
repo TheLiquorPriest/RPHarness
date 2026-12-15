@@ -578,7 +578,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const producers = paired ? stockProducer(env, () => closing, mounted?.destination) : undefined;
+  const producers = paired ? stockProducer(env, () => closing, (binding, seat) => ({
+    ...(mounted?.destination?.(binding, seat) ?? { confirms: () => false }),
+    pendingSpeech: speech?.destination(binding, seat),
+  })) : undefined;
   const evidence = producers && storageReads ? createStockEvidence({
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,

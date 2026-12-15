@@ -1,12 +1,18 @@
 // Independent owner observations over the public factory and real Pi writer.
+import { join } from "node:path";
+import { LEAD_FILE } from "../lead-file";
+import type { SpeechProducer } from "../../src/harness/stock-speech";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type {
   ApprovalAsk, ApprovalSettled, ApprovalTarget, AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
   OwnerScope, PageRequest, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
-import type { Seat } from "../../src/durable/seat";
+import { PLAYER_SIGNAL } from "../../src/agents/say";
+import { Team } from "../../src/agents/team";
+import { EvidenceTransaction } from "../../src/evidence/transaction";
+import { Seat } from "../../src/durable/seat";
 import { JOBS } from "../../src/durable/jobs";
 import type { UsageBook } from "../../src/harness/usage";
 import { TraceRecorder } from "../../src/durable/trace";
@@ -29,12 +35,14 @@ import { request, said, stage } from "./support";
 const invalid = async (): Promise<never> => { throw new Error("unexpected"); };
 const reply: Answer = { pieces: [{ text: "<reply>7</reply>" }] };
 
-async function mounted(answers: Answer[], enabled = true, confirm = false, files?: Record<string, string>) {
+async function mounted(answers: Answer[], enabled = true, confirm = false, files?: Record<string, string>, speech = false) {
   const questions: ApprovalAsk[] = [];
   const settlements: ApprovalSettled[] = [];
   const writes: string[] = [];
   const approvedCalls: string[] = [];
-  const s = await stage({ answers: [], durable: true, files, ...(confirm && {
+  const s = await stage({ answers: [], durable: true, files,
+    ...(speech && { shipped: { ".agents/lead.md": LEAD_FILE.replace("tools: [", 'speaks: ["@player"]\ntools: [say, ') } }),
+    ...(confirm && {
     files: { ".agents/lead/tools.yml": 'tools:\n  ledger_open: "held"\n' },
     tools: { ledger_open: { tier: "write", lane: "engine", description: "ledger_open",
       run: async () => { writes.push("7"); return said("7"); } } },
@@ -58,6 +66,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
     account: user, unavailable: false, allowed: true, commandActor: undefined as string | undefined, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
     observed: undefined as LiveObservation | undefined, read: undefined as (() => Promise<string | undefined>) | undefined,
     member: undefined as LiveSelection | undefined, use: undefined as AuthorityUse | undefined, lost: false,
+    expires: undefined as number | undefined, revoked: false, incarnation: "first", confirmed: true, confirmations: 0,
     before: undefined as (() => Promise<void>) | undefined,
     verify: undefined as (() => boolean) | undefined,
   };
@@ -68,6 +77,34 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   // from the producer's held seat before issuing either side of a command.
   let writer: Seat | undefined;
   let conversation = "10";
+  const opened = Promise.withResolvers<Seat>();
+  const reopened = Promise.withResolvers<Seat>();
+  if (speech) {
+    const open = Seat.open.bind(Seat);
+    let firstOpen = true;
+    const observer = spyOn(Seat, "open").mockImplementation(options => open({ ...options, onAgentConversation(info) {
+      if (info.scope.session === session) conversation = String(info.conversation);
+      options.onAgentConversation?.(info);
+    } }).then(seat => {
+      (firstOpen ? opened : reopened).resolve(seat);
+      firstOpen = false;
+      return seat;
+    }));
+    onTestFinished(() => observer.mockRestore());
+  }
+  const destination = { ...ref, kind: "player", id: "asked" };
+  const admitted = new Set<string>();
+  const basis = { scope: scope.path, sources: [], contracts: [], reads: [] };
+  const speaker: SpeechProducer = {
+    select({ run, agent, call, op }) {
+      const member = state.member;
+      if (!member || member.run !== run || member.agent.id !== agent || call !== "question" || !admitted.has(op)) return;
+      return { scope, member, scan: 50, what: "job", root: session, store: "book", checkpoint: "cut",
+        work: { assignment: "task", attempt: scope.path.attempt!, session, job: member.job, conversation, run },
+        basis, record: ref, destination, expires: state.expires, current: () => member === state.member && !state.lost,
+        approve: material => !state.revoked && material.target === "@player" && material.content === digest("Q") && !material.attachments.length };
+    },
+  };
   const lease = (use: AuthorityUse, producer = false): AuthorityLease => {
     const at = state.active;
     const generation = state.generation;
@@ -77,15 +114,20 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
     return {
       scope: use.kind === "command" ? owner(use.op) : scope,
       root: session, store: "book", actor: (!producer && state.commandActor) || member?.agent.id || lead.id, checkpoint: "cut", agent: member?.agent, run: member?.run,
-      origin: { assignment: "work", attempt: "assignment", run: member?.run ?? lead.job, session,
+      origin: { assignment: speech ? "task" : "work", attempt: "assignment", run: member?.run ?? lead.job, session,
         job: member?.agent.job ?? (!member && use.kind === "command" && use.action === "cancelJob" ? lead.job : undefined),
-        conversation: !member || member.agent.job ? conversation : "2" }, basis: { scope: scope.path, sources: [], contracts: [], reads: [] }, use,
+        conversation: !member || member.agent.job ? conversation : "2" }, basis, use,
       cursorKey: new Uint8Array(32).fill(8),
-      limits: { rows: 10, bytes: 8192, scan: 50, preview: 10, chunk: 64, nodes: 64, depth: 5, documentBytes: 8192,
+      limits: { rows: 10, bytes: speech ? 65536 : 8192, scan: 50, preview: 10, chunk: 64, nodes: 64, depth: 5, documentBytes: 8192,
         pieces: 10, observers: 10, graph: 5, inputBytes: 8192, minCheckMs: 1, maxCheckMs: 10, retryMs: 5 },
       current: () => !released && !at.signal.aborted && generation === state.generation && (producer || state.allowed),
       release() { expect(released).toBe(false); released = true; state.leases--; },
-      held: () => false, confirmed: () => false,
+      held: () => false,
+      confirmed(intent, receipt) {
+        state.confirmations++;
+        return speech && state.confirmed && admitted.has(intent.op) && receipt.op === intent.op &&
+          receipt.state === "committed" && digest(receipt.destinationRef) === digest(destination);
+      },
     };
   };
   const owner = (op: string): OwnerScope & TrustedRunScope => ({ ...scope, intent: { ...ref, kind: "intent", id: op } });
@@ -98,11 +140,16 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
         at.principal !== scope.principal || digest(at.grant) !== digest(ref) ? "forbidden" :
         at.generation !== state.generation ? "stale" : state.unavailable ? "unavailable" : "ready",
       producer: {
+        ...(speech && { speech: speaker }),
         capture: () => run => producing.run(record, run),
         record: () => producing.getStore() ? { session, role: state.member?.kind === "stretch" ? "stretch" : "job", parts: [], withdrawn: [] } : undefined,
         async authorize(call) {
           if (!producing.getStore()) return;
-          if (call.name === "todo") return { approvals: [], units: [] };
+          if (call.name === "todo" && (!speech || call.from === "rph")) return { approvals: [], units: [] };
+          if (speech && call.name === "say" && call.from === "rph") {
+            admitted.add(call.op);
+            return { approvals: [], units: [{ kind: "say", action: "say", target: destination, resolved: call.args }] };
+          }
           const target = questions[0]?.target;
           if (target && call.name === "ledger_open" && call.permission?.answer?.go === true && digest(call.args) === target.argsDigest) {
             approvedCalls.push(target.id);
@@ -140,7 +187,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
             expect(run).toBe(lead.job);
           }
           const member: LiveSelection = { id: "lead", run, agent, kind: agent.job ? "job" : "stretch",
-            ...(agent.job && { job: agent.job }), scope: { user, chat, session }, generation: scope.generation, incarnation: "first" };
+            ...(agent.job && { job: agent.job }), scope: { user, chat, session }, generation: scope.generation, incarnation: state.incarnation };
           state.member = member;
           return {
             member, lease: lease({ kind: "evidence", action: "record", target: ref }, true),
@@ -198,19 +245,19 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
     await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "cancelled", "interrupted"].includes(r.event.job.state));
     return h.jobs!.get(user, job.id);
   }
-  function press(op: string, variant: LiveCommand, attempt = scope.path.attempt) {
+  function press(op: string, variant: LiveCommand, attempt = scope.path.attempt, rev = ref.rev, other = h) {
     const member = state.member!;
     const kind = variant.kind === "answer" ? "player" : "agent" in variant ? "agent" : "turn" in variant ? "turn" : "target" in variant ? "job" : "key" in variant ? "session" : "run";
     const id = variant.kind === "answer" ? variant.question : "agent" in variant ? variant.agent : "turn" in variant ? variant.turn! : "key" in variant ? variant.key : member.run;
-    const control: Control = { op, run: member.run, epoch: scope.path.epoch, expectedRev: ref.rev, sessionIncarnation: member.incarnation,
+    const control: Control = { op, run: member.run, epoch: scope.path.epoch, expectedRev: rev, sessionIncarnation: member.incarnation,
       ...(attempt && { attempt }) };
     approvals.set(op, candidateOf(owner(op), control, variant).argsDigest);
-    const use: AuthorityUse = { kind: "command", action: variant.kind, op, target: { ...ref, kind, id } };
+    const use: AuthorityUse = { kind: "command", action: variant.kind, op, target: { ...ref, kind, id, rev } };
     state.use = use;
-    state.observed = { run: member.run, turn, epoch: scope.path.epoch, rev: ref.rev, generation: scope.generation,
+    state.observed = { run: member.run, turn, epoch: scope.path.epoch, rev, generation: scope.generation,
       sessionIncarnation: member.incarnation, members: [member], target: id, ...(attempt && { attempt }) };
     return {
-      send: () => h.live.command!(owner(op), control, variant),
+      send: () => other.live.command!(owner(op), control, variant),
       read: (other = h) => { state.use = use; return other.live.receipt!(owner(op), op); },
       control, owner: owner(op),
     };
@@ -240,13 +287,13 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
       attempt: scope.path.attempt, target: id, approval: target };
     return () => h.approvals.decide!(owner(op), control, target, answer);
   }
-  function waits(signal?: AbortSignal) {
+  function waits(signal?: AbortSignal, other = h) {
     const { branch } = scope.path;
     state.use = { kind: "summary", target: { ...ref, kind: "waits", id: branch, rev: scope.generation,
       digest: digest(["waits", branch, scope.generation, null, null]) } };
-    return h.live.waitRecords!(scope, { signal });
+    return other.live.waitRecords!(scope, { signal });
   }
-  return { s, h, env, state, owner, start, launch, observedSeat, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, waits, envTrace, first, second, scope };
+  return { s, h, env, state, owner, start, launch, observedSeat, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, opened, reopened, destination, waits, envTrace, first, second, scope };
 }
 
 // Drain the factory's existing trace queue deterministically without a public
@@ -1131,4 +1178,208 @@ test("a replacement activation cannot claim the previous queue entry", async () 
     expect((await send()).receipt.state).toBe("refused");
     expect((await h.jobs!.get(scope.user, view.id))?.state).toBe("queued");
   } finally { await h.close(); }
+});
+
+test("the stock job speaker commits the approved player delivery on the enrolled seat", async () => {
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q" } }] }, reply], true, false, undefined, true);
+  try {
+    const job = await x.start();
+    expect(x.s.trace.of("spoke").map(t => t.event)).toEqual([{ kind: "spoke", callId: "question", text: "Q",
+      to: "@player", urgent: false, wake: false, wait: false }]);
+    expect(x.s.trace.of("tool_ended")).toMatchObject([{ event: { clean: true } }]);
+    expect(job?.state).toBe("done");
+  } finally { await x.h.close(); }
+});
+
+for (const kind of ["player", "window-effect", "artifact-effect"]) test(`a say cannot commit a substituted ${kind} proof`, async () => {
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q" } }] }, reply], true, false, undefined, true);
+  x.destination.kind = kind;
+  const finish = EvidenceTransaction.prototype.finish;
+  const substitute = spyOn(EvidenceTransaction.prototype, "finish").mockImplementation(async function (this: EvidenceTransaction, intent, seq, outcome) {
+    // The host recognizes this operation and destination. Only the original
+    // writer can confirm the entire proposed receipt while it is being made.
+    if (kind === "player") outcome.prior.push(x.destination);
+    return finish.call(this, intent, seq, outcome);
+  });
+  try {
+    await x.start();
+    expect(substitute).toHaveBeenCalledTimes(1);
+    expect(x.state.confirmations).toBe(0);
+    expect(x.s.trace.of("spoke")).toHaveLength(0);
+    expect(x.s.trace.of("tool_ended")).toMatchObject([{ event: { clean: false } }]);
+    expect((await x.waits()).items).toHaveLength(0);
+  } finally { substitute.mockRestore(); await x.h.close(); }
+});
+
+test("losing the speaker after finish rolls back its receipt and question", async () => {
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q", wait: true } }] }, reply], true, false, undefined, true);
+  const finish = EvidenceTransaction.prototype.finish;
+  const revoke = spyOn(EvidenceTransaction.prototype, "finish").mockImplementation(async function (this: EvidenceTransaction, ...args) {
+    const receipt = await finish.apply(this, args);
+    x.state.lost = true;
+    return receipt;
+  });
+  const reads = spyOn(EvidenceTransaction.prototype, "recoveryReceipt");
+  try {
+    await x.start();
+    expect(x.state.lost).toBe(true);
+    x.state.lost = false;
+    expect((await x.waits()).items).toHaveLength(0);
+    expect(x.s.trace.of("spoke")).toHaveLength(0);
+    const receipts = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<EvidenceTransaction["recoveryReceipt"]>));
+    expect(receipts.length).toBeGreaterThan(1);
+    expect(receipts.every(r => r.state === "pending")).toBe(true);
+  } finally { revoke.mockRestore(); reads.mockRestore(); await x.h.close(); }
+});
+
+for (const disposition of ["live", "reopen", "cancel", "lost-reply", "opening", "repark", "revoked", "changed-right",
+  "stale-actor", "unconfirmed", "wrong-signal", "unbacked", "expiry"] as const)
+test(`the stock job speaker settles the original player question on ${disposition}`, async () => {
+  const follow: Answer[] = disposition === "repark" ? [{ pieces: [{ call: "todo", id: "other", args: { items: [] } }] }] : [];
+  const x = await mounted([{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q", wait: true } }] }, ...follow, reply], true, false, undefined, true);
+  const { h, s, state, scope } = x;
+  let reopened: typeof h | undefined;
+  if (disposition === "expiry") state.expires = s.clock.now() + 500;
+  const opening = Promise.withResolvers<import("@earendil-works/pi-durable").TaskId>();
+  const interrupted = disposition === "opening" || disposition === "repark";
+  const finish = spyOn(EvidenceTransaction.prototype, "finish");
+  const replay = spyOn(EvidenceTransaction.prototype, "replayReceipt");
+  onTestFinished(() => { finish.mockRestore(); replay.mockRestore(); });
+  if (interrupted) {
+    const player = Team.prototype.player;
+    const cut = spyOn(Team.prototype, "player").mockImplementation(async function (this: Team, ctx) {
+      const caller = await player.call(this, ctx);
+      if (!caller) return;
+      cut.mockRestore();
+      const project = caller.projected;
+      caller.projected = async task => {
+        await project?.(task);
+        opening.resolve(task);
+        if (!ctx.signal.aborted) await new Promise<void>(resolve => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
+      };
+      return caller;
+    });
+    onTestFinished(() => cut.mockRestore());
+  }
+  try {
+    const done = x.start();
+    await Promise.race([s.trace.seen(r => r.event.kind === "spoke"), done.then(job => { throw Error(JSON.stringify(job)); })]);
+    const seat = await x.opened.promise;
+    const [wait] = (await x.waits()).items;
+    expect(wait).toMatchObject({ reason: { on: "player", call: "question" }, work: { assignment: "task" } });
+    const asleep = Promise.withResolvers<import("@earendil-works/pi-durable").TaskId>();
+    const parked = (graph: import("@earendil-works/pi-durable").TaskGraph) => {
+      const task = Object.values(graph.tasks).find(t => t.kind === "pi.tool" &&
+        t.state.status === "sleeping" && t.state.signals?.some(signal => signal.key === wait!.id));
+      if (task) asleep.resolve(task.id);
+    };
+    async function sleeping(seat: Seat) {
+      const observe = await seat.harness.observeTaskGraph({
+        advance(value) { if (value.kind === "value") parked(value.value); },
+        end() {},
+      }, seat.own);
+      parked(observe.value);
+      try { return await Promise.race([asleep.promise, done.then(() => { throw Error("ended"); })]); }
+      finally { observe.detach(); }
+    }
+    const task = interrupted ? await opening.promise : await sleeping(seat);
+    expect(state.confirmations).toBe(0);
+    if (interrupted) {
+      const current = await seat.harness.commit(tx => tx.task(task), seat.own);
+      expect(current?.state.checkpoint).toMatchObject({ phase: "execute" });
+      expect(current?.state.checkpoint).not.toHaveProperty("checkpoint");
+    }
+    const { agent, run } = state.member!;
+    const command = { kind: "answer", run, agent: agent.id, call: "question", question: wait!.id, text: "" } as const;
+    if (disposition === "expiry" || disposition === "wrong-signal" || disposition === "unbacked") {
+      if (disposition === "expiry") s.clock.advance(500);
+      else await seat.harness.signal(task, PLAYER_SIGNAL, wait!.id, {
+        id: wait!.id, rev: disposition === "unbacked" ? wait!.rev : "wrong",
+      }, seat.own);
+      await done;
+      expect(x.envTrace.filter(r => r.event.kind === "player_answered")).toHaveLength(0);
+      expect((await x.waits()).items[0]?.ended).toBeDefined();
+      expect((await x.press("stale", command, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("refused");
+      expect(s.trace.of("spoke")).toHaveLength(1);
+      return;
+    }
+    if (disposition === "live") {
+      await seat.harness.signal(task, PLAYER_SIGNAL, "other", { id: wait!.id, rev: wait!.rev }, seat.own);
+      expect((await seat.harness.commit(tx => tx.task(task), seat.own))?.state.status).toBe("sleeping");
+      expect((await x.press("yes", { ...command, text: "result" }, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("effective");
+      await done;
+      expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))
+        .toEqual([{ kind: "player_answered", call: "question", text: "result" }]);
+      expect(s.trace.of("tool_ended")).toMatchObject([{ event: { clean: true } }]);
+      return;
+    }
+    if (disposition === "cancel") {
+      const job = await h.jobs!.get(scope.user, run);
+      const cancel = x.jobPress("cancel", { kind: "cancelJob", target: job!.target! });
+      expect(await cancel()).toMatchObject({ receipt: { state: "effective" }, value: { state: "cancelled" } });
+      await done;
+      expect((await x.waits()).items[0]?.ended).toBeDefined();
+      expect((await x.press("late", command, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("refused");
+      return;
+    }
+    await h.close();
+    reopened = x.open();
+    if (disposition === "repark") {
+      expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("running");
+      expect(await sleeping(await x.reopened.promise)).toBe(task);
+      expect(s.trace.of("spoke")).toHaveLength(1);
+    }
+    const press = (op: string) => x.press(op, command, scope.path.attempt, wait!.rev, reopened);
+    state.lost = true;
+    expect((await press("lost").send()).receipt.state).toBe("refused");
+    state.lost = false;
+    const replaced = press("replaced");
+    state.observed!.members = [{ ...state.member!, incarnation: "second" }];
+    expect((await replaced.send()).receipt.state).toBe("refused");
+    expect((await x.press("stale", command, scope.path.attempt, "old", reopened).send()).receipt.state).toBe("refused");
+    const original = press("original");
+    if (disposition === "lost-reply") {
+      const authorize = x.env.owner!.authorize;
+      let reads = 0;
+      x.env.owner!.authorize = async (candidate, phase) => {
+        const ok = await authorize(candidate, phase);
+        if (phase === "admission" && ++reads === 2) state.allowed = false;
+        return ok;
+      };
+      expect((await original.send()).receipt.state).toBe("uncertain");
+      expect(await original.read(reopened)).toBeUndefined();
+      state.allowed = true;
+      expect((await original.read(reopened))?.state).toBe("effective");
+    } else expect((await original.send()).receipt.state).toBe("effective");
+    expect((await original.send()).receipt.state).toBe("effective");
+    expect((await press("duplicate").send()).receipt.state).toBe("refused");
+    state.revoked = disposition === "revoked";
+    if (disposition === "changed-right") {
+      const file = join(s.dir, "files", "defaults", ".agents", "lead.md");
+      await Bun.write(file, (await Bun.file(file).text()).replace('speaks: ["@player"]', "speaks: []"));
+    }
+    if (disposition === "stale-actor") state.incarnation = "second";
+    if (disposition === "unconfirmed") state.confirmed = false;
+    const denied = state.revoked || disposition === "changed-right" || disposition === "stale-actor" || !state.confirmed;
+    if (disposition !== "repark") expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("running");
+    await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "interrupted"].includes(r.event.job.state));
+    expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("done");
+    expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))
+      .toEqual(denied ? [] : [{ kind: "player_answered", call: "question", text: "" }]);
+    const calls = disposition === "repark" ? ["question", "other"] : ["question"];
+    expect(s.trace.of("tool_started").map(t => t.event.callId)).toEqual(calls);
+    expect(s.trace.of("tool_ended").map(t => [t.event.callId, t.event.clean])).toEqual(calls.map(id => [id, !denied]));
+    expect(x.first.requests).toHaveLength(calls.length + 1);
+    expect(s.trace.of("spoke")).toHaveLength(1);
+    expect(finish).toHaveBeenCalledTimes(1);
+    if (!denied) {
+      const receipt = await finish.mock.results[0]!.value;
+      // Each continuation verifies the receipt, then the final producer result verifies it again.
+      expect(replay).toHaveBeenCalledTimes(disposition === "repark" ? 3 : 2);
+      for (const result of replay.mock.results) expect(await result.value).toEqual(receipt);
+    }
+    const ended = (await x.waits(undefined, reopened)).items;
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.ended).toBeDefined();
+  } finally { await h.close(); await reopened?.close(); }
 });

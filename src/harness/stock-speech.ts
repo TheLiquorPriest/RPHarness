@@ -150,18 +150,18 @@ export function mountStockSpeech(env: Environment, hub: LiveHub, seats: () => Se
   // The evidence service asks for synchronous confirmation inside finish.
   // Only the exact write in progress may supply it. Replays go through the
   // host's independent confirmed() check on the durable receipt.
-  const pending = new WeakMap<Tx, { call: Invocation; target: Ref }>();
-  const destination = (binding: Active["binding"], seat: Active["seat"]): Pick<ReturnType<EvidenceProducer["proofs"]>, "confirms"> => ({
-    confirms(scope, proof, tx) {
+  const pending = new WeakMap<Tx, { call: Invocation; expected: string }>();
+  const destination = (binding: Active["binding"], seat: Active["seat"]) => {
+    const confirms: ReturnType<EvidenceProducer["proofs"]>["confirms"] = (scope, proof, tx) => {
       if (!tx || !("receipt" in proof)) return false;
       const active = pending.get(tx);
       if (!active) return false;
-      const { call, target } = active;
+      const { call, expected } = active;
       return call.binding === binding && call.seat === seat && owns(seat, tx) && call.current() &&
-        sameScope(scope, call.admission.scope) && same(proof.intent, call.admission.intents[0]) &&
-        proof.receipt.state === "committed" && same(proof.receipt.destinationRef, target);
-    },
-  });
+        sameScope(scope, call.admission.scope) && digest([proof.intent, proof.receipt]) === expected;
+    };
+    return (tx: Tx) => pending.has(tx) ? confirms : undefined;
+  };
 
   async function finish(tx: Tx, proof: SpeechProof): Promise<Receipt> {
     const call = calls.getStore();
@@ -180,11 +180,15 @@ export function mountStockSpeech(env: Environment, hub: LiveHub, seats: () => Se
     const prior = await w.recoveryReceipt(intent);
     if (prior.state === "committed") return w.replayReceipt(intent);
     check(prior.state === "pending" && call.current(), "forbidden");
-    pending.set(tx, { call, target: target.target });
+    const outcome = { state: "committed" as const, destinationRef: target.target,
+      changes: [target.target], prior: [], resultRefs: [target.target] };
+    const seq = String(BigInt(await w.high()) + 1n);
+    const expected = digest([intent, { ...outcome, op, index: 0, attempt: admission.work.attempt, seq }]);
+    check(call.current() && !pending.has(tx), "forbidden");
+    pending.set(tx, { call, expected });
     try {
-      const receipt = await w.finish(intent, prior.seq, { state: "committed", destinationRef: target.target,
-        changes: [target.target], prior: [], resultRefs: [target.target] });
-      check(call.current(), "forbidden");
+      const receipt = await w.finish(intent, prior.seq, outcome);
+      check(call.current() && digest([intent, receipt]) === expected, "forbidden");
       return receipt;
     } finally { pending.delete(tx); }
   }

@@ -20,6 +20,8 @@ export interface HeldTool extends LoopTool {
   lane?: string;
   /** The `permissions.yml` right key gating this tool (`HostTool.right`). */
   right?: string;
+  /** Only a registered host implementation can opt into a restricted record right. */
+  rightStates?: HostTool["rightStates"];
   /** RPH's own, the host's, or his own from a manifest (`.tools/<name>.json`). */
   from: "rph" | "host" | "owner";
   /** For a tool that runs a command or calls out (an MCP server's tool, a command tool, an HTTP tool): what it runs or calls, which the host's switches must have on. */
@@ -85,7 +87,26 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.right !== undefined ? { right: tool.right } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}), ...(tool.replay === "safe" ? { replay: "safe" as const } : {}), from }, windows));
+        const rightStates = from === "host" && Array.isArray(tool.rightStates) ? Object.freeze([...tool.rightStates]) : undefined;
+        this.#tools.set(tool.name, withDoorArguments({
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+          general: { description: tool.description, parameters: tool.parameters },
+          run: (args, ctx) => tool.run(args, ctx),
+          family: tool.family,
+          tier: tool.tier,
+          ...(tool.lane !== undefined ? { lane: tool.lane } : {}),
+          ...(tool.right !== undefined ? { right: tool.right } : {}),
+          ...(rightStates !== undefined ? { rightStates } : {}),
+          ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}),
+          ...(tool.reading === true ? { reading: true as const } : {}),
+          ...(tool.parallel === true ? {} : { touches: hostsOwn }),
+          ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}),
+          ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}),
+          ...(tool.replay === "safe" ? { replay: "safe" as const } : {}),
+          from,
+        }, windows));
       }
     }
     for (const given of owner) {

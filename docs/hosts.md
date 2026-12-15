@@ -107,6 +107,18 @@ the user and its session.
 | `durable` (`DurablePort`, optional) | `file`, `earlier`, `earlierSessions`, `readOnly` (optional) | `file({user, chat})`: the absolute path of a chat's one database, in a folder of the chat's own, the same every time it is asked; `file({user, session})` that of a job or a talk of no chat. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; a chat's database holds every conversation of the chat (its scenes' sessions, its standing sessions, every agent's run, its talks and its jobs) and each session's Pi record (`rph.session`, `rph.cache`, and conversation entries — no `.jsonl` session files are written). `earlier({user, chat?, session})`: where an earlier build kept the database of that root session (the path `file` answered for it then), and `earlierSessions({user, chat})`: the root sessions of the chat that have such a database where it lies. At the chat's first open RPH carries each earlier database into the chat's database through a copy it makes and removes; the earlier files are only read, never changed or removed, and `harness.sessions.earlier` says what became of each. A session an earlier build kept in its `.jsonl` file is read from that file and continued in Pi's record; the `.jsonl` file is never modified or deleted. `readOnly: true`, for a host that only looks: every database is opened to read alone, nothing is made or written, and one not carried yet is said so (`seat_carry_pending`). `harness.sessions` marks a session `live` while something works on its chat's database, which a prune must leave. Without the port, every agent and session runs on an in-memory seat for the life of the harness instance and keeps no session past its close. |
 | `clock`, `log`, `jobBound` (optional), `telemetry` (optional) | | Time and timers (a test gives the rig's clock), the host's log, an optional concurrency bound by job purpose (`jobBound(scope, purpose)`), and an optional Pi `TelemetryContext` (without one, RPH keeps a bounded `.telemetry` store beside each database, read via `harness.telemetry(scope)`, with zero prompt or provider-word text). Bundled hosts pass `{ codemode: { module, worker }, pictures: { module, worker } }` to `createHarness(env, options)` so worker scripts resolve beside the bundle. |
 
+### Restricted world record writes
+
+A folder definition can set `records.world` to `"merge"` in `permissions.yml`.
+Register `right: "records.world"` and `rightStates: ["merge"]` together only on
+host tools that can enforce this restriction. Other tools requiring that right
+stay closed. Tool manifests and call arguments cannot opt in.
+
+In `run`, check `ctx.right` before making changes. For `"merge"`, validate the
+entire batch and reject it if any operation is outside the permitted merge.
+Fail closed on missing or unknown rights. Lane approvals still apply. Existing
+`"yes"`, `"no"` and whole-file rules are unchanged.
+
 ## A host's files on Pi's environment
 
 Every file a host's ports read or write is a call of Pi's environment (Pi Durable's `ExecutionEnv`),

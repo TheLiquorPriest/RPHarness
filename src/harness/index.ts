@@ -19,6 +19,8 @@ import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { participating } from "./authority";
 import { createStockEvidence } from "./stock-evidence";
+import { mountWorkTools } from "./stock-work-tools";
+import { workDestination } from "./stock-work-proof";
 import { stockProducer } from "./stock-producer";
 import { mountStockWork } from "./stock-work-mount";
 import { mountContracts } from "./stock-contract-tools";
@@ -49,7 +51,8 @@ import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
-import { createLiveHub, publicControls } from "./stock-controls";
+import { pairedJobs } from "../jobs/controls";
+import { createLiveHub, publicControls, stockControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -184,9 +187,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   shareTreeWatches(watchedFiles, files);
   // The talk core overlays this exact environment with its own trace port.
   const installation = Symbol();
+  const originalApprovals = paired ? given.approvals : undefined;
+  let pairedApprovals: Environment["approvals"];
   const env: Environment = new Proxy(given, {
     get: (target, key) => {
       if (key === installation) return env;
+      if (key === "approvals" && pairedApprovals) return pairedApprovals;
       if (key === "files") return files;
       // The host's own members, on the host's own object, as a host of a class needs them.
       const value: unknown = Reflect.get(target, key, target);
@@ -246,7 +252,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
   // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
-  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing);
+  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing, () => given.approvals === originalApprovals);
+  const controls = stockControls(hub);
+  if (controls?.approvals) {
+    pairedApprovals = controls.approvals.port;
+    controls.attach({ approval: controls.approvals.approval });
+  }
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
@@ -559,17 +570,19 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const producers = paired ? stockProducer(env, () => closing, mounted?.destination) : undefined;
+  const destination = workDestination(mounted?.destination);
+  const producers = paired ? stockProducer(env, () => closing, destination.destination) : undefined;
   const evidence = producers && storageReads ? createStockEvidence({
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
   }) : undefined;
+  const workTools = mountWorkTools(env, assignments, evidence, destination);
   if (evidence) mounted?.connect(evidence);
-  const jobs = new Jobs({ env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
-  const jobCore: JobCore = { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  const jobs = new Jobs({ env, workTools, evidence, contractTools: mounted?.mount, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
+  const jobCore: JobCore = { env, workTools, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  const core: TurnCore = { env, workTools, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
@@ -748,10 +761,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // The registry as a run builds it for a scope, for the pages: RPH's own tools as a page lists them, and the host's. A scope of no chat is given no host tool.
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
-    const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance, mounted?.mount)]);
+    const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance, mounted?.mount, !!workTools)]);
     // Code mode is listed where the owner has switched it on for the user, as his runs are given it.
     const listedScripts = (await codemodeAllowed(env.switches, scope.user)) ? scripts : undefined;
-    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts, mounted?.mount), "chat" in scope ? await env.tools.all(scope) : []];
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts, mounted?.mount, !!workTools), "chat" in scope ? await env.tools.all(scope) : []];
     return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name))) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
@@ -813,7 +826,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
     external: { list: (scope) => external.list(scope), signIn: (user) => shut(serverSignIn(user), "external.signIn", { starts: signInChanges, user }) },
     parts: shut(partsApi(env), "parts", { writes: ["keep"] }),
-    approvals: approvalsApi(seats, env.durable, () => closing),
+    approvals: controls ? {
+      decide: controls.hooks.decide,
+      async answer() { return { answered: false, why: closing ? "closed" : "unknown" }; },
+    } : approvalsApi(seats, env.durable, () => closing),
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
     ...(talks !== undefined
       ? {
@@ -1076,7 +1092,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     // The jobs' own close settles the starts and switch writes already admitted.
     jobs: (() => {
       const gated = shut(jobs, "jobs", { starts: ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck", "cancel", "hold", "letGo", "setSwitches"] });
-      return new Proxy(gated, {
+      const api = new Proxy(gated, {
         get: (target, key) => {
           if (key === "start") {
             return (scope: Parameters<typeof jobs.start>[0], ...rest: Parameters<typeof jobs.start> extends [unknown, ...infer R] ? R : never) => {
@@ -1088,6 +1104,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
+      return paired ? pairedJobs(api) : api;
     })(),
 
     definitions: {

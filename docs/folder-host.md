@@ -64,8 +64,14 @@ A tool with a `command` runs it as you with its arguments as JSON on stdin, once
 answer is the result. From the command line only such tools run (a program that embeds the folder
 host gives the others their handlers).
 
-`host/config.json`: `{ "files": { "findHits": 200, "grepBytes": 1048576, "grepLineChars": 1000, "listDepth": 1, "flushFolders": true, "watchMaxFolders": 10000, "watchPollMs": 2000 }, "search": { "hits": 20, "snippetChars": 80 }, "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 }, "web": { "address": "https://…" } }`;
-omitted limits keep the values shown. The host reads these `files` keys once when it makes its disk.
+The limits you omit from `host/config.json` keep the values shown here.
+
+`{ "files": { "findHits": 200, "grepBytes": 1048576, "grepLineChars": 1000, "listDepth": 1, "flushFolders": true, "watchMaxFolders": 10000, "watchPollMs": 2000 }, "search": { "hits": 20, "snippetChars": 80 }, "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 }, "web": { "address": "https://…" } }`
+
+The host reads four `files` keys once when it creates the disk (`flushFolders`, `watchMaxFolders`,
+`watchMode` and `watchPollMs`). A file search reads the current values of `files.findHits`,
+`files.grepBytes`, `files.grepLineChars` and `files.listDepth`. The host also rereads the `search`
+and `tools` limits when it uses them.
 
 - `flushFolders`: whether a folder is flushed after a file is written whole in it, so that the new
   file is still there after a power loss (on by default; off writes faster, and a power loss may then

@@ -671,6 +671,7 @@ function silenceWatch(deps: CallDeps, ms: number | undefined, first: number | un
 
 /** What a call's latest request met: the status its server answered with, that no server was reached, or a redirect refused. */
 interface Wire {
+  evidence?: "blocked" | "uncertain";
   status?: number;
   unreached?: boolean;
   /** The server answered with a redirect, which is never followed: the call wasn't made. */
@@ -730,21 +731,29 @@ function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEven
 export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number, evidence?: WireEvidence): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
+    const bodySent = init?.body;
+    if (evidence) {
+      if (wire.evidence) throw new Error(wire.evidence);
+      try { await evidence.check(bodySent); }
+      catch (error) { wire.evidence = "blocked"; throw error; }
+    }
+    let pending: Promise<Response>;
     try {
-      if (evidence) await evidence.check();
-      const pending = fetch(input, { ...init, redirect: "error" });
+      pending = fetch(input, { ...init, redirect: "error" });
       if (evidence) {
-        // Fetch has actually been invoked. A body hidden by the SDK proves no text.
         void pending.catch(() => undefined);
-        let payload: unknown;
-        if (typeof init?.body === "string") {
-          try { payload = JSON.parse(init.body); } catch { /* opaque body */ }
+        try { await evidence.transport(bodySent); }
+        catch (error) {
+          // Fetch already owns this attempt. Dispose even a late response and
+          // never turn a failed checkpoint into a provider retry.
+          wire.evidence = "uncertain";
+          void pending.then(result => result.body?.cancel()).catch(() => undefined);
+          throw error;
         }
-        await evidence.transport(payload);
       }
       response = await pending;
     } catch (error) {
-      // A redirect refused or a stop is no server out of reach.
+      if (wire.evidence) throw error;
       const said = error instanceof Error ? `${error.name} ${error.message} ${"code" in error ? String(error.code) : ""}` : String(error);
       const redirected = REDIRECT_REFUSED.test(said);
       if (redirected) wire.redirected = true;
@@ -843,7 +852,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(statusOf(wire, ending) !== undefined ? { status: statusOf(wire, ending) } : {}),
       ...(wire.unreached === true ? { unreached: true } : {}),
       ...(quiet.signal.aborted ? { silent: true } : {}),
-      ...(!sending || wire.redirected === true ? { unmade: true } : {}),
+      ...(!sending || wire.redirected === true || wire.evidence === "blocked" ? { unmade: true } : {}),
       ...(wire.asked !== undefined ? { asked: wire.asked } : {}),
       ...(connection.retries !== undefined ? { retries: connection.retries } : {}),
       ...(stop !== undefined ? { stop } : {}),
@@ -853,7 +862,13 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     };
   };
   /** An answer that ends in a failure carries what the layer knew of it (`FACTS`, `withFacts`), by which its run sorts it and decides whether to make it again: kept with the answer wherever it is kept, so a decision read later from the record of a run's tries reads it too. */
-  const withItsFacts = (ending: AssistantMessage): AssistantMessage => (ending.stopReason === "error" ? withFacts(ending, factsOf(ending), deps.now()) : ending);
+  const withItsFacts = (ending: AssistantMessage): AssistantMessage => {
+    if (ending.stopReason !== "error") return ending;
+    if (wire.evidence) ending = { ...ending, errorMessage: "", diagnostics: [
+      { type: "rph.evidence", timestamp: deps.now(), details: { state: wire.evidence } },
+    ] };
+    return withFacts(ending, factsOf(ending), deps.now());
+  };
   try {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Its run is told the call is priced, where anybody knows the model's price: the cost pi-ai reckons of it is then a cost, not a nothing.
@@ -1017,7 +1032,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
       onResponse: responseHook(wire, deps.now, async (response, model) => {
-        await evidence?.response();
+        try { await evidence?.response(); }
+        catch (error) { wire.evidence = "uncertain"; throw error; }
         await ask.carried.onResponse?.(response, model);
       }),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
@@ -1045,9 +1061,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       onPayload: async (payload, sent) => {
         const going = await shaped(payload, sent, changes);
         if (evidence) {
-          if (prepared) evidence = await evidence.repeat();
-          await evidence.payload(going);
-          prepared = true;
+          try {
+            if (prepared) evidence = await evidence.repeat();
+            await evidence.payload(going);
+            if (Object.hasOwn(NO_FETCH, model.api)) await evidence.check();
+            prepared = true;
+          } catch (error) { wire.evidence = "blocked"; throw error; }
         }
         const { soonest, ...asks } = cacheAsked(ask.cacheRetention, going, sentTo, options);
         ask.heard?.(asks);
@@ -1092,6 +1111,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
               onPayload: async (payload, sent) => {
                 const going = await shaped(payload, sent, { ...changes, uncapped: false });
                 await warmEvidence?.payload(going);
+                if (Object.hasOwn(NO_FETCH, model.api)) await warmEvidence?.check();
                 return going;
               },
             }).result();
@@ -1229,7 +1249,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       delete wire.redirected;
       delete wire.category;
       const failed = await attempt();
-      if (failed === undefined) return undefined;
+      if (failed === undefined || wire.evidence) return failed;
       // The try ended: the wait for its answer to begin ends with it, so nothing waits on a request no longer out; the next try starts its own.
       watching.stop();
       // A provider that refuses native tools is sent the same call at once with them as text, and its model is offered them so until the set time has passed.
@@ -1279,7 +1299,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ended,
       {
         decide: (_failed, attempt) => {
-          if (last === undefined || ended.aborted) return undefined;
+          if (last === undefined || ended.aborted || wire.evidence) return undefined;
           const tried = attempt - 1;
           const { broke, retries } = brokeOf(last);
           const wait = retried(again, broke, tried, retries) ? retryWait(again, tried, broke.asked) : undefined;

@@ -1657,7 +1657,7 @@ export class AgentRunner {
     if (last === undefined) return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
     const stop = last.rawStopReason ?? facts.stop;
-    if (last.stopReason !== "error") return undefined;
+    if (last.stopReason !== "error" || last.diagnostics?.some(d => d.type === "rph.evidence")) return undefined;
     return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }, this.#o.terms.retry), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
 
@@ -2352,7 +2352,10 @@ export class AgentRunner {
       };
       const evidence = this.#o.evidence;
       source = evidence
-        ? evidence.begin({ messages: context.messages, call: callNo, fallback: isFallback }).then((wire) => {
+        ? evidence.begin({ messages: context.messages, call: callNo, fallback: isFallback }).catch(error => {
+            stint.failure = "stale";
+            throw error;
+          }).then((wire) => {
             signal?.throwIfAborted();
             const observed = { ...layered, evidence: wire };
             return this.#on.streamFn(model, context, observed);
@@ -3546,7 +3549,15 @@ export class AgentRunner {
         if (!decision) throw new Error("forbidden");
         stint.admissions.set(ctx.callId, decision.admission);
         if (decision.replay) return decision.replay;
-        ctx = { ...ctx, admission: decision.admission };
+        let answer: LoopToolResult | undefined;
+        try {
+          ctx.signal.throwIfAborted();
+          answer = await tool.run(args, { ...ctx, admission: decision.admission });
+          return answer;
+        } finally {
+          // Pi wakes the same task after its nested call settles.
+          if (answer?.parked === undefined && answer?.park === undefined) await decision.settle?.();
+        }
       }
       return await tool.run(args, ctx);
     } catch (error) {

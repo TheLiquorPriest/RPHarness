@@ -9,8 +9,9 @@ import { memorySeat } from "../../src/testing/rig/seat";
 import { createEvidence } from "../../src/evidence/service";
 import { requestHooks, type RequestPlan } from "../../src/evidence/request";
 import { readerInput } from "../../src/evidence/reader";
-import { toolAdmission } from "../../src/evidence/tools";
-import { digest, type EvidenceHost } from "../../src/evidence/storage";
+import type { FenceDecision } from "../../src/contract/contracts";
+import { recoverTool, toolAdmission } from "../../src/evidence/tools";
+import { digest, key, type EvidenceHost } from "../../src/evidence/storage";
 import type { Basis, EffectIntent, Ref, TrustedChatScope } from "../../src/contract/evidence";
 import type { WorkEvent } from "../../src/contract/work";
 import type { LoopTool } from "../../src/loop/types";
@@ -25,7 +26,7 @@ const path = { space: source.space, branch: "east", epoch: "p1", attempt: "first
 const actor: TrustedChatScope = { ...scope, path, host: "orchard", generation: "g1", principal: "keeper", grant: ref("grant") };
 const work = { assignment: "a", attempt: "first" };
 const basis: Basis = { scope: path, sources: [source], reads: [], contracts: [] };
-const intent: EffectIntent = { op: "write", index: 0, kind: "change", actor: actor.principal, target: "leaf", argsDigest: digest("leaf"), basis, origin: work };
+const intent: EffectIntent = { op: "write", index: 0, kind: "change", actor: actor.principal, target: source.id, argsDigest: digest("leaf"), basis, origin: work };
 const outcome = { state: "committed" as const, resultRefs: [source], changes: [source], prior: [] };
 
 function fixture(seat: Seat) {
@@ -39,7 +40,8 @@ function fixture(seat: Seat) {
     cursorKey: crypto.getRandomValues(new Uint8Array(32)),
     allows: (s) => s.principal === actor.principal,
     current: () => true,
-    limits: () => ({ bytes: 4096, rows: 12, scan: 16, chunk: 2 }),
+    confirms: () => true,
+    limits: () => ({ bytes: 65536, rows: 12, scan: 256, chunk: 2 }),
     now: () => 1,
     lineage: (s) => [{ session: actor.session, author: actor.principal, incarnation: "one", path: s.path }],
     port: {
@@ -86,7 +88,7 @@ test("an empty query invalidates dependent summaries transitively before paging,
     await service.commit(actor, async (w) => {
       await w.source(derived, empty);
       await w.source(later, { ...basis, sources: [derived] });
-      await w.reserve(stale);
+      await w.reserve(stale, source);
     });
     const first = await service.api.refresh(actor, [collection], { limit: 1 });
     expect(first.items).toEqual([{ source: collection, status: "held" }]);
@@ -106,10 +108,15 @@ test("notes belong to the original source and visible reader lineage, with sibli
   const { service, host } = fixture(rig.seat);
   try {
     const item = { author: actor.principal, session: actor.session, scope: path, source, note: ref("note") };
-    const through = await service.commit(actor, (w) => w.note("keeper", item, text));
+    await expect(service.commit(actor, w => w.note("keeper", item, text, "other"))).rejects.toThrow("conflict");
+    const through = await service.commit(actor, (w) => w.note("keeper", item, text, text));
     const later = { ...item, note: ref("after") };
-    await service.commit(actor, (w) => w.note("keeper", later, text));
-    expect((await service.notes(actor, "keeper", [source], {})).items).toEqual([later]);
+    await service.commit(actor, (w) => w.note("keeper", later, text, text));
+    const visible = await service.notes(actor, "keeper", [source], {});
+    expect(visible.items).toEqual([later]);
+    await service.commit(actor, w => w.note("keeper", { ...item, source: ref("other"), note: ref("elsewhere") }, text, text));
+    expect((await service.notes(actor, "keeper", [source], {})).asOf).toBe(visible.asOf);
+    expect(visible.asOf).not.toBe(through);
     const sibling = { ...actor, path: { ...path, branch: "west" } };
     expect((await service.notes(sibling, "keeper", [source], {})).items).toEqual([]);
     const parents = host.lineage(actor, "keeper");
@@ -130,7 +137,7 @@ test("SQLite reopen after lost publish ack rejoins exactly one intake and return
   try {
     const f = fixture(seat);
     const saved = await f.service.commit(actor, async (w) => {
-      const reserved = await w.reserve(intent);
+      const reserved = await w.reserve(intent, source);
       await w.field(source, "body", text);
       return w.finish(intent, reserved.receipt.seq, outcome);
     });
@@ -156,11 +163,15 @@ test("SQLite reopen after lost publish ack rejoins exactly one intake and return
     expect(await service.flush(actor)).toBe(0);
     expect((await service.api.range(actor, source, "body", { from: 0, to: text.length })).text).toBe(text);
     await expect(service.commit(actor, (w) => w.receive({ ...sent[0]!, id: "changed" }, async () => {}))).rejects.toThrow("conflict");
+    host.confirms = (_, proof) => !("event" in proof);
+    await expect(service.commit(actor, w => w.receive({ ...sent[0]!, sourceStore: "unverified" }, async () => {}))).rejects.toThrow("forbidden");
+    await expect(service.commit(actor, w => w.receive({ ...sent[0]!, audience: ["other"] }, async () => {}))).rejects.toThrow("conflict");
+    await expect(service.commit(actor, w => w.receive({ ...sent[0]!, seq: "-1" }, async () => {}))).rejects.toThrow("conflict");
     const reversed = await service.commit(actor, (w) => w.finish(intent, saved.seq, { ...outcome, state: "reversed" }));
     expect(await service.commit(actor, (w) => w.finish(intent, saved.seq, { ...outcome, state: "reversed" }))).toEqual(reversed);
     await expect(service.commit(actor, (w) => w.finish(intent, saved.seq, outcome))).rejects.toThrow("conflict");
     expect((await service.commit(actor, (w) => w.reserve(intent))).receipt.state).toBe("reversed");
-    expect((await service.commit(actor, (w) => w.reserve({ ...intent, op: "another" }))).created).toBe(true);
+    expect((await service.commit(actor, (w) => w.reserve({ ...intent, op: "another" }, source))).created).toBe(true);
   } finally {
     await seat.close();
     await rm(dir, { recursive: true, force: true });
@@ -194,7 +205,9 @@ test("the Pi request, transformed payload and transport have distinct coverage f
     const query = { work, recipient: "reader", request: "request" };
     await evidence.payload({ messages });
     expect((await service.api.coverage(actor, query)).items.map((r) => r.status)).toEqual(["offered", "admitted", "request-visible"]);
-    await evidence.transport({ messages });
+    const body = JSON.stringify({ messages });
+    await evidence.check(body);
+    await evidence.transport(body);
     await evidence.response();
     const first = await service.api.coverage(actor, { ...query, limit: 2 });
     const last = await service.api.coverage(actor, { ...query, cursor: first.next });
@@ -204,15 +217,21 @@ test("the Pi request, transformed payload and transport have distinct coverage f
     expect((await service.api.coverage(actor, { ...query, recipient: "editor" })).unavailable).toBe("unknown");
     expect((await service.api.coverage(actor, { ...query, request: "other", cursor: first.next })).unavailable).toBe("stale");
     const retry = await evidence.repeat();
-    await retry.payload({ messages: [] });
-    await retry.transport({ messages });
-    const both = await service.api.coverage(actor, { work, recipient: "reader" });
-    const tail = both.more ? await service.api.coverage(actor, { work, recipient: "reader", cursor: both.next }) : both;
+    await expect(retry.payload({ messages: [] })).rejects.toThrow("unknown");
+    const opaque = await evidence.repeat();
+    await opaque.payload({ messages });
+    await expect(opaque.check()).rejects.toThrow("unknown");
+    const optional = { ...part, material: { ...part.material, mode: "reference" as const } };
+    const alternate = await requestHooks(service, actor, async () => ({ ...plan, request: "optional", parts: [optional] }))(input);
+    await alternate.payload({ messages: [] });
+    await alternate.check();
+    await alternate.transport(undefined);
+    const tail = await service.api.coverage(actor, { ...query, request: "optional" });
     expect(tail.items.at(-1)).toMatchObject({ form: "unknown", status: "transport" });
     expect(tail.items.at(-1)?.span).toBeUndefined();
     expect(tail.items.at(-1)?.sentSeq).toBeUndefined();
     const unbound = { ...part, position: { ...part.position, part: "unproven" } };
-    await requestHooks(service, actor, async () => ({ ...plan, request: "legacy", parts: [unbound] }))(input);
+    await expect(requestHooks(service, actor, async () => ({ ...plan, request: "legacy", parts: [unbound] }))(input)).rejects.toThrow("unknown");
     const legacy = await service.api.coverage(actor, { ...query, request: "legacy" });
     expect(legacy.items.map((r) => r.status)).toEqual(["offered", "unknown"]);
     expect(legacy.items.at(-1)?.visibleSeq).toBeUndefined();
@@ -229,11 +248,30 @@ test("the Pi request, transformed payload and transport have distinct coverage f
 
 test("a real Pi tool task persists the operation before dispatch and keeps host metadata out of traces", async () => {
   const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
-  const { service } = fixture(rig.seat);
+  const { service, host } = fixture(rig.seat);
   const id = await rig.seat.conversation("writer", rig.seat.own);
   const conversation = (await rig.seat.harness.conversation(id, rig.seat.own))!;
+  let decision: FenceDecision | undefined;
+  host.decide = async (_, fence, committed, tx) => {
+    expect(fence.pinned).toEqual([source]);
+    expect(tx).toBeDefined();
+    decision = committed;
+  };
   const admit = toolAdmission(service, actor, {
-    async plan() { return { basis, work, approvals: [], fences: [], units: [{ kind: "change", target: "leaf", resolved: {} }] }; },
+    async plan() { return { basis, work, approvals: [], units: [{ kind: "change", action: "change", bindingRev: "one", target: source, resolved: {} }] }; },
+    async prepare(s, intent, action) {
+      const bindingRev = "one";
+      const id = key(s, intent, action, bindingRev);
+      const prior = await service.commit(s, w => w.reserve(intent));
+      expect(prior.created).toBe(false);
+      return { prepared: true, checks: [{ action, work, bindingRev, expected: [source], actual: [source], owner: null,
+        fixers: [], source, missing: [], status: "satisfied", checkedAt: 1, fence: id }], fence: { id, action, bindingRev, scope: s.path, basis, grant: s.grant,
+        op: intent.op, index: intent.index, pinned: [source] } };
+    },
+    async reconcile(_, intent, action, id) {
+      expect(id).toBe(key(actor, intent, action, "one"));
+      return decision!;
+    },
     async replay() { throw new Error("unexpected"); },
   });
   let recorded = 0;
@@ -300,6 +338,8 @@ test("a stale source is held until a replacement commits with its Pi edit, and o
     await expect(service.commit(actor, (w) => w.release({ ...complete, high: "2" }))).rejects.toThrow("conflict");
     await service.commit(actor, (w) => w.release(complete));
     expect(await service.completeCut(actor, cut.prepare)).toEqual(complete);
+    await service.api.refresh(actor, [next]);
+    expect(await service.completeCut(actor, cut.prepare)).toBeUndefined();
   } finally { await close(); }
 });
 
@@ -389,8 +429,8 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
         })),
         admit: toolAdmission(service, actor, {
           async plan({ tool, args }) {
-            return { work, basis, approvals: [ref("approval")], fences: [], units: tool.name === outside.name
-              ? [{ kind: "fetch", target: "private-target", resolved: args }] : [] };
+            return { work, basis, approvals: [ref("approval")], units: tool.name === outside.name
+              ? [{ kind: "fetch", action: "fetch", target: source, resolved: { args, target: "private-target" } }] : [] };
           },
           async replay() { throw new Error("duplicate"); },
         }),
@@ -409,5 +449,239 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
     expect(seen.get("private-script")?.parent).toBe(parents.get("program")!.invocation);
     expect(results).toEqual([1, 1, 0]);
     expect(JSON.stringify(recorder.records)).not.toContain("private-");
+  } finally { await rig.close(); }
+});
+
+test("a late local parent extends existing reverse indexes and current predicate checks", async () => {
+  const rig = await memorySeat();
+  const { host, service } = fixture(rig.seat);
+  const parent = ref("parent"), child = ref("child"), leaf = ref("child-of-child");
+  const collection = ref("all"), read = { query: ref("empty"), visibility: ref("acl"), collection, scope: path };
+  const of = (...sources: Ref[]): Basis => ({ ...basis, sources });
+  try {
+    await service.commit(actor, async w => {
+      await w.source(child, of(parent));
+      await w.source(leaf, of(child));
+      await w.source(source, { ...of(), reads: [read] });
+      await w.source(parent, of(source));
+    });
+    await service.verify(actor, of(leaf));
+    host.current = (_, proof) => !proof.reads.length;
+    await expect(service.verify(actor, of(leaf))).rejects.toThrow("stale");
+    host.current = () => true;
+    await expect(service.verify(actor, { ...basis, reads: [{ ...read, scope: { ...path, epoch: "other" } }] })).rejects.toThrow("stale");
+    const result = await service.api.refresh(actor, [collection, source, collection]);
+    expect(result.items.map(item => item.source.id).sort()).toEqual(["all", "child", "child-of-child", "gate", "parent"]);
+    await expect(service.verify(actor, of(leaf))).rejects.toThrow("stale");
+    for (const change of [{ epoch: "p2" }, { reality: "other" }, { attempt: "other" }]) {
+      const sibling = { ...actor, path: { ...path, ...change } };
+      await service.verify(sibling, { ...of(leaf), scope: sibling.path });
+    }
+    const limits = host.limits(actor);
+    host.limits = () => ({ ...limits, scan: 7 });
+    await expect(service.verify(actor, of(leaf))).rejects.toThrow("overloaded");
+    const oversized = await service.api.coverage(actor, { work, recipient: "keeper", cursor: "0".repeat(limits.bytes + 1) });
+    expect(oversized.unavailable).toBe("overloaded");
+    host.lineage = () => Array.from({ length: 5 }, (_, n) => ({
+      path, author: actor.principal, incarnation: String(n), session: actor.session, through: "0" as const,
+    }));
+    expect((await service.notes(actor, "keeper", [parent, leaf], {})).unavailable).toBe("overloaded");
+  } finally { await rig.close(); }
+});
+
+test("receipts require the exact positional target and late retries cannot observe a different outcome", async () => {
+  const rig = await memorySeat();
+  const { host, service } = fixture(rig.seat);
+  const target = { ...source, part: "span" };
+  const result = { ...outcome, changes: [], resultRefs: [target] };
+  try {
+    const prior = await service.commit(actor, w => w.reserve(intent, target));
+    const finish = (o: typeof outcome & { destinationRef?: Ref }) => service.commit(actor, w => w.finish(intent, prior.receipt.seq, o));
+    for (const other of [source, { ...target, rev: "v2" }, { ...target, space: "else" }, ref("other")]) {
+      await expect(finish({ ...result, destinationRef: other })).rejects.toThrow("conflict");
+      await expect(finish({ ...result, resultRefs: [other] })).rejects.toThrow("conflict");
+    }
+    await expect(finish({ ...result, resultRefs: [] })).rejects.toThrow("conflict");
+    await expect(service.commit(actor, w => w.finish(intent, prior.receipt.seq, { ...result, state: "reversed" }))).rejects.toThrow("conflict");
+    await expect(service.commit({ ...actor, grant: ref("expired") }, w => w.reserve(intent))).rejects.toThrow("conflict");
+    host.confirms = () => false;
+    await expect(finish(result)).rejects.toThrow("conflict");
+    host.confirms = () => true;
+    const first = await finish(result);
+    expect(await finish(result)).toEqual(first);
+    await service.commit(actor, w => w.finish(intent, first.seq, { ...result, state: "reversed" }));
+    await expect(finish(result)).rejects.toThrow("conflict");
+  } finally { await rig.close(); }
+});
+
+test("required parts need the exact immutable field, alternative, role, source anchors and final body", async () => {
+  const rig = await memorySeat();
+  const { seat } = rig;
+  const { host, service } = fixture(seat);
+  try {
+    const id = await seat.conversation("recipient", seat.own);
+    const conversation = (await seat.harness.conversation(id, seat.own))!;
+    const shown = "🌿";
+    const entry = await conversation.commit(tx => tx.appendEntry(id, { kind: "rph.input", model: [user(shown)] }), seat.own);
+    const view = await conversation.context(seat.own);
+    const requiredBy = ref("rule"), recoveryRef = ref("recovery");
+    const material = { source, size: text.length, unit: "utf16" as const, mode: "required" as const, requiredBy, recoveryRef };
+    await service.commit(actor, w => w.part(id, entry.id, "body", material, text));
+    const span = { from: 0, to: 2 };
+    const position = { entry: Number(entry.id), message: 0, block: 0, part: "body", form: "range" as const,
+      digest: digest(shown), span, sourceSpan: { from: 1, to: 3 } };
+    const input = { call: 2, fallback: true, messages: view.messages };
+    const start = (request: string, at?: import("../../src/evidence/request").RequestPart["position"]) =>
+      requestHooks(service, actor, async () => ({
+        projection: projectRequest(view, options), conversation: id, recipient: "recipient", request, work, basis,
+        parts: [{ id: "leaf", material, position: at, wire: { path: ["body"], span } }],
+      }))(input);
+    await expect(start("missing")).rejects.toThrow("unknown");
+    await expect(start("bad", { ...position, sourceSpan: span })).rejects.toThrow("unknown");
+    await expect(start("outline", { ...position, form: "outline" })).rejects.toThrow("unknown");
+    await expect(start("superseded", { ...position, form: "superseded" })).rejects.toThrow("unknown");
+    host.confirms = (_, proof) => !("alternative" in proof);
+    await expect(start("forged", { ...position, form: "outline", alternative: ref("alt", shown) })).rejects.toThrow("unknown");
+    const first = await start("valid", position);
+    await first.payload({ body: shown });
+    await expect(first.check(JSON.stringify({ other: shown }))).rejects.toThrow("unknown");
+    const second = await first.repeat();
+    await second.payload({ body: shown });
+    await service.api.refresh(actor, [recoveryRef]);
+    await expect(second.check(JSON.stringify({ body: shown }))).rejects.toThrow("stale");
+    const query = { work, recipient: "recipient", request: "valid" };
+    const history = await service.api.coverage(actor, query);
+    expect(history.items.at(-1)).toMatchObject({ status: "request-visible", form: "range", span });
+    const old = host.port.resolve;
+    host.port.resolve = async (...args) => {
+      host.allows = (_, access) => access.action !== "delivery";
+      return old(...args);
+    };
+    expect((await service.api.coverage(actor, query)).items).toEqual([]);
+  } finally { await rig.close(); }
+});
+
+test("SQLite recovery can find a chatless reservation by its Pi task and cancel before dispatch after rights change", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "evidence-"));
+  const open = () => Seat.open({ file: join(dir, "fixture.db"), restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined });
+  let seat = await open();
+  try {
+    const s = { ...actor, chat: undefined, turn: undefined };
+    const conversation = await seat.conversation("chatless", seat.own);
+    const task = 9;
+    const invocation = key(s, conversation, task);
+    const admission = { invocation, scope: s, op: intent.op, work, basis, approvals: [], intents: [intent], fences: [] };
+    await fixture(seat).service.commit(s, w => w.invocation({
+      admission, phase: "reserved", started: 0,
+      fact: { task, conversation, identity: key(invocation), call: "c", tool: "update", argsDigest: key({}) },
+      targets: [{ action: "change", target: source, bindingRev: "p" }],
+    }));
+    await seat.close();
+    seat = await open();
+    const { service, host } = fixture(seat);
+    host.allows = (_, access) => access.action === "recover";
+    const op = await service.taskOperation(s, conversation, task);
+    expect(op).toBe(intent.op);
+    await expect(service.taskOperation(actor, conversation, task)).rejects.toThrow("forbidden");
+    const refuse = async (): Promise<never> => { throw new Error("unexpected"); };
+    const hooks = { plan: refuse, prepare: refuse, reconcile: refuse, replay: refuse };
+    await recoverTool(service, s, hooks, op!);
+    await recoverTool(service, s, hooks, op!);
+    await expect(service.commit(s, w => w.reserve(intent))).rejects.toThrow("forbidden");
+    host.allows = () => true;
+    const prior = await service.commit(s, w => w.reserve(intent));
+    expect(prior.receipt.state).toBe("refused");
+    await expect(service.commit(s, w => w.finish(intent, prior.receipt.seq, outcome))).rejects.toThrow("conflict");
+  } finally {
+    await seat.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("lost paired replies, negative prepares, verification refusal and rollback settle through the owning coordinator", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  const { seat } = rig;
+  const { host, service } = fixture(seat);
+  try {
+    const id = await seat.conversation("paired", seat.own);
+    const conversation = (await seat.harness.conversation(id, seat.own))!;
+    const calls: EffectIntent[] = [];
+    const decisions = new Map<string, FenceDecision>();
+    let plans = 0, executions = 0, finishLost = true, prepareLost = true, replayed = 0;
+    const hooks: import("../../src/evidence/tools").ToolEvidence = {
+      async plan() {
+        plans++;
+        return { work, basis, approvals: [], units: [{ kind: "change", action: "change", target: source, resolved: {}, bindingRev: "one" }] };
+      },
+      async prepare(s, i, action) {
+        calls.push(i);
+        const bindingRev = "one";
+        const fence = key(s, i, action, bindingRev);
+        if (calls.length === 2) return { prepared: false, checks: [] };
+        decisions.set(fence, { state: "unresolved", fence });
+        if (calls.length === 1) throw new Error("lost");
+        if (calls.length === 3) host.port.validate = async () => ({ status: "unknown", cause: "expired" });
+        return { prepared: true, checks: [{ action, work, bindingRev, expected: [source], owner: null, fixers: [],
+          source, missing: [], status: "satisfied", checkedAt: 1 }], fence: {
+          id: calls.length === 4 ? "forged" : fence, action, op: i.op, index: i.index, grant: s.grant,
+          scope: s.path, basis: i.basis, bindingRev, pinned: [ref("private-pin")],
+        } };
+      },
+      async reconcile(s, i, action, fence, mode) {
+        expect(key(s, i, action, "one")).toBe(fence);
+        const prior = decisions.get(fence)!;
+        if (prior.state === "committed") {
+          if (finishLost) { finishLost = false; throw new Error("lost-finish"); }
+          return prior;
+        }
+        if (i.op === calls[0]?.op && prepareLost) {
+          prepareLost = false;
+          return prior;
+        }
+        expect(mode === "cancel" || calls[4]?.op === i.op).toBe(true);
+        const answer = { state: "aborted" as const, cause: "refused", fence };
+        decisions.set(fence, answer);
+        return answer;
+      },
+      async replay() { replayed++; return said(""); },
+    };
+    host.decide = async (_, fence, answer) => {
+      if (executions === 1) throw new Error("rollback");
+      decisions.set(fence.id, answer);
+    };
+    const admit = toolAdmission(service, actor, hooks);
+    const update = tool("update", async (_, ctx) => {
+      executions++;
+      const i = ctx.admission!.intents[0]!;
+      await service.commit(actor, async w => {
+        const pending = await w.reserve(i);
+        await w.field(ref("effect"), "body", String(executions));
+        await w.finish(i, pending.receipt.seq, outcome);
+      });
+      return said("");
+    }, { admission: { actions: ["change"], recovery: "receipt" } });
+    const { runner, clock } = await rigAgent({ id: "paired", definition: "paired" }, [
+      ...Array.from({ length: 6 }, (_, i) => ({ pieces: [{ call: "update", id: "paired-" + i, args: {} }] })),
+      { pieces: [{ text: "Done." }] },
+    ], {
+      loop: await seat.loop(id, { fresh: true }, seat.own), tools: [update], evidence: {
+        begin: requestHooks(service, actor, async ({ call }) => {
+          host.port.validate = async () => ({ status: "current" });
+          return { projection: projectRequest(await conversation.context(seat.own), options),
+            request: String(call), conversation: id, work, basis, recipient: "paired", parts: [] };
+        }),
+        admit,
+      },
+    });
+    expect((await clock.settle(runner.start({ messages: [user("Start.")] }).done)).status).toBe("done");
+    expect([plans, executions, replayed, decisions.size]).toEqual([6, 2, 0, 5]);
+    expect((await service.api.range(actor, ref("effect"), "body", { from: 0, to: 1 })).text).toBe("2");
+    const first = calls[0]!, last = calls.at(-1)!;
+    expect((await service.commit(actor, w => w.reserve(first))).receipt.state).toBe("pending");
+    expect((await service.commit(actor, w => w.reserve(last))).receipt.state).toBe("committed");
+    host.allows = (_, access) => access.action === "recover";
+    for (const i of calls) await recoverTool(service, actor, hooks, i.op);
+    expect([...decisions.values()].map(d => d.state)).toEqual(["aborted", "aborted", "aborted", "aborted", "committed"]);
+    expect([plans, executions, replayed]).toEqual([6, 2, 0]);
   } finally { await rig.close(); }
 });

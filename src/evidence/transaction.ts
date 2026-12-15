@@ -2,13 +2,16 @@
 // Pi orders commits. Source identity, negative reads and recipients belong to the host.
 import type { ContextView, ConversationId, EntryId, Tx } from "@earendil-works/pi-durable";
 import type { Basis, Delivery, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
+import { range } from "./reads";
+import type { RequestPart } from "./request";
 import { checkView, replaceAtView, type LaidRequest } from "../durable/edits";
-import type { ToolAdmission } from "../contract/tools";
+import type { Fence } from "../contract/contracts";
+import { matchFence, matchReceipt, type Operation } from "./operations";
 import type { WorkEvent, WorkRef } from "../contract/work";
-import { check, cut, delivery, dependency, digest, Documents, effect, field, inbox, index, key, note, noteList, outbox, partition, revision, valid, type Access, type EvidenceHost, type Read } from "./storage";
+import { bounded, Budget, isRef, sequence, check, cut, delivery, dependency, digest, Documents, effect, field, inbox, index, key, note, noteList, outbox, partition, revision, valid, type Access, type EvidenceHost, type Read } from "./storage";
 
 export type StoredSource = { source: Ref; basis: Basis; dependencies: Ref[] };
-export type Effect = { intent: EffectIntent; receipt: Receipt };
+export type Effect = { intent: EffectIntent; target: Ref; receipt: Receipt };
 type Outcome = Omit<Receipt, "op" | "index" | "seq" | "attempt" | "state"> & { state: Exclude<Receipt["state"], "pending"> };
 type Observation = Omit<Delivery, "offeredSeq" | "placedSeq" | "visibleSeq" | "sentSeq" | "responseSeq" | "acknowledgedSeq">;
 export type StoredNote = { item: SourceNote; seq: Sequence };
@@ -21,13 +24,30 @@ export function address(root: string, ref: Ref): string {
   return key(root, ref.space, ref.kind, ref.id, ref.rev, ref.part);
 }
 
-export async function fresh(read: Read, root: string, branch: string, ref: Ref): Promise<boolean> {
-  const identity = await read<Ref>(revision, key("identity", address(root, ref)));
-  if (identity && key(identity) !== key(ref)) return false;
-  const stored = await read<StoredSource>(revision, address(root, ref));
-  if (stored && key(stored.source) !== key(ref)) return false;
-  for (const source of [ref, ...stored?.dependencies ?? []]) {
-    if (await read<boolean>(dependency, key(root, branch, "held", source))) return false;
+function scoped(scope: TrustedScope, basis: Basis) {
+  return key(basis.scope) === key(scope.path) && basis.reads.every(r => key(r.scope) === key(scope.path));
+}
+
+// Older external roots can acquire a local basis. Follow each node once even in
+// diamonds, and check every producer stamp, including an empty query's predicate.
+export async function fresh(read: Read, root: string, host: EvidenceHost, scope: TrustedScope, ref: Ref, seen = new Set<string>()): Promise<boolean> {
+  const queue = [ref];
+  while (queue.length) {
+    const item = queue.pop()!;
+    if (!isRef(item, scope.path.space)) return false;
+    const identity = address(root, item);
+    const hash = key(item);
+    if (seen.has(hash)) continue;
+    seen.add(hash);
+    const known = await read<Ref>(revision, key("identity", identity));
+    if (known && key(known) !== hash) return false;
+    if (await read<boolean>(dependency, key(root, scope.path.branch, "held", item))) return false;
+    const stored = await read<StoredSource>(revision, identity);
+    if (!stored) continue;
+    check(Array.isArray(stored.dependencies) && stored.basis && Array.isArray(stored.basis.reads), "unreadable");
+    read.budget.visit(stored.dependencies.length + stored.basis.reads.length);
+    if (key(stored.source) !== hash || !scoped(scope, stored.basis) || !host.current(scope, stored.basis)) return false;
+    for (const parent of stored.dependencies) queue.push(parent);
   }
   return true;
 }
@@ -40,7 +60,7 @@ export class EvidenceTransaction {
   readonly #scan: number;
 
   constructor(private host: EvidenceHost, private scope: TrustedScope, tx: Tx) {
-    this.#docs = new Documents(tx);
+    this.#docs = new Documents(tx, new Budget(host.limits(scope)));
     this.#store = host.store(scope);
     this.#root = partition(scope, this.#store);
     this.#branch = scope.path.branch;
@@ -48,6 +68,7 @@ export class EvidenceTransaction {
   }
 
   #allow(access: Access): void {
+    bounded(access, this.host.limits(this.scope).bytes);
     check(this.host.store(this.scope) === this.#store && valid(this.host, this.scope, access), "forbidden");
   }
 
@@ -62,7 +83,9 @@ export class EvidenceTransaction {
 
   async #next(): Promise<Sequence> {
     const id = key("sequence", this.#store);
-    const seq = String(BigInt(await this.#docs.read<Sequence>(index, id) ?? "0") + 1n) as Sequence;
+    const high = await this.#docs.read<Sequence>(index, id) ?? "0";
+    check(sequence(high), "unreadable");
+    const seq = String(BigInt(high) + 1n) as Sequence;
     await this.#docs.put(index, id, seq, true);
     return seq;
   }
@@ -70,12 +93,14 @@ export class EvidenceTransaction {
   // Validate the host's current stamp as well as local invalidation. Never enter a host
   // async validator or snapshot on Pi's mutation line.
   async verify(basis: Basis): Promise<void> {
-    check(key(basis.scope) === key(this.scope.path), "stale");
+    bounded(basis, this.host.limits(this.scope).bytes);
+    check(scoped(this.scope, basis), "stale");
     check(basis.sources.length + basis.contracts.length + basis.reads.length * 3 <= this.#scan, "overloaded");
-    const refs = refsOf(basis);
-    check(refs.length <= this.#scan, "overloaded");
+    const refs = [this.scope.grant, ...refsOf(basis)];
+    this.#docs.budget.visit(refs.length);
+    const seen = new Set<string>();
     for (const ref of refs) {
-      check(ref.space === this.scope.path.space && await fresh(this.#docs.read, this.#root, this.#branch, ref), "stale");
+      check(await fresh(this.#docs.read, this.#root, this.host, this.scope, ref, seen), "stale");
     }
     check(this.host.current(this.scope, basis) === true, "stale");
   }
@@ -84,7 +109,7 @@ export class EvidenceTransaction {
   // immediately, even if the caller has only visited the first refresh page.
   async source(source: Ref, basis: Basis, edges: readonly Omit<EvidenceEdge, "recordedSeq">[] = []): Promise<void> {
     this.#record({ source, basis, edges });
-    check(source.space === this.scope.path.space && !!source.digest && !!source.rev);
+    check(isRef(source, this.scope.path.space));
     await this.verify(basis);
     const dependencies = new Map<string, Ref>();
     const direct = refsOf(basis);
@@ -93,25 +118,49 @@ export class EvidenceTransaction {
       check(key(edge.to) === key(source));
       if (edge.strength === "direct" && edge.relation !== "possible_match") direct.push(edge.from);
     }
+    const seen = new Set<string>();
     for (const ref of direct) {
+      check(await fresh(this.#docs.read, this.#root, this.host, this.scope, ref, seen), "stale");
       const parent = await this.#docs.read<StoredSource>(revision, address(this.#root, ref));
       check(!parent || key(ref) === key(parent.source));
       for (const item of [ref, ...parent?.dependencies ?? []]) {
+        this.#docs.budget.visit();
         check(item.space === source.space && address(this.#root, item) !== address(this.#root, source));
         dependencies.set(key(item), item);
         check(dependencies.size <= this.#scan, "overloaded");
       }
     }
     for (const item of dependencies.values()) {
-      check(!await this.#docs.read(dependency, key(this.#root, this.#branch, "held", item)), "stale");
+      await this.#docs.put(revision, key("identity", address(this.#root, item)), item);
     }
     const id = address(this.#root, source);
     await this.#docs.put(revision, key("identity", id), source);
     const stored: StoredSource = { source, basis, dependencies: [...dependencies.values()] };
-    await this.#docs.put(revision, id, stored);
-    for (const ref of dependencies.values()) {
-      const list = key(this.#root, this.#branch, "derived", ref);
-      if (await this.#docs.put(dependency, key(list, source), true)) await this.#docs.append(list, source);
+    if (await this.#docs.put(revision, id, stored)) {
+      const derived = (ref: Ref) => key(this.#root, this.#branch, "derived", ref);
+      const link = async (child: Ref, parent: Ref) => {
+        const list = derived(parent);
+        if (await this.#docs.put(dependency, key(list, child), true)) await this.#docs.append(list, child);
+      };
+      for (const parent of dependencies.values()) await link(source, parent);
+      // Existing descendants already occur in this reverse index. Extend all their
+      // closures atomically or reject the registration, never publish a partial index.
+      const list = derived(source);
+      const high = await this.#docs.read<number>(index, list) ?? 0;
+      for (let at = 1; at <= high && dependencies.size; at++) {
+        const child = await this.#docs.read<Ref>(index, key(list, at));
+        check(child && !dependencies.has(key(child)));
+        const childId = address(this.#root, child);
+        const row = await this.#docs.read<StoredSource>(revision, childId);
+        check(row && key(row.source) === key(child), "unknown");
+        const combined = new Map(row.dependencies.map(r => [key(r), r]));
+        for (const [hash, parent] of dependencies) {
+          await link(child, parent);
+          combined.set(hash, parent);
+        }
+        check(combined.size <= this.#scan, "overloaded");
+        await this.#docs.put(revision, childId, { ...row, dependencies: [...combined.values()] }, true);
+      }
     }
     for (const edge of edges) {
       if (!await this.#docs.put(dependency, key(this.#root, "edge", edge.id), edge)) continue;
@@ -135,6 +184,9 @@ export class EvidenceTransaction {
   // entry write. Grouped entries can bind several different named parts.
   async part(conversation: ConversationId, entry: EntryId, name: string, material: SourceMaterial, text: string) {
     this.#record({ conversation, entry, name, material });
+    check((material.mode === "required" || material.mode === "reference") && ["utf16", "bytes", "tokens"].includes(material.unit));
+    await this.verify({ scope: this.scope.path, sources: [material.source, ...material.requiredBy ? [material.requiredBy] : [],
+      ...material.recoveryRef ? [material.recoveryRef] : []], reads: [], contracts: [] });
     check(material.source.digest === digest(text) && Number.isSafeInteger(material.size) && material.size >= 0);
     if (material.unit === "utf16") check(material.size === text.length);
     if (material.unit === "bytes") check(material.size === Buffer.byteLength(text));
@@ -148,6 +200,25 @@ export class EvidenceTransaction {
     const id = key(this.#root, this.#branch, "part", conversation, entry, material.source);
     const recorded = await this.#docs.read(revision, id);
     return !!recorded && key(recorded) === key({ name, material });
+  }
+
+  async proves(conversation: ConversationId, recipient: string, part: RequestPart, value: string) {
+    const { material, position } = part;
+    if (!position || !this.host.confirms(this.scope, { part, recipient, conversation }, this.#docs.tx)) return false;
+    if (position.entry !== undefined && !await this.bound(conversation, position.entry, position.part, material)) return false;
+    if (position.form === "whole") return digest(value) === material.source.digest;
+    if (position.form === "range" && position.sourceSpan) {
+      this.#allow({ action: "range", ref: material.source, field: position.part });
+      const result = await range(this.host, this.scope, this.#docs.read, this.#root, material.source, position.part, position.sourceSpan, material.source.digest);
+      return result.to === position.sourceSpan.to && result.text === value && value.length > 0 &&
+        result.total !== undefined && value.length < result.total;
+    }
+    if (position.form === "outline" || position.form === "pointer") {
+      const alternative = position.alternative;
+      return !!alternative && alternative.digest !== material.source.digest && alternative.digest === digest(value) &&
+        this.host.confirms(this.scope, { alternative, source: material.source, field: position.part, recipient }, this.#docs.tx);
+    }
+    return false;
   }
 
   // A replacement never clears the old fence. Partial, synthetic and grouped material
@@ -164,8 +235,8 @@ export class EvidenceTransaction {
     check(message === laid.messages[at] && message.role === "user" && typeof message.content === "string" &&
       digest(message.content) === previous.digest && digest(text) === next.digest && previous.digest !== next.digest, "unknown");
     const stored = await this.#docs.read<StoredSource>(revision, address(this.#root, next));
-    check(stored && key(stored.source) === key(next) && !await fresh(this.#docs.read, this.#root, this.#branch, previous));
-    check(await fresh(this.#docs.read, this.#root, this.#branch, next));
+    check(stored && key(stored.source) === key(next) && !await fresh(this.#docs.read, this.#root, this.host, this.scope, previous));
+    check(await fresh(this.#docs.read, this.#root, this.host, this.scope, next));
     await this.verify(stored.basis);
     await this.part(conversation, source.entry, prior.name, { ...prior.material, source: next,
       size: prior.material.unit === "utf16" ? text.length : Buffer.byteLength(text) }, text);
@@ -177,7 +248,7 @@ export class EvidenceTransaction {
 
   async field(ref: Ref, name: string, text: string): Promise<void> {
     this.#record({ ref, field: name });
-    check(!!name && ref.space === this.scope.path.space && text.isWellFormed());
+    check(!!name && isRef(ref, this.scope.path.space) && text.isWellFormed());
     const id = key(this.#root, "field", ref, name);
     const hash = digest(text);
     await this.#docs.put(revision, key("identity", address(this.#root, ref)), ref);
@@ -196,20 +267,27 @@ export class EvidenceTransaction {
     }
   }
 
-  async note(reader: string, item: SourceNote, text: string): Promise<Sequence> {
+  async note(reader: string, item: SourceNote, text: string, noteText: string): Promise<Sequence> {
     this.#record({ reader, item });
     const origin = this.host.lineage(this.scope, reader)[0];
     check(origin && origin.through === undefined && !!origin.incarnation && item.source.space === this.scope.path.space &&
       item.note.space === this.scope.path.space && origin.author === item.author && origin.session === item.session &&
       key(origin.path) === key(this.scope.path) && key(item.scope) === key(origin.path) && digest(text) === item.source.digest);
-    check(await fresh(this.#docs.read, this.#root, this.#branch, item.source), "stale");
+    check(noteText.isWellFormed() && digest(noteText) === item.note.digest && text.isWellFormed());
+    check(this.host.confirms(this.scope, { note: item, reader, origin }, this.#docs.tx), "forbidden");
+    for (const ref of [item.source, item.note]) await this.#docs.put(revision, key("identity", address(this.#root, ref)), ref);
+    await this.verify({ scope: this.scope.path, sources: [item.source, item.note], reads: [], contracts: [] });
     const list = noteList(this.#root, reader, origin, item.source);
     const id = key(list, item.note);
     const old = await this.#docs.read<StoredNote>(note, id);
-    if (old) return old.seq;
+    if (old) {
+      check(key(old.item) === key(item));
+      return old.seq;
+    }
     const seq = await this.#next();
     await this.#docs.put(note, id, { item, seq });
     await this.#docs.append(list, { item, seq });
+    await this.#docs.put(index, key(list, "latest"), seq, true);
     return seq;
   }
 
@@ -231,7 +309,18 @@ export class EvidenceTransaction {
     await this.#docs.put(delivery, key(stage, "identity"), item);
     if (old) return old;
     const prior = await this.#docs.read<Delivery>(delivery, id);
-    check(prior ? key(prior.source, prior.conversation, prior.mode) === key(item.source, item.conversation, item.mode) : item.status === "offered");
+    if (!prior) check(item.status === "offered");
+    else {
+      check(key(prior.source, prior.conversation, prior.mode, prior.requiredBy, prior.recoveryRef) ===
+        key(item.source, item.conversation, item.mode, item.requiredBy, item.recoveryRef));
+      const next: Record<Delivery["status"], Delivery["status"][]> = {
+        offered: ["admitted", "unknown"], admitted: ["request-visible", "unknown"],
+        "request-visible": ["transport", "response", "acknowledged"], unknown: ["transport", "response"],
+        transport: ["response", "acknowledged"], response: ["acknowledged"], acknowledged: [],
+      };
+      check(next[prior.status].includes(item.status));
+      if (item.status === "acknowledged") check(prior.visibleSeq && prior.sentSeq);
+    }
     const seq = await this.#next();
     const row: Delivery = { ...item, offeredSeq: prior?.offeredSeq ?? seq };
     const positions = {
@@ -254,19 +343,23 @@ export class EvidenceTransaction {
   async enqueue(input: Pick<WorkEvent, "id" | "work" | "kind" | "rev" | "audience" | "causeId" | "payloadRef">): Promise<WorkEvent> {
     this.#record(input);
     const { generation, path } = this.scope;
+    check(input.id && input.work.assignment && input.work.attempt && input.rev && input.audience.length &&
+      (!input.payloadRef || isRef(input.payloadRef, path.space)));
     const id = key(this.#store, "event", input.id);
     await this.#docs.put(outbox, key(id, "identity"), { input, generation, path, root: this.#root });
     const previous = await this.#docs.read<WorkEvent>(outbox, id);
     if (previous) return previous;
     const event: WorkEvent = { ...input, scope: path, generation, sourceStore: this.#store, seq: await this.#next(), at: this.host.now() };
     await this.#docs.put(outbox, id, event);
+    await this.#docs.put(outbox, key(this.#store, "event", event.id, "root"), this.#root);
     await this.#docs.append(key(this.#root, path, generation, "pending"), event);
     return event;
   }
 
   async acknowledge(event: WorkEvent, ack: EventAck, position: number): Promise<void> {
     this.#allow({ action: "publish", event });
-    check(event.id === ack.id && event.seq === ack.seq && event.sourceStore === ack.sourceStore &&
+    check(event.sourceStore === this.#store && sequence(event.seq) && event.generation === this.scope.generation &&
+      key(event.scope) === key(this.scope.path) && event.id === ack.id && event.seq === ack.seq && event.sourceStore === ack.sourceStore &&
       event.generation === ack.generation && (ack.status === "recorded" || ack.status === "duplicate"));
     const list = key(this.#root, this.scope.path, this.scope.generation, "pending");
     check(key(await this.#docs.read(index, key(list, position))) === key(event));
@@ -281,68 +374,208 @@ export class EvidenceTransaction {
   async receive(event: WorkEvent, apply: (tx: Tx) => Promise<void>): Promise<EventAck> {
     this.#allow({ action: "receive", event });
     const { sourceStore, generation, id, seq } = event;
-    check(generation === this.scope.generation && key(event.scope) === key(this.scope.path) && /^(0|[1-9]\d*)$/.test(seq));
+    check(generation === this.scope.generation && key(event.scope) === key(this.scope.path) && sequence(seq) &&
+      !!sourceStore && !!id && event.rev && event.work?.assignment && event.work.attempt && event.audience.length &&
+      (!event.payloadRef || isRef(event.payloadRef, this.scope.path.space)));
+    if (sourceStore === this.#store) {
+      check(key(await this.#docs.read(outbox, key(sourceStore, "event", id))) === key(event));
+      check(key(await this.#docs.read(outbox, key(sourceStore, "event", id, "root"))) === key(this.#root));
+    } else check(this.host.confirms(this.scope, { event }, this.#docs.tx), "forbidden");
     const identity = key(event, this.#root);
     const byId = await this.#docs.put(inbox, key("id", sourceStore, id), identity);
     const bySeq = await this.#docs.put(inbox, key("seq", sourceStore, seq), identity);
     check(byId === bySeq);
     if (byId) await apply(this.#docs.tx);
+    this.#allow({ action: "receive", event });
     return { sourceStore, generation, id, seq, status: byId ? "recorded" : "duplicate" };
   }
 
-  // Pi retains the actual arguments in the protected tool task. This row binds them to
-  // the approved operation without copying them or the switch target to ordinary logs.
-  async invocation(admission: ToolAdmission, fact: {
-    tool: string; task: number; conversation: ConversationId; identity: string; call: string; argsDigest: string;
-  }) {
-    this.#record({ admission, fact });
-    check(key(admission.scope) === key(this.scope) && !!admission.invocation && !!admission.op, "forbidden");
-    check(admission.intents.length <= this.#scan, "overloaded");
-    const { invocation, parent, op, work, approvals, fences } = admission;
-    await this.#docs.put(effect, key(this.#root, "invocation", invocation),
-      { ...fact, invocation, parent, op, work, approvals, fences });
+  // Pi protects the arguments. The invocation row only needs their digest and the
+  // exact approved order. Reserve every unit before opening a participant.
+  async operation(op: string): Promise<Operation | undefined> {
+    this.#allow({ action: "recover", op });
+    const row = await this.#docs.read<Operation>(effect, key(this.#store, "operation", op));
+    if (row) {
+      check(key(row.admission.scope) === key(this.scope) && row.admission.op === op, "forbidden");
+      // JSON omits the explicit chatless discriminator. Restore only from the authenticated scope.
+      Object.assign(row.admission.scope, { chat: this.scope.chat });
+    }
+    return row;
   }
 
-  async reserve(intent: EffectIntent): Promise<{ created: boolean; receipt: Receipt }> {
+  async invocation(row: Operation) {
+    this.#record(row);
+    const { admission, targets, fact } = row;
+    const { invocation, op, intents } = admission;
+    check(key(admission.scope) === key(this.scope) && invocation === key(this.scope, fact.conversation, fact.task) &&
+      !!op && row.negative === undefined && admission.fences.length === 0 &&
+      row.phase === "reserved" && !row.started && intents.length === targets.length, "forbidden");
+    check(intents.length <= this.#scan, "overloaded");
+    check(fact.tool && fact.call && fact.identity && fact.argsDigest && (!!fact.parent === !!admission.parent));
+    if (fact.parent) {
+      const parent = await this.#docs.read<{ invocation: string; op: string }>(effect,
+        key(this.#store, "invocation", fact.conversation, fact.parent.task));
+      check(parent && parent.invocation === admission.parent && parent.op !== op && fact.parent.keyDigest, "forbidden");
+      const owner = await this.operation(parent.op);
+      check(owner?.phase === "dispatched" && owner.fact.call === fact.parent.call &&
+        owner.admission.invocation === admission.parent, "forbidden");
+    }
+    check(await this.#docs.put(effect, key(this.#store, "invocation", fact.conversation, fact.task), { invocation, op }));
+    check(await this.#docs.put(effect, key(this.#store, "operation", op), row));
+    for (const [index, intent] of intents.entries()) {
+      const target = targets[index]!;
+      check(intent.op === op && intent.index === index && target.action && target.target.id === intent.target &&
+        key(intent.origin, intent.basis) === key(admission.work, admission.basis));
+      check((await this.reserve(intent, target.target)).created);
+    }
+  }
+
+  async prepare(op: string, index: number, fence?: Fence) {
+    const row = await this.operation(op);
+    check(row && row.phase === "reserved");
+    this.#record(row);
+    const { admission, targets } = row;
+    check(targets[index]?.bindingRev && !admission.fences.some(f => f.index === index));
+    if (!fence) {
+      check(row.started <= index);
+      row.started = index + 1;
+    } else {
+      check(row.started === index + 1 && fence.index === index);
+      matchFence(row, fence);
+      row.admission = { ...admission, fences: [...admission.fences, fence] };
+    }
+    await this.#docs.put(effect, key(this.#store, "operation", op), row, true);
+  }
+
+  async negative(op: string, index: number) {
+    const row = await this.operation(op);
+    check(row && row.phase === "reserved" && row.started === index + 1 && !row.admission.fences.some(f => f.index === index));
+    await this.#docs.put(effect, key(this.#store, "operation", op), { ...row, phase: "cancelling", negative: index }, true);
+  }
+
+  async dispatch(op: string) {
+    const row = await this.operation(op);
+    check(row && row.phase === "reserved");
+    this.#record(row);
+    const { admission, targets } = row;
+    check(targets.filter(t => t.bindingRev).length === admission.fences.length);
+    for (const fence of admission.fences) matchFence(row, fence);
+    await this.verify(admission.basis);
+    await this.verify({ ...admission.basis, sources: [this.scope.grant, ...admission.approvals,
+      ...admission.intents.flatMap(i => i.consentRef ? [i.consentRef] : [])], reads: [], contracts: [] });
+    for (const intent of admission.intents) this.#allow({ action: "effect", intent });
+    await this.#docs.put(effect, key(this.#store, "operation", op), { ...row, phase: "dispatched" }, true);
+    return admission;
+  }
+
+  async recovering(op: string) {
+    const row = await this.operation(op);
+    check(row, "unknown");
+    if (row.phase === "reserved") {
+      row.phase = "cancelling";
+      await this.#docs.put(effect, key(this.#store, "operation", op), row, true);
+    }
+    return row;
+  }
+
+  async replayReceipt(intent: EffectIntent) {
+    this.#allow({ action: "effect", intent });
     this.#allow({ action: "receipt", intent });
-    check(intent.actor === this.scope.principal && !!intent.op && !!intent.argsDigest && Number.isSafeInteger(intent.index) && intent.index >= 0);
+    const receipt = await this.recoveryReceipt(intent);
+    check(receipt.state === "committed" && this.host.confirms(this.scope, { intent, receipt }, this.#docs.tx), "stale");
+    return receipt;
+  }
+
+  async recoveryReceipt(intent: EffectIntent) {
+    this.#allow({ action: "recover", op: intent.op });
+    const found = await this.#docs.read<Effect>(effect, key(this.#store, "intent", intent.op, intent.index));
+    check(found && key(found.intent) === key(intent) && sequence(found.receipt.seq));
+    return found.receipt;
+  }
+
+  async closeOperation(row: Operation, answers: readonly (Receipt | "aborted")[]) {
+    const { op, intents } = row.admission;
+    const current = await this.operation(op);
+    check(current && key(current) === key(row) && answers.length === intents.length);
+    for (const intent of intents) {
+      const id = key(this.#store, "intent", op, intent.index);
+      const found = await this.#docs.read<Effect>(effect, id);
+      const answer = answers[intent.index];
+      check(found && key(found.intent) === key(intent) && answer);
+      if (answer === "aborted") {
+        if (["refused", "conflict", "declined"].includes(found.receipt.state)) continue;
+        check(["pending", "staged", "uncertain"].includes(found.receipt.state));
+        const receipt: Receipt = { ...found.receipt, state: "refused", seq: await this.#next(), cause: "aborted" };
+        await this.#docs.put(effect, key(id, found.receipt.seq), found);
+        await this.#docs.put(effect, id, { ...found, receipt }, true);
+      } else {
+        // Reconciliation acknowledges the owning commit. It cannot mint a result.
+        check(row.phase === "dispatched" && key(answer) === key(found.receipt) &&
+          answer.state === "committed" && sequence(answer.seq) && answer.attempt === intent.origin.attempt &&
+          answer.op === op && answer.index === intent.index);
+      }
+    }
+    await this.#docs.put(effect, key(this.#store, "operation", op), { ...row, phase: "closed" }, true);
+  }
+
+  async reserve(intent: EffectIntent, target?: Ref): Promise<{ created: boolean; receipt: Receipt }> {
+    this.#allow({ action: "receipt", intent });
+    check(intent.actor === this.scope.principal && !!intent.kind && !!intent.target && !!intent.op && !!intent.argsDigest &&
+      intent.origin?.attempt && intent.origin.assignment && Number.isSafeInteger(intent.index) && intent.index >= 0);
     const id = key(this.#store, "intent", intent.op, intent.index);
     const found = await this.#docs.read<Effect>(effect, id);
     if (found) {
-      check(await this.#docs.read(effect, key(id, "owner")) === this.#root);
-      check(key(found.intent) === key(intent));
+      check(await this.#docs.read(effect, key(id, "owner")) === key(this.scope));
+      check(key(found.intent) === key(intent) && (!target || key(target) === key(found.target)));
       return { created: false, receipt: found.receipt };
     }
     this.#allow({ action: "effect", intent });
+    check(target && isRef(target, this.scope.path.space) && target.id === intent.target);
     await this.verify(intent.basis);
     const receipt: Receipt = {
       op: intent.op, index: intent.index, attempt: intent.origin.attempt, state: "pending",
       changes: [], prior: [], resultRefs: [], seq: await this.#next(),
     };
-    await this.#docs.put(effect, id, { intent, receipt });
-    await this.#docs.put(effect, key(id, "owner"), this.#root);
+    await this.#docs.put(effect, id, { intent, target, receipt });
+    await this.#docs.put(effect, key(id, "owner"), key(this.scope));
     return { created: true, receipt };
   }
 
   async finish(intent: EffectIntent, expected: Sequence, outcome: Outcome): Promise<Receipt> {
     this.#allow({ action: "effect", intent });
+    bounded(outcome, this.host.limits(this.scope).bytes);
     const id = key(this.#store, "intent", intent.op, intent.index);
     const found = await this.#docs.read<Effect>(effect, id);
-    check(found && key(found.intent) === key(intent));
-    check(await this.#docs.read(effect, key(id, "owner")) === this.#root);
+    check(sequence(expected) && found && key(found.intent) === key(intent) &&
+      ["op", "index", "attempt", "seq"].every(field => !Object.hasOwn(outcome, field)));
+    check(await this.#docs.read(effect, key(id, "owner")) === key(this.scope));
     if (found.receipt.seq !== expected) {
-      check(await this.#docs.read(effect, key(id, "outcome", expected)) === key(outcome));
+      check(await this.#docs.read(effect, key(id, "outcome", expected)) === key(outcome, found.receipt));
+      await this.verify(intent.basis);
+      check(this.host.confirms(this.scope, { intent, receipt: found.receipt }, this.#docs.tx), "stale");
       return found.receipt;
     }
     const prior = found.receipt.state;
-    if (prior === "pending" || prior === "staged") {
-      if (!["uncertain", "refused", "conflict", "declined"].includes(outcome.state)) await this.verify(intent.basis);
-    } else if (prior === "uncertain") check(!!outcome.destinationRef);
-    else check(["committed", "applied", "placed"].includes(prior) && ["reversed", "superseded", "placed"].includes(outcome.state) && prior !== outcome.state);
+    const operation = await this.operation(intent.op);
+    const fence = operation?.admission.fences.find(f => f.index === intent.index);
+    if (operation) {
+      check(operation.phase === "dispatched" && key(operation.admission.intents[intent.index]) === key(intent));
+      await this.verify({ scope: this.scope.path, reads: [], contracts: [],
+        sources: [...operation.admission.approvals, ...intent.consentRef ? [intent.consentRef] : []] });
+    }
+    if (!["uncertain", "refused", "conflict", "declined"].includes(outcome.state)) await this.verify(intent.basis);
     const receipt: Receipt = { ...outcome, op: intent.op, index: intent.index, attempt: found.receipt.attempt, seq: await this.#next() };
+    matchReceipt(intent, found.target, receipt, found.receipt);
+    check(this.host.confirms(this.scope, { intent, receipt }, this.#docs.tx));
+    if (fence) {
+      check(operation && this.host.decide && receipt.state === "committed" && prior === "pending");
+      matchFence(operation, fence);
+      await this.host.decide(this.scope, fence, { state: "committed", fence: fence.id,
+        receipt: { ...receipt, state: "committed" } }, this.#docs.tx);
+    }
     await this.#docs.put(effect, key(id, expected), found);
-    await this.#docs.put(effect, key(id, "outcome", expected), key(outcome));
-    await this.#docs.put(effect, id, { intent, receipt }, true);
+    await this.#docs.put(effect, key(id, "outcome", expected), key(outcome, receipt));
+    await this.#docs.put(effect, id, { ...found, receipt }, true);
     await this.enqueue({ id: key(id, receipt.seq), work: intent.origin, kind: "effect", audience: [intent.actor], rev: receipt.seq, causeId: intent.op, payloadRef: receipt.destinationRef });
     return receipt;
   }
@@ -353,14 +586,25 @@ export class EvidenceTransaction {
     const id = key(this.#root, "cut", value.prepare);
     const { state, completion, ...positions } = value;
     const prepared = await this.#docs.read(cut, key(id, "prepared"));
-    if (state === "prepared" && !prepared) {
+    check(state === "prepared" || prepared);
+    await this.#docs.put(cut, id, positions);
+    const completed = await this.#docs.read(cut, key(id, "complete"));
+    if (completed) {
+      check(key(completed) === key(value));
+      return;
+    }
+    if (state !== "unresolved") {
+      check(sequence(value.high) && value.sessions.length && value.sessions.some(s => s.key === value.lead) &&
+        (!value.writer || value.sessions.some(s => s.key === value.writer)) &&
+        new Set(value.sessions.map(s => s.key)).size === value.sessions.length);
+      check(this.host.confirms(this.scope, { cut: value }, this.#docs.tx), "stale");
+      await this.verify({ scope: value.scope, sources: [...value.parts, ...value.windows], reads: [], contracts: [] });
       check(value.sessions.length <= this.#scan && value.high === await this.high(), "stale");
       for (const session of value.sessions) {
-        check(!!session.incarnation && !!session.key && Number.isSafeInteger(session.conversation) &&
+        check(!!session.incarnation && !!session.key && !!session.inbox && Number.isSafeInteger(session.entry) && Number.isSafeInteger(session.conversation) &&
           await this.#docs.tx.latestEntryId(session.conversation as ConversationId) === session.entry, "stale");
       }
     }
-    await this.#docs.put(cut, id, positions);
     if (state === "complete") {
       check(!!completion && prepared);
       await this.#docs.put(cut, key(id, "complete"), value);

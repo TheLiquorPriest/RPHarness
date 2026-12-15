@@ -1,6 +1,6 @@
 // §5.3, §5.delivery. Opaque continuations for immutable Pi document rows. A filtered
 // row advances the cursor too. No snapshot read opens a draft on the mutation line.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import type { Page, PageRequest, RangeRequest, ReadRange, Unavailable } from "../contract/reads";
 import type { Ref, TrustedScope } from "../contract/evidence";
 import { canonical, check, field, key, type EvidenceHost, type Read } from "./storage";
@@ -15,19 +15,24 @@ function cap(bound: number, asked?: number): number {
 function signer(host: EvidenceHost, scope: TrustedScope, query: unknown) {
   const identity = key(host.store(scope), scope, query);
   check(host.cursorKey.byteLength > 0);
-  const sign = (body: string) => createHmac("sha256", host.cursorKey).update(identity).update(body).digest("base64url");
+  const secret = createHmac("sha256", host.cursorKey).update(identity).digest();
   return {
     issue(...positions: (number | string)[]) {
-      const body = positions.join(".");
-      return body + "." + sign(body);
+      const nonce = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", secret, nonce);
+      const body = cipher.update(positions.join("."));
+      return Buffer.concat([nonce, body, cipher.final(), cipher.getAuthTag()]).toString("base64url");
     },
     parse(cursor: string, count: number): string[] | undefined {
-      const parts = cursor.split(".");
-      if (parts.length !== count + 1) return;
-      const actual = Buffer.from(parts.pop()!);
-      const expected = Buffer.from(sign(parts.join(".")));
-      if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return;
-      return parts;
+      if (typeof cursor !== "string" || cursor.length > Math.min(256, host.limits(scope).bytes)) return;
+      try {
+        const buf = Buffer.from(cursor, "base64url");
+        if (buf.length <= 28 || buf.toString("base64url") !== cursor) return;
+        const cipher = createDecipheriv("aes-256-gcm", secret, buf.subarray(0, 12));
+        cipher.setAuthTag(buf.subarray(-16));
+        const parts = (cipher.update(buf.subarray(12, -16), undefined, "utf8") + cipher.final("utf8")).split(".");
+        if (parts.length === count && parts.every(p => /^(0|[1-9]\d*)$/.test(p))) return parts;
+      } catch { return; }
     },
   };
 }
@@ -59,18 +64,24 @@ export async function page<T>(host: EvidenceHost, scope: TrustedScope, request: 
   if (!high && empty) return reject(empty);
   const end = Math.min(high, before - 1);
   const items: T[] = [];
+  const asOf = watermark === undefined ? cut : createHmac("sha256", host.cursorKey).update(key(scope, query, cut)).digest("hex");
   const max = cap(limits.rows, limit);
   const budget = cap(limits.bytes, bytes);
   const visits = cap(limits.scan, scan);
   let through = start;
   const result = (): Page<T> => ({
-    ...base(scope), oldest: high ? "1" : null, high: position(high), asOf: cut, through: position(through), items, gaps: [],
+    ...base(scope), oldest: high ? "1" : null, high: position(high), asOf, through: position(through), items, gaps: [],
     ...(through < end ? { more: true, next: signerFor.issue(high, through, cut) } : { more: false }),
   });
   let used = 0;
   while (through < end && through - start < visits && items.length < max) {
     if (signal?.aborted) return reject("cancelled");
-    const value = await row(through + 1, cut);
+    let value;
+    try { value = await row(through + 1, cut); }
+    catch (error) {
+      if (error instanceof Error && error.message === "overloaded" && through > start) break;
+      throw error;
+    }
     if (value === undefined) return reject("unknown");
     through++;
     if (value === null) continue;
@@ -92,7 +103,7 @@ export function missing(scope: TrustedScope, ref: Ref, name: string, request: Ra
     missing: [{ from: request.from, to: request.to }], unavailable: reason };
 }
 
-export async function range(host: EvidenceHost, scope: TrustedScope, read: Read, root: string, ref: Ref, name: string, request: RangeRequest): Promise<ReadRange> {
+export async function range(host: EvidenceHost, scope: TrustedScope, read: Read, root: string, ref: Ref, name: string, request: RangeRequest, expectedDigest?: string): Promise<ReadRange> {
   const { cursor, from, to, signal } = request;
   const reject = (reason: Unavailable) => missing(scope, ref, name, request, reason);
   const limits = host.limits(scope);
@@ -105,7 +116,9 @@ export async function range(host: EvidenceHost, scope: TrustedScope, read: Read,
   if (cursor !== undefined && sign.parse(cursor, 1)?.[0] !== String(from)) return reject("stale");
   const meta = await read<Field>(field, id);
   if (!meta) return reject("unknown");
+  if (expectedDigest !== undefined && expectedDigest !== meta.digest) return reject("unknown");
   const { chunk, total } = meta;
+  if (!Number.isSafeInteger(chunk) || chunk <= 0 || !Number.isSafeInteger(total) || total < 0) return reject("unreadable");
   if (to > total) return reject("absent");
   let text = "";
   let visited = 0;

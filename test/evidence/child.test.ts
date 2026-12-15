@@ -1,14 +1,13 @@
-// §5.delivery. An invented issuer registers the approved brief on the real
-// child input. Talk, launch, placement, replay and close all use createHarness.
+// §5.delivery. An invented issuer supplies material. The mounted Pi writer
+// derives both the original brief and the sponsored request positions.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { AssignmentChild, AssignmentMember, AuthorityLease, AuthorityUse, DeliveryOutbox, DeliveryPacket,
   Environment, Start, Ref, TrustedRunScope, WorkOrigin, WorkRef } from "../../src/contract";
-import type { ProducerPart } from "../../src/contract/producer";
 import { digest as textDigest, key } from "../../src/evidence/storage";
-import { createHarness } from "../../src/harness";
+import { createHarness } from "../../src";
 import { digest, same } from "../../src/harness/authority";
 import * as stock from "../../src/harness/stock-evidence";
 import { evidenceTarget } from "../../src/harness/stock-producer";
@@ -24,15 +23,29 @@ const thread = { user: USER, chat: CHAT, session: "thread" };
 const lead = { id: "keeper-1", definition: "keeper" };
 const run = "take";
 const args = { pieces: [{ agent: "helper", brief: "Amber", keep: true }] };
-const material = (source: Ref) => ({ source, mode: "reference" as const, unit: "utf16" as const, size: source.id.length });
-const brief = ref("Amber"), assigned = ref("Indigo");
-const limits = { rows: 8, bytes: 65536, scan: 192, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
+const brief = ref("Amber"), assigned = { ...brief, rev: "two", digest: textDigest("Indigo") }, attachment = ref("Lime 🍋");
+const content = (r: Ref) => same(r, assigned) ? "Indigo" : r.id;
+const material = (source: Ref) => ({ source, mode: "reference" as const, unit: "utf16" as const, size: content(source).length });
+const limits = { rows: 8, bytes: 65536, scan: 384, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
   pieces: 8, observers: 4, graph: 20, inputBytes: 8192, minCheckMs: 100, maxCheckMs: 500, retryMs: 500 };
 const ceiling = { lifetime: "scoped" as const, rightsLimit: [], budgetLimit: { calls: 2 } };
 type Pin = Pick<AuthorityLease, "scope" | "use" | "checkpoint" | "agent"> & { origin: WorkOrigin; child?: AssignmentChild };
 const unused = (): never => { throw Error("unexpected"); };
 
-test("a kept Task and its sponsored placement replay only the original private deliveries", async () => {
+test("a kept Task and its sponsored placement replay only the original private deliveries", () => exercise());
+test("two permitted revisions with the same digest cannot identify the original brief", () => exercise("ambiguous"));
+test("changing the independent material at the writer prevents a sponsored request", () => exercise("changed"));
+test("exhausting the aggregate writer scan rolls the entire sponsored request back", () => exercise("bounded"));
+
+test("the child writer refuses a substituted saved slot or parent task", () => {
+  let active!: stock.StockEvidence;
+  const factory = stock.createStockEvidence;
+  const observer = spyOn(stock, "createStockEvidence").mockImplementation(deps => active = factory(deps));
+  onTestFinished(() => { observer.mockRestore(); });
+  return exercise(undefined, () => active);
+});
+
+async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: () => stock.StockEvidence) {
   const hold = gate();
   let close: (() => Promise<void>) | undefined;
   onTestFinished(async () => { hold.open(); await close?.(); });
@@ -52,20 +65,16 @@ test("a kept Task and its sponsored placement replay only the original private d
     agent: lead, origin: { assignment: "thread", attempt: "first", session: thread.session, talk: thread.session, run }, scope };
   const storage = new AsyncLocalStorage<Pin>();
   const cursorKey = randomBytes(32);
-  const basis = { scope: supervisor.path, sources: [assigned], reads: [], contracts: [] };
+  const basis = { scope: supervisor.path, sources: [assigned, attachment], reads: [], contracts: [] };
   const issued = Promise.withResolvers<{ work: WorkRef; submission: string }>();
   const settled = Promise.withResolvers<void>();
   let helper: Pin | undefined, member: AssignmentMember | undefined, parent: AssignmentMember | undefined;
   let operation: string | undefined, invocation: string | undefined;
-  let first: { task: number; input: number } | undefined, later: typeof first;
+  let later: { task: number; input: number } | undefined;
+  let first: number | undefined;
+  let approved = true, changeProof = false, reads = 0;
+  const original = mode === "ambiguous" ? [brief, { ...brief, rev: "alias" }] : [brief];
   let outbox!: DeliveryOutbox;
-  let parts: ProducerPart[] = [];
-  let active!: stock.StockEvidence;
-  const factory = stock.createStockEvidence;
-  // Observe the real factory solely to bind the initial field and to test
-  // corrupt saved pins on its one SQLite seat. All replay is host-only.
-  const observer = spyOn(stock, "createStockEvidence").mockImplementation(deps => active = factory(deps));
-  close = async () => { observer.mockRestore(); };
   const published: string[] = [];
   let retained: DeliveryPacket | undefined;
   let revoked = false, lost = false, revokeOnAck = false, deny = false, replaceOnAck = false;
@@ -74,29 +83,6 @@ test("a kept Task and its sponsored placement replay only the original private d
     if (!helper?.origin.assignment) throw Error("origin");
     return helper.origin;
   };
-  // Register only a source the issuer already knows, on its exact initial
-  // input before the first request. No event, delivery or generation is seeded.
-  async function register(pin: Pin) {
-    if (!pin.child || first || pin.use.kind !== "evidence") return;
-    const conversation = pin.child.conversation as ConversationId;
-    await active.record(pin.scope, pin.use.target, async ({ seat, service }) => {
-      const live = await seat.liveGeneration(conversation, seat.own);
-      if (!live) return;
-      const pi = await seat.harness.conversation(conversation, seat.own);
-      const view = await pi!.context(seat.own);
-      const entry = view.entries.find(e => e.model?.some(m => m.role === "user"));
-      const message = view.messages.findIndex(m => m.role === "user");
-      const value = view.messages[message]?.content;
-      if (entry?.kind !== "rph.input" || typeof value !== "string" || entry.model?.[0]?.content !== value) throw Error("input");
-      const from = value.indexOf(brief.id);
-      if (from < 0 || value.lastIndexOf(brief.id) !== from) throw Error("brief");
-      first = { task: live.taskId, input: live.inputs[0]! };
-      parts = [{ call: 1, fallback: false, role: "user", id: "brief", material: material(brief),
-        position: { entry: entry.id, message, block: 0, part: "brief", digest: brief.digest, form: "whole",
-          span: { from, to: from + brief.id.length } } }];
-      await seat.harness.commit(tx => service.transaction(pin.scope, tx).part(conversation, entry.id, "brief", material(brief), brief.id), seat.own);
-    });
-  }
   const env: Environment = {
     ...s.env, clock: machineClock,
     authority: {
@@ -106,8 +92,9 @@ test("a kept Task and its sponsored placement replay only the original private d
           if (q.kind !== "generation") return "unknown";
           if (q.conversation !== helper?.child?.conversation) return "owned";
           const use = storage.getStore()?.use;
-          if (use?.kind !== "evidence" || use.action === "record") return "owned";
-          return !deny && (q.task === first?.task || q.task === later?.task) ? "owned" : "unknown";
+          if (use?.kind !== "evidence") return "owned";
+          if (use.action === "record" && !later) first ??= q.task;
+          return !deny && (q.task === first || q.task === later?.task) ? "owned" : "unknown";
         },
         interrupted: () => false,
       } : undefined,
@@ -116,19 +103,19 @@ test("a kept Task and its sponsored placement replay only the original private d
         if (!pin) return;
         let valid = true;
         return { ...pin, actor: pin.agent?.id ?? pin.scope.principal, run, store: "store", root: thread.session,
-          basis: pin.child ? { ...basis, scope: pin.scope.path, sources: [brief] } : { ...basis, scope: pin.scope.path },
-          cursorKey, limits, current: () => valid && !revoked, held: () => false, confirmed: () => false,
+          basis: pin.child ? { ...basis, scope: pin.scope.path, sources: original } : { ...basis, scope: pin.scope.path },
+          cursorKey, limits: mode === "bounded" ? { ...limits, scan: 192 } : limits, current: () => valid && !revoked, held: () => false, confirmed: () => false,
           release() { valid = false; } };
       },
       producer: {
         capture() {
           const pin = storage.getStore();
-          return pin && (callback => storage.run(pin, async () => { await register(pin); return callback(); }));
+          return pin && (callback => storage.run(pin, callback));
         },
         record() {
           const pin = storage.getStore();
           if (pin?.agent) return { role: pin.child?.role ?? "lead", session: pin.child?.session ?? thread.session,
-            parts: pin.child ? parts.map(p => ({ ...p, call: later ? 2 : 1 })) : [], withdrawn: [] };
+            parts: [], withdrawn: [], proofs: pin.child && later && approved ? [assigned, attachment] : [] };
         },
         async authorize(call, admission) {
           if (storage.getStore() !== ticket || call.name !== "task" || !same(call.args, args)) return;
@@ -163,6 +150,7 @@ test("a kept Task and its sponsored placement replay only the original private d
         published.push(status);
         if (lost) throw Error("lost");
         if (revokeOnAck) revoked = true;
+        if (changeProof) approved = false;
         if (replaceOnAck) member = { ...member!, custody: ref("replacement") };
         return { ...event, status, deliveryDigest: digest(retained) };
       }
@@ -201,7 +189,13 @@ test("a kept Task and its sponsored placement replay only the original private d
         edge: (_s, _action, callback) => callback(),
         async invocation(s) { return { node: s.principal }; },
         member: async actor => actor === lead.id ? parent : actor === helper?.agent?.id ? member : undefined,
-        material: async (_, refs) => refs.map(r => ({ name: r.id, text: r.id, source: material(r) })),
+        async material(actor, refs) {
+          const pin = storage.getStore();
+          if (pin?.child && (pin !== helper || actor !== pin.agent?.id ||
+              !same(refs, later ? [brief, assigned, attachment] : [brief]))) return;
+          const changed = pin?.child && later && ++reads === 3 && mode === "changed";
+          return refs.map(r => ({ name: "color", text: changed && same(r, assigned) ? "Amber" : content(r), source: material(r) }));
+        },
         async producer(locator, callback) {
           const placed = await issued.promise;
           if (!member || locator.assignment !== placed.work.assignment || locator.store !== "store" ||
@@ -233,11 +227,17 @@ test("a kept Task and its sponsored placement replay only the original private d
     models: { models: () => models, agentModel: async () => s.model.agentModel("off") },
   });
   let h = open();
-  close = async () => { observer.mockRestore(); await h.close(); };
+  close = () => h.close();
   const pending = (changes?: Partial<Pin>) => {
     const target = evidenceTarget({ scope: helper!.scope, actor: helper!.agent!.id }, "coverage", [origin(), helper!.agent!.id, null]);
     const pin: Pin = { ...helper!, use: { kind: "evidence", action: "coverage", target }, ...changes };
     return storage.run(pin, () => outbox.pending(pin.scope));
+  };
+  const coverage = (request?: string) => {
+    const recipient = helper!.agent!.id;
+    const target = evidenceTarget({ scope: helper!.scope, actor: recipient }, "coverage", [origin(), recipient, request ?? null]);
+    return storage.run({ ...helper!, use: { kind: "evidence", action: "coverage", target } },
+      () => h.evidence!.coverage(helper!.scope, { work: origin(), recipient, request }));
   };
   const flush = (packet: DeliveryPacket) => {
     retained = packet;
@@ -248,8 +248,17 @@ test("a kept Task and its sponsored placement replay only the original private d
   const talk = storage.run(ticket, () => h.talk!(thread, "keeper", "Beacon", new WatchedSink()));
   await Promise.race([s.model.received(3), talk]);
   expect(member).toBeDefined();
+  if (mode === "ambiguous") {
+    const rows = await coverage();
+    expect(rows.items.map(item => item.status)).toEqual(["offered", "unknown", "offered", "unknown"]);
+    expect(rows.items.some(item => item.span || item.visibleSeq)).toBe(false);
+    hold.open();
+    await talk;
+    return;
+  }
   const packet = (await pending())!;
-  expect(packet).toMatchObject(first!);
+  expect(packet.task).toBe(first!);
+  expect(packet.input).toBeGreaterThan(0);
   expect(packet.delivery.status).toBe("offered");
   expect(packet.event.audience).toEqual([helper!.agent!.id]);
   expect(packet.event.work).toEqual(origin());
@@ -274,10 +283,11 @@ test("a kept Task and its sponsored placement replay only the original private d
   deny = true;
   await expect(flush(packet)).rejects.toThrow("forbidden");
   deny = false;
-  const corrupt = async (changes: { task: number } | { slot: number }) => {
+  const corrupt = async (changes: { task: number } | { slot: number } | { brief: null }) => {
     const id = enrolled.parent as ConversationId;
     const actor = producer.agent!.id;
-    return storage.run(producer, () => active.record(producer.scope, ref("child"), async ({ seat }) => {
+    if (!inspect) return;
+    return storage.run(producer, () => inspect().record(producer.scope, ref("child"), async ({ seat }) => {
       const row = (await seat.readMembers(id))[actor]!;
       const child = row.child;
       if (!child || typeof child !== "object" || Array.isArray(child)) throw Error("missing");
@@ -288,16 +298,18 @@ test("a kept Task and its sponsored placement replay only the original private d
   };
   await corrupt({ task: producer.child!.task + 1 });
   await corrupt({ slot: 1 });
+  await corrupt({ brief: null });
   expect(published).toEqual([]);
   expect(await pending()).toEqual(packet);
   for (const status of ["offered", "admitted", "request-visible"] as const) {
     const stage = (await pending())!;
-    expect(stage.delivery.status).toBe(status);
+    expect(stage.delivery).toMatchObject({ source: brief, status });
+    if (status === "request-visible") expect(stage.delivery.span).toMatchObject({ digest: brief.digest, part: "brief" });
     expect(await flush(stage)).toBe(1);
   }
   expect(await pending()).toBeUndefined();
   const start: Start = { op: "place", origin: root, basis, pieces: [
-    { ...ceiling, slot: 0, target: "helper-1", reportTo: lead.id, briefRef: assigned, material: [] }
+    { ...ceiling, slot: 0, target: "helper-1", reportTo: lead.id, briefRef: assigned, material: [attachment] }
   ] };
   const result = await storage.run({ use: { kind: "work", action: "start", target: ref("helper-1") },
     checkpoint: start.op, origin: root, scope: supervisor }, () => h.work!.start(supervisor, start));
@@ -307,8 +319,30 @@ test("a kept Task and its sponsored placement replay only the original private d
     conversation: String(member!.conversation), session: member!.scope.session }, submission: input.submission });
   await settled.promise;
   expect(captures).toBe(2);
-  expect(JSON.stringify(s.model.requests[3].messages)).toContain(assigned.id);
+  if (mode === "changed" || mode === "bounded") {
+    expect(reads).toBe(3);
+    expect(s.model.requests).toHaveLength(3);
+    expect(await pending()).toBeUndefined();
+    expect((await coverage()).items.map(item => item.request)).toEqual(Array(3).fill(packet.delivery.request));
+    hold.open();
+    await talk;
+    return;
+  }
+  const inbox = s.model.requests[3].messages.filter(m => m.role === "user").at(-1)?.content;
+  if (typeof inbox !== "string") throw Error("inbox");
+  expect(inbox).toContain(content(assigned));
+  for (const status of ["offered", "admitted", "request-visible"] as const) {
+    const original = (await pending())!;
+    expect(original.delivery).toMatchObject({ source: brief, status });
+    expect(await flush(original)).toBe(1);
+  }
   const placed = (await pending())!;
+  expect(placed.delivery.source).toEqual(assigned);
+  const seen = await coverage(placed.delivery.request);
+  expect(seen.items.filter(i => i.status === "request-visible").map(i => i.source)).toEqual([brief, assigned]);
+  approved = false;
+  await expect(pending()).rejects.toThrow("forbidden");
+  approved = true;
   expect(placed).toMatchObject(later!);
   expect(placed.task).not.toBe(packet.task);
   expect(placed.input).not.toBe(packet.input);
@@ -331,6 +365,11 @@ test("a kept Task and its sponsored placement replay only the original private d
   h = open();
   lost = false;
   expect(await pending()).toEqual(placed);
+  changeProof = true;
+  await expect(flush(placed)).rejects.toThrow("forbidden");
+  changeProof = false;
+  approved = true;
+  expect(await pending()).toEqual(placed);
   replaceOnAck = true;
   await expect(flush(placed)).rejects.toThrow("forbidden");
   replaceOnAck = false;
@@ -341,13 +380,30 @@ test("a kept Task and its sponsored placement replay only the original private d
   revoked = revokeOnAck = false;
   expect(await pending()).toEqual(placed);
   expect(await flush(placed)).toBe(1);
-  expect(published.slice(-4)).toEqual(["recorded", "duplicate", "duplicate", "duplicate"]);
+  expect(published.slice(-5)).toEqual(["recorded", "duplicate", "duplicate", "duplicate", "duplicate"]);
+  let entry: string | undefined;
   for (const status of ["admitted", "request-visible"] as const) {
     const next = (await pending())!;
     expect(next).toMatchObject(later!);
-    expect(next.delivery).toMatchObject({ status, request: placed.delivery.request, source: brief });
+    expect(next.delivery).toMatchObject({ status, request: placed.delivery.request, source: assigned });
+    if (status === "request-visible") {
+      entry = next.delivery.entry;
+      expect(entry).toBeDefined();
+      expect(inbox.slice(next.delivery.span!.from, next.delivery.span!.to)).toBe(content(assigned));
+    }
+    expect(await flush(next)).toBe(1);
+  }
+  for (const status of ["offered", "admitted", "request-visible"] as const) {
+    const next = (await pending())!;
+    expect(next).toMatchObject(later!);
+    expect(next.delivery).toMatchObject({ status, request: placed.delivery.request, source: attachment });
+    if (status === "request-visible") {
+      expect(next.delivery.entry).toBe(entry!);
+      expect(next.delivery.span).toMatchObject({ digest: attachment.digest, part: "material-1" });
+      expect(inbox.slice(next.delivery.span!.from, next.delivery.span!.to)).toBe(content(attachment));
+    }
     expect(await flush(next)).toBe(1);
   }
   expect(await pending()).toBeUndefined();
   expect(s.model.requests).toHaveLength(4);
-});
+}

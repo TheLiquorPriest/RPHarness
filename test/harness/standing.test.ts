@@ -129,6 +129,63 @@ test("a job whose agent's definition stands is that session's stretch, caused by
   expect(s.model.requests[0]!.messages.map((message) => textOf(message)).join("\n")).toContain("Fixture brief: count the boats.");
 });
 
+test("a standing job reads its own cast while its stretch stays on the played line", async () => {
+  const seen: [string, string | undefined, string, string | undefined][] = [];
+  let edited = false;
+  const s = (open = await stage({
+    durable: true,
+    files: { ...FILES, ".agents/ensemble.md": GM.replace("name: gm", "name: ensemble") },
+    names: {
+      agent: () => ({}),
+      played: async (scope, id, definition) => {
+        seen.push([scope.session, scope.turn, id, definition]);
+        if (definition !== "ensemble") return;
+        const head = edited && id === "harbour" && scope.turn === undefined;
+        const past = id === "watch" && scope.turn === "t1";
+        if (!head && !past) return;
+        return { id, name: id, playedBy: { definition, key: `ensemble:${id}` }, membershipRev: "m1" };
+      },
+    },
+    answers: [
+      { pieces: [{ text: "<reply>one</reply>" }] },
+      { pieces: [{ text: "<reply>two</reply>" }] },
+      { pieces: [{ text: "A" }] },
+      { pieces: [{ text: "B" }] },
+    ],
+  }));
+  for (const turn of ["t1", "t2"]) expect((await s.turn(request(turn, { lead: "chief" }))).outcome.status).toBe("released");
+  edited = true;
+  const head = { user: USER, chat: CHAT, session: "s1" };
+  const historical = { ...head, turn: "t1" };
+  const ask = { agent: "ensemble", plays: "harbour", brief: "A" };
+  const done = async (job: JobView, key: string) => {
+    await s.trace.seen(({ event }) => event.kind === "job" && event.job.id === job.id && !["queued", "running", "held"].includes(event.job.state));
+    expect(await s.harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", key, report: job.brief });
+  };
+  const fresh = await s.harness.jobs.start(head, ask);
+  if ("refused" in fresh) throw new Error(fresh.refused);
+  expect(fresh.scope.turn).toBeUndefined();
+  await done(fresh, "ensemble:harbour");
+  expect(seen).toEqual(Array(5).fill([fresh.scope.session, undefined, "harbour", "ensemble"]));
+  seen.length = 0;
+  expect(await s.harness.jobs.owe(historical, ask)).toMatchObject({ refused: "agent" });
+  expect(seen).toEqual([["s1", "t1", "harbour", "ensemble"]]);
+  seen.length = 0;
+  const past = await s.harness.jobs.owe(historical, { ...ask, plays: "watch", brief: "B" });
+  if ("refused" in past) throw new Error(past.refused);
+  expect(past.scope.turn).toBe("t1");
+  await done(past, "ensemble:watch");
+  expect(seen).toEqual([
+    ["s1", "t1", "watch", "ensemble"],
+    ...Array(4).fill([past.scope.session, "t1", "watch", "ensemble"]),
+    ["st-ensemble-watch", "t1", "watch", "ensemble"],
+  ]);
+  expect(s.trace.of("stretch_began").map(({ event }) => [event.stretch.key, event.stretch.turn])).toEqual([
+    ["ensemble:harbour", "t2"], ["ensemble:watch", "t1"],
+  ]);
+  expect(s.model.requests).toHaveLength(4);
+});
+
 test("what a stretch that plays a character by the host's id starts, a piece of itself and a reader, is told the character's name, never the id; the host is still asked by the id", async () => {
   const id = "kc-77";
   const name = "Mara Venn";

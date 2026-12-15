@@ -28,6 +28,11 @@ export class WorkTeams {
     this.#pins.set(conversation, pin);
     return () => { if (this.#pins.get(conversation) === pin) this.#pins.delete(conversation); };
   }
+  // Only the active sponsored generation can project its revalidated fields.
+  sources(conversation: ConversationId, input: SubmissionId, task: TaskId) {
+    const pin = this.#pins.get(conversation);
+    if (pin && this.accepts(conversation, input, task)) return pin.placed;
+  }
   accepts(conversation: ConversationId, input?: SubmissionId, task?: TaskId) {
     const pin = this.#pins.get(conversation);
     return !pin || pin.placed.id === input && (task === undefined || pin.task === task) && pin.current();

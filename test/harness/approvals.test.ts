@@ -127,7 +127,8 @@ for (const next of ["merge", "yes", "no", "withdrawn", "restart", "repurposed"])
   });
 }
 
-async function standingWriter(answers: Parameters<typeof stage>[0]["answers"]) {
+async function standingWriter(answers: Parameters<typeof stage>[0]["answers"], names?: Parameters<typeof stage>[0]["names"]) {
+  const writer = names ? "ensemble" : "warden";
   const retold = Promise.withResolvers<void>();
   const port = host({ engine: "confirm" }, () => {
     if (port.told.length === 2) retold.resolve();
@@ -137,12 +138,13 @@ async function standingWriter(answers: Parameters<typeof stage>[0]["answers"]) {
   const s = (open = await stage({
     durable: true,
     approvals: port,
+    ...(names && { names }),
     files: {
       ".agents/lead.md": LEAD.replace("tools: [ledger_open, harbour_write, delegate]", "standing: true\ntools: [say]"),
-      ".agents/warden/agent.yml": 'description: "Fixture lead."\nstanding: true\n',
-      ".agents/warden/system-prompt.md": "Fixture lead: you run the turn.\n",
-      ".agents/warden/tools.yml": 'tools:\n  ledger_open: "held"\n',
-      ".agents/warden/permissions.yml": 'records:\n  world: "merge"\n',
+      [`.agents/${writer}/agent.yml`]: 'description: "Fixture lead."\nstanding: true\n',
+      [`.agents/${writer}/system-prompt.md`]: "Fixture lead: you run the turn.\n",
+      [`.agents/${writer}/tools.yml`]: 'tools:\n  ledger_open: "held"\n',
+      [`.agents/${writer}/permissions.yml`]: 'records:\n  world: "merge"\n',
     },
     tools: {
       ledger_open: {
@@ -264,6 +266,56 @@ test("a standing job resumes its own parked approval once", async () => {
   expect(port.settledWith).toHaveLength(1);
   expect(s.model.requests).toHaveLength(2);
 });
+
+for (const cast of ["kept", "missing", "recast"] as const) {
+  test(`a head-only standing job rechecks the cast when its approval rejoins: ${cast}`, async () => {
+    const seen: [string, string | undefined, string, string | undefined][] = [];
+    let edited = false;
+    let rejoining = false;
+    const { s, port, writes, retold } = await standingWriter([REPLY, OPEN_LEDGER, { pieces: [{ text: "Mira" }] }], {
+      agent: () => ({}),
+      played: async (scope, id, definition) => {
+        seen.push([scope.session, scope.turn, id, definition]);
+        if (!edited || scope.turn !== undefined || id !== "watch" || definition !== "ensemble") return;
+        if (rejoining && cast === "missing") return;
+        const current = rejoining && cast === "recast" ? "other" : id;
+        return { id: current, name: "Watch", playedBy: { definition, key: `ensemble:${current}` }, membershipRev: "m1" };
+      },
+    });
+    const turn = request("t1", { lead: "lead" });
+    expect((await s.turn(turn)).outcome.status).toBe("released");
+    edited = true;
+    const { user, chat, session } = turn.scope;
+    const job = await s.harness.jobs.start({ user, chat, session }, { agent: "ensemble", plays: "watch", brief: "Mira", for: "review" });
+    if ("refused" in job) throw new Error(job.refused);
+    await s.trace.seen(({ event }) => event.kind === "approval_asked" || (event.kind === "job" && event.job.state === "failed"));
+    expect(port.told).toHaveLength(1);
+    await s.clock.idle();
+    expect(seen).toEqual(Array(5).fill([job.scope.session, undefined, "watch", "ensemble"]));
+    seen.length = 0;
+    rejoining = true;
+    await s.restart(true);
+    await s.harness.jobs.list({ user, chat });
+    if (cast !== "kept") {
+      expect(await s.harness.jobs.get(user, job.id)).toMatchObject({ state: "interrupted", key: "ensemble:watch" });
+      expect(seen).toEqual([[job.scope.session, undefined, "watch", "ensemble"]]);
+      expect(port.told).toHaveLength(1);
+      expect((await s.harness.approvals.answer(user, port.told[0]!.id, { go: true })).answered).toBe(false);
+      expect(writes).toEqual([]);
+      expect(s.model.requests).toHaveLength(2);
+      return;
+    }
+    await retold;
+    expect(port.told[1]?.id).toBe(port.told[0]!.id);
+    expect(await s.harness.approvals.answer(user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+    await s.trace.seen(({ event }) => event.kind === "job" && event.job.id === job.id && event.job.state === "done");
+    expect(seen).toEqual(Array(2).fill([job.scope.session, undefined, "watch", "ensemble"]));
+    expect(writes).toEqual(["merge"]);
+    expect(port.settledWith).toHaveLength(1);
+    expect(s.model.requests).toHaveLength(3);
+    expect(s.trace.of("stretch_began").filter(r => r.event.stretch.key === "ensemble:watch").map(r => r.event.stretch.turn)).toEqual(["t1"]);
+  });
+}
 
 test("a standing restart after a confirmed write keeps its result without replay", async () => {
   const hold = gate();

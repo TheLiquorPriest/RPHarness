@@ -10,6 +10,7 @@ import type { Seats, SeatSettings } from "../durable/seats";
 import { ownedInput, queueAdapter, rejoin, type QueueFacts, type Service } from "../work/pi";
 import { clocks, digest, domain, identity, memos, same, trusted, type Caller, type WorkHost } from "../work/records";
 import { joined, workTask, type Phase } from "../work/runtime";
+import { WorkTeams } from "../work/team";
 import { createWork } from "../work/service";
 import { Refusal } from "../work/waits";
 import { named, sameScope, withAuthority, type Binding } from "./authority";
@@ -30,6 +31,11 @@ type Edge = { scope: TrustedScope } & (
 );
 
 export interface StockWorkDeps extends QueueFacts {
+  mounted?: {
+    current(): boolean;
+    attach(binding: Binding, seat: Seat, phase?: Phase): Promise<void>;
+    opened(seat: Seat, writer: Writer): void;
+  };
   seats(): Seats;
   settings(user: string): Promise<SeatSettings>;
   // A host-owned lookup by the physical writer. No reconstruction of an
@@ -94,13 +100,13 @@ function requireWork(test: unknown): asserts test {
   if (!test) throw new Refusal("forbidden");
 }
 
-function base(scope: TrustedScope): TrustedScope {
+export function base(scope: TrustedScope): TrustedScope {
   if (!("executor" in scope)) return scope;
   const { executor, submission, work, ...rest } = scope as ExecutorScope;
   return rest;
 }
 
-function phaseAction(phase: Phase): WorkAction | "record" {
+export function phaseAction(phase: Phase): WorkAction | "record" {
   const { packet, reporting } = phase;
   switch (packet?.type) {
     case "dispatch": return reporting ? "settle" : "admit";
@@ -118,12 +124,17 @@ export function createStockWork(env: Environment, deps: StockWorkDeps) {
   const port = env.work;
   const evidence = env.evidence;
   const owner = {};
+  const current = () => env.work === port && env.evidence === evidence && (deps.mounted?.current() ?? true);
 
   async function build(binding: Binding, seat: Seat, phase?: Phase) {
     const { lease } = binding;
     const { use, limits, scope, store } = lease;
-    const check = () => requireWork(binding.current() && seat.workWriter(owner, store, scope.user, lease.root) && seat.chat === scope.chat);
+    const check = () => requireWork(current() && binding.current() && seat.workWriter(owner, store, scope.user, lease.root) && seat.chat === scope.chat);
     check();
+    if (deps.mounted) {
+      await deps.mounted.attach(binding, seat, phase);
+      check();
+    }
     const now = () => deps.seats().clock?.now() ?? deps.seats().now();
 
     const caller: WorkHost["caller"] = async (s, action, input, tx) => {
@@ -222,12 +233,17 @@ export function createStockWork(env: Environment, deps: StockWorkDeps) {
   async function open(options: SeatOptions) {
     const { work: _, ...ordinary } = options;
     if ("readOnly" in options && options.readOnly || "ownCopy" in options && options.ownCopy) return Seat.open(ordinary);
+    requireWork(current());
     const writer = await deps.writer(ordinary);
-    requireWork(writer && Object.hasOwn(writer, "chat") && writer.chat === options.chat &&
+    requireWork(current() && writer && Object.hasOwn(writer, "chat") && writer.chat === options.chat &&
       named(writer.store) && named(writer.root) && named(writer.user) &&
       (!options.user || writer.user === options.user) && (options.chat !== undefined || options.owner?.session === writer.root) &&
       Number.isSafeInteger(writer.retryMs) && writer.retryMs > 0);
-    return Seat.open({ ...ordinary, work: { user: writer.user, root: writer.root, store: writer.store, owner, task: seat => {
+    const work: NonNullable<SeatOptions["work"]> = { user: writer.user, root: writer.root, store: writer.store, owner, task: seat => {
+      if (deps.mounted) {
+        deps.mounted.opened(seat, writer);
+        work.teams = new WorkTeams(seat, (conversation, input) => ready(seat, conversation, input));
+      }
       seat.onUnclaimed((conversation, input) => {
         void ready(seat, conversation, input).catch(() => {
           if (!seat.closing) env.log.warn("work_unclaimed");
@@ -252,10 +268,12 @@ export function createStockWork(env: Environment, deps: StockWorkDeps) {
         });
         requireWork(entered);
       });
-    } } });
+    } };
+    return Seat.open({ ...ordinary, work });
   }
 
   async function withService<T>(scope: TrustedScope, action: WorkAction, run: (operation: WorkOperation) => Promise<T>) {
+    requireWork(current());
     const use = deps.request();
     requireWork(trusted(scope) && use?.kind === "work" && use.action === action);
     return withAuthority(env, base(scope), use, async binding => {
@@ -282,7 +300,7 @@ export function createStockWork(env: Environment, deps: StockWorkDeps) {
     return withAuthority(env, scope, { kind: "recover", op, index }, async binding => {
       const { lease } = binding;
       const { seat } = await binding.hold(deps.seats(), await deps.settings(scope.user));
-      requireWork(seat.workWriter(owner, lease.store, scope.user, lease.root));
+      requireWork(current() && seat.workWriter(owner, lease.store, scope.user, lease.root));
       const read = { seat, reads: lease.limits.nodes, bytes: lease.limits.documentBytes, verify: [] };
       if ((await clocks.read(read))?.store !== lease.store) return;
       const memo = await memos.read(read, domain(scope), scope.principal, op);

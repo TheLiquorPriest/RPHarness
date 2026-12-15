@@ -2,12 +2,12 @@
 // reusable capability. Only this controller can bind a producer to a Pi cut.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, SubmissionId, Tx } from "@earendil-works/pi-durable";
-import type { AgentRef, AuthorityUse, Ref, SourceMaterial, Start, TrustedRunScope, TrustedScope, WorkAction, WorkLimits } from "../../contract";
+import type { AssignmentAuthority, AssignmentLocator, AssignmentMember, AgentRef, AuthorityUse, Ref, SourceMaterial, Start, TrustedRunScope, TrustedScope, WorkAction, WorkLimits } from "../../contract";
 import type { ExecutorScope } from "../../contract/executor";
 import { KEYS, type Seat } from "../../durable/seat";
 import { digest as textDigest } from "../../evidence/storage";
 import { type Binding, named, sameScope, validLimits, withAuthority } from "../../harness/authority";
-import type { createStockWork, StockWorkDeps } from "../../harness/stock-work";
+import { base, type createStockWork, type StockWorkDeps } from "../../harness/stock-work";
 import type { Speaker } from "../../standing/api";
 import type { Member } from "../../work/pi";
 import { attempts, clocks, digest, dispatch, domain, heads, identity, inputOf, locate, memos, owners as taskOwners,
@@ -257,8 +257,19 @@ function create(c: Controller, owners: Owners) {
             routes.executor.conversation !== routes.supervisor.conversation && routes.executor.node !== routes.supervisor.node);
           await withAuthority(host, life, use, async binding => {
             const { seat } = await binding.hold(owners.seats(), await owners.settings(s.user));
-            for (const route of [routes.supervisor, routes.executor])
-              check(named(route.key) && named(route.node) && await seat.find(route.key, seat.own) === route.conversation);
+            for (const route of [routes.supervisor, routes.executor]) {
+              check(named(route.key) && named(route.node));
+              const keyed = await seat.find(route.key, seat.own);
+              if (keyed === route.conversation) continue;
+              check(!keyed && route === routes.executor && !route.peer && named(executor.facts.run));
+              const saved = await seat.harness.commit(tx => seat.workMember(tx, routes.supervisor.conversation,
+                executor.facts.actor), seat.own);
+              const parent = saved?.parent;
+              check(saved?.conversation === route.conversation && saved.kept === true && saved.over === false &&
+                saved.session === child.session && same(saved.ref, delegation.recipient) && parent &&
+                typeof parent === "object" && "run" in parent && parent.run === executor.facts.run &&
+                "agent" in parent && parent.agent === delegation.recipient.parent);
+            }
             const grant: Ref = { space: input.space, kind: "delegation", id: delegation.recipient.id, rev: input.revision,
               digest: digest([facts.store, facts.root, s.grant, child.grant, life.grant, routes]) };
             const a: Admission = { supervisor, executor, lifecycle, roster: routes, grant,
@@ -360,7 +371,7 @@ function create(c: Controller, owners: Owners) {
           allow.push([phase.packet.notice.message.bodyRef]);
       }
       const bodies = allow.length ? await material(a, allow) : [];
-      if (phase || extra.cleanup) {
+      if (phase || extra.cleanup || extra.executor) {
         const request = structuredClone(launch ? who.input : a.lifecycle.input);
         delete request.delegation;
         check(use.kind === "work" || use.kind === "evidence");
@@ -368,7 +379,8 @@ function create(c: Controller, owners: Owners) {
       }
       let live = true;
       const source: Request = {
-        facts: { ...who.facts, checkpoint, origin }, registry: who.registry, use,
+        facts: { ...who.facts, checkpoint, origin,
+          ...(extra.executor && who === a.executor && who.facts.run && { agent: a.supervisor.input.delegation!.recipient }) }, registry: who.registry, use,
         materials: [],
         event: phase?.packet?.type === "record" ? phase.packet.event : undefined,
         current() {
@@ -591,6 +603,11 @@ function create(c: Controller, owners: Owners) {
           if (action !== "deliver" || !notice.message || key !== notice.message.id || c.op !== phase.key ||
             c.assignment !== phase.assignment || c.piece !== notice.event.work.piece || !["sent", "undeliverable"].includes(stage)) return;
         } else return;
+      } else if (!tx && state && input && typeof input === "object" && "refusal" in input &&
+          typeof input.refusal === "string" && ["start", "read", "details", "join", "events", "check", "detach"].includes(action)) {
+        const slot = locate(state, input.refusal);
+        if (!slot || slot.view.state !== "refused" || slot.placement || !sameScope(s, slot.owner) ||
+            !same(input, { refusal: slot.view.id, assignment: state.summary.assignment })) return;
       } else if (!same(op.request, input)) {
         if (action !== "read" && action !== "events" && action !== "check" && action !== "result") return;
         if (!state || !input || typeof input !== "object" || !("assignment" in input) || "work" in input ||
@@ -649,5 +666,151 @@ function create(c: Controller, owners: Owners) {
       if (route && (await tx.doc(KEYS, route.key, 0)).id === route.conversation) return route.conversation;
     },
   };
-  return { deps, register, run, recover, recheck };
+  async function takeUp<T>(seat: Seat, locator: AssignmentLocator, callback: (s: TrustedRunScope, use: AuthorityUse) => Promise<T>) {
+    return c.admitted(async () => {
+      const state = await seat.harness.commit(tx => heads.get(tx, locator.assignment), seat.own);
+      check(state && state.source === locator.store && locator.action === "admit" && !locator.reporting);
+      const a = await read(state.scope.user, locator.store, state.scope.grant);
+      const current = await originalState(a, seat, locator.assignment);
+      const executor = current?.slots.find(s => s.view.current?.submission === locator.submission)?.placement?.executor;
+      const who = a.executor;
+      check(executor && who.facts.actor === executor.executor && a.roster.executor.conversation === locator.conversation &&
+        same(executor.grant, who.facts.scope.grant) && !a.roster.executor.peer);
+      const use: WorkUse = { kind: "work", action: "admit",
+        target: workTarget(a.grant.space, who.facts.actor, locator.checkpoint, "admit", locator, a.grant) };
+      return enter(a, seat, current, executor.work, who, locator.checkpoint, use,
+        { executor, request: locator }, s => callback(s, use));
+    });
+  }
+
+  function route(binding: Binding, id: string, by?: "node"): AssignmentMember | undefined {
+    const { admission: a, launch, phase } = cut(binding);
+    const { supervisor, executor } = a.roster;
+    const child = by ? executor.node === id : a.executor.facts.actor === id;
+    if (!child && (by ? supervisor.node !== id : a.supervisor.facts.scope.principal !== id)) return;
+    if (!launch && !phase?.reporting) return;
+    const member = child ? a.executor : a.supervisor;
+    const delegation = a.supervisor.input.delegation!;
+    const { key, node, conversation } = child ? executor : supervisor;
+    return structuredClone({ key, node, conversation, parent: supervisor.conversation,
+      supervisor: a.supervisor.facts.scope, scope: member.facts.scope, custody: member.facts.scope.grant,
+      agent: child ? delegation.recipient : member.facts.agent, run: member.facts.run, limits: delegation.limits,
+      peer: child && executor.peer, owed: child && executor.owed,
+      expires: Math.min(a.supervisor.input.expires, a.executor.input.expires) });
+  }
+  return { deps, register, run, recover, recheck, takeUp, route };
+}
+
+// Only the in-process folder adapter needs Pi context for its signed journal.
+// No transaction, seat or control capability is a property of the host port.
+type App = ReturnType<typeof create>;
+type Stock = NonNullable<ReturnType<typeof createStockWork>>;
+type Local =
+  | { options: import("../../durable/seat").SeatOptions }
+  | { seat: Seat; writer: Writer; phase?: Phase }
+  | { binding: Binding; seat?: Seat; tx?: Tx; edge?: Edge; scope?: TrustedScope };
+
+const connected = Symbol();
+class Installed implements AssignmentAuthority {
+  readonly #local = new AsyncLocalStorage<Local>();
+  #app?: App;
+  #stock?: () => Stock;
+  readonly #make: (owners: Owners) => App;
+  constructor(controller: FolderController) {
+    this.#make = owners => folderWork(controller, owners);
+    Object.defineProperty(controller, connected, { value: () => this.#application() });
+  }
+
+  static connect(port: Installed, owners: Owners, stock: () => Stock) {
+    check(!port.#app);
+    port.#app = port.#make(owners);
+    port.#stock = stock;
+    const enter = <T>(local: Local, fn: () => Promise<T>) => port.#local.run(local, fn);
+    return enter;
+  }
+
+  #application(): Application {
+    check(this.#app && this.#stock);
+    const { register, run, recover, recheck } = this.#app;
+    const stock = this.#stock();
+    return { register, run, recover: (keeper: FolderGrant, ref: Ref) => recover(keeper, ref, stock.recover),
+      recheck: (keeper: FolderGrant, ref: Ref, assignment: string) => recheck(keeper, ref, assignment, stock),
+      withService: stock.withService };
+  }
+
+  #current() {
+    const local = this.#local.getStore();
+    check(local && this.#app);
+    if ("binding" in local) check(local.binding.current());
+    return { local, app: this.#app };
+  }
+
+  async writer(owner: { user: string; chat: string | undefined; session: string }, file: string) {
+    const { local, app } = this.#current();
+    check("options" in local && "file" in local.options && file === local.options.file);
+    const result = await app.deps.writer(local.options);
+    check(result && result.user === owner.user && result.chat === owner.chat && result.root === owner.session);
+    return { store: result.store, retryMs: result.retryMs };
+  }
+  request() {
+    const use = this.#app?.deps.request();
+    return use?.kind === "work" ? use : undefined;
+  }
+  async producer<T>(locator: AssignmentLocator, run: (s: TrustedRunScope, use: AuthorityUse) => Promise<T>) {
+    const { local, app } = this.#current();
+    check("writer" in local && locator.store === local.writer.store);
+    if (!local.phase) return app.takeUp(local.seat, locator, run);
+    const { phase } = local;
+    check(locator.task === phase.task && locator.checkpoint === phase.key &&
+      locator.assignment === phase.assignment && locator.reporting === phase.reporting);
+    let result!: T;
+    await app.deps.producer(local.seat, local.writer, phase, async (s, use) => { result = await run(s, use); });
+    return result;
+  }
+  async edge<T>(scope: TrustedScope, action: WorkAction, run: () => Promise<T>) {
+    const { local, app } = this.#current();
+    check("binding" in local && local.edge && sameScope(base(local.edge.scope), scope) &&
+      (local.edge.kind !== "authorize" || action === local.edge.action));
+    return app.deps.edge(local.binding, local.edge, run);
+  }
+  async invocation(scope: TrustedScope, action: WorkAction, input: unknown, writing: boolean) {
+    const { local, app } = this.#current();
+    check("binding" in local && local.seat && local.scope && sameScope(scope, base(local.scope)) && !!local.tx === writing);
+    const result = await app.deps.invocation(local.binding, local.seat, local.scope, action, input, local.tx);
+    if (result) return { node: result.node, task: result.task, control: result.control };
+  }
+  async member(id: string, by?: "node") {
+    const { local, app } = this.#current();
+    check("binding" in local);
+    return app.route(local.binding, id, by);
+  }
+  async material(recipient: string, refs: Ref[], bytes: number) {
+    const { local, app } = this.#current();
+    check("binding" in local && local.tx);
+    return app.deps.material(local.binding, local.tx, recipient, refs, bytes);
+  }
+}
+
+export function installFolderAssignments(host: FolderHost, controller: FolderController) {
+  check(host.work && !host.work.assignments);
+  host.work.assignments = new Installed(controller);
+}
+
+export function connectFolderAssignments(port: AssignmentAuthority, owners: Owners, stock: () => Stock) {
+  if (!(port instanceof Installed)) return;
+  return Installed.connect(port, owners, stock);
+}
+
+type Application = {
+  register: App["register"];
+  run: App["run"];
+  withService: Stock["withService"];
+  recover(keeper: FolderGrant, original: Ref): ReturnType<Stock["recover"]>;
+  recheck(keeper: FolderGrant, original: Ref, assignment: string): Promise<void>;
+};
+
+export function folderAssignments(controller: FolderController) {
+  const get = (controller as FolderController & { [connected]?: () => Application })[connected];
+  check(get);
+  return get();
 }

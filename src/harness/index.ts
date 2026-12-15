@@ -18,6 +18,7 @@ import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } f
 import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { participating } from "./authority";
+import { mountStockWork } from "./stock-work-mount";
 import { stockArtifacts } from "./stock-artifacts";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
@@ -252,7 +253,11 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const storageReads = HostWatches.storage(env, () => closing);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, {
+  const assignments = mountStockWork(env, {
+    seats: () => seats,
+    settings: async user => (await cachedDurableSettings({ user })).durable as unknown as SeatSettings,
+  });
+  const seats: Seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, assignments?.open, {
     activity: storageReads?.activity,
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
@@ -766,6 +771,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const stock = paired ? stockArtifacts(env, seats) : undefined;
 
   return {
+    ...(assignments && { work: assignments.work }),
     ...(stock && { artifacts: stock.artifacts, contracts: stock.contracts }),
     ...(storageReads ? { activity: storageReads.activity.snapshot } : {}),
     kept() {
@@ -1199,6 +1205,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     async close() {
       closing = true;
+      assignments?.close();
       if (stock) await stock.close(() => talks?.close());
       // From now no seat is held for new work, and a step that opens a database answers once it is closed again.
       seats.begin();

@@ -1,12 +1,16 @@
 // §5.delegation. Disposable invented folder, saved Team member and scripted
 // Pi model. All requests use the installed authenticated Harness factory.
 import { expect, onTestFinished, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Team } from "../../src/agents/team";
-import type { AssignmentLocator, AuthorityLimits, Start, WorkAction, WorkApi, WorkLimits } from "../../src/contract";
+import { digest, same } from "../../src/harness/authority";
+import { createStockEvidence } from "../../src/harness/stock-evidence";
+import { evidenceTarget, stockProducer } from "../../src/harness/stock-producer";
+import type { AssignmentLocator, AssignmentMember, AuthorityLease, AuthorityLimits, AuthorityUse, DeliveryOutbox, DeliveryPacket, Start, WorkAction, WorkApi, WorkLimits } from "../../src/contract";
 import { Seats } from "../../src/durable/seats";
 import { createFacts, loadGuidance } from "../../src/files";
 import { createHarness } from "../../src/harness";
@@ -30,7 +34,7 @@ const root = { user, chat: undefined, session: "root" };
 const origin = { root: { space: "room", kind: "request", id: "root", rev: "one", digest: "one" } };
 const agent = { id: "child", parent: "parent", definition: "narrator" };
 
-async function fixture(unkeyed = false) {
+async function fixture(unkeyed = false, enrolled = false) {
   const dir = await mkdtemp(join(tmpdir(), "work-mount-"));
   const close: Array<() => Promise<void>> = [() => rm(dir, { recursive: true, force: true })];
   onTestFinished(async () => { for (const fn of close.reverse()) await fn(); });
@@ -66,17 +70,20 @@ async function fixture(unkeyed = false) {
   let serial = 0;
   const script = scriptedModel([{ pieces: [{ text: "green" }] }, { pieces: [{ text: "blue" }] }], { id: "script" });
 
+  let route: AssignmentMember | undefined;
+  let placed: AssignmentLocator | undefined;
+  const history: string[] = [];
   async function open(restart = false) {
     let controller!: FolderController;
     const host = await createFolderHost({
       dir, user, log: { debug() {}, info() {}, warn(...args) { log.push(args); }, error(...args) { log.push(args); } },
       authority: {
-        key, connect(c) { controller = c; }, limits: () => limits,
+        key, connect(c) { controller = c; }, limits: () => enrolled ? { ...limits, scan: 256 } : limits,
         registry: () => ({ rev: "r", actions: [], roles: [], predicates: [] }),
         async hold(i) {
           if (i.user !== user || !Object.hasOwn(i, "chat") || i.chat !== undefined || i.root !== root.session ||
             !(i.principal === agent.parent && i.session === base.session ||
-              i.principal === agent.id && i.session === executor.session && i.run === run)) return;
+              i.principal === agent.id && (i.session === executor.session || enrolled && i.session === root.session) && i.run === run)) return;
           let live = true;
           return { current: () => live && !flags.deny && host.clock.now() < i.expires, release() { live = false; } };
         },
@@ -101,14 +108,24 @@ async function fixture(unkeyed = false) {
     const observed: AssignmentLocator[] = [];
     const authority = host.work!.assignments!;
     const prepared = Promise.withResolvers<void>();
+    const issued = new AsyncLocalStorage<{ use: AuthorityUse; packet?: DeliveryPacket; change?: Partial<AuthorityLease> }>();
+    let outbox!: DeliveryOutbox;
+    const state = { lost: true, revokeOnAck: false, revoked: false, task: true, member: true,
+      change: undefined as ((m: AssignmentMember) => AssignmentMember) | undefined };
     const get = authority.member.bind(authority);
     authority.member = async (actor, by) => {
+      if (issued.getStore()) {
+        if (!state.member || actor !== agent.id || !route) return;
+        return state.change ? state.change(structuredClone(route)) : structuredClone(route);
+      }
       const item = await get(actor, by);
+      if (enrolled && item?.agent) route = structuredClone(item);
       return flags.wrong && item?.agent ? { ...item, run: "changed" } : item;
     };
     const produce = authority.producer.bind(authority);
     authority.producer = async (locator, callback) => {
       observed.push(locator);
+      if (enrolled && locator.input) placed = structuredClone(locator);
       const result = await produce(locator, callback);
       if (locator.input) prepared.resolve();
       if (locator.action === "admit" && !locator.input) dispatch.resolve();
@@ -127,6 +144,51 @@ async function fixture(unkeyed = false) {
       }
       return ack;
     };
+    // The assignment owns the actual Pi placement. A separate signed issuer
+    // holds the child producer, its requested operation and the roster pin.
+    const workOrigin = { assignment: "child", attempt: "first", run, session: root.session, conversation: String(child) };
+    const write = { kind: "evidence", action: "record", target: origin.root } as const;
+    const enrollment = { ...base, principal: agent.id, run, grant: "producer", origin: workOrigin, checkpoint: "child-call", access: write };
+    const writer = enrolled && await controller.enroll(enrollment);
+    const other = enrolled && await controller.enroll({ ...enrollment, grant: "other" });
+    if (writer && !restart) await expect(controller.enroll({ ...enrollment, revision: "other" })).rejects.toThrow("forbidden");
+    if (writer) {
+      const auth = host.authority!;
+      const acquire = auth.acquire.bind(auth);
+      const observer = auth.seat!;
+      auth.seat = owner => {
+        const held = observer(owner);
+        if (!held || !issued.getStore()) return held;
+        return { ...held, check: q => state.task && q.kind === "generation" && q.conversation === child &&
+          q.task === placed?.generationTask ? "owned" : "unknown" };
+      };
+      auth.acquire = async () => {
+        const original = await acquire();
+        const pin = issued.getStore();
+        if (!pin || !original || !same(original.scope, writer.scope) && !(other && same(original.scope, other.scope))) return original;
+        return { ...original, agent, use: pin.use, ...pin.change, current: () => !state.revoked && original.current() };
+      };
+      const producer = auth.producer!;
+      producer.capture = () => callback => writer.run(() => issued.run({ use: write }, callback));
+      producer.record = () => issued.getStore()?.use === write ?
+        { session: executor.session, role: "sub", parts: [], withdrawn: [] } : undefined;
+      host.evidence!.connectOutbox = handle => { outbox = handle; };
+      host.evidence!.publish = async (scope, event) => {
+        const packet = issued.getStore()?.packet;
+        if (!packet || !same(event, packet.event) || !same(scope, writer.scope) ||
+          !same(event.audience, [agent.id])) throw new Error("forbidden");
+        let duplicate = false;
+        await host.store.update(scope, "fixture/" + digest(event), prior => {
+          if (prior && prior !== JSON.stringify(packet)) throw new Error("conflict");
+          duplicate = !!prior;
+          return JSON.stringify(packet);
+        });
+        history.push(duplicate ? "duplicate" : "recorded");
+        if (state.lost) throw Error("lost");
+        if (state.revokeOnAck) state.revoked = true;
+        return { ...event, status: duplicate ? "duplicate" : "recorded", deliveryDigest: digest(packet) };
+      };
+    }
     const harness = createHarness(host);
     let closed = false;
     let detach: (() => void) | undefined;
@@ -167,7 +229,11 @@ async function fixture(unkeyed = false) {
     const rules = await guidance.ruleRun({ facts: createFacts(host.facts, () => ({})), patternTime: DEFAULT_SETTINGS.patternTime });
     const models = scriptedSource({ script }, user);
     const { team, seat, release } = await app.run(grant, original, request, s => app.withService(s, "start", async ({ seat }) => {
+      const evidence = writer ? createStockEvidence({ env: host, producer: stockProducer(host, () => closed).producer,
+        settings: () => settings, seats: { hold: async () => ({ seat, release() {}, async letGo() {}, async close() {} }) }
+      }).runner(() => seat) : undefined;
       const team = new Team({
+        evidence,
         env: host, trace, guidance, ids: () => "unused", models, loops: seat.teamLoops(root.session),
         means: async () => { setup.duringMeans(); return { connection: { choice: { user, connectionId: "script", model: null },
           id: "script", name: "script", label: "script" }, limits: undefined, sampling: undefined, skills: undefined, jobsAtOnce: undefined }; },
@@ -190,12 +256,95 @@ async function fixture(unkeyed = false) {
       if (!("assignment" in response)) throw new Error(response.unavailable);
       return response;
     };
+    const read = { kind: "evidence", action: "coverage", target: evidenceTarget({ scope: writer ? writer.scope : grant.scope,
+      actor: agent.id }, "coverage", [workOrigin, agent.id, null]) } as const;
+    const pending = (change?: Partial<AuthorityLease>, rotated = false) => {
+      const held = rotated ? other : writer;
+      if (!held) throw Error();
+      return held.run(scope => issued.run({ use: read, change }, () => outbox.pending(scope)));
+    };
+    const coverage = (rotated = false) => {
+      const held = rotated ? other : writer;
+      if (!held) throw Error();
+      return held.run(scope => issued.run({ use: read }, () =>
+        harness.evidence!.coverage(scope, { work: workOrigin, recipient: agent.id })));
+    };
+    const flush = (packet: DeliveryPacket) => {
+      if (!writer) throw Error();
+      const { event } = packet;
+      const use = { kind: "evidence", action: "publish", target: { space: base.space, kind: "delivery", id: event.id,
+        rev: event.rev, digest: digest(event), part: digest(packet) } } as const;
+      return writer.run(scope => issued.run({ use, packet }, () => outbox.flush(scope)));
+    };
     return { app, work, host, start, request, grant, custody, life, original, delta, ticket, begin, view,
+      pending, flush, state, history, parent, coverage,
       flags, acks, open, end, team, seat, child, script, budget, dispatch, completion, delivery, reported, duplicate,
       observed, observing, released, log, setup, prepared };
   }
   return open();
 }
+
+test("an independently enrolled child replays only its own submitted task after a lost delivery acknowledgement", async () => {
+  const f = await fixture(false, true);
+  const created = await f.begin();
+  await f.completion.promise;
+  expect((await f.view(created.assignment)).items[0].state).toBe("completed");
+  const generation = f.observed.find(item => item.input)!;
+  const packet = (await f.pending())!;
+  expect(packet.event.audience).toEqual([agent.id]);
+  expect(packet.delivery.status).toBe("offered");
+  expect(packet.event.work).toMatchObject({ assignment: "child", attempt: "first", conversation: String(f.child) });
+  expect(generation.submission).toBe(created.pieces.items[0].current!.submission);
+  expect(generation.assignment).toBe(created.assignment);
+  expect(packet.delivery.recipient).toBe(agent.id);
+  expect(packet.task).toBe(generation.generationTask!);
+  expect(packet.input).toBe(generation.input!);
+  expect((await f.coverage()).items[0]).toEqual(packet.delivery);
+  expect((await f.coverage(true)).unavailable).toBe("forbidden");
+  await expect(f.pending(undefined, true)).rejects.toThrow("forbidden");
+  await expect(f.pending({ agent: undefined })).rejects.toThrow("forbidden");
+  await expect(f.pending({ actor: agent.parent })).rejects.toThrow("forbidden");
+  await expect(f.pending({ agent: { ...agent, parent: "other" } })).rejects.toThrow("forbidden");
+  await expect(f.pending({ checkpoint: "different" })).rejects.toThrow("forbidden");
+  await expect(f.pending({ origin: { ...packet.event.work, attempt: "other" } })).rejects.toThrow("forbidden");
+  f.state.change = m => ({ ...m, custody: { ...m.custody, digest: "rotated" } });
+  await expect(f.pending()).rejects.toThrow("forbidden");
+  f.state.change = m => ({ ...m, scope: { ...m.scope, grant: { ...m.scope.grant, digest: "changed" } } });
+  await expect(f.flush(packet)).rejects.toThrow("forbidden");
+  f.state.change = m => ({ ...m, supervisor: { ...m.supervisor, grant: { ...m.supervisor.grant, rev: "other" } } });
+  await expect(f.pending()).rejects.toThrow("forbidden");
+  f.state.change = m => ({ ...m, expires: 1 });
+  await expect(f.pending()).rejects.toThrow("forbidden");
+  f.state.change = m => ({ ...m, agent: { ...agent, definition: "other" } });
+  await expect(f.pending()).rejects.toThrow("forbidden");
+  f.state.change = undefined;
+  const saved = (await f.seat.readMembers(f.parent))[agent.id];
+  await f.seat.saveMember(f.parent, agent.id, { ...saved, operation: "task" });
+  await expect(f.pending()).rejects.toThrow("forbidden");
+  await f.seat.saveMember(f.parent, agent.id, saved);
+  f.state.task = false;
+  await expect(f.pending()).rejects.toThrow("forbidden");
+  f.state.task = true;
+  f.state.member = false;
+  expect((await f.coverage()).unavailable).toBe("forbidden");
+  await expect(f.flush(packet)).rejects.toThrow("forbidden");
+  f.state.member = true;
+  await expect(f.flush({ ...packet, input: packet.input + 1 })).rejects.toThrow("forbidden");
+  expect(f.history).toEqual([]);
+  await expect(f.flush(packet)).rejects.toThrow("lost");
+  await f.end();
+  const g = await f.open(true);
+  expect(await g.pending()).toEqual(packet);
+  g.state.lost = false;
+  g.state.revokeOnAck = true;
+  await expect(g.flush(packet)).rejects.toThrow("forbidden");
+  g.state.revoked = g.state.revokeOnAck = false;
+  expect(await g.pending()).toEqual(packet);
+  expect(await g.flush(packet)).toBe(1);
+  expect(g.history).toEqual(["recorded", "duplicate", "duplicate"]);
+  await expect(g.pending()).rejects.toThrow("unknown");
+  expect(g.script.requests).toHaveLength(1);
+});
 
 test("the installed factory takes up one existing member and reports the original submission", async () => {
   const f = await fixture();

@@ -64,14 +64,22 @@ export async function requestGeneration(tx: Tx, conversation: ConversationId) {
   return { task: live.taskId, input: first };
 }
 
+// Only a separately authenticated child can be both recipient and principal.
+// The returned guard belongs to this one packet and its held writer.
+export interface DeliveryHost extends EvidenceHost {
+  placement?(tx: Tx, budget: Budget, conversation: ConversationId,
+    generation: Awaited<ReturnType<typeof requestGeneration>>): Promise<string | undefined>;
+  child?(work: WorkRef, row: Delivery, claim: RequestClaim, budget: Budget, tx?: Tx): Promise<() => boolean>;
+}
+
 // Only the immutable status row belongs to an event. The rolling delivery
 // and the latest generation of this conversation may already have changed.
-export async function packetOf(read: Read, host: EvidenceHost, scope: TrustedScope, event: WorkEvent): Promise<DeliveryPacket> {
+export async function packetOf(read: Read, host: DeliveryHost, scope: TrustedScope, event: WorkEvent, tx?: Tx) {
   const root = partition(scope, host.store(scope));
   const id = key(event.sourceStore, "event", event.id);
   const row = await read<Delivery>(delivery, event.id);
   check(row && row.status !== "unknown" && row.recipient && row.request && row.id && event.kind === "delivery" &&
-    row.recipient !== scope.principal && event.audience.length === 1 && event.audience[0] === row.recipient &&
+    event.audience.length === 1 && event.audience[0] === row.recipient &&
     event.causeId === row.id && event.rev === row.source.rev && key(event.payloadRef) === key(row.source), "unknown");
   const group = key(root, scope.path, scope.generation, event.work, row.recipient);
   check(event.id === key(key(group, row.request, row.id), row.status), "conflict");
@@ -79,15 +87,31 @@ export async function packetOf(read: Read, host: EvidenceHost, scope: TrustedSco
     transport: row.sentSeq, response: row.responseSeq, acknowledged: row.acknowledgedSeq }[row.status];
   check(sequence(mark) && mark !== "0" && BigInt(mark) < BigInt(event.seq) &&
     (row.status === "offered" || row.form !== "unknown"), "unknown");
-  const claim = await read<{ conversation: number; custody: string; task: number; input: number }>(delivery,
-    key(root, "request", scope.path, scope.generation, event.work, row.recipient, row.request));
-  check(claim && host.custody && claim.custody === host.custody && String(claim.conversation) === row.conversation &&
-    [claim.conversation, claim.task, claim.input].every(n => Number.isSafeInteger(n) && n > 0), "forbidden");
+  const claim = await claimOf(read, host, scope, event.work, row);
   const identity = await read<{ seal?: string }>(outbox, key(id, "identity"));
   const packet = { event, delivery: row, task: claim.task, input: claim.input };
-  check(identity?.seal === key(packet, claim.custody), "conflict");
+  check(identity?.seal === seal(packet, claim.custody, claim.placement), "conflict");
   read.budget.consume(packet);
-  return packet;
+  if (row.recipient !== scope.principal) return { packet };
+  check(host.child && claim.placement, "forbidden");
+  const current = await host.child(event.work, row, claim, read.budget, tx);
+  check(current(), "forbidden");
+  return { packet, current };
+}
+
+type RequestClaim = { conversation: ConversationId; custody: string; task: number; input: number; placement?: string };
+
+export async function claimOf(read: Read, host: EvidenceHost, scope: TrustedScope, work: WorkRef, row: Delivery) {
+  const root = partition(scope, host.store(scope));
+  const claim = await read<RequestClaim>(delivery,
+    key(root, "request", scope.path, scope.generation, work, row.recipient, row.request));
+  check(claim && host.custody && claim.custody === host.custody && String(claim.conversation) === row.conversation &&
+    [claim.conversation, claim.task, claim.input].every(n => Number.isSafeInteger(n) && n > 0), "forbidden");
+  return claim;
+}
+
+function seal(packet: DeliveryPacket, custody: string, placement?: string) {
+  return placement === undefined ? key(packet, custody) : key(packet, custody, placement);
 }
 
 export class EvidenceTransaction {
@@ -96,9 +120,9 @@ export class EvidenceTransaction {
   readonly #store: string;
   readonly #branch: string;
   readonly #scan: number;
-  #claim?: { id: string; conversation: ConversationId; task: number; input: number };
+  #claim?: Omit<RequestClaim, "custody"> & { id: string };
 
-  constructor(private host: EvidenceHost, private scope: TrustedScope, tx: Tx) {
+  constructor(private host: DeliveryHost, private scope: TrustedScope, tx: Tx) {
     this.#docs = new Documents(tx, new Budget(host.limits(scope)));
     this.#store = host.store(scope);
     this.#root = partition(scope, this.#store);
@@ -363,8 +387,10 @@ export class EvidenceTransaction {
     }
     const entries = view.entries.map(entry => entry.id);
     const generation = await requestGeneration(this.#docs.tx, conversation);
-    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, ...generation }), "uncertain");
-    this.#claim = { id, conversation, ...generation };
+    const placement = recipient === this.scope.principal
+      ? await this.host.placement?.(this.#docs.tx, this.#docs.budget, conversation, generation) : undefined;
+    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, placement, ...generation }), "uncertain");
+    this.#claim = { id, conversation, placement, ...generation };
   }
 
   // A later stage must still be produced by the original Pi task. Cache the
@@ -372,15 +398,15 @@ export class EvidenceTransaction {
   async #seal(event: WorkEvent, row: Delivery, custody: string) {
     const id = key(this.#root, "request", this.scope.path, this.scope.generation, event.work, row.recipient, row.request);
     if (this.#claim?.id !== id) {
-      const claim = await this.#docs.read<{ conversation: ConversationId; custody: string; task: number; input: number }>(delivery, id);
+      const claim = await this.#docs.read<RequestClaim>(delivery, id);
       check(claim && claim.custody === custody, "forbidden");
       const generation = await requestGeneration(this.#docs.tx, claim.conversation);
       check(claim.task === generation.task && claim.input === generation.input, "stale");
-      this.#claim = { id, conversation: claim.conversation, ...generation };
+      this.#claim = { id, conversation: claim.conversation, placement: claim.placement, ...generation };
     }
     const { task, input, conversation } = this.#claim;
     check(String(conversation) === row.conversation, "forbidden");
-    return key({ event, delivery: row, task, input }, custody);
+    return seal({ event, delivery: row, task, input }, custody, this.#claim.placement);
   }
 
   async observe(work: WorkRef, item: Observation): Promise<Delivery> {
@@ -442,7 +468,8 @@ export class EvidenceTransaction {
   }
 
   async acknowledge(event: WorkEvent, ack: EventAck, position: number): Promise<void> {
-    const packet = event.kind === "delivery" ? await packetOf(this.#docs.read, this.host, this.scope, event) : undefined;
+    const head = event.kind === "delivery" ? await packetOf(this.#docs.read, this.host, this.scope, event, this.#docs.tx) : undefined;
+    const packet = head?.packet;
     const access = { action: "publish", event, packet } as const;
     this.#allow(access);
     if (packet) {
@@ -460,11 +487,13 @@ export class EvidenceTransaction {
     check(key(await this.#docs.read(index, key(list, position))) === key(event));
     const id = key(list, "ack");
     const last = await this.#docs.read<number>(outbox, id) ?? 0;
+    check(!head?.current || head.current(), "forbidden");
     if (position > last) {
       check(position === last + 1);
       await this.#docs.put(outbox, id, position, true);
     }
     this.#allow(access);
+    check(!head?.current || head.current(), "forbidden");
   }
 
   // Return the ack to the producer only after the enclosing commit resolves.

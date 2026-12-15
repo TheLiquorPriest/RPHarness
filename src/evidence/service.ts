@@ -6,10 +6,10 @@ import type { Page, RangeRequest, ReadBudget, Unavailable } from "../contract/re
 import type { SessionsApi } from "../contract/harness";
 import type { WorkEvent } from "../contract/work";
 import { missing, page, range, unavailable } from "./reads";
-import { bounded, Budget, isRef, sequence, check, cut, dependency, effect, held, index, key, noteList, outbox, partition, snapshot, valid, type EvidenceHost, type Read } from "./storage";
-import { EvidenceTransaction, fresh, packetOf, type StoredNote } from "./transaction";
+import { bounded, Budget, isRef, sequence, check, cut, dependency, effect, held, index, key, noteList, outbox, partition, snapshot, valid, type Read } from "./storage";
+import { EvidenceTransaction, claimOf, fresh, packetOf, type DeliveryHost, type StoredNote } from "./transaction";
 
-export function createEvidence(host: EvidenceHost) {
+export function createEvidence(host: DeliveryHost) {
   const root = (scope: TrustedScope) => partition(scope, host.store(scope));
   const limits = (scope: TrustedScope) => host.limits(scope);
   const readBudget = (scope: TrustedScope, request: ReadBudget = {}, fixed = 0) => {
@@ -95,16 +95,27 @@ export function createEvidence(host: EvidenceHost) {
         const group = key(root(scope), scope.path, scope.generation, work, recipient);
         const list = request === undefined ? group : key(group, request);
         const high = await read<number>(index, list);
+        const custody: (() => boolean)[] = [];
         const result = await page<Delivery>(host, scope, query, list, high ?? 0, async (at) => {
           const item = await read<Delivery>(index, key(list, at));
           if (!item) return;
           const permitted = () => allowed() && valid(host, scope, { action: "delivery", delivery: item, work });
           if (!permitted() || item.recipient !== recipient || request !== undefined && item.request !== request) return null;
+          if (host.custody && recipient === scope.principal) {
+            const claim = await claimOf(read, host, scope, work, item);
+            if (claim.placement) {
+              check(host.child, "forbidden");
+              const current = await host.child(work, item, claim, read.budget);
+              check(current(), "forbidden");
+              custody.push(current);
+            }
+          }
           const refs = [item.source, ...item.recoveryRef ? [item.recoveryRef] : [], ...item.requiredBy ? [item.requiredBy] : []];
           if (!await visible(scope, recipient, refs, read.budget) || !permitted()) return null;
           return item;
         }, high === undefined ? "unknown" : undefined);
-        return allowed() && result.items.every(delivery => valid(host, scope, { action: "delivery", delivery, work }))
+        return allowed() && custody.every(current => current()) &&
+          result.items.every(delivery => valid(host, scope, { action: "delivery", delivery, work }))
           ? result : unavailable<Delivery>(scope, "forbidden");
       });
     },
@@ -240,9 +251,11 @@ export function createEvidence(host: EvidenceHost) {
         key(await read(outbox, key(event.sourceStore, "event", event.id))) === key(event) &&
         await read(outbox, key(event.sourceStore, "event", event.id, "root")) === root(scope) &&
         valid(host, scope, { action: "outbox", publish, event }), "forbidden");
-      const packet = event.kind === "delivery" ? await packetOf(read, host, scope, event) : undefined;
-      const allowed = () => current() && (publish ? valid(host, scope, { action: "publish", event, packet }) :
-        !!packet && valid(host, scope, { action: "delivery", delivery: packet.delivery, work: event.work }));
+      const verified = event.kind === "delivery" ? await packetOf(read, host, scope, event) : undefined;
+      const packet = verified?.packet;
+      const allowed = () => current() && (!verified?.current || verified.current()) && (publish
+        ? valid(host, scope, { action: "publish", event, packet })
+        : !!packet && valid(host, scope, { action: "delivery", delivery: packet.delivery, work: event.work }));
       check(allowed(), "forbidden");
       if (packet) {
         const { source, requiredBy, recoveryRef, recipient } = packet.delivery;

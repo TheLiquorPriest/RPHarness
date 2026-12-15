@@ -15,8 +15,9 @@ import { readerInput, type ReaderSelection } from "../evidence/reader";
 import { missing, unavailable } from "../evidence/reads";
 import { requestHooks, type BeginRequest, type RequestPart } from "../evidence/request";
 import { createEvidence } from "../evidence/service";
+import type { DeliveryHost } from "../evidence/transaction";
 import { common, type Target } from "../evidence/operations";
-import { bounded, check, key, type EvidenceHost } from "../evidence/storage";
+import { bounded, check, key } from "../evidence/storage";
 import { recoverTool, toolAdmission, type ProtectedCall, type ToolEvidence } from "../evidence/tools";
 import { same, sameScope, withAuthority, type Binding } from "./authority";
 
@@ -37,7 +38,7 @@ type Stage =
 export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker) => Hooks;
 
 type Active = { binding: Binding; seat: Seat; service: Service };
-type Proofs = Pick<EvidenceHost, "allows" | "current" | "lineage" | "confirms" | "decide">;
+type Proofs = Pick<DeliveryHost, "placement" | "child" | "allows" | "current" | "lineage" | "confirms" | "decide">;
 type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
   // The owning coordinator must attest an exact durable negative. An empty
   // checks list or a failed peer call is never proof of refusal.
@@ -107,6 +108,8 @@ export function createStockEvidence(deps: {
           return { seat, release() {}, async letGo() {}, close: async () => { throw new Error("forbidden"); } };
         },
         custody: producer.custody?.(lease),
+        placement: proofs.placement,
+        child: proofs.child,
         allows(s, access) {
           if (!current(s)) return false;
           if (use.kind === "recover" && (access.action !== "recover" || access.op !== use.op)) return false;

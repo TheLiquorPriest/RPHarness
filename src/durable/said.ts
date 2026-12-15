@@ -10,7 +10,9 @@ import {
   defineSignal,
   defineTask,
   SubmissionSettled,
+  type Conversation,
   type ConversationId,
+  type Tx,
   type EntryRecord,
   type InputSubmissionDraft,
   type JsonObject,
@@ -590,4 +592,19 @@ async function settledAnswerOf(
   }
   const reason = settled.status === "unanswered" ? settled.reason : "failed";
   return { by: target.key, stretch: "", status: mapUnansweredReason(reason), words: "" };
+}
+
+/** One placement for a verified work request. A request id alone is not
+ * enough to adopt another reporter's submission. */
+export async function admitWorkInput(
+  tx: Tx,
+  conversation: Pick<Conversation, "admit" | "id">,
+  data: SaidData, notify: SubmissionNotify,
+) {
+  const prior = await tx.submissionByRequest(conversation.id, data.id);
+  if (prior) {
+    if (prior.type !== "input" || prior.notify?.taskId !== notify.taskId || prior.notify.key !== notify.key) return;
+    return prior.id;
+  }
+  return conversation.admit(tx, saidDraft(data, { requestId: data.id, notify }));
 }

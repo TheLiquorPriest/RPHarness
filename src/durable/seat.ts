@@ -119,6 +119,8 @@ export interface SeatTelemetry {
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
+  /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
+  work?: { task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
   recovery?: Recovery;
   /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
@@ -669,6 +671,12 @@ export class Seat {
   readonly #dropped = new Set<TaskId>();
   /** The root session it holds (`SeatOptions.owner`). */
   #owner: SeatOptions["owner"];
+  #work?: SeatOptions["work"];
+
+  workWriter(owner: object, store: string, user: string, root: string): boolean {
+    return this.#work?.owner === owner && this.#work.store === store && this.#work.user === user &&
+      (this.chat !== undefined || this.#work.root === root) && !this.closing;
+  }
   /** The user owning this root session (`SeatOptions.user`). */
   #user: string | undefined;
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
@@ -812,8 +820,13 @@ export class Seat {
     seat.#install();
     // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
     if (!readOnly && !("ownCopy" in options && options.ownCopy === true)) {
+      if (options.work) {
+        seat.#work = options.work;
+        seat.addTasks([options.work.task(seat)]);
+      }
       seat.#recovered = seat.#recover(storage, options);
       await seat.#recovered;
+      if (seat.#work) seat.harness.resume();
     }
     return seat;
   }

@@ -109,7 +109,11 @@ export class Reader {
       try {
         const source: ReadSource = { seat: held.seat, reads: this.host.limits.rawReads,
           bytes: this.host.limits.rawBytes, signal, verify: [] };
-        if (cursor && cursor.source !== (await clocks.read(source))?.store) return denied("stale");
+        if (cursor || this.host.writer) {
+          const store = (await clocks.read(source))?.store;
+          if (this.host.writer && store && store !== this.host.writer.store) return denied("forbidden");
+          if (cursor && cursor.source !== store) return denied("stale");
+        }
         const result = await read(source, cursor);
         if (signal?.aborted) return denied("cancelled");
         for (const allowed of source.verify) if (!await allowed()) return denied("forbidden");

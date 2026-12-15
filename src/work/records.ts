@@ -85,6 +85,13 @@ export interface LegacyLink {
 }
 
 export interface WorkHost {
+  /** A registered seat binds each Pi phase afresh, independently of its submitting request. */
+  writer?: {
+    store: string;
+    reporting: boolean;
+    check(): void;
+    absent(tx: Tx, executor: ExecutorScope): Promise<boolean>;
+  };
   hold(scope: TrustedScope): Promise<HeldSeat>;
   port: WorkPort;
   now(): number;
@@ -101,7 +108,7 @@ export interface WorkHost {
   transfer(tx: Tx, scope: TrustedScope, dispatch: Dispatch, to: string, acceptance: Ref, limits: WorkLimits): Promise<TrustedScope | null>;
   // All of these callbacks use the supplied Pi transaction. The admission
   // callback resolves a prior receipt before submitting under the same key.
-  admit(tx: Tx, dispatch: Dispatch): Promise<"admitted" | "held" | "unknown" | "refused">;
+  admit(tx: Tx, dispatch: Dispatch, supervisor: TrustedScope): Promise<"admitted" | "held" | "unknown" | "refused">;
   deliver(tx: Tx, notice: Notice): Promise<"admitted" | "held" | "undeliverable">;
   stop(tx: Tx, dispatch: Dispatch, target: "submission" | "owned" | "expiry"): Promise<void>;
   // External session queue edges, read at the same cut as internal join edges.
@@ -174,7 +181,7 @@ export type Job =
   | { type: "dispatch" | "stop" | "expire"; dispatch: Dispatch; peer: boolean }
   | { type: "notice"; scope: TrustedScope; sender?: TrustedScope; notice: Notice; tool?: TaskId; watch?: string }
   | { type: "record"; scope: TrustedScope; event: WorkEvent }
-  | { type: "poke"; task: TaskId; key: string };
+  | { type: "poke"; task: TaskId; key: string; heard?: boolean };
 
 // The wire sentinel is valid only in a stored, explicitly chatless trusted
 // scope. Never promote a missing property on an old or external object.
@@ -276,7 +283,7 @@ export function locate(state: State, piece: string) {
 
 // Keep the serialized value detached from Pi's tracked drafts, including for a
 // second acquisition of a document in the same transaction.
-function family<T>(name: string) {
+export function family<T>(name: string) {
   const token = defineDocFamily<{ data: string }, null>({
     kind: "rph.work-" + name, version: 1, scope: "session", family: true,
     initial: () => ({ data: "" }), checkpointWhen: () => true
@@ -329,7 +336,7 @@ export const bases = family<Basis>("basis");
 export const pieces = family<Omit<AccessSlot, "basis"> & { basisKey: string }>("piece");
 export const evidence = family<{ reason?: string; receipt: Receipt; grant?: Ref; owner: string; reportTo: string;
   lifetime: WorkLimits["lifetime"]; started?: number }>("detail");
-export const memos = family<{ hash: string; assignment: string; reply: unknown; selected?: string[] }>("receipt");
+export const memos = family<{ hash: string; proof?: string; assignment: string; reply: unknown; selected?: string[] }>("receipt");
 export const history = family<WorkRow[Section]>("history");
 export const resultVersions = family<string>("result-rev");
 export const outcomes = family<WorkRow["partials"]>("result");

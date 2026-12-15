@@ -17,6 +17,8 @@ import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hook
 import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
+import { participating } from "./authority";
+import { stockArtifacts } from "./stock-artifacts";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
@@ -155,6 +157,7 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
 function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
   if (given.durable !== undefined) requireBunFloor();
+  const paired = participating(given);
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
   const turns = new Map<string, Turn>();
   const watches = new Watches(given.files, given.log);
@@ -756,8 +759,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const declarationOf = (tool: { name: string; description: string; parameters: JsonSchema }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
   const serverSignIn = external.signIn.bind(external);
   const signInChanges = ["start", "finish", "cancel", "out"] as const;
+  const stock = paired ? stockArtifacts(env, seats) : undefined;
 
   return {
+    ...(stock && { artifacts: stock.artifacts, contracts: stock.contracts }),
     kept() {
       const live = hub.heldNow();
       const held = core.sessions.heldNow();
@@ -1052,6 +1057,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     })(),
 
     definitions: {
+      ...(stock && { effectiveWorkflows: stock.effectiveWorkflows }),
       // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
       list: async (scope, run) => {
         const guidance = loadGuidance(env.files, scope);
@@ -1188,6 +1194,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     async close() {
       closing = true;
+      if (stock) await stock.close();
       // From now no seat is held for new work, and a step that opens a database answers once it is closed again.
       seats.begin();
       // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.

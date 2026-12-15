@@ -1269,8 +1269,8 @@ test("the next request after a tool round stays on the same placed submission", 
   } finally { writing.open(); await x.finish(); }
 });
 
-for (const outcome of ["memory", "sqlite", "parked", "revoked", "revoked-open", "stopped", "withdrawn", "expired", "unbacked"] as const) test(`authenticated Team player question finishes once on ${outcome}`, async () => {
-  const dir = ["sqlite", "parked", "revoked", "revoked-open"].includes(outcome) ? await folder() : undefined;
+for (const outcome of ["memory", "sqlite", "parked", "revoked", "attachment", "revoked-open", "stopped", "withdrawn", "expired", "unbacked"] as const) test(`authenticated Team player question finishes once on ${outcome}`, async () => {
+  const dir = ["sqlite", "parked", "revoked", "attachment", "revoked-open"].includes(outcome) ? await folder() : undefined;
   const location = { user: root.user, chat: CHAT, session: "s1", turn: run };
   const owner = { ...scope, chat: CHAT, path: { ...scope.path, turn: run } };
   const caller = { id: "caller", definition: "lead" };
@@ -1301,7 +1301,7 @@ for (const outcome of ["memory", "sqlite", "parked", "revoked", "revoked-open", 
   });
   f.ports.answer = speech.answer;
   const openStage = (resume: boolean) => stage({
-    seat: held.seat, team: { speech }, lead: caller, views: { "world:scene": "C" }, ...(resume ? { resume: true } : {}),
+    seat: held.seat, team: { speech }, lead: caller, views: { "world:scene": resume && outcome === "attachment" ? "E" : "C" }, ...(resume ? { resume: true } : {}),
     files: { ".agents/lead.md": definition("lead", { model: "speaker", tools: ["say"] }, "").replace("model:", 'speaks: ["@player"]\nmodel:') },
     models: { speaker: resume ? [{ pieces: [{ text: "B" }] }] : [
       ...(outcome === "memory" ? [{ pieces: [{ call: "say", args: { to: "@player", text: "D", attach: ["world:scene"], wake: true, urgent: true, for: "owed" }, id: "show" }] }] : []),
@@ -1406,7 +1406,7 @@ for (const outcome of ["memory", "sqlite", "parked", "revoked", "revoked-open", 
     expect(await readWait(held.seat, owner, ask.id)).toMatchObject({ outcome: "answered" });
     const result = s.models.speaker!.requests.at(-1)!.messages.find(m => m.role === "toolResult");
     expect(result && textOf(result)).toBeTruthy();
-    if (outcome === "revoked") {
+    if (outcome === "revoked" || outcome === "attachment") {
       expect(result && textOf(result)).not.toContain(text);
       expect(s.trace.of("tool_ended").at(-1)?.event.result).toMatchObject({ details: { answer: "revoked" } });
       return;

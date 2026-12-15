@@ -20,8 +20,10 @@ import { GeneralRuns } from "./general-runs";
 import { accounted } from "../durable/activity";
 import { participating } from "./authority";
 import { createStockEvidence } from "./stock-evidence";
+import { mountStockSpeech } from "./stock-speech";
 import { stockProducer } from "./stock-producer";
 import { mountStockWork } from "./stock-work-mount";
+import { stockReply } from "./stock-reply";
 import { mountContracts } from "./stock-contract-tools";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
@@ -51,6 +53,8 @@ import { earlierRoots, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
 import { pairedJobs } from "../jobs/controls";
+import { projectStop } from "./controls/talk";
+import { stockForget } from "./stock-forget";
 import { createLiveHub, publicControls, stockControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
@@ -273,7 +277,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     seats: () => seats,
     settings: async user => (await cachedDurableSettings({ user })).durable as unknown as SeatSettings,
   });
+  const speech = mountStockSpeech(env, hub, () => seats, () => evidence, () => closing);
   const seats: Seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, assignments?.open, {
+    speech: speech?.speech,
     activity: storageReads?.activity,
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
@@ -285,7 +291,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
   });
   const traceDeps = { seats, store: env.store, log: env.log };
-  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: storageReads.project, writable: (scope, seat, proof) => proof?.(scope, seat) === true } : traceDeps);
+  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: record => storageReads.project(record) ?? projectStop(record), writable: (scope, seat, proof) => proof?.(scope, seat) === true } : traceDeps);
   storageReads?.attach(seats, traceRecorder);
   seats.onSeatOpened = (owner) => traceRecorder.notifySeatOpened(owner);
   seats.beforeClose = (seat, owner) => traceRecorder.flushOnSeat(seat, owner);
@@ -416,9 +422,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     return { session: scene.id, ...(turn !== undefined ? { turn } : {}) };
   };
   // Every run's shared windows in this process: one line of each window, numbered once in the order its changes land, and one draft of each turn's reply.
+  const replies = paired ? stockReply(env) : undefined;
   const mounted = paired ? mountContracts(env, seats, () => closing, {
     line: s => standing.line(s), earlierTurns: s => earlierTurnsOf(s),
-  }) : undefined;
+  }, replies) : undefined;
   const inProcess = mounted?.windows.process ?? new ProcessWindows();
   // Earlier turns on `where`'s line (newest first), for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51).
   const earlierTurnsOf = async (where: Scope): Promise<EarlierTurnFolder[]> => {
@@ -572,10 +579,15 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     onStretchEnded: (scope) => checkTurnSettled(scope, true),
     windowRatio: async (scope) => (await cachedSettings(scope)).tokens.charsPerToken,
   });
+  const deletion = records ? stockForget(env, seats, records, standing, paired, () => closing) : undefined;
+  if (deletion) stockControls(hub)!.attach({ forgetReceipt: deletion.receipt });
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const producers = paired ? stockProducer(env, () => closing, mounted?.destination) : undefined;
+  const producers = paired ? stockProducer(env, () => closing, (binding, seat) => ({
+    ...(mounted?.destination?.(binding, seat) ?? { confirms: () => false }),
+    pendingSpeech: speech?.destination(binding, seat),
+  })) : undefined;
   const evidence = producers && storageReads ? createStockEvidence({
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
@@ -585,7 +597,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const jobCore: JobCore = { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  const core: TurnCore = { env, replies, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
@@ -952,6 +964,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     sessions: shut(sessionsApi(sessionStore, {
+      ...(deletion && { standingDeletion: deletion }),
       files: env.files,
       now: () => env.clock.now(),
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,
@@ -1079,7 +1092,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       ...(mounted && { head: mounted.windows.head, page: mounted.windows.page }),
       carry: async (from, to, options) => {
         if (closing) return refuse("windows.carry", from.user);
-        if (mounted) return { unavailable: "forbidden", carried: [], skipped: [] };
+        if (replies) return replies.carry(from, to, options);
         const release = await sessionStore.releasePoint(from);
         return carryTurnWindows(
           env.files,

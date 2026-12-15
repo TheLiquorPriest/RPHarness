@@ -104,10 +104,12 @@ import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
 import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, saidReporter, SAID_SIGNAL, SAID_UPDATE, type ParkedSpeech, type ReverseGuard, type SaidReporterInput, type SaidData, saidDataOf, saidDraft } from "./said";
 import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
 import { isDeepStrictEqual } from "node:util";
+import { unclaimedOpening } from "./standing";
 import type { DirectAnswer, ReverseMatch, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import { activeTasks, helperOf, Rearm, reconcileGeneration, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
+import { StandingRefusal, standingReader, type StandingReader } from "./forget-standing";
 import type { SeatActivity } from "./activity";
 import type { KeptWindow } from "../loop/window";
 
@@ -123,9 +125,11 @@ interface SeatRunOptions {
   /** Check a late reply against the original enrolled caller on this writer. */
   late?: Parameters<typeof saidReporter>[0];
   reverse?: ReverseGuard;
+  peers?(tx: Tx, kind: "caller" | "target", key: string): Promise<TaskId[]>;
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
   work?: { teams?: import("../work/team").WorkTeams; task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
+  beforeResume?(seat: Seat): Promise<void>;
   recovery?: Recovery;
   /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
   owner?: { chat?: string; session: string };
@@ -614,6 +618,7 @@ export class Seat {
   readonly #tasks = new Map<string, AnyTask>();
   #said = SAID_REPORTER;
   #reverse?: ReverseGuard;
+  #peers?: SeatRunOptions["peers"];
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
   readonly #queued = new Map<ConversationId, Promise<void | { error: unknown }>>();
   readonly #report: (report: Report) => void;
@@ -720,6 +725,7 @@ export class Seat {
     if (this.closing || this.#readOnly) throw new Error("unavailable");
     return inspectPending(this.#storage, request);
   }
+  readonly standingReader: StandingReader;
   #closing = false;
   /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
   readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();
@@ -728,6 +734,7 @@ export class Seat {
   private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.#storage = storage;
+    this.standingReader = standingReader(storage);
     this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;
@@ -839,12 +846,21 @@ export class Seat {
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     holder.fetchDeferred = (inner, model, handle, fetchOptions) => seat.#fetchDeferred(inner, model, handle, fetchOptions);
     holder.cancelDeferred = (inner, model, handle, cancelOptions) => seat.#cancelDeferred(inner, model, handle, cancelOptions);
+    if (!readOnly && options.beforeResume) {
+      try {
+        await options.beforeResume(seat);
+      } catch (error) {
+        await seat.close();
+        throw error;
+      }
+    }
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
     if (!readOnly && !("ownCopy" in options && options.ownCopy)) {
       if (options.late) seat.#said = saidReporter(options.late);
       seat.#reverse = options.reverse;
+      seat.#peers = options.peers;
     }
     seat.#install();
     // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
@@ -908,16 +924,12 @@ export class Seat {
     const deferred: { generation: (typeof generations)[number]; owner: TaskId | undefined; kind: string | undefined }[] = [];
     const parkedJobRuns = new Set<string>();
     const preAborted: PreAbortCapture[] = [];
-    const capture = async (conversation: ConversationId, generation: (typeof generations)[number], earlier: boolean): Promise<PreAbortCapture | undefined> => {
-      if (earlier) return undefined;
-      return await this.#captureState(conversation, generation.record);
-    };
     // Re-read after every asynchronous classification. Opening owns the writer
     // exclusively and has yet to hand out a hold. Pi alone records the abort.
-    const endGeneration = async (generation: (typeof generations)[number], earlier: boolean) => {
+    const endGeneration = async (generation: (typeof generations)[number], skipCapture: boolean) => {
       const { id: task, conversationId: conversation } = generation.record;
       const key: RecoveryKey = { task, conversation, kind: "generation" };
-      const snap = await capture(conversation, generation, earlier);
+      const snap = skipCapture ? undefined : await this.#captureState(conversation, generation.record);
       const same = await this.harness.commit(async tx => {
         const current = await tx.task(task);
         const run = (await tx.doc(LiveDoc, conversation)).run;
@@ -1003,6 +1015,17 @@ export class Seat {
       // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
       const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
       const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
+      // A placed submission may still be waiting for its first runner.
+      // Never charge its abort to a previous stretch's ABOUT.
+      if (takeable && owner === undefined && active.first && generation.record.state.status === "sleeping" && !awaitedByParked(conversation)) {
+        const { signals } = generation.record.state;
+        const cp = generation.record.state.checkpoint as { phase?: unknown; gated?: unknown; attempt?: unknown } | undefined;
+        if (cp?.phase === "prepare" && cp.gated === true && cp.attempt === 1 && signals?.length === 1 &&
+            signals[0]?.signal === TAKEN_UP.name && await unclaimedOpening(this, conversation, active.first, active.inputs, about?.run)) {
+          await endGeneration(generation, true);
+          continue;
+        }
+      }
       if (about !== undefined) {
         // Cut off by RPH stopping while it ran (pi durable counts that at its open, its model call or a tool call under way): counted with the run, and ended at the limit. A job's ends by pi durable's own count.
         const cut = kind !== "rph.job" && cuts.has(conversation);
@@ -1154,6 +1177,10 @@ export class Seat {
 
   /** The conversation of an RPH key made in `tx`, ownerless: a carry's, which writes all it makes in one commit (`carry.ts`). The key must have none yet. */
   async keyIn(tx: Tx, key: string): Promise<ConversationId> {
+    // Only the legacy carrier uses this path. A deliberate new writer
+    // creates its record through StandingRecord.ready instead.
+    if (key.startsWith("standing:") && await this.standingReader.cut(this, key.slice(9)))
+      throw new StandingRefusal("stale");
     const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
     const doc = await tx.doc(KEYS, key, made.id);
     doc.id = made.id;
@@ -1653,8 +1680,22 @@ export class Seat {
     return stopped;
   }
 
-  async *#sleepingTools() {
+  async *#sleepingTools(kind: "caller" | "target", key?: string) {
     if (this.#readOnly || this.#closing) return;
+    const peers = this.#peers;
+    if (peers) {
+      if (!key?.trim()) return;
+      const records = await this.harness.commit(async tx => {
+        const rows = [];
+        for (const id of await peers(tx, kind, key)) {
+          const row = await tx.task(id);
+          if (row?.kind === "pi.tool" && row.state.status === "sleeping") rows.push(row);
+        }
+        return rows;
+      }, this.own);
+      yield* records;
+      return;
+    }
     let cursor: Cursor | undefined;
     do {
       const page = await this.harness.commit(tx => tx.scanTasks({ kind: "pi.tool", status: "sleeping", order: "descending" }, 64, cursor), this.own);
@@ -1716,7 +1757,7 @@ export class Seat {
     const rejected = match.rejected;
     match = { ...match, rejected: () => { denied = true; rejected?.(); } };
     const speakers = match.onBehalfOf !== undefined ? [match.from, match.onBehalfOf] : [match.from];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("caller", match.target)) {
       if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -1758,7 +1799,7 @@ export class Seat {
     }
     // Also interrupt a sleeping `listen` on `match.target` when someone asks it (`wait: true`), so `listen` never deadlocks waiting for a session or helper that is parked asking the listener.
     if (!denied && match.window === undefined && match.wait && match.target !== undefined && !interrupted.includes(match.target)) {
-      for await (const record of this.#sleepingTools()) {
+      for await (const record of this.#sleepingTools("caller", match.target)) {
         if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
         const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
         if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
@@ -1782,7 +1823,7 @@ export class Seat {
   /** Signals any live sleeping parked `say`/`ask_author` tool task waiting directly on `answer.by` (after early `asked`, with no new submission); returns signaled caller keys. */
   async answerDirectParkedSay(answer: DirectAnswer): Promise<SessionKey[]> {
     const signaled: SessionKey[] = [];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("target", answer.by)) {
       if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -1811,7 +1852,7 @@ export class Seat {
   /** Returns standing session keys with a parked `say` / `ask_author` task waiting on `by`. */
   async parkedWaitersOf(by: SessionKey): Promise<SessionKey[]> {
     const waiters: SessionKey[] = [];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("target", by)) {
       if (record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -2900,7 +2941,13 @@ export class Seat {
    * stop is made under the seat's own context; `context` bounds the wait for its end. Two stops of
    * one run at once stop it once: the later waits for the earlier's end and answers that it found none.
    */
-  async stop(conversation: ConversationId, context: Context): Promise<boolean> {
+  async stop(conversation: ConversationId, context: Context, exact?: {
+    task: TaskId;
+    submission: SubmissionId;
+    run: string;
+    current(): boolean;
+    matches(tx: Tx): Promise<boolean>;
+  }): Promise<boolean> {
     const under = this.#stopping.get(conversation);
     if (under !== undefined) {
       await awaitWithContext(under, context);
@@ -2909,6 +2956,32 @@ export class Seat {
     let captured: PreAbortCapture | undefined;
     const stopping = (async (): Promise<TaskId[]> => {
       await this.#recovered;
+      if (exact) {
+        // The caller retains this conversation's exclusive recovery claim
+        // through abort. Never widen a missed placement to a conversation.
+        const { task, submission, run } = exact;
+        const safe = () => !!this.#recovery && !this.#closing && !this.#readOnly && !this.#taken.has(conversation) &&
+          !context.abortSignal?.aborted && exact.current() &&
+          this.#authority({ kind: "generation", conversation, task }) === "owned";
+        if (!safe()) return [];
+        const original = await this.harness.getTask(task, this.own);
+        if (!original || original.kind !== "pi.generation" || original.conversationId !== conversation || !safe()) return [];
+        const snap = await this.#captureState(conversation, original);
+        if (snap.meta?.what !== "talk" || snap.meta.run !== run || !safe()) return [];
+        const same = await this.harness.commit(async tx => {
+          const placed = (await tx.doc(LiveDoc, conversation)).run;
+          const current = await tx.task(task);
+          const input = await tx.submission(submission);
+          const about = await tx.doc(ABOUT, String(conversation), {});
+          return isDeepStrictEqual(about, snap.meta) && placed?.taskId === task && placed.inputs[0] === submission &&
+            current?.kind === "pi.generation" && !current.abortRequested && current.conversationId === conversation &&
+            current.state.status !== "terminal" && current.state.status !== "completing" &&
+            input?.conversationId === conversation && input.status === "placed" && await exact.matches(tx) && safe();
+        }, this.own);
+        if (!same || !safe() || await this.harness.abortTask(task, this.own) !== "marked") return [];
+        captured = snap;
+        return [task];
+      }
       const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
       if (runs.length > 0) captured = await this.#captureState(conversation, runs[0]!.record);
       for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
@@ -2917,7 +2990,12 @@ export class Seat {
     this.#stopping.set(conversation, stopping.then(() => undefined, () => undefined));
     try {
       const runs = await stopping;
+      if (exact && runs.length !== 1) return false;
       await Promise.all(runs.map((run) => this.harness.waitForTask(run, context)));
+      if (exact) {
+        const task = await this.harness.getTask(exact.task, this.own);
+        if (this.#taken.has(conversation) || task?.state.status !== "terminal" || task.state.outcome.status !== "aborted") return false;
+      }
       if (!this.#taken.has(conversation)) {
         const entry = this.#entries.get(conversation);
         if (entry?.wait !== undefined) delete entry.wait;

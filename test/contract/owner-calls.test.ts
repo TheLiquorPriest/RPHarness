@@ -32,13 +32,13 @@ function code(source: string): string {
 
 // Only the explicitly staged, optional capabilities may be absent on the old harness.
 // A required member cannot enter this list, and all these calls are scanned even if absent.
-type OptionalCalls<A extends "live" | "sessions" | "approvals"> = {
-  [K in keyof Harness[A]]-?: undefined extends Harness[A][K] ? `${A}.${K & string}` : never
-}[keyof Harness[A]];
+type OptionalCalls<A extends "live" | "sessions" | "approvals" | "talks"> = {
+  [K in keyof NonNullable<Harness[A]>]-?: undefined extends NonNullable<Harness[A]>[K] ? `${A}.${K & string}` : never
+}[keyof NonNullable<Harness[A]>];
 const STAGED = [
   "live.command", "live.pauseLane", "live.letGoLane", "live.stopLane", "live.answer", "live.retry", "live.runOn",
-  "sessions.forgetStanding", "approvals.decide",
-] as const satisfies readonly (OptionalCalls<"live"> | OptionalCalls<"sessions"> | OptionalCalls<"approvals">)[];
+  "sessions.forgetStanding", "approvals.decide", "talks.closeThread",
+] as const satisfies readonly (OptionalCalls<"live"> | OptionalCalls<"sessions"> | OptionalCalls<"approvals"> | OptionalCalls<"talks">)[];
 
 /** The owner-only members a source calls, as the list names them; a member listed with a form only in that form (`sessions.close by:user`). */
 function calls(source: string): string[] {

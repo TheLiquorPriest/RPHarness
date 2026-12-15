@@ -90,7 +90,7 @@ function chosen(v: LiveCommand, m: LiveMember) {
 
 export function selection(c: OwnerCandidate, head: ControlHead) {
   const v = c.variant;
-  if (v.kind === "approval" || v.kind === "forgetStanding") return undefined;
+  if (v.kind === "approval" || v.kind === "forgetStanding" || v.kind === "closeTalk") return undefined;
   const stopping = v.kind === "stopLane" || v.kind === "stopSession" || v.kind === "stopTurn";
   const ids = new Set<string>();
   const selected = new Set<LiveMember>();

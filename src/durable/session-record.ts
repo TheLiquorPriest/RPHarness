@@ -2026,6 +2026,33 @@ export class PiSessionStore {
     return sessionViewOf(loaded.log, loaded.header, scope, this.#d.now());
   }
 
+  /** Join the indexed thread's Pi commit. A talk has one linear turn per
+   * admitted run. Do not project its conversations to change a closing. */
+  async markTalk(tx: Tx, scope: RunScope, run: string, at: number, undo?: string) {
+    const doc = await tx.doc(SESSION_DOC, scope.session, null);
+    if (!isStoredSessionDoc(doc) || doc.header.kind !== "talk" || doc.header.id !== scope.session ||
+        doc.header.user !== scope.user || doc.header.chat !== scope.chat || doc.header.ranIn?.session !== scope.session ||
+        doc.leafTurn !== run || doc.turnOrder.at(-1) !== run || doc.turns[run]?.turn !== run) throw new Error("talk-session");
+    const previous = doc.closings.at(-1);
+    const standing = previous && !doc.reopened[previous.id] ? previous : undefined;
+    const id = this.#d.ids();
+    if (undo !== undefined) {
+      if (!standing || standing.id !== undo || standing.by !== "user" || standing.turn !== undefined) throw new Error("talk-closing");
+      doc.reopened[undo] = { id, at, seq: ++doc.seq };
+    } else {
+      if (standing) throw new Error("talk-closed");
+      doc.closings.push({ id, at, seq: ++doc.seq, by: "user" });
+    }
+    const { header, turnOrder } = doc;
+    const { user, chat, session } = scope;
+    const view: SessionView | undefined = chat === undefined ? undefined : {
+      user, chat, id: session, kind: "talk", agent: header.agent, parent: header.parent && { ...header.parent },
+      opened: header.at, turns: turnOrder.length,
+      ...(undo === undefined ? { state: "closed", by: "user", closedAt: at, closedHow: "user" } : { state: "open" }),
+    };
+    return { id, publish: () => { if (view && chat !== undefined) this.#d.changed?.({ user, chat, session }, view, []); } };
+  }
+
   /** Closes a session (`SessionsApi.close` / talk close), writing `rph.closed` on the turn's conversation when named. */
   async closeSession(scope: Scope, how?: { by?: "user"; turn?: string }): Promise<SessionView> {
     const turn = how?.turn ?? scope.turn;

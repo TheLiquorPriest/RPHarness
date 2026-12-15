@@ -132,7 +132,7 @@ test("a job whose agent's definition stands is that session's stretch, caused by
 test("what a stretch that plays a character by the host's id starts, a piece of itself and a reader, is told the character's name, never the id; the host is still asked by the id", async () => {
   const id = "kc-77";
   const name = "Mara Venn";
-  const asked: string[] = [];
+  const asked: [string, string | undefined, string, string | undefined][] = [];
   const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
   const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task, lore_read]\n---\nFixture character: you are {{plays}}.\n";
   const READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: []\n---\nFixture reader: you read for {{plays}}.\n";
@@ -141,8 +141,8 @@ test("what a stretch that plays a character by the host's id starts, a piece of 
     files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER, ".agents/reader.md": READER },
     names: {
       agent: () => ({}),
-      played: async (_scope, plays) => {
-        asked.push(plays);
+      played: async (scope, plays, definition) => {
+        asked.push([plays, definition, scope.session, scope.turn]);
         return plays === name || plays === id ? { id, name } : undefined;
       },
     },
@@ -175,8 +175,16 @@ test("what a stretch that plays a character by the host's id starts, a piece of 
     ["character", id],
     ["reader", id],
   ]);
-  // The lead named the character as it wrote it; what the stretch starts reaches the host by the id.
-  expect(asked).toEqual([name, id]);
+  // The lead schedules by name. Selection, reverse delivery, reservation and
+  // admission each check the id in the original turn. The stretch resolves
+  // its own scope, then its local piece checks the id once. No reader lookup.
+  const typed: typeof asked[number] = [id, "character", "s1", "t1"];
+  expect(asked).toEqual([
+    [name, "character", "s1", "t1"],
+    typed, typed, typed, typed,
+    [id, "character", `st-character-${id}`, "t1"],
+    typed,
+  ]);
 });
 
 test("what a stretch is handed is part of its session's work: the next stretch holds it in place, once; an unchanged item is not laid again, a changed one is, its copy before it leaving for a line; a swipe takes it back, showing the turn again brings it back; a restart keeps it", async () => {
@@ -287,6 +295,8 @@ test("words a stretch took go back to its inbox where the harness closes before 
   const after = await restarted;
   expect(s.model.requests).toHaveLength(1);
   expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "gm", stretches: 1, waiting: { words: 1, payloads: 0 } });
+  expect(s.trace.of("stretch_began")).toHaveLength(0);
+  expect(s.trace.of("heard")).toHaveLength(0);
 
   const before = s.trace.of("run_ended").length;
   expect(before).toBeGreaterThanOrEqual(ended);
@@ -296,6 +306,33 @@ test("words a stretch took go back to its inbox where the harness closes before 
   expect(times(s.model.requests[1]!, "Fixture words: bar the north gate.")).toBe(1);
   expect(times(s.model.requests[1]!, "Fixture words: and the south gate.")).toBe(1);
   expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 2, waiting: { words: 0, payloads: 0 }, last: { status: "done", words: "Fixture ruling: both gates are barred." } });
+  expect(s.trace.of("stretch_began")).toHaveLength(1);
+  expect(s.trace.of("heard").map(r => r.event.text)).toEqual(["Fixture words: bar the north gate.", "Fixture words: and the south gate."]);
+});
+
+test("closing during a later opening cannot restore the previous stretch as the new caller", async () => {
+  const { s, hold, ended } = await heldAtModel([{ pieces: [{ text: "1" }] }, { pieces: [{ text: "2" }] }]);
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "old")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  hold.on = true;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "north")).toBe("woken");
+  await hold.asked.opened;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "west", { wake: false })).toBe("inbox");
+  const closing = s.restart(true);
+  hold.release.open();
+  const after = await closing;
+  expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 2, waiting: { words: 1, payloads: 1 } });
+  const next = await s.restart(true);
+  expect((await next.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 2, waiting: { words: 1, payloads: 1 } });
+  expect(s.model.requests).toHaveLength(2);
+  const before = s.trace.of("run_ended").length;
+  expect(await next.live.tell(USER, CHAT, "@gm", "south")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length > before);
+  expect(s.model.requests).toHaveLength(3);
+  expect(s.trace.of("stretch_began")).toHaveLength(2);
+  expect(s.trace.of("heard").map(r => r.event.text)).toEqual(["old", "north", "west", "south"]);
+  for (const word of ["north", "west", "south"]) expect(times(s.model.requests[2]!, word)).toBe(1);
+  expect((await next.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 3, waiting: { words: 0, payloads: 0 } });
 });
 
 test("words a stretch took go back to its inbox where the session is stopped before its input is laid, and the next stretch is given them, once", async () => {

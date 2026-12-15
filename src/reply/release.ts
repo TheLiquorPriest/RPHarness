@@ -12,6 +12,8 @@ export interface ReleaseCheck {
   check(reply: string): Promise<string | undefined>;
   /** The reply waits for the hooks: the UI is told. */
   waits(): void;
+  /** The protected sink owns placement. A rejected or interrupted check must never flush. */
+  place?(text: string, current: () => boolean): Promise<void>;
 }
 
 /** Sentences held back while a release check is in force: all of them, so nothing goes out before the hooks have seen it. */
@@ -111,4 +113,13 @@ export class Release {
     if (rest !== "") this.#joining = false;
     return true;
   }
+}
+
+export async function beforeOutput(hooks: ReleaseCheck, text: string, current: () => boolean) {
+  const reason = await hooks.check(text).catch((error: unknown) => {
+    if (hooks.place) throw error;
+    return undefined;
+  });
+  if (reason === undefined && current()) await hooks.place?.(text, current);
+  return reason;
 }

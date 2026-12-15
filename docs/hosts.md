@@ -616,7 +616,7 @@ A matched installation requires these capabilities.
 |---|---|
 | `Environment` | `owner`, `work`, `evidence`, `contracts` with its private connection, `approvals`, both `trace.record` and `trace.stream` |
 | `Harness` | `activity`, `work`, `evidence`, `artifacts`, `contracts`, `definitions.effectiveWorkflows` |
-| Controls | `live.command`, `live.receipt`, `live.waitRecords`, lane presses, player answer, retry, run-on and `approvals.decide` |
+| Controls | `live.command`, `live.receipt`, `live.waitRecords`, lane presses, player answer, retry, run-on, `approvals.decide`, `talks.closeThread` and `talks.closeReceipt` |
 | Sessions and reads | `sessions.incarnation`, `sessions.forgetStanding`, `sessions.notes`, `talks.head`, `talks.heads`, `talks.page`, `talks.entryRange`, `windows.head`, `windows.page`, `watches.runHeads`, `watches.tracePage`, `watches.streamRange` |
 | Writes and output | Trusted admission, basis, source and receipt metadata for affected operations, complete cuts for carry and `ReplySink.accepted` for reply delivery |
 
@@ -742,6 +742,28 @@ receipt, order, digest and span against the accepted revision. Deduplicate deliv
 operation, index, part and span. Await placement before the next span or finish. Hold the
 remainder on refusal or uncertainty. Never fall back to bare `content` or use a later
 release notification to authorize earlier output.
+
+### Closing an Assistant thread
+
+On a paired host, use the owner's authenticated `talks.head` result. The target of
+`talks.closeThread(scope, control, target)` is `{ id: head.view.session, generation:
+head.generation, rev: head.rev, run: null }`. Give the control a new `op`, the observed
+`expectedRev`, the current path's `epoch` and its `attempt` when present. Omit run,
+turn and session incarnation. Authenticate `{ kind: "closeTalk", target }` as an
+`OwnerCommand` on that session's own writer. Use a command lease with action
+`closeTalk`, the original operation and a `talk` reference to that session and revision.
+The `command` intent names the operation and revision and carries the canonical digest
+of `[trustedRunScope, control, variant]` before adding the intent to the scope.
+Hold the same independently authorized catalog as the producer for a chatless thread.
+
+Close keeps the thread listed, closes its session and lets a reply finish. A new
+message reopens the thread. To stop a reply, use the separate live Stop command.
+After disconnect, recover with `talks.closeReceipt(scope, op)` under the original
+press and grant. A missing receipt or an exception gives no proof of completion.
+If catalog publication is pending, repeat the exact original Close to finish that
+publication. A stale head requires a new observation and a new press. Older heads
+without a verified writer require an indexed admission before Close is available.
+Only an unpaired host can use `talks.close(scope)`.
 
 ### Bounded reads and carry
 

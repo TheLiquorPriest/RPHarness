@@ -85,6 +85,14 @@ export interface HeldTarget {
   rev: Revision;
 }
 
+/** The observed thread, independent of any reply still in progress. */
+export interface TalkCloseTarget {
+  id: Id;
+  generation: Id;
+  rev: Revision;
+  run: null;
+}
+
 export type LiveCommand =
   | { kind: "answerJob"; target: JobQuestionTarget; answer: JobAnswer }
   | { kind: "cancelJob"; target: JobTarget }
@@ -105,6 +113,7 @@ export type LiveCommand =
 /** The host independently verifies the canonical scope, control and complete variant
  * against the request identified by scope.intent. Repeat immediately before mutation. */
 export type OwnerCommand = LiveCommand
+  | { kind: "closeTalk"; target: TalkCloseTarget }
   | { kind: "approval"; target: ApprovalTarget; answer: ApprovalAnswer }
   | { kind: "forgetStanding"; key: Id; incarnation: Id };
 

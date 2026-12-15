@@ -59,6 +59,9 @@ import { itemsOf, keptData, keptState, KEYS, laidWork, type RunAbout, type Seat,
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, messageOf, natural, ownInput, QUEUED, VIEW } from "./view";
+import { standingHold } from "./forget-admission";
+import { standingCutoff } from "./forget-intent";
+import { StandingRefusal } from "./forget-standing";
 import { WINDOW as WINDOW_KEPT } from "./edits";
 import { emptyUsage } from "../loop/budget";
 import { tokensOf } from "../model/tokens";
@@ -230,6 +233,31 @@ function conversationKey(key: SessionKey): string {
   return `standing:${key}`;
 }
 
+/** A new stretch can reuse a conversation whose last run still has an ABOUT.
+ * Pin that identity to the placed submission until the runner records its own. */
+async function openingPin(seat: Seat, conversation: ConversationId, input: SubmissionId | undefined) {
+  if (input === undefined) return {};
+  return { opening: { input, prior: (await seat.about(conversation, seat.own))?.run ?? null } };
+}
+
+/** Only the original, still untouched opening can be cut before a runner claimed it. */
+export async function unclaimedOpening(seat: Seat, conversation: ConversationId, first: EntryId, inputs: readonly SubmissionId[], run: unknown): Promise<boolean> {
+  const handle = await seat.harness.conversation(conversation, seat.own);
+  const last = (await handle?.entries({ minEntryId: first, order: "descending" }, 1, undefined, seat.own))?.items[0];
+  if (last?.kind !== ENTRY_STRETCH || !isObject(last.data) || typeof last.data.id !== "string" || !inputs.length) return false;
+  const stretch = await seat.harness.snapshot(STRETCH, last.data.id, seat.own);
+  const took = stretch?.took;
+  if (stretch?.status !== "working" || stretch.id !== last.data.id || stretch.conversation !== conversation ||
+      stretch.from !== first - 1 || stretch.opening !== inputs.length || !isStrings(took) || took.length !== inputs.length) return false;
+  const pin = last.data.opening;
+  if (!isObject(pin) || pin.input !== inputs[0] || pin.prior !== (run ?? null)) return false;
+  const placed = await seat.placedSaidOf(conversation, inputs, seat.own);
+  const key = placed[0]?.data.to;
+  return !!key && placed[0]?.entryId === first && placed.length === inputs.length &&
+    placed.every((p, i) => p.data.to === key && p.data.id === took[i]) &&
+    await seat.find(conversationKey(key), seat.own) === conversation;
+}
+
 /** The records of a process's standing sessions, each on its chat's seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
@@ -272,11 +300,15 @@ export class StandingRecords implements SessionRecords {
           const named = await seat.keyOfConversation(conversation, seat.own);
           if (named !== undefined && named.startsWith("standing:")) {
             key = named.slice("standing:".length);
-            state.keys.set(conversation, key);
           }
         }
         if (key === undefined) return;
-        for (const listener of [...this.#wakeListeners]) listener(user, chat, key, runKey);
+        const end = this.#seats.standingAdmissions?.enter(user, chat, [key]);
+        try {
+          if (end && await seat.find(conversationKey(key), seat.own) !== conversation) return;
+          state.keys.set(conversation, key);
+          for (const listener of [...this.#wakeListeners]) listener(user, chat, key, runKey);
+        } finally { end?.(); }
       })().catch(() => undefined);
     });
     if (this.#helperListeners.size > 0) {
@@ -301,8 +333,8 @@ export class StandingRecords implements SessionRecords {
     data: SaidData,
     options?: { requestId?: string; notify?: SubmissionNotify; passive?: boolean; whenBusy?: "steer" | "followUp" | "reject"; whenIdle?: "reject" },
   ): Promise<{ id: SubmissionId; status: "queued" | "placed" | "done" | "unanswered" }> {
-    const owner = this.#owner(user, chat, typeof target === "string" ? target : String(target));
-    const held = await this.#seats.hold(owner, this.#settings());
+    const owner = this.#owner(user, chat, typeof target === "string" && target.startsWith("standing:") ? target.slice(9) : "_");
+    const held = await standingHold(this.#seats, owner, this.#settings());
     try {
       this.watchSeat(held.seat, user, chat);
       const conv = typeof target === "string" ? await held.seat.conversation(target, held.seat.own) : target;
@@ -313,9 +345,9 @@ export class StandingRecords implements SessionRecords {
   }
 
   async queuedOn(user: string, chat: string, target: ConversationId | string): Promise<{ submissionId: SubmissionId; data: SaidData }[]> {
-    const owner = this.#owner(user, chat, typeof target === "string" ? target : String(target));
-    if (typeof target === "string" && !(await this.#seats.stored(owner))) return [];
-    const held = await this.#seats.hold(owner, this.#settings());
+    const owner = this.#owner(user, chat, typeof target === "string" && target.startsWith("standing:") ? target.slice(9) : "_");
+    const held = await (typeof target === "string" ? this.#stored(owner) : standingHold(this.#seats, owner, this.#settings()));
+    if (!held) return [];
     try {
       this.watchSeat(held.seat, user, chat);
       const conv = typeof target === "string" ? await held.seat.find(target, held.seat.own) : target;
@@ -329,8 +361,8 @@ export class StandingRecords implements SessionRecords {
   async withdrawOn(user: string, chat: string, ids: readonly SubmissionId[]): Promise<void> {
     if (ids.length === 0) return;
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       for (const id of ids) await held.seat.withdraw(id);
     } finally {
@@ -340,8 +372,8 @@ export class StandingRecords implements SessionRecords {
 
   async leaveTurn(user: string, chat: string, turn: string): Promise<void> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       await held.seat.leaveTurnSaid(turn, held.seat.own);
     } finally {
@@ -351,8 +383,8 @@ export class StandingRecords implements SessionRecords {
 
   async showTurn(user: string, chat: string, turn: string): Promise<void> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       await held.seat.showTurnSaid(turn, held.seat.own);
     } finally {
@@ -362,7 +394,7 @@ export class StandingRecords implements SessionRecords {
 
   async ensureConversation(user: string, chat: string, key: SessionKey): Promise<ConversationId> {
     const owner = this.#owner(user, chat, key);
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await standingHold(this.#seats, owner, this.#settings());
     try {
       this.watchSeat(held.seat, user, chat);
       const conv = await held.seat.conversation(conversationKey(key), held.seat.own);
@@ -375,8 +407,8 @@ export class StandingRecords implements SessionRecords {
 
   async interruptParkedSay(user: string, chat: string, match: ReverseMatch): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return [];
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return [];
     try {
       return await held.seat.interruptParkedSay(match);
     } finally {
@@ -386,8 +418,8 @@ export class StandingRecords implements SessionRecords {
 
   async answerDirectParkedSay(user: string, chat: string, answer: DirectAnswer): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return [];
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return [];
     try {
       return await held.seat.answerDirectParkedSay(answer);
     } finally {
@@ -397,8 +429,8 @@ export class StandingRecords implements SessionRecords {
 
   async parkedWaitersOf(user: string, chat: string, by: SessionKey): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return [];
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return [];
     try {
       return await held.seat.parkedWaitersOf(by);
     } finally {
@@ -408,8 +440,8 @@ export class StandingRecords implements SessionRecords {
 
   async signalRunStatus(user: string, chat: string, key: SessionKey, status: "limit" | "failed" | "stopped", words = "", stretch?: string, why?: string, back?: boolean): Promise<void> {
     const owner = this.#owner(user, chat, key);
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
       if (conv !== undefined) await held.seat.signalRunStatus(conv, status, words, stretch, why, back);
@@ -420,8 +452,8 @@ export class StandingRecords implements SessionRecords {
 
   async waitForReadyReporters(user: string, chat: string, key: SessionKey): Promise<void> {
     const owner = this.#owner(user, chat, key);
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
       if (conv !== undefined) await held.seat.waitForReadyReporters(conv);
@@ -432,8 +464,8 @@ export class StandingRecords implements SessionRecords {
 
   async notifyHeard(user: string, chat: string, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): Promise<void> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       await held.seat.notifyHeard(options);
     } finally {
@@ -443,8 +475,8 @@ export class StandingRecords implements SessionRecords {
 
   async parkedStates(user: string, chat: string): Promise<{ listening: ReadonlySet<SessionKey>; waitingOn: ReadonlyMap<SessionKey, ReadonlySet<SessionKey>> }> {
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return { listening: new Set(), waitingOn: new Map() };
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return { listening: new Set(), waitingOn: new Map() };
     try {
       return await held.seat.parkedStates();
     } finally {
@@ -454,8 +486,8 @@ export class StandingRecords implements SessionRecords {
 
   async isSessionLive(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(user, chat, key);
-    if (!(await this.#seats.stored(owner))) return false;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return false;
     try {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
       if (conv === undefined) return false;
@@ -468,8 +500,8 @@ export class StandingRecords implements SessionRecords {
   async omitHeardSaid(user: string, chat: string, conversation: ConversationId, itemIds: readonly string[]): Promise<void> {
     if (itemIds.length === 0) return;
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return;
     try {
       await held.seat.omitHeardSaid(conversation, itemIds);
     } finally {
@@ -480,10 +512,10 @@ export class StandingRecords implements SessionRecords {
   async abortSessionHelpers(user: string, chat: string, key: SessionKey): Promise<void> {
     if (this.#seats.ended) return;
     const owner = this.#owner(user, chat, key);
-    if (!(await this.#seats.stored(owner))) return;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner);
+      if (!held) return;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return;
       throw error;
@@ -499,10 +531,10 @@ export class StandingRecords implements SessionRecords {
   async abortTurnHelpers(user: string, chat: string, turn: string): Promise<void> {
     if (this.#seats.ended) return;
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner);
+      if (!held) return;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return;
       throw error;
@@ -516,13 +548,20 @@ export class StandingRecords implements SessionRecords {
 
   async holdWork(user: string, chat: string, key: SessionKey): Promise<{ loops: TeamLoops; release(): void; close(): Promise<void> }> {
     const owner = this.#owner(user, chat, key);
-    const held = await this.#seats.hold(owner, this.#settings(), "work");
+    const held = await standingHold(this.#seats, owner, this.#settings(), "work");
     this.watchSeat(held.seat, user, chat);
     return {
       loops: held.seat.teamLoops(standingSession(key)),
       release: () => held.release(),
       close: () => held.close(),
     };
+  }
+
+  invalidate(seat: Seat, key: SessionKey, conversations: readonly number[]) {
+    const state = stateOf(seat);
+    for (const id of conversations) {
+      if (state.keys.get(id as ConversationId) === key) state.keys.delete(id as ConversationId);
+    }
   }
 
   sessionOf(key: SessionKey): string {
@@ -532,8 +571,8 @@ export class StandingRecords implements SessionRecords {
   async exists(scope: Scope, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(scope.user, scope.chat, key);
     // A look makes nothing: nothing kept of the chat's (its database, or an earlier build's of the session, which a hold carries), no record.
-    if (!(await this.#seats.stored(owner))) return false;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return false;
     try {
       return (await held.seat.harness.snapshot(INDEX, key, held.seat.own)) !== undefined;
     } finally {
@@ -543,6 +582,12 @@ export class StandingRecords implements SessionRecords {
 
   async open(scope: Scope, key: SessionKey): Promise<SessionRecord> {
     const owner = this.#owner(scope.user, scope.chat, key);
+    const work = () => this.#open(owner, scope, key);
+    const guard = this.#seats.standingAdmissions;
+    return guard ? guard.use(scope.user, scope.chat, [key], work) : work();
+  }
+
+  async #open(owner: SeatOwner, scope: Scope, key: SessionKey) {
     const file = await placeOf(this.#port, owner);
     // A host that reads alone carries nothing: where the chat has no database yet and an earlier build kept this session in one of its own, it is said so, never read as empty.
     if (this.#port.readOnly === true && !existsSync(file)) {
@@ -560,10 +605,10 @@ export class StandingRecords implements SessionRecords {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, key);
     // A chat with no database has nothing parked: none is made by looking.
-    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner, true);
+      if (!held) return false;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
       throw error;
@@ -584,10 +629,10 @@ export class StandingRecords implements SessionRecords {
   async disarmSession(user: string, chat: string, key: SessionKey): Promise<boolean> {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, key);
-    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner, true);
+      if (!held) return false;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
       throw error;
@@ -605,10 +650,10 @@ export class StandingRecords implements SessionRecords {
   async hasLiveTurnWork(user: string, chat: string, turn: string): Promise<boolean> {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return false;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner);
+      if (!held) return false;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
       throw error;
@@ -624,10 +669,10 @@ export class StandingRecords implements SessionRecords {
   async disarmTurnSaid(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean> {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, "_");
-    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner, true);
+      if (!held) return false;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
       throw error;
@@ -643,10 +688,10 @@ export class StandingRecords implements SessionRecords {
   async stopTurnParked(user: string, chat: string, turn: string, options?: { excludeJobs?: boolean; only?: "owed" }): Promise<boolean> {
     if (this.#seats.ended) return false;
     const owner = this.#owner(user, chat, "_");
-    if (!this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))) return false;
-    let held: HeldSeat;
+    let held: HeldSeat | undefined;
     try {
-      held = await this.#seats.hold(owner, this.#settings());
+      held = await this.#stored(owner, true);
+      if (!held) return false;
     } catch (error) {
       if (this.#seats.ended || (error instanceof Error && (error as { code?: unknown }).code === "harness_closed")) return false;
       throw error;
@@ -662,8 +707,8 @@ export class StandingRecords implements SessionRecords {
   async standingRestartRun(user: string, chat: string, key: SessionKey): Promise<SubmissionId | undefined> {
     if (this.#seats.ended) return undefined;
     const owner = this.#owner(user, chat, key);
-    if (!(await this.#seats.stored(owner))) return undefined;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return undefined;
     try {
       const conv = await held.seat.find(conversationKey(key), held.seat.own);
       if (conv === undefined) return undefined;
@@ -677,8 +722,8 @@ export class StandingRecords implements SessionRecords {
   async standingRestartRuns(user: string, chat: string): Promise<{ key: SessionKey; runKey: SubmissionId }[]> {
     if (this.#seats.ended) return [];
     const owner = this.#owner(user, chat, "_");
-    if (!(await this.#seats.stored(owner))) return [];
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return [];
     try {
       const out: { key: SessionKey; runKey: SubmissionId }[] = [];
       for (const docKey of await held.seat.scanDocKeys(KEYS.definition.kind, held.seat.own)) {
@@ -698,8 +743,8 @@ export class StandingRecords implements SessionRecords {
   async standingJobStretch(user: string, chat: string, key: SessionKey, jobId: string): Promise<StretchRecord | undefined> {
     if (this.#seats.ended) return undefined;
     const owner = this.#owner(user, chat, key);
-    if (!(await this.#seats.stored(owner))) return undefined;
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return undefined;
     try {
       const index = await held.seat.harness.snapshot(INDEX, key, held.seat.own);
       const ids = Array.isArray(index?.["stretches"]) ? (index["stretches"] as string[]) : [];
@@ -724,8 +769,9 @@ export class StandingRecords implements SessionRecords {
     const [first] = keys;
     if (first === undefined) return [];
     const owner = this.#owner(user, chat, first);
-    if (!(await this.#seats.stored(owner))) return [];
-    const held = await this.#seats.hold(owner, this.#settings());
+    owner.names = [...keys];
+    const held = await this.#stored(owner);
+    if (!held) return [];
     try {
       const out: { key: SessionKey; ran?: StretchRan }[] = [];
       for (const key of keys) {
@@ -787,8 +833,8 @@ export class StandingRecords implements SessionRecords {
     release?: TurnReleasePoint,
   ): Promise<BeginAtResult> {
     const owner = this.#owner(scope.user, scope.chat, key);
-    if (!(await this.#seats.stored(owner))) return { target: key, applied: false, cutWords: 0 };
-    const held = await this.#seats.hold(owner, this.#settings());
+    const held = await this.#stored(owner);
+    if (!held) return { target: key, applied: false, cutWords: 0 };
     try {
       const seat = held.seat;
       const currentConv = await seat.find(conversationKey(key), seat.own);
@@ -803,6 +849,8 @@ export class StandingRecords implements SessionRecords {
       if (point.at === "release") {
         const rel = release?.standing?.[key];
         if (rel === undefined) return { target: key, applied: false, cutWords: 0 };
+        if (await standingCutoff(seat, key) && rel.conversation !== currentConv &&
+          !indexSnap?.conversations?.includes(rel.conversation)) return { target: key, applied: false, cutWords: 0 };
         sourceConv = rel.conversation as ConversationId;
         cutEntryId = rel.entry;
         fromStretch = rel.stretch;
@@ -899,7 +947,7 @@ export class StandingRecords implements SessionRecords {
     key: SessionKey,
     options: { ratio: number; whatOf(kind: string, what: JsonObject): string; line?: LineOf; activeTurns?: readonly string[] },
   ): Promise<StandingWindowView> {
-    const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
+    const held = await standingHold(this.#seats, this.#owner(user, chat, key), this.#settings(), "step");
     try {
       const seat = held.seat;
       const idxSnap = await seat.harness.snapshot(INDEX, key, seat.own);
@@ -965,7 +1013,7 @@ export class StandingRecords implements SessionRecords {
     options: { ratio: number; letGoByLine(fields: { name: string; tokens: number; note?: string; why?: string; owner?: true; by?: string }): string; why?: string },
   ): Promise<StandingLetGoResult> {
     if (items.length === 0) return { ok: true, key, names: [], tokens: 0 };
-    const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
+    const held = await standingHold(this.#seats, this.#owner(user, chat, key), this.#settings(), "step");
     try {
       const seat = held.seat;
       const conversation = await seat.find(conversationKey(key), seat.own);
@@ -1166,7 +1214,7 @@ export class StandingRecords implements SessionRecords {
     actor: WindowActor,
     options: { ratio: number; renderKept(fields: { note: string; things: { name: string; text: string }[] }): string; why?: string; line?: LineOf; activeTurns?: readonly string[] },
   ): Promise<StandingHandoffResult> {
-    const held = await this.#seats.hold(this.#owner(user, chat, key), this.#settings(), "step");
+    const held = await standingHold(this.#seats, this.#owner(user, chat, key), this.#settings(), "step");
     try {
       const seat = held.seat;
       const keepNames = [...new Set(handoff.keep ?? [])];
@@ -1400,8 +1448,19 @@ export class StandingRecords implements SessionRecords {
     return undefined;
   }
 
-  #owner(user: string, chat: string, key: SessionKey): SeatOwner {
-    return { user, chat, session: this.sessionOf(key) };
+  /** Keep the admission over the path lookup, then transfer it to the hold. */
+  async #stored(owner: SeatOwner & { chat: string; names: string[] }, existingOnly = false) {
+    const guard = this.#seats.standingAdmissions;
+    const work = async () => {
+      if (existingOnly ? !this.#seats.opened(owner) && !existsSync(await placeOf(this.#port, owner))
+        : !await this.#seats.stored(owner)) return;
+      return standingHold(this.#seats, owner, this.#settings());
+    };
+    return guard ? guard.use(owner.user, owner.chat, owner.names, work) : work();
+  }
+
+  #owner(user: string, chat: string, key: SessionKey): SeatOwner & { chat: string; names: string[] } {
+    return { user, chat, session: this.sessionOf(key), names: key === "_" ? [] : [key] };
   }
 }
 
@@ -1433,6 +1492,7 @@ class StandingRecord implements SessionRecord {
   }
 
   /** Its seat held once, which settles what an earlier process left at work; with `make`, its index made where there is none, and any pre-patch untaken `rph.inbox` items migrated once idempotently onto `pi.inbox`. */
+  #incarnation?: string;
   async ready(make: boolean): Promise<void> {
     await this.#use(async (seat) => {
       if (!make) return;
@@ -1440,6 +1500,10 @@ class StandingRecord implements SessionRecord {
         const doc = await tx.doc(INDEX, this.key, null);
         return [...this.#index(doc).open];
       }, seat.own);
+      if (this.#seats.standingAdmissions) {
+        this.#incarnation = await seat.standingReader.incarnation(seat, this.#owner.user, this.key);
+        if (!this.#incarnation) throw new StandingRefusal("unresolved");
+      }
       if (open.length === 0) return;
       const conv = await this.#ensureConversation(seat);
       for (const id of open) {
@@ -1818,8 +1882,9 @@ class StandingRecord implements SessionRecord {
           ...(start.ran !== undefined ? { ran: start.ran } : {}),
           fired: [],
         };
+        const pin = await openingPin(seat, targetConv, liveNow?.inputs[0]);
         record.took = await seat.harness.commit(async (tx) => {
-          await tx.appendEntry(targetConv, { kind: ENTRY_STRETCH, data: plain({ id, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: [], at: record.began }) });
+          await tx.appendEntry(targetConv, { kind: ENTRY_STRETCH, data: plain({ id, ...pin, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: [], at: record.began }) });
           await tx.doc(STRETCH, id, plain(record));
           const idx = await tx.doc(INDEX, this.key, null);
           idx.stretches = [...this.#index(idx).stretches, id];
@@ -2144,10 +2209,11 @@ class StandingRecord implements SessionRecord {
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
       };
+      const pin = await openingPin(seat, targetConv, migratedLive ? undefined : liveNow?.inputs[0]);
       record.took = await seat.harness.commit(async (tx) => {
         await tx.appendEntry(targetConv, {
           kind: ENTRY_STRETCH,
-          data: plain({ id, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: record.replayed, at: record.began }),
+          data: plain({ id, ...pin, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: record.replayed, at: record.began }),
         });
         await tx.doc(STRETCH, id, plain(record));
         const index = await tx.doc(INDEX, this.key, null);
@@ -2384,8 +2450,10 @@ class StandingRecord implements SessionRecord {
 
   /** The seat held, settled at its open: a stretch an earlier process left `working` whose generation did not survive is marked `cut` before anything else reads the record. */
   async #hold(holdFor: HoldFor = "step"): Promise<HeldSeat> {
-    const held = await this.#seats.hold(this.#owner, this.#settings(), holdFor);
+    const held = await standingHold(this.#seats, this.#owner, this.#settings(), holdFor);
     try {
+      if (this.#incarnation && await held.seat.standingReader.incarnation(held.seat, this.#owner.user, this.key) !== this.#incarnation)
+        throw new StandingRefusal("stale");
       this.#watch(held.seat);
       const state = stateOf(held.seat);
       state.settled ??= this.#settleOn(held.seat).then((settled) => void state.unanswered.push(...settled));

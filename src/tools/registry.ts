@@ -59,11 +59,44 @@ export interface Held {
 /** What a call of a host's or an owner's tool that says nothing of running beside others names: the one thing all such calls share. */
 const hostsOwn = (): readonly string[] => ["host"];
 
+// A plain registration must never shadow a protected one (or take its place
+// through an owner alias). Keep ordinary collisions on the existing precedence.
+function blockedRegistrations(host: readonly HostTool[]): Set<string> {
+  const seen = new Map<string, boolean>();
+  const blocked = new Set<string>();
+  for (const { name, admission } of host) {
+    if (seen.has(name) && (seen.get(name) || admission !== undefined)) blocked.add(name);
+    seen.set(name, admission !== undefined);
+    if (admission === undefined) continue;
+    const actions = admission?.actions;
+    if (!Array.isArray(actions) || !actions.length || new Set(actions).size !== actions.length ||
+      [...actions].some((action) => typeof action !== "string" || !action.trim()) ||
+      (admission.recovery !== "receipt" && admission.recovery !== "reconcile")) blocked.add(name);
+  }
+  return blocked;
+}
+
+// The gate also compares the live port. Guard the original object against
+// in-place replacement between registration and dispatch, including nested calls.
+function registeredRun(tool: HostTool, policy: HostTool["admission"]): HostTool["run"] {
+  const { run, lanes } = tool;
+  return (args, ctx) => {
+    const current = tool.admission;
+    if (policy === undefined && current === undefined) return tool.run(args, ctx);
+    if (!policy || !ctx.admission || tool.run !== run || tool.lanes !== lanes || current?.recovery !== policy.recovery ||
+      !Array.isArray(current.actions) || current.actions.length !== policy.actions.length ||
+      policy.actions.some((action, i) => action !== current.actions[i])) {
+      return Promise.reject(new Error("forbidden"));
+    }
+    return run.call(tool, args, ctx);
+  };
+}
+
 export class Registry {
   readonly #tools = new Map<string, HeldTool>();
   /** Each name a tool bore before that no tool bears now, and the tool. */
   readonly #former = new Map<string, HeldTool>();
-  /** Host tools, and his own, left out because a tool before them has the name: RPH's own, then the host's. */
+  /** Names left out by precedence or an invalid or ambiguous host policy. */
   readonly shadowed: string[] = [];
 
   /**
@@ -74,6 +107,7 @@ export class Registry {
    * that tool; a name that is a tool's own stands for that tool alone.
    */
   constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly OwnerTool[] = [], windows = true) {
+    const blocked = blockedRegistrations(host);
     // A host's or an owner's tool that does not say it may run beside anything (`HostTool.parallel`) names one thing every such tool names, since the harness cannot know what they share: their calls take effect in their answer's order among themselves, and hold up none of the harness's own.
     // Each as it is declared to every agent of the run, before any agent's wording and what the harness adds (`LoopTool.general`).
     for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const, general: { description: tool.description, parameters: tool.parameters } }, windows));
@@ -83,17 +117,25 @@ export class Registry {
     ] as const) {
       for (const tool of tools) {
         // A host's tool never takes the name of one of RPH's own (Appendix A); one that does is left out, and so is one of his that takes a name already held.
-        if (this.#tools.has(tool.name)) {
+        if (this.#tools.has(tool.name) || blocked.has(tool.name)) {
           this.shadowed.push(tool.name);
           continue;
         }
         const rightStates = from === "host" && Array.isArray(tool.rightStates) ? Object.freeze([...tool.rightStates]) : undefined;
+        // The policy travels on the executable tool, never its declaration.
+        // Capture the actor with it so a later replacement cannot use its grant.
+        const policy = from === "host" ? tool.admission : undefined;
+        const admission = policy === undefined ? undefined : Object.freeze({
+          actions: Object.freeze([...policy.actions]),
+          recovery: policy.recovery,
+        });
         this.#tools.set(tool.name, withDoorArguments({
           name: tool.name,
           description: tool.description,
           parameters: tool.parameters,
           general: { description: tool.description, parameters: tool.parameters },
-          run: (args, ctx) => tool.run(args, ctx),
+          ...(admission !== undefined ? { admission } : {}),
+          run: from === "host" ? registeredRun(tool, admission) : (args, { admission: _private, ...ctx }) => tool.run(args, ctx),
           family: tool.family,
           tier: tool.tier,
           ...(tool.lane !== undefined ? { lane: tool.lane } : {}),
@@ -112,7 +154,7 @@ export class Registry {
     for (const given of owner) {
       const tool = this.#tools.get(given.name);
       if (tool === undefined || tool.from !== "owner" || given.formerly === undefined) continue;
-      const formerly = given.formerly.filter((was) => !this.#tools.has(was) && !this.#former.has(was));
+      const formerly = given.formerly.filter((was) => !blocked.has(was) && !this.#tools.has(was) && !this.#former.has(was));
       if (formerly.length === 0) continue;
       tool.formerly = formerly;
       for (const was of formerly) this.#former.set(was, tool);

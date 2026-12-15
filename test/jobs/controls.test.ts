@@ -259,8 +259,16 @@ describe("releasing a job as the harness closes", () => {
       if (hold === "waiting") await jobs.hold(USER, job.id);
       if (hold === "cause") expect(await live.pauseJob(USER, job.id)).toBe(true);
       if (hold !== "switch") await jobs.setSwitches(USER, { held: false });
-      if (hold === "switch") expect(await closing(() => jobs.setSwitches(USER, { held: false }), early)).toMatchObject({ held: !early });
-      if (hold === "waiting") expect(await closing(() => jobs.letGo(USER, job.id), early)).toMatchObject({ state: "held" });
+      if (hold === "switch") {
+        const press = closing(() => jobs.setSwitches(USER, { held: false }), early);
+        if (early) expect(await press).toMatchObject({ held: false });
+        else await expect(press).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.setSwitches" });
+      }
+      if (hold === "waiting") {
+        const press = closing(() => jobs.letGo(USER, job.id), early);
+        if (early) expect(await press).toMatchObject({ state: "held" });
+        else await expect(press).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.letGo" });
+      }
       if (hold === "cause") expect(await closing(() => live.letGoJob(USER, job.id), early)).toBe(early);
       expect(toldJobs(s).some((view) => view.state === "running")).toBe(false);
       expect(s.model.requests).toHaveLength(0);
@@ -464,13 +472,21 @@ describe("releasing a job as the harness closes", () => {
     await finishesOnRestart(s, job.id);
   });
 
-  test("the owner can still cancel a queued job during close", async () => {
+  test("a queued job stays readable during close and refuses new changes even through a saved method", async () => {
     const { s, closing } = await closingStage([]);
     const { jobs } = s.harness;
     await jobs.setSwitches(USER, { held: true });
     const job = jobOf(await jobs.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
-    expect(await closing(() => jobs.cancel(USER, job.id))).toMatchObject({ state: "cancelled" });
-    expect(await jobs.get(USER, job.id)).toMatchObject({ state: "cancelled" });
+    const cancel = jobs.cancel;
+    await closing(async () => {
+      await expect(cancel(USER, job.id)).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.cancel" });
+      await expect(jobs.hold(USER, job.id)).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.hold" });
+      await expect(jobs.answer(USER, job.id, { go: "on" })).rejects.toMatchObject({ code: "harness_closed", entry: "jobs.answer" });
+      expect(await s.harness.live.pauseJob(USER, job.id)).toBe(false);
+      expect(await jobs.switches(USER)).toMatchObject({ held: true });
+      expect(await jobs.get(USER, job.id)).toMatchObject({ state: "queued" });
+    });
+    expect(await jobs.get(USER, job.id)).toMatchObject({ state: "queued" });
     expect(s.model.requests).toHaveLength(0);
   });
 

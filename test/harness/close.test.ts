@@ -57,6 +57,63 @@ function watched(env: Environment, look: { closed: boolean; slow?: Promise<void>
   return { ...env, store: watch("store", env.store), files: watch("files", env.files), events: watch("events", env.events), trace: watch("trace", env.trace) };
 }
 
+test("close waits for an accepted part write and seals the host's saved handles before the next press", async () => {
+  const writing = gate();
+  const disk = gate();
+  const order: string[] = [];
+  const s = await stageAt(await folder(), {
+    durable: true,
+    answers: [],
+    around: (env) => ({
+      ...env,
+      store: {
+        ...env.store,
+        set: async (scope, key, value) => {
+          if (key.startsWith("parts/fields/") && !writing.isOpen) {
+            writing.open();
+            await disk.opened;
+          }
+          await env.store.set(scope, key, value);
+          if (key.startsWith("parts/fields/")) order.push("written");
+        },
+      },
+    }),
+  });
+  open.push(s);
+  const { parts, models, external, live, rules, definitions, promptMap, watches } = s.harness;
+  const { scope } = request("t1");
+  const keep = parts.keep;
+  const model = models.signIn(USER);
+  const server = external.signIn(USER);
+  expect(await live.pauseTurn(USER, CHAT, "t1")).toBe(true);
+  const accepted = keep(scope, "prompt", "sample", { count: 1 });
+  await writing.opened;
+  const close = s.harness.close().then(() => order.push("closed"));
+  const refused = (entry: string, result: Promise<unknown>) => expect(result).rejects.toMatchObject({ code: "harness_closed", entry });
+  try {
+    await refused("parts.keep", keep(scope, "prompt", "sample", { count: 2 }));
+    await refused("models.setDefault", models.setDefault(USER, null));
+    await refused("models.signIn.cancel", model.cancel("flow"));
+    await refused("external.signIn.cancel", server.cancel("flow"));
+    await refused("rules.switch", rules.switch(scope, "sample", true, "chat"));
+    await refused("rules.test", rules.test(scope, "sample", "t1"));
+    await refused("definitions.apply", definitions.apply(scope));
+    await refused("promptMap.edit", promptMap.edit(scope, { edit: "rename", marker: "a", to: "b" }, { id: "a", definition: "chief" }));
+    await refused("watches.watchTrace", watches.watchTrace({ user: USER }, () => {}));
+    expect(await live.letGoTurn(USER, CHAT, "t1")).toBe(false);
+    expect(await live.pauseTurn(USER, CHAT, "t2")).toBe(false);
+    expect(await parts.lastFields(scope, "prompt", "sample")).toBeUndefined();
+    expect(order).toEqual([]);
+  } finally {
+    disk.open();
+    await Promise.all([accepted, close]);
+  }
+  expect(order).toEqual(["written", "closed"]);
+  expect(await parts.lastFields(scope, "prompt", "sample")).toEqual({ count: 1 });
+  await refused("models.signIn.cancel", models.signIn(USER).cancel("later"));
+  expect(s.model.requests).toHaveLength(0);
+});
+
 test("once close resolves nothing of the harness writes again: a stretch under way is left as a restart leaves it, one that just ended is wholly ended, and a harness opened on the kept data finds every record whole", async () => {
   const dir = await folder();
   const kept = await folder();

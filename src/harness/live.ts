@@ -220,6 +220,7 @@ export class LiveHub implements LiveApi {
   }
 
   async pause(user: string, run: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     const paused = this.#owns(user, run) && this.holds.add(run, "paused");
     // A job's run keeps its id past a restart: its pause is kept for the run that goes on, and the press answers once it is.
     if (paused && this.#runs.get(run)?.what === "job") await this.#keep(user, runHoldKey(run), true);
@@ -237,6 +238,7 @@ export class LiveHub implements LiveApi {
   }
 
   say(user: string, run: string, words: string): boolean {
+    if (this.#live?.closing()) return false;
     return this.#owns(user, run) && this.holds.say(run, words);
   }
 
@@ -277,10 +279,12 @@ export class LiveHub implements LiveApi {
   }
 
   async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     return this.holdStanding(user, chat, key);
   }
 
   async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     return this.releaseStanding(user, chat, key);
   }
 
@@ -295,12 +299,14 @@ export class LiveHub implements LiveApi {
   }
 
   async pauseTurn(user: string, chat: string, turn: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     const paused = this.holds.holdTurn(user, chat, turn);
     if (paused) await this.#keep(user, turnHoldKey(chat, turn), true);
     return paused;
   }
 
   async letGoTurn(user: string, chat: string, turn: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     const freed = this.holds.letGoTurn(user, chat, turn);
     if (freed) await this.#keep(user, turnHoldKey(chat, turn), false);
     if (freed) this.#live?.pokeJobs?.();
@@ -312,8 +318,9 @@ export class LiveHub implements LiveApi {
   }
 
   async pauseJob(user: string, job: string): Promise<boolean> {
+    if (this.#live?.closing()) return false;
     const owns = this.#owns(user, job) || ((await this.#live?.ownsJob?.(user, job)) === true);
-    if (!owns) return false;
+    if (!owns || this.#live?.closing()) return false;
     const paused = this.holds.holdJobCause(user, job);
     if (paused) await this.#keep(user, jobCauseHoldKey(job), true);
     if (paused) await this.#heldOn(user, job);
@@ -338,6 +345,7 @@ export class LiveHub implements LiveApi {
   }
 
   subscribe(filter: LiveFilter, listener: (item: LiveItem) => unknown): () => void {
+    if (this.#live?.closing()) return () => {};
     const fields: Record<string, JsonValue> = { user: filter.user, ...(filter.chat !== undefined ? { chat: filter.chat } : {}), ...(filter.run !== undefined ? { run: filter.run } : {}) };
     const subscriber: Subscriber = { filter, listener, fields, queue: [], head: 0, behind: new Map(), sending: false, threw: false };
     this.#subscribers.add(subscriber);

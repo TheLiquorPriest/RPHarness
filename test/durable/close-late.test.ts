@@ -11,7 +11,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Environment, ReplyError, RunScope, StorePort } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
 import { HarnessClosed } from "../../src/harness/closed";
-import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
+import { CHAT, gate, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { runsUnderWay } from "./earlier";
 import { lockedToAnother } from "./locks";
 
@@ -81,6 +81,14 @@ for (const delay of [0, 10, 30]) {
         (error: unknown) => error,
       );
       expect(started).toMatchObject({ code: "harness_closed", entry: "jobs.start" });
+      await expect(s.harness.talks!.close(THREAD)).rejects.toMatchObject({ code: "harness_closed", entry: "talks.close" });
+      const { scope } = request("t7");
+      await expect(s.harness.turnLeft(scope)).rejects.toMatchObject({ code: "harness_closed", entry: "turnLeft" });
+      await expect(s.harness.turnShown(scope)).rejects.toMatchObject({ code: "harness_closed", entry: "turnShown" });
+      await expect(s.harness.sessions.open(scope)).rejects.toMatchObject({ code: "harness_closed", entry: "sessions.open" });
+      await expect(s.harness.sessions.forget(scope)).rejects.toMatchObject({ code: "harness_closed", entry: "sessions.forget" });
+      await expect(s.harness.sessions.letGo(USER, CHAT, "warden", [])).rejects.toMatchObject({ code: "harness_closed", entry: "sessions.letGo" });
+      await expect(s.harness.windows.carry(scope, request("t8").scope)).rejects.toMatchObject({ code: "harness_closed", entry: "windows.carry" });
       await closing;
       expect(lockedToAnother(s.dir)).toEqual([]);
       // Nothing of the work refused was begun: the chat's database holds no conversation of it, and no job.
@@ -198,16 +206,23 @@ const LEFT_UNDER = "A close stopped waiting for a step on a chat's database and 
 test("a step that never lets go of its database holds the close no longer than durable.closeStepSeconds: the database is closed under it, the log says so once for that database, and another process can open it", async () => {
   const s = await stage({ durable: true, config: "durable:\n  closeStepSeconds: 1\n", files: FILES, answers: [{ pieces: [{ text: "Fixture: lit." }] }] });
   const find = Seat.prototype.find;
+  const reading = gate();
+  const editing = gate();
   let hang = false;
   // A read whose step never settles, as a host's store whose write never returns would leave one.
   Seat.prototype.find = function (this: Seat, ...args: Parameters<typeof find>) {
-    return hang ? new Promise<never>(() => undefined) : find.apply(this, args);
+    if (!hang) return find.apply(this, args);
+    if (args[0].startsWith("talk:")) reading.open();
+    if (args[0].startsWith("session:")) editing.open();
+    return new Promise<never>(() => undefined);
   };
   try {
     await s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
     hang = true;
     void s.harness.talks!.read(THREAD);
-    await Bun.sleep(20);
+    // A host edit admitted before close can be stuck on the same seat, still reading its input.
+    void s.harness.sessions.compact(request("t1").scope);
+    await Promise.all([reading.opened, editing.opened]);
     const began = performance.now();
     await s.harness.close();
     const took = performance.now() - began;

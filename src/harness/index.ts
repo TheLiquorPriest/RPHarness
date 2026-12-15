@@ -558,12 +558,24 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     }
     return new HarnessClosed(entry, words?.trim() ?? "");
   };
-  /**
-   * `api` as the host reaches it: once the close has begun, each member in `refused` (one that would
-   * start work, answering a promise) starts none and fails at once with `HarnessClosed`, `entry` its
-   * name under `at`; every other member is the api's own.
-   */
-  const shut = <T extends object>(api: T, at: string, refused: readonly (keyof T & string)[]): T => {
+  const refuse = async (entry: string, user: string): Promise<never> => {
+    throw await closedError(entry, user, "entry", { entry });
+  };
+  // Only direct host writes need this wait. Runs, jobs and live holds have their own close.
+  // Seats own the bounded wait for database steps, including reads made on the way to an edit.
+  const writing = new Set<Promise<unknown>>();
+  const write = <A extends unknown[], T>(entry: string, call: (...args: A) => Promise<T>) => (...args: A): Promise<T> => {
+    if (closing) return refuse(entry, userOf(args[0]));
+    const pending = call(...args);
+    writing.add(pending);
+    const done = () => writing.delete(pending);
+    void pending.then(done, done);
+    return pending;
+  };
+  // Gate only the host's calls, including methods it held before close. Internal callers keep the
+  // original service for cleanup. A sign-in's user belongs to the handle, never to the flow id.
+  type AsyncMember<T> = { [K in keyof T]-?: T[K] extends (...args: never[]) => Promise<unknown> ? K : never }[keyof T] & string;
+  const shut = <T extends object>(api: T, at: string, { starts, writes, user }: { starts?: readonly AsyncMember<T>[]; writes?: readonly AsyncMember<T>[]; user?: string }): T => {
     const made = new Map<PropertyKey, unknown>();
     return new Proxy(api, {
       get(target, key) {
@@ -571,9 +583,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         if (typeof value !== "function") return value;
         let member = made.get(key);
         if (member === undefined) {
-          const name = String(key);
-          const own = (...args: unknown[]): unknown => value.apply(target, args);
-          member = (refused as readonly string[]).includes(name) ? (...args: unknown[]) => (closing ? closedError(`${at}.${name}`, userOf(args[0]), "entry", { entry: `${at}.${name}` }).then((error) => Promise.reject(error)) : own(...args)) : own;
+          const name = String(key) as AsyncMember<T>;
+          const entry = `${at}.${name}`;
+          const own = value.bind(target);
+          if (writes?.includes(name)) member = write(entry, own);
+          else if (starts?.includes(name)) member = (...args: unknown[]) => closing ? refuse(entry, user ?? userOf(args[0])) : own(...args);
+          else member = own;
           made.set(key, member);
         }
         return member;
@@ -739,6 +754,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const openedOf = async (scope: Scope, agent: string): Promise<Opening | undefined> => core.sessions.of(scope).openings.get(agent) ?? keptOpening((await sessionStore.read(scope)).log, agent);
   // A tool as a request declares it: what `toolTokens` counts.
   const declarationOf = (tool: { name: string; description: string; parameters: JsonSchema }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
+  const serverSignIn = external.signIn.bind(external);
+  const signInChanges = ["start", "finish", "cancel", "out"] as const;
 
   return {
     kept() {
@@ -759,8 +776,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         { name: "Talks with a run going on", count: talks?.size ?? 0, chars: null },
       ];
     },
-    external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
-    parts: partsApi(env),
+    external: { list: (scope) => external.list(scope), signIn: (user) => shut(serverSignIn(user), "external.signIn", { starts: signInChanges, user }) },
+    parts: shut(partsApi(env), "parts", { writes: ["keep"] }),
     approvals: approvalsApi(seats, env.durable, () => closing),
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
     ...(talks !== undefined
@@ -770,7 +787,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
             watches.invalidate(scope);
             return talks.talk(scope, agent, message, sink, signal, options);
           },
-          talks: talks.api,
+          talks: shut(talks.api, "talks", { starts: ["close"] }),
         }
       : {}),
 
@@ -839,6 +856,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     async turnLeft(scope) {
+      if (closing) return refuse("turnLeft", scope.user);
       turns.get(turnKey(scope))?.stop();
       // Its lead's run a restart left parked, which nothing of this process runs, ends: no Go on takes it up now.
       await endParkedTurn(scope);
@@ -860,6 +878,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     async turnShown(scope) {
+      if (closing) return refuse("turnShown", scope.user);
       // Re-submit passively any queued `rph.said` words moved off-line when this turn was left.
       await standing.turnShown?.(scope);
       // The session record marks the attempt shown again; what followed the attempts it replaces follows it (§6.3). A session one of them closed is open again, one the attempt shown closed is closed again, and that is told.
@@ -877,7 +896,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       told(scope, { session: scope.session, change: "closed", ...(now.turn !== undefined ? { turn: now.turn } : {}), ...(now.by !== undefined ? { by: now.by } : {}) });
     },
 
-    sessions: sessionsApi(sessionStore, {
+    sessions: shut(sessionsApi(sessionStore, {
       files: env.files,
       now: () => env.clock.now(),
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,
@@ -949,6 +968,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         const trace: HookTrace = { event: (agent, parent, event) => port.event({ seq: ++seq, run, scope, at: env.clock.now(), ...(agent !== undefined ? { agent } : {}), ...(parent !== undefined ? { parent } : {}), event }) };
         return new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: machine, user: scope.user, settings: hookSettings(settings), trace, log: env.log }).run("session-close", { scope: scopeJson(scope), ...facts }, {});
       },
+    }), "sessions", {
+      starts: ["open", "opensWith", "close", "reopen", "fork", "compact", "uncompact", "copyStore", "forget", "compactStore", "beginAt", "sceneClosed", "letGo", "handoff"],
     }),
 
     rules: {
@@ -976,18 +997,18 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         for (const fact of facts) if (fact.clash === true) env.log.warn("A host fact takes the name of one of RPH's own facts; rules read RPH's.", { fact: fact.name });
         return facts;
       },
-      switch: (scope, rule, on, level) => switchRule(env, scope, rule, on, level),
-      test: (scope, rule, turn) => testRule({ env, shell: machine, sessions: sessionStore, hub, models: options.models ?? layer, connections: layer.api, ids, seats }, scope, rule, turn),
+      switch: write("rules.switch", (scope, rule, on, level) => switchRule(env, scope, rule, on, level)),
+      test: (scope, rule, turn) => closing ? refuse("rules.test", scope.user) : testRule({ env, shell: machine, sessions: sessionStore, hub, models: options.models ?? layer, connections: layer.api, ids, seats }, scope, rule, turn),
     },
 
     // A message to a standing session starts its work: none once the close has begun.
     live: (() => {
-      const gated = shut(hub, "live", ["tell"]);
+      const gated = shut(hub, "live", { starts: ["tell"] });
       return new Proxy(gated, {
         get: (target, key) => {
           if (key === "tell") {
             return (user: string, chat: string, ...rest: Parameters<typeof hub.tell> extends [string, string, ...infer R] ? R : never) => {
-              watches.invalidate({ user, chat, session: "" });
+              if (!closing) watches.invalidate({ user, chat, session: "" });
               return target.tell(user, chat, ...rest);
             };
           }
@@ -996,10 +1017,11 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         },
       });
     })(),
-    watches: hostWatches,
+    watches: shut(hostWatches, "watches", { starts: ["watchConversation", "watchLive", "watchTaskGraph", "watchTrace"] }),
     windows: {
       read: readWindow,
       carry: async (from, to, options) => {
+        if (closing) return refuse("windows.carry", from.user);
         const release = await sessionStore.releasePoint(from);
         return carryTurnWindows(
           env.files,
@@ -1012,14 +1034,14 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       },
     },
     usage,
-    // A job's start, and each press that sets a job to work again, starts none once the close has begun.
+    // The jobs' own close settles the starts and switch writes already admitted.
     jobs: (() => {
-      const gated = shut(jobs, "jobs", ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck"]);
+      const gated = shut(jobs, "jobs", { starts: ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck", "cancel", "hold", "letGo", "setSwitches"] });
       return new Proxy(gated, {
         get: (target, key) => {
           if (key === "start") {
             return (scope: Parameters<typeof jobs.start>[0], ...rest: Parameters<typeof jobs.start> extends [unknown, ...infer R] ? R : never) => {
-              watches.invalidate(scope);
+              if (!closing) watches.invalidate(scope);
               return target.start(scope, ...rest);
             };
           }
@@ -1055,6 +1077,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       // next run makes one and says why it cannot. A sub-agent's and a job's agent's blocks are made at
       // each start already.
       apply: async (scope) => {
+        if (closing) return refuse("definitions.apply", scope.user);
         watches.invalidate(scope);
         const leads = (await sessionStore.read(scope)).log.openings().map((entry) => entry.lead);
         if (leads.length === 0) return;
@@ -1133,8 +1156,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       unread: (scope) => unreadOf(loadGuidance(env.files, scope), env, scope),
     },
 
-    models: layer.api,
-    promptMap: promptMapApi(env),
+    models: shut({ ...layer.api, signIn: (user: string) => shut(layer.api.signIn(user), "models.signIn", { starts: signInChanges, user }) }, "models", {
+      writes: ["save", "remove", "setDefault", "setToolSecret"],
+      // Listing a provider's models can make a request and keep the limits it reports.
+      starts: ["models", "test", "embed", "draw", "pass"],
+    }),
+    promptMap: shut(promptMapApi(env), "promptMap", { writes: ["edit"] }),
 
     rebuildRequest(scope, file) {
       return rebuildRequest(env.files, scope, file);
@@ -1167,7 +1194,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       const standingClosing = standing.close();
       await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close()]);
       // The close waits for each to its end, never for an answer.
-      await Promise.allSettled([...answering]);
+      await Promise.allSettled([...answering, ...writing]);
       // And every run of the owner's words to a standing session, its pieces left already.
       owners.abort();
       // What the turns' and jobs' ends gave the standing sessions (a lead's words kept for its next run, an answer given back) is written too, and the runs of the owner's words ended.

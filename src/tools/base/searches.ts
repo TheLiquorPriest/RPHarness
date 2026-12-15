@@ -6,15 +6,18 @@
 // while none is, or the host has no web searcher, it answers so and nothing leaves the machine. A search
 // that fails is answered with its cause (`WebSearchCause`, the `cause` of the error the host's searcher
 // rejects with; an error with none is `other`, with its message) in the words of `web_failed`, and the
-// host's log is told the same cause.
+// host's log is told the same cause. For §4.91 calls with authenticated admission only
+// structured causes cross the host boundary, never raw failure text.
 // One call takes at most the user's `tools.perCall` hits.
-import type { JsonValue, SearchHit, StoreInfo, StoreItem, StoresPort, WebSearchCause, WebSearchPort } from "../../contract";
+import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { JsonValue, OutsideRequest, SearchHit, StoreInfo, StoreItem, StoresPort, WebSearchCause, WebSearchPort } from "../../contract";
 import { isRecord } from "../../contract/json";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 import { SessionsStore } from "./sessions";
+import { outsideCall } from "./outside";
 
 /** A hit of a store or of the web as its line names it: `meaning` where it was found by meaning rather than by its words. */
 const HIT = DATA.object({ ref: DATA.string, title: DATA.string, snippet: DATA.string, store: DATA.string, meaning: DATA.boolean }, ["ref", "title", "snippet"]);
@@ -169,19 +172,50 @@ export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): 
       const given = fieldsOf(args);
       const words = await wordsOf(deps.guidance);
       // Asked at each call, so a provider set between two turns of one session holds from the next call, the tool list unchanged.
-      if (web === undefined || !(await web.enabled(ctx.scope))) return answer(words("web_off"), true);
+      if (web === undefined) return answer(words("web_off"), true);
       const limit = heldLimit(whole(given, "limit"), deps.perCall);
-      let found: SearchHit[];
-      try {
-        found = await web.search(ctx.scope, { text: text(given, "query") ?? "", ...(limit !== undefined ? { limit } : {}) });
-      } catch (error) {
-        // The host's cause, or the error's own words as `other`: told to the agent in the line's words, and to the host for its log.
-        const cause = webCause(error);
-        const { kind, ...detail } = cause;
-        deps.env.log.warn("A web search was not answered.", { tool: "web_search", agent: ctx.agent.id, cause: kind, ...detail });
-        return answer(words("web_failed", causeFields(cause)), true);
-      }
-      return hitsAnswer(words, "web_hit", found.slice(0, limit ?? deps.perCall));
+      const search = async (request?: OutsideRequest, check?: () => Promise<void>) => {
+        const signal = request?.signal ?? ctx.signal;
+        const context = withAbortSignal(signal, BACKGROUND_CONTEXT);
+        const failed = async () => answer((await noticesOf(deps.guidance))("failed", { tool: "web_search" }), true);
+        const most = limit ?? deps.perCall;
+        if (!Number.isSafeInteger(most) || most < 1) return failed();
+        if (request && (deps.web !== web || typeof given["query"] !== "string" || (given["limit"] !== undefined && limit === undefined))) return failed();
+        const count = request ? most : limit;
+        const query = { text: text(given, "query") ?? "", ...(count !== undefined ? { limit: count } : {}) };
+        try {
+          signal.throwIfAborted();
+          if (!await awaitWithContext(web.enabled(ctx.scope), context)) return answer(words("web_off"), true);
+        } catch {
+          return failed();
+        }
+        if (check) await check();
+        if (request && deps.web !== web) return failed();
+        let found: SearchHit[];
+        try {
+          signal.throwIfAborted();
+          found = await awaitWithContext(web.search(ctx.scope, query), context);
+        } catch (error) {
+          if (signal.aborted) return failed();
+          const cause = request ? error instanceof Error ? namedCause(error) : undefined : webCause(error);
+          if (!cause || (request && cause.kind === "other")) return failed();
+          const { kind, ...detail } = cause;
+          deps.env.log.warn("A web search was not answered.", { tool: "web_search", agent: ctx.agent.id, cause: kind, ...detail });
+          return answer(words("web_failed", causeFields(cause)), true);
+        }
+        if (signal.aborted) return failed();
+        const hits = found.slice(0, most);
+        if (request) {
+          let remaining = request.maxBytes;
+          for (const hit of hits) {
+            for (const value of [hit.ref, hit.title, hit.snippet]) {
+              if (typeof value !== "string" || value.length > remaining || (remaining -= Buffer.byteLength(value)) < 0) return failed();
+            }
+          }
+        }
+        return hitsAnswer(words, "web_hit", hits);
+      };
+      return deps.outside || ctx.admission ? outsideCall(deps, ctx, "web_search", args, undefined, search) : search();
     },
   };
 }

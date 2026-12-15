@@ -465,7 +465,7 @@ test("existing peer pins survive stale proof, mismatched requests and invalid re
   await expect(f.internal.prepare(s, { ...deferred, target: "other" }, "note")).rejects.toThrow();
   await expect(f.internal.prepare({ ...s, generation: "other" }, deferred, "note")).rejects.toThrow();
   f.state.valid = false;
-  await expect(prepare()).rejects.toThrow();
+  await expect(prepare()).rejects.toThrow("unresolved");
   await f.reopen();
   f.state.recoveryOnly = true;
   const decision = { fence: result.fence.id, state: "committed" as const, receipt: destination };
@@ -634,4 +634,34 @@ test("a revoked coauthor cannot recover a receipt or an old range even after a n
   expect((await a.read(reader, written.artifact, written.rev, "shade",
     { ...range, cursor: first.cursor, from: first.next! })).unavailable).toBe("stale");
   expect(await a.definitionAt(reader, written.artifact, written.rev)).toEqual(schema);
+});
+
+test("a different shared fence field leaves the coordinator pinned until explicit abort", async () => {
+  const f = await paired(true);
+  const prepare = f.options.port.prepare;
+  f.options.port.prepare = async (...args) => {
+    const answer = await prepare(...args);
+    if (answer.prepared) answer.fence.bindingRev = "other";
+    return answer;
+  };
+  await expect(f.service.commits.prepare(s, deferred, "note")).rejects.toThrow("conflict");
+  const held = await f.internal.decision(s, deferred.op, 3);
+  expect(held?.state).toBe("unresolved");
+  await expect(f.service.commits.prepare(s, { ...deferred, op: "next" }, "note")).rejects.toThrow("conflict");
+  expect(await f.service.commits.abort(s, deferred.op, 3, "mismatch")).toEqual({
+    state: "aborted", cause: "mismatch", fence: held!.fence,
+  });
+});
+
+test("a missing prepare acknowledgement never proves acceptance or refusal", async () => {
+  const f = await paired(true);
+  const prepare = f.options.port.prepare;
+  f.options.port.prepare = async () => { throw new Error("offline"); };
+  await expect(f.service.commits.prepare(s, deferred, "note")).rejects.toThrow("offline");
+  await f.reopen();
+  await expect(f.service.commits.recover(s, deferred.op, 3)).rejects.toThrow("offline");
+  expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("unresolved");
+  f.options.port.prepare = prepare;
+  f.state.refuse = true;
+  expect(await f.service.commits.recover(s, deferred.op, 3)).toMatchObject({ state: "aborted", cause: "contract" });
 });

@@ -5,7 +5,7 @@ import type { AcceptedPart, ContractFences, EffectIntent, Fence, FenceDecision, 
 import { discloseReceipt } from "./disclosure";
 import { inspect } from "./bindings";
 import { fits, hash } from "./declarations";
-import { access, authorized, type Context, current, type Existing, heads, type Options, negatives, pins, requireThat, type Reservation, reservations, revisions, same } from "./store";
+import { access, authorized, type Context, current, type Existing, heads, type Options, negatives, pins, Refusal, requireThat, type Reservation, reservations, revisions, same } from "./store";
 
 type Prepared = Awaited<ReturnType<ContractFences["prepare"]>>;
 type Committed = Extract<FenceDecision, { state: "committed" }>;
@@ -62,10 +62,12 @@ async function validateDecision(ctx: Context, r: Reservation, d: FenceDecision) 
   requireThat(fits(d, ctx.limits) && d.fence === r.fence.id, "conflict");
   if (d.state === "committed") {
     const { receipt } = d;
+    requireThat(receipt && Array.isArray(receipt.resultRefs) && Array.isArray(receipt.changes) && Array.isArray(receipt.prior), "conflict");
     const refs = [...receipt.resultRefs, ...receipt.changes, ...(receipt.destinationRef ? [receipt.destinationRef] : [])];
     requireThat(receipt.state === "committed" && receipt.op === r.intent.op && receipt.index === r.intent.index &&
       receipt.attempt === r.intent.origin.attempt && typeof receipt.seq === "string" && /^(0|[1-9][0-9]*)$/.test(receipt.seq) &&
-      refs.some(ref => ref.space === r.fence.scope.space && ref.id === r.intent.target && ref.kind && ref.rev && ref.digest) &&
+      refs.some(ref => ref?.space === r.fence.scope.space && ref.id === r.intent.target &&
+        [ref.kind, ref.rev, ref.digest].every(v => typeof v === "string" && v.length > 0)) &&
       await ctx.auth.confirmed(r.intent, receipt, r.local ? ctx.tx : undefined), "conflict");
   } else requireThat(d.state === "aborted" && d.cause, "unresolved");
 }
@@ -81,6 +83,15 @@ export function participants(o: Options) {
   // Serialize the negative with admission. A competing or delayed prepare cannot
   // acquire this key after its coordinator has already observed a refusal.
   async function reserve(s: TrustedScope, input: EffectIntent, action: string, local: boolean): Promise<Prepared> {
+    try {
+      return await admit(s, input, action, local);
+    } catch (error) {
+      if (error instanceof Refusal && error.status !== "conflict") throw new Refusal("unresolved");
+      throw error;
+    }
+  }
+
+  async function admit(s: TrustedScope, input: EffectIntent, action: string, local: boolean): Promise<Prepared> {
     live();
     const intent = structuredClone(input);
     const { op, index } = intent;

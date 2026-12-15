@@ -39,6 +39,8 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { DataMisfit } from "../loop/check";
 import { type Activity, SeatActivity } from "./activity";
 import type { RunRecords } from "./runs";
+import { useStanding } from "./forget-intent";
+import type { StandingAdmissions } from "./forget-admission";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { type DeadRun, type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import type { CompactionTerms, LoopClock, SpentAside } from "../loop/types";
@@ -204,6 +206,9 @@ function realFile(file: string, make: boolean): string {
 }
 
 export class Seats {
+  standingAdmissions?: StandingAdmissions;
+  missingStandingSource?: (user: string, chat: string) => Promise<void>;
+  beforeStandingResume?: (seat: Seat, owner: SeatOwner, file: string) => Promise<void>;
   // Recovery authority is held only by the live operation on this exact Pi
   // Session. A conversation number in a different open has no such proof.
   readonly #claims = new WeakMap<Seat, { claims: Map<number, () => boolean>; recovery: import("./recovery").Recovery }>();
@@ -413,7 +418,7 @@ export class Seats {
    * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
    * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { speech?: Pick<SeatOptions, "late" | "reverse" | "peers">; activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
     this.activity = port?.readOnly ? undefined : means.activity;
     this.#pictures = means.pictures;
     this.#refused = means.refused;
@@ -424,6 +429,7 @@ export class Seats {
     this.latest = settings;
     this.#open = async options => {
       try {
+        if (means.speech) options = { ...options, late: means.speech.late, reverse: means.speech.reverse, peers: means.speech.peers };
         if (!this.#guarded) return await open(options);
         const claims = new Map<number, () => boolean>();
         const recovery = options.recovery;
@@ -1162,6 +1168,9 @@ export class Seats {
         telemetry: this.#telemetryOf(settings, file, readOnly),
         ...this.#questionsOf(owner),
         recovery: this.recovery?.(owner),
+        ...(this.beforeStandingResume && owner.chat !== undefined ? {
+          beforeResume: (seat: Seat) => this.beforeStandingResume!(seat, owner, file),
+        } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
@@ -1335,6 +1344,7 @@ export class Seats {
    */
   async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }, settings: SeatSettings): Promise<void> {
     const { user, chat } = owner;
+    await this.missingStandingSource?.(user, chat);
     // What a kill during a copy, or before its move into place, left of it (the copy, whole or not, its journal, and the telemetry copied beside it) is never read: taken out, whether or not a copy is made now.
     const making = `${file}.copying`;
     const unmake = (): void => {
@@ -1343,6 +1353,8 @@ export class Seats {
     unmake();
     if (this.ancestors === undefined || ((await this.roots?.(user, chat)) ?? []).length > 0) return;
     for (const from of await this.ancestors(owner)) {
+      if (this.missingStandingSource && !isFile(await placeOf(port, { user, chat: from, session: "" })))
+        await this.missingStandingSource(user, from);
       // An ancestor this build never opened: opened first, which carries its earlier databases, so the branch begins from it as carried.
       if (!isFile(await placeOf(port, { user, chat: from, session: "" })) && ((await this.roots?.(user, from)) ?? []).length > 0) {
         const ancestor = await this.hold({ user, chat: from, session: owner.session }, this.latest);
@@ -1451,11 +1463,14 @@ export class Seats {
     const seated: SeatOwner | undefined = "earlier" in owner ? undefined : "chat" in owner ? { user: owner.user, chat: owner.chat, session: "" } : { user: owner.user, session: owner.session };
     const file = realFile(seated !== undefined ? await placeOf(this.#port, seated) : await this.#port.earlier(owner as { user: string; chat?: string; session: string }), false);
     for (;;) {
-      if (seated !== undefined && OPEN.has(file)) {
+      if (seated !== undefined && (OPEN.has(file) ||
+        (this.standingAdmissions && seated.chat !== undefined && isFile(file) && !CLOSING.has(file)))) {
         const held = await this.#holding(this.#port, seated, this.latest);
         try {
-          await held.seat.copyInto(to);
-          copyShared(telemetryFile(file), telemetryFile(to));
+          await useStanding(held.seat, [], async () => {
+            await held.seat.copyInto(to);
+            copyShared(telemetryFile(file), telemetryFile(to));
+          });
         } finally {
           held.release();
         }

@@ -7,7 +7,7 @@ import type { Shell } from "@earendil-works/pi-durable/env";
 import type { AuthorityLease, AuthorityPort } from "./authority";
 export type * from "./authority";
 import type { ContractsPort } from "./contracts";
-import type { Control, HeldTarget, JobQuestionTarget, JobTarget, OwnerCandidate, RunOnChange } from "./controls";
+import type { Control, ForgetStandingResult, HeldTarget, JobQuestionTarget, JobTarget, OwnerCandidate, RunOnChange } from "./controls";
 import type { EvidencePort, Id, TrustedRunScope, TrustedScope } from "./evidence";
 import type { WorkPort } from "./work";
 import type { Switchable } from "./switches";
@@ -95,6 +95,26 @@ export interface LiveAuthority {
  * Legacy positional calls need the same authenticated request context. */
 export interface OwnerPort {
   live?: LiveAuthority;
+  /** Host only. Hold the complete membership and dependencies until release.
+   * Both current checks are synchronous and perform no I/O. */
+  retirement?: {
+    pin(candidate: OwnerCandidate): Promise<{
+      key: string;
+      rev: string;
+      aliases: readonly string[];
+      current(): "ready" | Extract<ForgetStandingResult, { forgot: false }>["why"];
+      release(): void;
+    } | undefined>;
+    /** Resolve the exact accepted command and original writer under exclusive
+     * authenticated inventory. These locators confer no rights. */
+    recover(user: string, chat: string, op: string): Promise<{
+      candidate: OwnerCandidate;
+      root: string;
+      store: string;
+      current(): boolean;
+      release(): void;
+    } | undefined>;
+  };
   authorize(candidate: OwnerCandidate, phase: "admission" | "effect"): Promise<boolean>;
 }
 

@@ -1,5 +1,7 @@
 // §5.contracts. The same authenticated producer that enrolled the Pi call
 // supplies destination facts. A tool argument can select only within that grant.
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { ReplyOwner, ReplyPermit, ReplyRequest, CarryRequest, ImportWindow } from "./stock-reply";
 import type { TaskId, Tx } from "@earendil-works/pi-durable";
 import type { AuthorityLease, AuthorityUse, EffectIntent, Environment, JsonValue, Receipt, Ref,
   ToolAdmission, TrustedChatScope, TrustedRunScope, TrustedScope } from "../contract";
@@ -34,6 +36,8 @@ type Registration = {
 type Grant = Omit<WindowFacts, "seat"> & Pick<AuthorityLease, "use" | "root" | "limits" | "origin" |
   "actor" | "agent" | "run" | "basis" | "checkpoint"> & {
   role?: string;
+  reply?(request: ReplyRequest): ReplyPermit | undefined;
+  importWindow?(source: Ref, request: CarryRequest): ImportWindow | undefined;
   // Resolve from the held enrollment and dispatch, including the post-hook
   // arguments, permission and approvals. No access to Pi or its writer.
   permits(admission: ToolAdmission, phase: "admission" | "effect" | "disclosure"): boolean;
@@ -42,12 +46,12 @@ type Grant = Omit<WindowFacts, "seat"> & Pick<AuthorityLease, "use" | "root" | "
 
 export interface ContractFacet {
   readonly registration: Registration;
+  writer?<T>(caller: Pick<ReplyRequest, "by" | "run" | "call">, run: () => Promise<T>): Promise<T>;
+  carry?<T>(side: "source" | "destination", request: CarryRequest, run: () => Promise<T>): Promise<T>;
   current(): Grant | undefined;
   enter<T>(use: AuthorityUse, run: () => Promise<T>): Promise<T>;
 }
 
-// Only the single protected turn owner can supply these local callbacks.
-export type ReplyOwner = Pick<WindowProducer, "reply" | "settled"> & Pick<WindowUnit, "draft">;
 type Port = ProducerPort & { contractTools?: ContractFacet };
 type RunTools = Pick<ContractToolsDeps, "guidance" | "reach" | "texts">;
 export type ContractMount = {
@@ -87,10 +91,18 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   function identity(g: Grant | AuthorityLease) {
     return [g.scope, g.store, g.root, g.origin, g.actor, g.agent, g.run, g.basis, g.limits];
   }
+  const stamp = (v: Grant | AuthorityLease) => hash([identity(v), v.use, v.checkpoint]);
+  const transitions = new AsyncLocalStorage<readonly string[]>();
+  function inside<T>(g: Grant, use: AuthorityUse, run: () => Promise<T>) {
+    const next = current();
+    requireThat(same(next.use, use) && same(identity(next), identity(g)), "forbidden");
+    const path = transitions.getStore();
+    requireThat(!path || path.at(-1) === stamp(g), "forbidden");
+    return transitions.run([...(path ?? [stamp(g)]), stamp(next)], run);
+  }
   function pin(g: Grant, binding?: Binding) {
     const lease = binding?.lease ?? g;
     const { limits } = lease;
-    const stamp = (v: Grant | AuthorityLease) => hash([identity(v), v.use, v.checkpoint]);
     const directory = (v: Grant) => {
       requireThat(v.entries.length <= limits.scan, "forbidden");
       bounded(v.entries, limits.bytes);
@@ -99,11 +111,12 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     const initial = stamp(lease);
     requireThat(initial === stamp(g), "forbidden");
     const digest = directory(g);
-    return (nested?: AuthorityUse) => {
+    return () => {
+      const path = transitions.getStore();
       const active = facet?.current();
       return !!active && live() && active.current() && g.current() && (!binding || binding.current()) &&
-        initial === stamp(g) && (active.use.kind !== g.use.kind || initial === stamp(active) ||
-          !!nested && same(nested, active.use)) &&
+        initial === stamp(g) && (path ? path.at(-1) === stamp(active) && path.includes(initial) :
+          initial === stamp(active)) &&
         digest === directory(g) && digest === directory(active);
     };
   }
@@ -117,14 +130,14 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     const g = current();
     const valid = pin(g);
     requireThat(facet && sameScope(g.scope, s), "forbidden");
-    const result = await facet.enter(structuredClone(use), async () => {
+    const result = await facet.enter(structuredClone(use), () => inside(g, use, async () => {
       const next = current();
       const authorized = pin(next);
-      requireThat(same(next.use, use) && authorized() && valid(use), "forbidden");
+      requireThat(same(next.use, use) && authorized() && valid(), "forbidden");
       const value = await run();
-      requireThat(authorized() && valid(use), "forbidden");
+      requireThat(authorized() && valid(), "forbidden");
       return value;
-    });
+    }));
     requireThat(valid(), "forbidden");
     return result;
   }
@@ -161,11 +174,15 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   };
   const windows = stockWindows(env, seats, producer);
   const stock = stockArtifacts(env, seats, facet ? {
-    windows: windows.hooks.windows,
+    windows(binding, hold) {
+      const bridge = windows.hooks.windows(binding, hold);
+      return { ...bridge, visible: ref => bridge.visible(ref) || !!reply?.visible(binding, ref) };
+    },
     seated(binding, seat) { seated.set(binding, seat); },
     confirmed: (binding, i, receipt, tx) => {
       const seat = seated.get(binding);
       requireThat(seat && owns(seat, tx), "forbidden");
+      if (reply?.confirmed(binding, tx, i, receipt)) return Promise.resolve(true);
       return proof(binding, seat, tx, i, receipt);
     },
   } : {});
@@ -239,7 +256,9 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
         checked.set(binding, digest => set.has(digest) && grant.permits(row.admission, "disclosure") && valid());
       },
       confirms(scope, p, tx) {
-        if (!("receipt" in p) || !tx || !owns(seat, tx) || !sameScope(scope, s) || !binding.current() || !live()) return false;
+        if (!tx || !owns(seat, tx) || !sameScope(scope, s) || !binding.current() || !live()) return false;
+        if ("cut" in p) return !!reply?.cut(binding, tx, p.cut);
+        if (!("receipt" in p)) return false;
         const digest = hash([p.intent, p.receipt]);
         return staged.get(tx) === digest || checked.get(binding)?.(digest) === true;
       },
@@ -282,7 +301,7 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       const signed = new Set(proofs.map(hash));
       const approved = new Set(required.map(hash).filter(value => signed.has(value)));
       const use = { kind: "effect" as const, intent, action: fence.action, bindingRev: fence.bindingRev, local: true };
-      return evidence!.effect(admission.scope, use, active => stock.effect(admission.scope, intent, fence.action, async v => {
+      return evidence!.effect(admission.scope, use, active => inside(g, use, () => stock.effect(admission.scope, intent, fence.action, async v => {
         const grant = current();
         const held = pin(grant, active.binding);
         const check = () => grant.permits(admission, "effect") && active.binding.lease.held(fence) &&
@@ -294,7 +313,7 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
         paired.set(active.binding, v);
         bound.set(active.binding, grant);
         return run(active, grant, check);
-      }));
+      })));
     });
   }
 
@@ -306,6 +325,8 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       "forbidden");
     const { fact } = row;
     const point = await toolCheckpoint(tx, fact.conversation, fact.task as TaskId, fact.tool, fact.call, lease.limits.scan, fact.parent);
+    if (fact.tool === "reply_edit" || fact.tool === "reply_release")
+      requireThat(key(point.checkpoint.arguments) === fact.argsDigest, "forbidden");
     requireThat(point.task.memos?.["rph.effect.identity"] === fact.identity &&
       point.task.memos?.["rph.effect.op"] === admission.op && (!call || !call.signal.aborted &&
       fact.call === call.callId && fact.tool === call.tool && same(point.checkpoint.arguments, call.args) &&
@@ -333,7 +354,7 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     requireThat(matches.length === 1, "forbidden");
     const selected = matches[0]!;
     const { plan } = selected;
-    return writing(admission, plan.index, (a, grant, valid) => {
+    const result = writing(admission, plan.index, (a, grant, valid) => {
       const allowed = () => same(selected, grant.window?.(op, plan.index)) && valid();
       requireThat(allowed(), "forbidden");
       const unit: WindowUnit = {
@@ -353,6 +374,13 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
         return run({ ...unit, artifact: { auth: view.auth, inTransaction: view.service.inTransaction },
           async settle() { return allowed() && view.binding.current(); } });
       }));
+    });
+    if (!reply || !s.chat || !g.entries.some(e => e.target.id === plan.id && e.target.name === "reply")) return result;
+    const where = s as TrustedChatScope;
+    return reply.track(where, async () => {
+      const value = await result;
+      await reply.refresh(where);
+      return value;
     });
   }
 
@@ -480,6 +508,35 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       requireThat(named(lane) && actions.length && actions.every(named) && new Set(actions).size === actions.length, "forbidden");
     }
   }
+  if (facet && reply) reply.connect({
+    current, live, stock, windows, facet, pin,
+    async checkTool(a, tx, admission, tool, call) {
+      const { scope } = a.binding.lease;
+      const row = await checkpoint(a.service.transaction(scope, tx), tx, a, admission);
+      requireThat(row.fact.tool === tool && row.fact.call === call && sameScope(scope, admission.scope) &&
+        same(a.binding.lease.origin, admission.work) && same(a.binding.lease.basis, admission.basis) &&
+        admission.intents.length === 0, "forbidden");
+    },
+    create(s, input, run) {
+      return artifact(s, "create", [input], () => stock.action(s, "create", [input], (view, seat) =>
+        run(async (tx, root) => {
+          requireThat(seat === root && view.binding.current() && owns(seat, tx), "forbidden");
+          const api = view.service.inTransaction({ seat, scope: s, tx, auth: view.auth });
+          const result = await api.create(s, input);
+          requireThat(result.ok && view.binding.current(), "forbidden");
+          return result.revision.parts;
+        })));
+    },
+    record: (s, target, run) => {
+      requireThat(evidence, "forbidden");
+      return evidence.record(s, target, run);
+    },
+    effect(s, use, run) {
+      const g = current();
+      requireThat(evidence, "forbidden");
+      return evidence.effect(s, use, a => inside(g, use, () => run(a)));
+    },
+  });
   return { stock, windows, destination: facet ? destination : undefined, mount,
     connect(service: StockEvidence) { requireThat(!evidence); evidence = service; } };
 }

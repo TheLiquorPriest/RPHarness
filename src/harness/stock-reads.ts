@@ -14,6 +14,8 @@ import { aggregate, mirrorHead, threadHead, talkReads, type TalkWriter } from ".
 import type { TraceRecorder, Projection } from "../durable/trace";
 import { traceDetail, traceReads } from "../durable/trace-index";
 import { digest, inventory, named, reference, same, sameScope, withAuthority, type Binding } from "./authority";
+import { talkClose, talkOwner } from "./talk-close";
+import type { PiSessionStore } from "../durable/session-record";
 
 type Kind = "talk-head" | "talk-heads" | "talk-page" | "talk-entry" | "run-heads" | "trace-page" | "trace-detail" | "stream";
 export function readUse(space: string, kind: Kind, id: string, rev: string, field?: string, parts?: unknown): Extract<AuthorityUse, { kind: "summary" | "detail" }> {
@@ -60,6 +62,7 @@ function requireCurrent(value: unknown): asserts value {
 }
 
 export interface TalkProducer {
+  readonly owner: string;
   readonly writer: TalkWriter;
   readonly run: string;
   readonly agent: AgentRef;
@@ -167,8 +170,10 @@ export class StockReads {
     }
   }
 
-  talks(live: Parameters<typeof talkReads>[1]): ReturnType<typeof talkReads> {
+  talks(live: Parameters<typeof talkReads>[1], sessions: PiSessionStore): ReturnType<typeof talkReads> &
+    Required<Pick<import("../contract").TalksApi, "closeThread" | "closeReceipt">> {
     return {
+      ...talkClose(this.env, this.#seats, sessions, this.closing),
       head: (scope, budget = {}) => this.#read(scope, readUse(scope.path.space, "talk-head", scope.session, scope.generation),
         budget, unavailable => ({ unavailable }), host => talkReads(host, live).head(scope, budget)),
       heads: (user, where, request) => {
@@ -295,7 +300,7 @@ export class StockReads {
     };
     try {
       await execute({
-        scope, writer, run, agent, check, trace, flush,
+        scope, writer, owner: talkOwner(lease), run, agent, check, trace, flush,
         attach: (lead, conversation) => {
           check();
           requireCurrent(held && writable(scope, held.seat) && same(lead, agent));

@@ -21,10 +21,11 @@ import { definitionRef, hash } from "../../src/artifacts/declarations";
 import { digest, same } from "../../src/harness/authority";
 import { windowUnit, type WindowPlan } from "../../src/windows/checkpoint";
 import type { Entry } from "../../src/windows/authority";
-import type { AuthorityLease, AuthorityPort, AuthorityUse, DeliveryOutbox, DeliveryPacket, TrustedRunScope, FenceDecision, Receipt, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
+import type { AuthorityLease, AuthorityPort, AuthorityUse, DeliveryOutbox, DeliveryPacket, TrustedRunScope, FenceDecision, Receipt, Ref, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { stamp } from "../../src/durable/spent";
 import { Seats } from "../../src/durable/seats";
+import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { talkEntries } from "../../src/harness/talk";
 import { beginTalk, noteRun, TalkIndex, talkReads } from "../../src/durable/talk-index";
@@ -274,6 +275,199 @@ async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOpti
     },
   };
 }
+
+for (const chat of [CHAT, undefined]) test(`an enrolled ${chat ? "chat" : "chatless"} Close owns one head and leaves its reply running`, async () => {
+  const wait = gate();
+  let revoke: (() => Promise<void>) | undefined;
+  let effects = 0;
+  let interruptAt = 0;
+  const fixture = await protectedTalk([
+    { pieces: [{ text: "Amber" }, { hold: wait }, { text: " light" }] }, { pieces: [{ text: "Green" }] },
+    ...(!chat ? [{ pieces: [{ text: "Blue" }] }] : []),
+  ], undefined, { files: {}, install(host) {
+    const owner = host.owner!;
+    const authorize = owner.authorize.bind(owner);
+    owner.authorize = async (candidate, phase) => {
+      const ok = await authorize(candidate, phase);
+      if (phase === "effect") {
+        effects++;
+        if (effects === interruptAt) throw new Error("interrupted");
+        await revoke?.();
+      }
+      return ok;
+    };
+  } });
+  const { generation, space, reopen, enroll } = fixture;
+  const { user, session } = THREAD;
+  const where = { user, chat, session };
+  const input = (grant: string, access: FolderEnrollment["access"], id = session): FolderEnrollment =>
+    ({ ...fixture.input(grant, access), chat, turn: undefined, session: id, root: id });
+  let h = await reopen();
+  const shelf = chat ? session : "catalog";
+  const catalog = () => enroll(input("shelf", readUse(space, "talk-head", shelf, generation), shelf));
+  const withCatalog = async <T>(call: () => Promise<T>) => {
+    if (chat) return call();
+    const port = fixture.active.authority!;
+    const acquire = port.acquire.bind(port);
+    return (await catalog()).run(async () => {
+      const held = (await acquire())!;
+      port.acquire = async () => {
+        const source = await acquire();
+        if (!source) return;
+        return { ...source, catalog: { scope: held.scope, root: held.root, store: held.store },
+          current: () => held.current() && source.current() };
+      };
+      try { return await call(); }
+      finally { port.acquire = acquire; held.release(); }
+    });
+  };
+  const send = async (run: string, message: string, sink: WatchedSink) => {
+    const sender = await fixture.sender({ ...input(run, talkUse(space, session, run, "keeper", message)), run,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+    return withCatalog(() => sender.run(() => h.talk!(where, "keeper", message, sink)));
+  };
+  const head = async () => {
+    const read = await enroll(input("head", readUse(space, "talk-head", session, generation)));
+    const result = await read.run(scope => h.talks!.head!(scope));
+    if ("unavailable" in result) throw new Error(result.unavailable);
+    return result;
+  };
+  const listed = async (state: "open" | "closed") => {
+    const { scope: selected } = await catalog();
+    const read = await enroll(input("list", readUse(space, "talk-heads", selected.path.branch, selected.path.epoch), shelf));
+    const page = await read.run(scope => h.talks!.heads!(user, { scope, chat: chat ?? null }, { limit: 1 }));
+    expect(page.items.map(row => row.view)).toMatchObject([{ session, state }]);
+    if (chat) {
+      expect(await h.sessions.get({ user, chat, session })).toMatchObject({ kind: "talk", state, ...(state === "closed" && { by: "user" }) });
+      expect((await h.sessions.list(user, chat)).sessions.find(row => row.id === session)).toMatchObject({ state });
+    }
+  };
+  const inspect = async (closed: boolean, count = 1) => {
+    await h.close();
+    const seats = new Seats(fixture.active.durable, fixture.active.log, DEFAULT_SETTINGS.durable);
+    const held = await seats.hold(where, seats.latest);
+    try {
+      const { seat } = held;
+      const doc = await seat.harness.snapshot(SESSION_DOC, session, seat.own);
+      if (!isStoredSessionDoc(doc)) throw new Error("session");
+      expect(doc.closings).toHaveLength(count);
+      expect(doc.closings.every(c => c.by === "user")).toBe(true);
+      expect(doc.closings.filter(c => !doc.reopened[c.id])).toHaveLength(closed ? 1 : 0);
+    } finally { await held.letGo(); await seats.close(true); }
+  };
+  const press = async (op: string, rev: string, principal = "owner") => {
+    const target = { id: session, generation, rev, run: null };
+    const grant = await enroll({ ...input(op + principal, { kind: "command", action: "closeTalk", op,
+      target: { space, kind: "talk", id: session, rev, digest: rev } }), principal });
+    const control = { op, expectedRev: rev, epoch: grant.scope.path.epoch, attempt: grant.scope.path.attempt! };
+    const variant = { kind: "closeTalk" as const, target };
+    const enter = <T>(call: (scope: typeof grant.scope & { intent: Ref }) => Promise<T>) =>
+      withCatalog(() => grant.press(variant, control, c => call({ ...grant.scope, intent: c.scope.intent })));
+    return {
+      grant,
+      submit: () => enter(scope => h.talks!.closeThread!(scope, control, target)),
+      recover: () => enter(scope => h.talks!.closeReceipt!(scope, op)),
+      async denied() {
+        await enter(async scope => {
+          await expect(h.talks!.closeThread!({ ...scope, user: "other" }, control, target)).rejects.toThrow("forbidden");
+          await expect(h.talks!.closeThread!(scope, control, { ...target, generation: "other" })).rejects.toThrow("forbidden");
+          await expect(h.talks!.closeThread!(scope, { ...control, op: "other" }, target)).rejects.toThrow("forbidden");
+          await expect(h.talks!.closeReceipt!(scope, "other")).rejects.toThrow("forbidden");
+          // @ts-expect-error owner Close is never a live command, including at runtime
+          await expect(h.live.command!(scope, control, variant)).rejects.toThrow("live_variant");
+        });
+      },
+    };
+  };
+  const sink = new WatchedSink();
+  const work = send("first", "Lantern", sink);
+  try {
+    await Promise.race([sink.until(() => sink.text === "Amber"), work.then(() => { throw new Error("no reply"); })]);
+    await expect(h.talks!.close(where)).rejects.toThrow("forbidden");
+    const first = await head();
+    expect(first.view).toMatchObject({ state: "open", run: "first" });
+    const original = await press("close", first.rev);
+    await original.denied();
+    expect(await original.recover()).toBeUndefined();
+    const withdrawn = await press("withdrawn", first.rev);
+    revoke = () => withdrawn.grant.revoke();
+    await expect(withdrawn.submit()).rejects.toThrow("forbidden");
+    revoke = undefined;
+    await expect(withdrawn.recover()).rejects.toThrow("forbidden");
+    const switched = await press("switched", first.rev);
+    const port = fixture.active.authority!;
+    const acquire = port.acquire.bind(port);
+    port.acquire = async () => {
+      const lease = await acquire();
+      return lease && lease.use.kind === "command" ? { ...lease, store: "another" } : lease;
+    };
+    try { expect((await switched.submit()).state).toBe("refused"); }
+    finally { port.acquire = acquire; }
+    expect((await head()).view.state).toBe("open");
+    await expect(original.submit().then(() => { throw new Error("lost"); })).rejects.toThrow("lost");
+    const receipt = await original.recover();
+    if (!receipt) throw new Error("missing receipt");
+    expect(receipt).toMatchObject({ requested: "closeTalk", op: "close", target: session, generation,
+      state: "effective", observed: first.rev, affected: [session] });
+    const calls = effects;
+    expect(await original.submit()).toEqual(receipt);
+    expect(effects).toBe(calls);
+    const other = await press("close", first.rev, "other");
+    if (chat) expect(await other.recover()).toBeUndefined();
+    else await expect(other.recover()).rejects.toThrow("forbidden");
+    expect((await head()).view).toMatchObject({ state: "closed", run: "first" });
+    wait.open();
+    await work;
+    expect(sink.text).toBe("Amber light");
+    await listed("closed");
+    await inspect(true);
+    h = await reopen();
+    const again = await press("close", first.rev);
+    expect(await again.recover()).toEqual(receipt);
+    await listed("closed");
+    const latest = new WatchedSink();
+    await send("second", "Beacon", latest);
+    expect(latest.text).toBe("Green");
+    const second = await head();
+    expect(second.view.state).toBe("open");
+    expect(await again.submit()).toEqual(receipt);
+    const stale = await press("stale", first.rev);
+    expect(await stale.submit()).toMatchObject({ state: "refused", reason: "stale" });
+    expect((await head()).rev).toBe(second.rev);
+    await listed("open");
+    const read = await enroll(input("entries", readUse(space, "talk-page", session, generation)));
+    const page = await read.run(scope => h.talks!.page!(scope, { limit: 1 }));
+    expect(page).toMatchObject({ more: true, items: [{ role: "agent", excerpt: "Green" }] });
+    await again.grant.revoke();
+    await expect(again.recover()).rejects.toThrow("forbidden");
+    if (!chat) {
+      // Cut the second store before it publishes. A later message has
+      // already reopened by the time the original projection is retried.
+      const interrupted = await press("cut", second.rev);
+      interruptAt = effects + 2;
+      await expect(interrupted.submit()).rejects.toThrow("interrupted");
+      expect(await interrupted.recover()).toMatchObject({ state: "pending", observed: second.rev });
+      expect((await head()).view.state).toBe("closed");
+      await inspect(true, 2);
+      h = await reopen();
+      const pending = await press("cut", second.rev);
+      expect(await pending.recover()).toMatchObject({ state: "pending" });
+      const after = new WatchedSink();
+      await send("third", "Pier", after);
+      expect(after.text).toBe("Blue");
+      const newest = await head();
+      expect(await pending.submit()).toMatchObject({ state: "effective", observed: second.rev });
+      expect(await pending.recover()).toMatchObject({ state: "effective" });
+      expect(await head()).toEqual(newest);
+      await listed("open");
+    }
+    await inspect(false, chat ? 1 : 2);
+  } finally {
+    wait.open();
+    await work.catch(() => {});
+    await fixture.close();
+  }
+});
 
 test("an existing generation stays parked through an unknown writer and a replacement hold", async () => {
   const fixture = await protectedTalk([{ pieces: [{ hold: gate() }] }, { pieces: [{ text: "Green" }] }]);

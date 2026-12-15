@@ -62,6 +62,7 @@ export interface SessionsDeps {
   forget?(scope: Scope, plan: boolean): Promise<ForgetView>;
   compactStore?(user: string, chat: string): Promise<CompactView>;
   earlier?(user: string, chat: string): Promise<EarlierStore[]>;
+  standingDeletion?: Required<Pick<SessionsApi, "incarnation" | "forgetStanding">>;
   standing?: {
     views(user: string, chat: string): Promise<StandingView[]>;
     stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
@@ -220,6 +221,10 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
     uncompact: (scope, id) => store.undoCompaction(scope, id),
 
     copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
+    ...(d.standingDeletion ? {
+      incarnation: d.standingDeletion.incarnation,
+      forgetStanding: d.standingDeletion.forgetStanding,
+    } : {}),
     standing: async (user, chat) => (await d.standing?.views(user, chat)) ?? [],
     earlier: async (user, chat) => (await d.earlier?.(user, chat)) ?? [],
     forget: async (scope, how) => (d.forget !== undefined ? d.forget(scope, how?.plan === true) : { session: scope.session, refused: "none", earlier: [] }),

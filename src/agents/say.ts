@@ -9,7 +9,7 @@ import type { JsonValue, PlayerAsk, Receipt, TraceEvent, TrustedRunScope } from 
 import { saidDraft, SAID_REPORTER, SAID_UPDATE, type SaidReporterInput } from "../durable/said";
 import type { AgentDefinition } from "../files/api";
 import { permittedNames, speakPermission } from "../files/definitions";
-import type { LoopToolCtx, LoopToolResult } from "../loop/types";
+import type { LoopTool, LoopToolCtx, LoopToolResult } from "../loop/types";
 import type { ParkedSayPlan } from "../standing/api";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "../tools/kit";
 import { filled, namesOf, type SayCall, type TeamWork, yesNo } from "./tools";
@@ -54,8 +54,8 @@ export interface PlayerDelivery {
 
 export type PlayerResult =
   | { state: "anonymous" | "revoked" | "stopped" | "interrupted" | "unanswered" }
-  | { state: "shown"; receipt: Receipt }
-  | { state: "open"; question: Question; receipt: Receipt; until?: number }
+  | { state: "shown"; opened?: true; receipt: Receipt }
+  | { state: "open"; opened?: true; question: Question; receipt: Receipt; until?: number }
   | { state: "answered"; question: Question; receipt: Receipt; text: string };
 
 /** Constructed privately by Team for one authenticated invocation. The service
@@ -72,11 +72,26 @@ export interface PlayerCaller {
   deliver(tx: Tx, delivery: PlayerDelivery): Promise<PlayerResult>;
   withdraw?(task: TaskId, cp: PlayerCheckpoint): Promise<void>;
   projected?(task: TaskId): Promise<void>;
-  away(task: TaskId): void;
+  current?(): boolean;
+  spoke?(event: PlayerDelivery["event"]): void;
+  answered?(text: string): void;
+  away(task: TaskId, cp: PlayerCheckpoint): void;
   back(task: TaskId): Promise<void>;
 }
 
-type Speech = Pick<TeamWork, "say" | "named"> & { player?(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> };
+type Speech = Pick<TeamWork, "say" | "named"> & {
+  withSpeech?(ctx: LoopToolCtx, run: () => Promise<LoopToolResult>): Promise<LoopToolResult>;
+  playerRight?(ctx: LoopToolCtx): Promise<string | undefined>;
+  player?(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> };
+
+// Resolve only the built-in handler's own Team, never a name supplied by a host.
+const speakers = new WeakMap<LoopTool["run"], NonNullable<Speech["playerRight"]>>();
+export function playerSpeaker(tool: LoopTool, args: JsonValue) {
+  if (tool.name === "say" && tool.from === "rph" && tool.tier === "read" && tool.right === "speak" &&
+      (text(fieldsOf(args), "to") ?? "").trim() === PLAYER && yesNo(fieldsOf(args), "wait") === true) {
+    return speakers.get(tool.run);
+  }
+}
 
 async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<LoopToolResult> {
   const pi = ctx.pi;
@@ -140,6 +155,7 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
   const event = { kind: "spoke" as const, to: PLAYER, callId: ctx.callId, text: call.text, ...(attach.length ? { attach } : {}), wait, wake: false, urgent: false };
   const result = await api.commit((tx) => ctx.signal.aborted ? { state: "stopped" as const }
     : caller.deliver(tx, { op: caller.op, binding, task: api.taskId, run: ctx.run, agent: ctx.agent, event, ...(question ? { question } : {}) }), context);
+  if ("opened" in result && result.opened) caller.spoke?.(event);
   if (wait) await caller.projected?.(api.taskId);
   if (!("receipt" in result)) return failed(result.state);
   const { receipt } = result;
@@ -150,7 +166,10 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
   const { id, rev } = result.question;
   if (!wait || !id || !rev || (question && (question.id !== id || question.rev !== rev))) return failed("interrupted");
   if (result.state === "answered") {
+    if (ctx.signal.aborted) return failed("stopped");
+    if (caller.current && !caller.current()) return failed("revoked");
     const { text } = result;
+    caller.answered?.(text);
     return { ...answer(caller.notices("player_answered", { text, ...(text.trim() === "" ? { go_on: true } : {}) }) ?? text), ...done };
   }
   // An abort between publication and Pi's park needs the checkpoint too.
@@ -159,13 +178,13 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
   const checkpoint: PlayerCheckpoint = {
     rphPlayer: 1, binding, attached: attachmentDigest, op: caller.op, generation: scope.generation, run: ctx.run, agent: ctx.agent.id, call: ctx.callId, id, rev,
   };
-  caller.away(api.taskId);
+  caller.away(api.taskId, checkpoint);
   return { content: [], park: { kind: "sleep", signals: [PLAYER_SIGNAL.key(id)], ...(result.until !== undefined ? { until: result.until } : {}), checkpoint } };
 }
 
 export function sayTool(work: Speech, own: ToolText | undefined): OwnTool {
   const names = { type: "array", items: { type: "string" } };
-  return {
+  const tool: OwnTool = {
     name: "say",
     // It says words to whom its `to` names, as it finds them (a session by its name or the host's id for it, or a shared window): calls of one answer to the same one take effect in the answer's order.
     touches: (args, agent, callId) => {
@@ -211,9 +230,12 @@ export function sayTool(work: Speech, own: ToolText | undefined): OwnTool {
         ...(purpose !== undefined ? { for: purpose.trim() } : {}),
         ...(leave.length > 0 ? { leave } : {}),
       };
-      return call.to === PLAYER ? toPlayer(work, call, ctx) : work.say(call, ctx);
+      const invoke = () => call.to === PLAYER ? toPlayer(work, call, ctx) : work.say(call, ctx);
+      return work.withSpeech?.(ctx, invoke) ?? invoke();
     },
   };
+  if (work.playerRight) speakers.set(tool.run, work.playerRight.bind(work));
+  return tool;
 }
 
 /** Pi compares a keyed child task's entire input on replay. Keep the order
@@ -284,6 +306,7 @@ export async function admitSayTargets(
             requestId, notify: { taskId: reporter, key: signalKey },
             ...(target.whenBusy ? { whenBusy: target.whenBusy } : {}),
           }));
+          await plan.writer?.sent?.(tx, key, requestId, target.data);
           if (plan.writer && !plan.writer.pinned(key)) throw new Error("speech_revoked");
           return "new";
         }

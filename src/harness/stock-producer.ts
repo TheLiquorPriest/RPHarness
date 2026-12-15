@@ -62,6 +62,7 @@ export async function toolCheckpoint(tx: Tx, conversation: Operation["fact"]["co
 
 type Tools = ReturnType<EvidenceProducer["tools"]>;
 export type Destination = Pick<ReturnType<EvidenceProducer["proofs"]>, "confirms" | "decide"> & {
+  pendingSpeech?(tx: Tx): ReturnType<EvidenceProducer["proofs"]>["confirms"] | undefined;
   inspect?(tx: Tx, writer: import("../evidence/transaction").EvidenceTransaction, op: string): Promise<void>;
   local?(op: string, index: number): Promise<boolean>;
   approved?(ref: Ref): boolean;
@@ -267,10 +268,14 @@ export function stockProducer(env: Environment, closing: () => boolean,
           if ("part" in proof) return proof.recipient === actor && parts.has(key(proof.part));
           if ("alternative" in proof) return proof.recipient === actor && visible(proof.alternative) &&
             alternatives.has(key(proof.source, proof.field, proof.alternative));
-          if ("receipt" in proof) return same(proof.intent.origin, origin) && same(proof.intent.basis, basis) &&
-            (["artifact-effect", "window-effect"].includes(proof.receipt.destinationRef?.kind ?? "")
-              ? !!tx && local?.confirms(scope, proof, tx) === true
-              : lease.confirmed(proof.intent, proof.receipt) || !!tx && local?.confirms(scope, proof, tx) === true);
+          if ("receipt" in proof) {
+            if (!same(proof.intent.origin, origin) || !same(proof.intent.basis, basis)) return false;
+            if (["artifact-effect", "window-effect"].includes(proof.receipt.destinationRef?.kind ?? "")) {
+              return !!tx && local?.confirms(scope, proof, tx) === true;
+            }
+            const speech = tx && local?.pendingSpeech?.(tx);
+            return speech ? speech(scope, proof, tx) : lease.confirmed(proof.intent, proof.receipt);
+          }
           return local?.confirms(scope, proof, tx) === true;
         },
         decide: local?.decide,

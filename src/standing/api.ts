@@ -494,6 +494,7 @@ export interface DeliveryWriter {
   readonly task?: TaskId;
   id(key: SessionKey): string;
   pinned(key: SessionKey): boolean;
+  sent?(tx: Tx, key: SessionKey, requestId: string, data: SaidData): Promise<void>;
   current(tx: Tx, key: SessionKey, destination?: ConversationId): Promise<boolean>;
   admit(conversation: ConversationId | string, data: SaidData, options: GiveOptions): Promise<GivenSaid | undefined>;
 }

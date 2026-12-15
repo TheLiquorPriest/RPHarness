@@ -108,6 +108,7 @@ import type { DirectAnswer, ReverseMatch, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import { activeTasks, helperOf, Rearm, reconcileGeneration, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
+import { StandingRefusal, standingReader, type StandingReader } from "./forget-standing";
 import type { SeatActivity } from "./activity";
 import type { KeptWindow } from "../loop/window";
 
@@ -123,9 +124,11 @@ interface SeatRunOptions {
   /** Check a late reply against the original enrolled caller on this writer. */
   late?: Parameters<typeof saidReporter>[0];
   reverse?: ReverseGuard;
+  peers?(tx: Tx, kind: "caller" | "target", key: string): Promise<TaskId[]>;
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
   work?: { teams?: import("../work/team").WorkTeams; task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
+  beforeResume?(seat: Seat): Promise<void>;
   recovery?: Recovery;
   /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
   owner?: { chat?: string; session: string };
@@ -603,6 +606,7 @@ export class Seat {
   readonly #tasks = new Map<string, AnyTask>();
   #said = SAID_REPORTER;
   #reverse?: ReverseGuard;
+  #peers?: SeatRunOptions["peers"];
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
   readonly #queued = new Map<ConversationId, Promise<void | { error: unknown }>>();
   readonly #report: (report: Report) => void;
@@ -704,6 +708,7 @@ export class Seat {
   /** Dead turn runs settled on this seat awaiting persistence into their turn's `SpentEntry`. */
   readonly #turnDead: DeadRun[] = [];
   readonly #storage: Storage;
+  readonly standingReader: StandingReader;
   #closing = false;
   /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
   readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();
@@ -712,6 +717,7 @@ export class Seat {
   private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.#storage = storage;
+    this.standingReader = standingReader(storage);
     this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;
@@ -823,12 +829,21 @@ export class Seat {
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     holder.fetchDeferred = (inner, model, handle, fetchOptions) => seat.#fetchDeferred(inner, model, handle, fetchOptions);
     holder.cancelDeferred = (inner, model, handle, cancelOptions) => seat.#cancelDeferred(inner, model, handle, cancelOptions);
+    if (!readOnly && options.beforeResume) {
+      try {
+        await options.beforeResume(seat);
+      } catch (error) {
+        await seat.close();
+        throw error;
+      }
+    }
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
     if (!readOnly && !("ownCopy" in options && options.ownCopy)) {
       if (options.late) seat.#said = saidReporter(options.late);
       seat.#reverse = options.reverse;
+      seat.#peers = options.peers;
     }
     seat.#install();
     // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
@@ -1138,6 +1153,10 @@ export class Seat {
 
   /** The conversation of an RPH key made in `tx`, ownerless: a carry's, which writes all it makes in one commit (`carry.ts`). The key must have none yet. */
   async keyIn(tx: Tx, key: string): Promise<ConversationId> {
+    // Only the legacy carrier uses this path. A deliberate new writer
+    // creates its record through StandingRecord.ready instead.
+    if (key.startsWith("standing:") && await this.standingReader.cut(this, key.slice(9)))
+      throw new StandingRefusal("stale");
     const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
     const doc = await tx.doc(KEYS, key, made.id);
     doc.id = made.id;
@@ -1637,8 +1656,22 @@ export class Seat {
     return stopped;
   }
 
-  async *#sleepingTools() {
+  async *#sleepingTools(kind: "caller" | "target", key?: string) {
     if (this.#readOnly || this.#closing) return;
+    const peers = this.#peers;
+    if (peers) {
+      if (!key?.trim()) return;
+      const records = await this.harness.commit(async tx => {
+        const rows = [];
+        for (const id of await peers(tx, kind, key)) {
+          const row = await tx.task(id);
+          if (row?.kind === "pi.tool" && row.state.status === "sleeping") rows.push(row);
+        }
+        return rows;
+      }, this.own);
+      yield* records;
+      return;
+    }
     let cursor: Cursor | undefined;
     do {
       const page = await this.harness.commit(tx => tx.scanTasks({ kind: "pi.tool", status: "sleeping", order: "descending" }, 64, cursor), this.own);
@@ -1700,7 +1733,7 @@ export class Seat {
     const rejected = match.rejected;
     match = { ...match, rejected: () => { denied = true; rejected?.(); } };
     const speakers = match.onBehalfOf !== undefined ? [match.from, match.onBehalfOf] : [match.from];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("caller", match.target)) {
       if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -1742,7 +1775,7 @@ export class Seat {
     }
     // Also interrupt a sleeping `listen` on `match.target` when someone asks it (`wait: true`), so `listen` never deadlocks waiting for a session or helper that is parked asking the listener.
     if (!denied && match.window === undefined && match.wait && match.target !== undefined && !interrupted.includes(match.target)) {
-      for await (const record of this.#sleepingTools()) {
+      for await (const record of this.#sleepingTools("caller", match.target)) {
         if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
         const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
         if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
@@ -1766,7 +1799,7 @@ export class Seat {
   /** Signals any live sleeping parked `say`/`ask_author` tool task waiting directly on `answer.by` (after early `asked`, with no new submission); returns signaled caller keys. */
   async answerDirectParkedSay(answer: DirectAnswer): Promise<SessionKey[]> {
     const signaled: SessionKey[] = [];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("target", answer.by)) {
       if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -1795,7 +1828,7 @@ export class Seat {
   /** Returns standing session keys with a parked `say` / `ask_author` task waiting on `by`. */
   async parkedWaitersOf(by: SessionKey): Promise<SessionKey[]> {
     const waiters: SessionKey[] = [];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("target", by)) {
       if (record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;

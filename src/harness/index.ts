@@ -17,6 +17,7 @@ import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hook
 import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
+import { accounted } from "../durable/activity";
 import { participating } from "./authority";
 import { createStockEvidence } from "./stock-evidence";
 import { stockProducer } from "./stock-producer";
@@ -50,6 +51,7 @@ import { earlierRoots, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
 import { pairedJobs } from "../jobs/controls";
+import { projectStop } from "./controls/talk";
 import { createLiveHub, publicControls, stockControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
@@ -256,7 +258,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     pairedApprovals = controls.approvals.port;
     controls.attach({ approval: controls.approvals.approval });
   }
-  const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
+  const storageReads = HostWatches.storage(env, () => closing);
+  hub.activity = storageReads?.activity;
+  const usage = new UsageBook({ activity: storageReads?.activity, store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
@@ -264,7 +268,6 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // The one sandbox agents' scripts run in, made at the first script, where the owner has switched code mode on (4.96).
   const scripts = new Scripts(options.codemode);
   let traceRecorder: TraceRecorder | undefined;
-  const storageReads = HostWatches.storage(env, () => closing);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
   const assignments = mountStockWork(env, {
@@ -283,7 +286,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
   });
   const traceDeps = { seats, store: env.store, log: env.log };
-  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: storageReads.project, writable: (scope, seat, proof) => proof?.(scope, seat) === true } : traceDeps);
+  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: record => storageReads.project(record) ?? projectStop(record), writable: (scope, seat, proof) => proof?.(scope, seat) === true } : traceDeps);
   storageReads?.attach(seats, traceRecorder);
   seats.onSeatOpened = (owner) => traceRecorder.notifySeatOpened(owner);
   seats.beforeClose = (seat, owner) => traceRecorder.flushOnSeat(seat, owner);
@@ -386,7 +389,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
         addUsage(nextUsage, added);
         addUsage(nextCounted, costless(added));
         const nextSpent: JobSpent = { usage: nextUsage, counted: nextCounted, through: nextThrough };
-        await env.store.set({ user: scope.user }, jobSpentKey(jobId), nextSpent as unknown as JsonObject);
+        await accounted(storageReads?.activity, scope.user, "pendingWrites", () =>
+          env.store.set({ user: scope.user }, jobSpentKey(jobId), nextSpent as unknown as JsonObject));
       }
       return;
     }
@@ -493,13 +497,15 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const checkTurnSettled = (scope: Scope, keepScratch = false): Promise<void> => {
     if (closing || scope.turn === undefined) return Promise.resolve();
     const key = turnKey(scope);
+    const release = storageReads?.activity.begin(scope.user, "uncheckpointed");
     const prev = settling.get(key) ?? Promise.resolve();
     const next = prev
       .catch(() => undefined)
       .then(async () => {
         if (closing || scope.turn === undefined) return;
         if (keepScratch) {
-          await keepTurnScratch(env, sessionStore, scope).catch((error: unknown) => env.log.warn("Post-release turn scratch could not be kept.", { ...(scope.turn !== undefined ? { turn: scope.turn } : {}), error: error instanceof Error ? error.message : String(error) }));
+          await accounted(storageReads?.activity, scope.user, "pendingWrites", () =>
+            keepTurnScratch(env, sessionStore, scope)).catch((error: unknown) => env.log.warn("Post-release turn scratch could not be kept.", { ...(scope.turn !== undefined ? { turn: scope.turn } : {}), error: error instanceof Error ? error.message : String(error) }));
         }
         if (turns.has(key)) return;
         if (jobs.hasActiveForTurn(scope.user, scope.chat, scope.turn)) return;
@@ -523,6 +529,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       })
       .finally(() => {
         if (settling.get(key) === next) settling.delete(key);
+        release?.();
       });
     settling.set(key, next);
     return next;
@@ -530,6 +537,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Each stretch of a standing session is a run of its own, stopped when the harness closes.
   const owners = new AbortController();
   const standing: Standing = new Standing({
+    activity: storageReads?.activity,
     chat: env.chat,
     turnScene: (scope) => (scope.turn !== undefined ? turns.get(turnKey(scope))?.scene : undefined),
     ...(env.names !== undefined ? { names: env.names } : {}),

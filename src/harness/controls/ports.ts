@@ -55,7 +55,7 @@ export interface ControlPorts {
   head(tx: Tx, candidate: OwnerCandidate, scan: number): Promise<ControlHead | undefined>;
   /** Callbacks compare all domain fields and commit under the supplied transaction,
    * or stage a keyed conditional effect. No nested writer or out-of-transaction action. */
-  captureStop?(candidate: OwnerCandidate, head: ControlHead, selected: readonly LiveMember[]): (() => boolean) | undefined;
+  captureStop?(candidate: OwnerCandidate, head: ControlHead, selected: readonly LiveMember[]): (() => Promise<boolean>) | undefined;
   stop?(action: Action<Extract<LiveCommand, { lane: string } | { incarnation: string } | { kind: "pauseTurn" | "letGoTurn" | "stopTurn" }>>,
     selected: readonly LiveMember[]): Promise<Decision<true>>;
   answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true> & { pin?: () => boolean }>;
@@ -68,7 +68,13 @@ export interface ControlPorts {
   answerJob?: Apply<"answerJob">;
   cancelJob?: Apply<"cancelJob">;
   confirmJob?(candidate: OwnerCandidate, event: string): Promise<{ target: JobTarget; state: JobState } | undefined>;
-  stopTalk?: Apply<"stopTalk">;
+  /** Capture only this thread before entering Pi. Reserve under the writer,
+   * then deliver solely from the operation which inserted pending. */
+  stopTalk?(candidate: OwnerCandidate, seat: Seat): Promise<{
+    current(): boolean;
+    reserve(tx: Tx): Promise<boolean>;
+    deliver(): Promise<boolean>;
+  } | undefined>;
   letGoItems?: Apply<"letGoItems">;
   handoff?: Apply<"handoff">;
   approval?(action: Action<Extract<OwnerCandidate["variant"], { kind: "approval" }>>): Promise<LocalDecision<ApprovalDelivery> & { pin?: () => boolean }>;

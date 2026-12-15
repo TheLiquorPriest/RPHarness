@@ -67,6 +67,14 @@ export interface LiveObservation extends Omit<Control, "op" | "expectedRev"> {
   exhausted?: { checkpoint: string };
 }
 export interface LiveAuthority {
+  /** After durable reservation, cancel the selected lead's adapter once.
+   * Confirm only the independently approved turn, while current still holds. */
+  cancelLead?(input: {
+    candidate: OwnerCandidate;
+    selected: readonly LiveSelection[];
+    lead: LiveSelection & { kind: "lead"; tag: string };
+    current(): boolean;
+  }): Promise<{ confirmedTurn: string; cancelled: true } | undefined>;
   /** Abort before address reuse. A restart of the same selector retains its lifetime. */
   activation(scope: TrustedScope, selector?: LiveSelector): { lifetime: string; signal: AbortSignal } | undefined;
   /** Complete bounded selection pinned by the independently acquired command lease. */

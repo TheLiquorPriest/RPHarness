@@ -13,7 +13,7 @@ import { Seats, stoppedBy, type HeldSeat, type SeatSettings } from "../durable/s
 import { aggregate, mirrorHead, threadHead, talkReads, type TalkWriter } from "../durable/talk-index";
 import type { TraceRecorder, Projection } from "../durable/trace";
 import { traceDetail, traceReads } from "../durable/trace-index";
-import { digest, inventory, same, sameScope, withAuthority, type Binding } from "./authority";
+import { digest, inventory, named, reference, same, sameScope, withAuthority, type Binding } from "./authority";
 import { talkClose, talkOwner } from "./talk-close";
 import type { PiSessionStore } from "../durable/session-record";
 
@@ -90,10 +90,16 @@ export class StockReads {
   }
 
   private constructor(private readonly env: Environment, private readonly closing: () => boolean) {
+    const { authority, durable, owner } = env;
+    const verify = authority?.inventory;
+    const current = () => env.authority === authority && env.durable === durable && env.owner === owner && !!authority?.acquire &&
+      !!verify && authority.inventory === verify &&
+      !!owner?.authorize && !!env.work && !!env.approvals && !!env.evidence && !!env.contracts && !!env.trace.record && !!env.trace.stream;
     this.activity = new Activity(env.id, scope => {
       if (closing()) return "closed";
-      if (!env.owner || !env.work || !env.approvals || !env.evidence || !env.contracts || !env.trace.record || !env.trace.stream) return "forbidden";
-      return inventory(env, scope);
+      if (!current() || !named(scope.grant.space) || !reference(scope.grant, scope.grant.space)) return "forbidden";
+      const result = inventory(env, scope);
+      return closing() ? "closed" : current() ? result : "stale";
     });
   }
 

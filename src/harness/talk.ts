@@ -24,6 +24,8 @@ import type { CarryProgress, AgentRef, Harness, JsonObject, JsonValue, ReplySink
 import { beginTalk, TalkIndex, talkReads, type TalkWriter } from "../durable/talk-index";
 import { parkRun } from "../durable/trace-index";
 import { source, type ReadHost } from "../durable/read-index";
+import { stockControls } from "./stock-controls";
+import { terminalPort } from "./controls/talk";
 import type { StockReads, TalkProducer } from "./stock-reads";
 import { type Seat, unclaimedAnswer } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
@@ -81,6 +83,7 @@ interface Thread {
   conversation?: number;
   /** The newest run of it begun here, kept after it ends: the run a close left, which a stop then names. */
   begun?: string;
+  stopped?: string;
 }
 
 /** What the store keeps of a thread. */
@@ -171,6 +174,11 @@ export class Talks {
 
   constructor(deps: TalksDeps) {
     this.#d = deps;
+    if (deps.stock) stockControls(deps.core.hub)?.registerTalk({
+      thread: scope => this.#threads.get(threadKey(scope)),
+      idle: scope => !this.#closing && !this.#admissions.has(threadKey(scope)) && !this.#threads.has(threadKey(scope)),
+      name: talkKey,
+    });
     deps.seats.parkedThrough = async ({ scope, run }) => {
       const parked = (await this.#record(scope))?.parked;
       return parked?.run === run ? parked.through : 0;
@@ -179,7 +187,7 @@ export class Talks {
       const { env, hub } = deps.core;
       const usage = emptyUsage();
       for (const call of dead?.calls ?? []) addUsage(usage, call.usage);
-      hub.tee(env.trace, about.scope).event({ run: about.run, scope: about.scope, agent: about.agent, seq, at: env.clock.now(),
+      hub.tee(terminalPort(env.trace, deps.seats), about.scope).event({ run: about.run, scope: about.scope, agent: about.agent, seq, at: env.clock.now(),
         event: { kind: "run_ended", outcome: { status, released: false, usage } } });
     };
     if (deps.stock) Object.assign(this.api, deps.stock.talks((scope, run, generation) => {
@@ -557,6 +565,7 @@ export class Talks {
       if (terminal || thread.left) return;
       terminal = true;
       trace.event(lead, undefined, { kind: "run_ended", outcome });
+      if (outcome.status === "stopped") thread.stopped = id;
     };
     let worked = false;
     let called = false;

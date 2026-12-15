@@ -188,7 +188,7 @@ export class Talks {
       if (thread?.run !== run || !thread.producer || thread.left || thread.producer.scope.generation !== generation ||
           source(scope) !== source(thread.producer.scope)) return "unknown";
       try { thread.producer.check(); return "active"; } catch { return "unknown"; }
-    }));
+    }, deps.core.sessions));
     else if (deps.index) Object.assign(this.api, talkReads(deps.index.host, deps.index.live));
   }
 
@@ -419,11 +419,14 @@ export class Talks {
         const bound = writer.scope(scope);
         const record = await this.#record(scope);
         if (!record || seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-        await seat.harness.commit(async tx => {
+        const publish = await seat.harness.commit(async tx => {
           if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-          await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), undefined, record.agents);
+          const reopened = await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), producer?.run,
+            record.agents, producer && agent, producer && { writer: producer.owner, sessions: this.#d.core.sessions });
           producer?.check();
+          return reopened;
         }, context);
+        publish?.();
         if (producer) {
           for (const name of record.agents) {
             if (name === agent) continue;

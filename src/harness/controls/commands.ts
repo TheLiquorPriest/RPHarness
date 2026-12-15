@@ -547,7 +547,7 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
   const api = {
     async execute<C extends LiveCommand>(scope: OwnerScope, control: Control, variant: C): Promise<CommandResult<C>> {
       const c = candidateOf(scope, control, variant);
-      if (c.variant.kind === "approval" || c.variant.kind === "forgetStanding") throw new TypeError("live_variant");
+      if (c.variant.kind === "approval" || c.variant.kind === "forgetStanding" || c.variant.kind === "closeTalk") throw new TypeError("live_variant");
       return await submit(c) as CommandResult<C>;
     },
     async receipt(scope: OwnerScope, op: string) {

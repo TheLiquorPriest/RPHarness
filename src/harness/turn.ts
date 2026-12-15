@@ -3714,7 +3714,7 @@ export class Turn {
     if (!isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const draft = this.#draft;
     const names = draft?.parts().map((part) => part.name) ?? [];
-    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names } : {}) }), true);
+    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, part_count: names.length, ...(names.length > 0 ? { parts: names } : {}) }), true);
     if (draft.isReleased(call.part)) return answer(words("part_out", { part: call.part }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
@@ -3762,7 +3762,7 @@ export class Turn {
       if (draft === undefined || parts.length === 0) return answer(words("no_draft"), true);
       const names = parts.map((part) => part.name);
       const targetIndex = parts.findIndex((part) => part.name === call.through);
-      if (targetIndex < 0) return answer(words("no_part", { part: call.through, parts: names }), true);
+      if (targetIndex < 0) return answer(words("no_part", { part: call.through, part_count: names.length, parts: names }), true);
       const pending = parts.slice(0, targetIndex + 1).filter((part) => part.releasedAt === undefined);
       if (pending.length === 0) return answer(words("part_out", { part: call.through }), true);
       const hadStreamed = parts.some((part) => part.releasedAt !== undefined);

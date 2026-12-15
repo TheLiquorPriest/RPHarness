@@ -3,7 +3,7 @@ description: The words an agent is told about its tool calls - what RPH's own to
 format: lines
 ---
 failed: {{tool}} failed.
-unfinished: {{tool}} was stopped before it finished. It may have done its work, or not.
+unfinished: {{tool}} was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.
 not_started: {{tool}} did not run: a limit was already spent when it was called, so it never started.
 rule_unasked: A rule on what {{tool}} answered could not be asked. The answer stands as it is.
 not_kept: The whole of {{tool}}'s answer could not be kept, so no file holds what was left out.
@@ -72,7 +72,7 @@ part_replaced: The part {{part}} now holds the text you gave: {{chars}} characte
 part_unmatched: The part {{part}} is not changed: the passage in old does not stand in it as written.
 part_several: The passage in old stands in the part {{part}} {{times}} times. Give more of the text around it, or replace them all.
 part_unasked: The part {{part}} is not changed: give old and new, or text.
-no_part: There is no part {{part}} in this turn's reply draft{{#parts}}; its parts are {{parts}}{{/parts}}{{^parts}}; it has none yet{{/parts}}.
+no_part: There is no part {{part}} in this turn's reply draft{{#part_count}}; its parts are {{parts}}{{/part_count}}{{^part_count}}; it has none yet{{/part_count}}.
 part_name: {{part}} cannot name a part of the reply: a part's name is letters, digits, - and _.
 writer_busy: {{writer}} is still at work on what it was last asked; what it writes comes back to that call.
 second_reply: The reply for this turn has already gone out. Nothing more goes to the chat.
@@ -85,15 +85,15 @@ not_written_floor: {{writer}} gave no reply: of its limit of {{hit.max}} on {{hi
 empty_answer: {{tool}} answered with nothing.
 pictures_answer: {{tool}} answered with these pictures alone.
 pictures_fitted: [The pictures in {{tool}}'s answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready.{{#fitted}} Pictures it holds now: {{fitted}}.{{/fitted}}{{#left}} Pictures left out: {{left}}.{{/left}}]
-timed_out: {{tool}} did not answer within {{seconds}} seconds, so it was stopped. It may have done its work, or not.
+timed_out: The wait for {{tool}} ended after {{seconds}} seconds without an answer. Check what took effect and use any result already recorded. Repeat a change only if you can verify that it never took effect. If the outcome is uncertain, report that and leave the change pending.
 answer_cut: {{tool}} answered with more than {{bytes}} bytes, the most that is read, so its answer was not read.
 not_json: {{tool}} answered with something that is not JSON{{#said}}: {{said}}{{/said}}
 command_exit: {{tool}} failed: its command ended with code {{code}}.{{#said}} It said: {{said}}{{/said}}
 http_status: {{tool}} failed: its address answered {{status}}.{{#said}} It said: {{said}}{{/said}}
 secret_unset: {{tool}} was not run: the secret {{secret}} it sends as {{header}} is not set. The player sets it on the Connections page.
 server_failed: {{tool}} was not run: its server {{server}} could not be started or reached.
-server_stopped: {{tool}} did not finish: its server {{server}} stopped during the call. It is started again at the next call.
-server_silent: {{tool}} was given up: its server sent nothing for {{seconds}} seconds, neither an answer nor word of its progress. It may have done its work, or not.
+server_stopped: The server {{server}} stopped during the call to {{tool}}. A new call will start the server again. Check what took effect and use any result already recorded. Repeat a change only if you can verify that it never took effect. If the outcome is uncertain, report that and leave the change pending.
+server_silent: The server for {{tool}} sent no answer or progress for {{seconds}} seconds. Check what took effect and use any result already recorded. Repeat a change only if you can verify that it never took effect. If the outcome is uncertain, report that and leave the change pending.
 server_sign_in: {{tool}} was not run: its server {{server}} waits for the player to sign in to it{{#origin}}, and the sign-in waits for the player to switch on {{origin}}, which it calls{{/origin}}.
 mcp_audio: [A part of {{tool}}'s answer is sound ({{mime}}), which is not laid before you.]
 mcp_resource_link: [{{name}}: a resource of {{server}} that this answer names and does not give{{#description}} ({{description}}){{/description}}{{#mime}}, {{mime}}{{/mime}}{{#size}}, {{size}} bytes{{/size}}{{#read}}. {{read}} reads it, with server {{server}} and uri {{uri}}{{/read}}{{^read}}, at {{uri}}. Its server offers no way to read it{{/read}}.]

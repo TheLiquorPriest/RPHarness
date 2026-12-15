@@ -8,6 +8,7 @@
 // thinking and the task's batches the turn's folder kept. Invented words and tools only.
 import { expect, test } from "bun:test";
 import type { Answer } from "../../src/testing/rig";
+import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { Seat } from "../../src/durable/seat";
 import { CHARACTER, CHAT, gate, request, said, stage, textOf, WatchedSink } from "./support";
 
@@ -93,9 +94,11 @@ test("going back to a point leaves what tools wrote after it standing, counts it
 
 test("a lead that goes back to a point is told, in the shipped words, each write of a tool after it that stands and what came back to it", async () => {
   const clerk = "---\nname: clerk\ndescription: Fixture clerk of the hall.\nmodel: default\ntools: [world_apply]\n---\nFixture clerk: you record changes, then answer between <reply> and </reply>.\n";
-  const s = await stage({ config: CONFIG, tools: counted().tools, files: { ".agents/clerk.md": clerk }, answers: [APPLY, APPLY, REFUSED, REPLY] });
+  const { tools, runs } = counted();
+  const s = await stage({ config: CONFIG, tools, files: { ".agents/clerk.md": clerk }, answers: [APPLY, APPLY, REFUSED, REPLY] });
   await s.turn(request("t1", { lead: "clerk" }));
-  await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }));
+  expect((await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }))).outcome.status).toBe("released");
+  expect(runs.apply).toBe(2);
   expect(lastText(s.model.requests[3]?.messages ?? [])).toContain("The player chose to go on from your call 1, so the calls you made after it are no longer in your work above. What those calls wrote still stands, 1 writes in all: world_apply (it answered: recorded); none of it is to be written a second time.");
 });
 
@@ -157,6 +160,7 @@ test("a run stopped in the middle of a tool call goes on with that call answered
   const held = gate();
   const s = await stage({
     drafted: true,
+    shipped: { ".prompts/notices.md": await Bun.file(SHIPPED_GUIDANCE + "/.prompts/notices.md").text() },
     config: CONFIG,
     tools: { world_query: { tier: "read", lane: "engine", description: "Fixture: reads the world.", run: async () => (await held.opened, said("never")) } },
     answers: [{ pieces: [{ call: "world_query", args: {} }] }, REPLY],
@@ -172,7 +176,7 @@ test("a run stopped in the middle of a tool call goes on with that call answered
   expect(outcome).toMatchObject({ status: "released", resumed: { after: "stopped" } });
   const line = lastText(s.model.requests[1]?.messages ?? []);
   expect(line).toContain("It was cut off when the player stopped it.");
-  expect(line).toContain("A call that was under way when the work was cut off is answered as cut off: make it again if you still need what it was for.");
+  expect(line).toContain("A call that was under way when the work was cut off is answered as cut off. Its answer may have been lost after the work took effect. Check what the call changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.");
   held.open();
 });
 

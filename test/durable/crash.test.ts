@@ -10,14 +10,14 @@
 // control of the run. The process killed is this file run again, killed with SIGKILL while its tool
 // runs (or, for the halted turn, ended once RPH is closed). Every text is invented.
 import { expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RunScope } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
 import { asEarlierBuild, asLineBefore, modelsNamed, rewritten, rowsOf, runsUnderWay } from "./earlier";
 import { all } from "../standing/support";
-import { CHAT, type HostToolFixture, type RecordedRequest, request, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
+import { CHAT, type HostToolFixture, type RecordedRequest, request, said, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
@@ -36,7 +36,22 @@ const HANGS: HostToolFixture = {
 };
 const CALLS = { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] };
 
-type Shape = "turn" | "talk" | "job" | "halted" | "judge" | "calling";
+const UNFINISHED = "lamp_check was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.";
+
+/** Both writes reach disk. The child dies before the second receipt can return. */
+function recordingLamp(dir: string): HostToolFixture {
+  return {
+    ...HANGS,
+    tier: "write",
+    run: async (args, ctx) => {
+      await appendFile(join(dir, "writes.txt"), ctx.callId + "\n");
+      if (process.env.CRASH_CHILD !== undefined && ctx.callId === "l-2") return HANGS.run(args, ctx);
+      return said(ctx.callId);
+    },
+  };
+}
+
+type Shape = "job-write" | "turn" | "talk" | "job" | "halted" | "judge" | "calling";
 
 /** No wait between tries and no try again of a refusal, so one refusal halts the turn. */
 const ONCE = "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n";
@@ -66,7 +81,13 @@ if (process.env.CRASH_CHILD !== undefined) {
     process.stdout.write("asked\n");
     return new Promise<never>(() => undefined);
   };
-  const s = shape === "judge" ? undefined : await stageAt(process.env.CRASH_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [shape === "halted" ? REFUSED : shape === "calling" ? asking : CALLS], ...(shape === "halted" ? { config: ONCE } : {}) });
+  const s = shape === "judge" ? undefined : await stageAt(process.env.CRASH_CHILD, {
+    durable: true,
+    files: { ".agents/keeper.md": KEEPER },
+    tools: { lamp_check: shape === "job-write" ? recordingLamp(process.env.CRASH_CHILD) : HANGS },
+    answers: shape === "job-write" ? [CALLS, { pieces: [{ call: "lamp_check", args: {}, id: "l-2" }] }] : [shape === "halted" ? REFUSED : shape === "calling" ? asking : CALLS],
+    ...(shape === "halted" ? { config: ONCE } : {}),
+  });
   if (s === undefined) {
     // The judge's child waits to be killed.
   } else if (shape === "halted") {
@@ -127,7 +148,7 @@ if (process.env.CRASH_CHILD !== undefined) {
       expect(await settles(turn)).toBe(true);
       expect((await turn).outcome.status).toBe("released");
       const [asked] = s.model.requests;
-      expect(asked!.messages.filter((message) => message.role === "toolResult").map((message) => textOf(message))).toEqual(["lamp_check was stopped before it finished. It may have done its work, or not."]);
+      expect(asked!.messages.filter((message) => message.role === "toolResult").map((message) => textOf(message))).toEqual([UNFINISHED]);
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
     } finally {
       expect(await settles(s.close())).toBe(true);
@@ -171,6 +192,31 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.harness.talk!(THREAD, "keeper", "Fixture: and now?", sink))).toBe(true);
     expect(sink.text).toBe("Lit since dusk.");
     expect(await settles(s.close())).toBe(true);
+  });
+
+  test("a job resumes automatically with its first receipt and one warning for the lost receipt, without repeating either write", async () => {
+    const dir = await crashed("job-write");
+    const s = await stageAt(dir, {
+      durable: true,
+      files: { ".agents/keeper.md": KEEPER },
+      tools: { lamp_check: recordingLamp(dir) },
+      answers: [{ pieces: [{ text: "Lit since dusk." }] }],
+    });
+    try {
+      await s.harness.jobs.list({ user: USER });
+      expect(await settles(s.trace.seen((record) => record.event.kind === "job" && record.event.job.state === "done"))).toBe(true);
+      expect(s.trace.of("resumed").map(({ event }) => event)).toEqual([expect.objectContaining({ run: "job", after: "restart" })]);
+      expect(s.model.requests).toHaveLength(1);
+      const next = s.model.requests[0]!;
+      expect(next.messages.flatMap((m) => m.role === "toolResult" ? [[m.toolCallId, m.isError, textOf(m)]] : [])).toEqual([
+        ["l-1", false, "l-1"],
+        ["l-2", true, UNFINISHED],
+      ]);
+      expect(all(next).split(UNFINISHED)).toHaveLength(2);
+      expect(await readFile(join(dir, "writes.txt"), "utf8")).toBe("l-1\nl-2\n");
+    } finally {
+      expect(await settles(s.close())).toBe(true);
+    }
   });
 
   test("a job's run cut off in a tool call by a crash is not ended by its database's open, with jobs left to go on by the owner's word; the harness keeps the job interrupted and closes", async () => {

@@ -136,7 +136,7 @@ if (process.env.POINTS_CHILD !== undefined) {
         await s.trace.seen(of("warden", "agent_ended"));
         expect(all(s.model.requests[0]!)).toContain("Fixture words: is the gate shut?");
         if (point === "tool") {
-          expect(resultOf(s.model.requests[0]!, "l-1")).toContain("was stopped before it finished");
+          expect(resultOf(s.model.requests[0]!, "l-1")).toBe("lamp_check was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.");
           expect(ran(dir)).toBe(1);
         }
         expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);

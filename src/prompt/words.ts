@@ -5,6 +5,7 @@
 // have is left out, but for an entry the lead let go: without `entry_line` it is given whole.
 import type { LoreEntry } from "../contract";
 import type { Guidance } from "../files/api";
+import { listOnce } from "../files/template";
 import type { Words } from "../tools/kit";
 import { type PullSizes, tokensOf } from "../tools/pull";
 import type { Item } from "./names";
@@ -93,7 +94,7 @@ export function laid(items: readonly Item[], words: Words): string {
           id: entry.id,
           title: entry.title,
           source: entry.source,
-          ...(knowing?.by === "characters" ? { known_by: knowing.names } : {}),
+          ...(knowing?.by === "characters" ? { known_by: listOnce(knowing.names) } : {}),
           ...(knowing?.by === "gate" ? { gate: { name: knowing.gate, ...(knowing.open ? { open: true } : {}) } } : {}),
         };
         // An entry the lead let go is its line, with its size, the call that reads it whole and the lead's note on it; a file with no such line gives it whole.

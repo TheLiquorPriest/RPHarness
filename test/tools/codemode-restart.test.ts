@@ -182,15 +182,17 @@ if (process.env.SCRIPT_CHILD !== undefined) {
     const counted: string[] = [];
     let s = await killed("safe", counted);
     await s.harness.jobs.list({ user: USER });
-    expect(await ended(s)).toMatchObject({ state: "done", answer: expect.stringContaining("Done for Mira. Done for Ode.") });
+    expect(await ended(s)).toEqual({ state: "done", answer: "The script finished after N seconds.\nOutput:\nDone for Mira. Done for Ode." });
     expect(counted).toEqual(["count Ode"]);
 
     const opened: string[] = [];
     s = await killed("unsafe", opened);
     await s.harness.jobs.list({ user: USER });
-    const { answer } = await ended(s);
+    expect(await ended(s)).toEqual({
+      state: "done",
+      answer: "The script finished after N seconds.\nOutput:\nDone for Mira. rejected: ledger_open was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.",
+    });
     expect(opened).toEqual([]);
-    expect(answer).toContain("Done for Mira. rejected: ledger_open was stopped before it finished. It may have done its work, or not.");
   }, 60_000);
 
   test("a script taken up after a restart goes on under the heap and the limits it began with, though they changed in between", async () => {

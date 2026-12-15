@@ -34,6 +34,7 @@
 // Messages and entries are laid out by lines of a file; nothing here adds a word.
 import type { AgentRef, AttachMoment, AttachmentRef, ChatMessage, ContextBlock, Environment, FilesPort, HistoryRange, RunScope, Scope } from "../contract";
 import type { LinesPart } from "../files/api";
+import { listOnce } from "../files/template";
 
 /** A name an agent is given, and where it was named: its definition's `given:`, or the call that started it. */
 export interface Wanted {
@@ -312,10 +313,10 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   const loreText = async (scope: Scope, id: string): Promise<string | undefined> => {
     const [entry] = await env.lore.read(scope, [id], reader);
     if (entry === undefined) return undefined;
-    const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: entry.keys }) ?? "";
+    const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: listOnce(entry.keys) }) ?? "";
     // Who may know it, as `lore_read` marks it (§9.4: every entry "marked with who may know it").
     const { knowing } = entry;
-    const known = knowing?.by === "characters" ? lines?.line("lore_known_by", { names: knowing.names }) : knowing?.by === "gate" ? lines?.line("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined;
+    const known = knowing?.by === "characters" ? lines?.line("lore_known_by", { names: listOnce(knowing.names) }) : knowing?.by === "gate" ? lines?.line("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined;
     return joined([head, known ?? "", entry.text]);
   };
 

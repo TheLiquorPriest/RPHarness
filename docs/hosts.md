@@ -558,6 +558,198 @@ What the harness gives for them:
 - The setting `limits.chat.agentsAtOnce` counts the agents at work at once across a chat's turn, its
   jobs and its sessions' stretches ([settings.md](settings.md)).
 
+## Stock host contracts during pairing
+
+The types in `rp-harness/contract` describe the interfaces to implement together. The current
+harness and host can still use the earlier APIs above. An optional member allows those two
+builds to compile during the move. If it is missing, report that operation as unavailable.
+Never register a substitute, infer approval, or try an older write after a failed check.
+
+The matched hosts must require the following capabilities before enabling these paths.
+
+| Owner | Members required at pairing | Evidence at the boundary |
+|---|---|---|
+| Host and folder adapter | `Environment.owner`, `work`, `evidence`, `contracts`, `approvals`, `trace.record` and `trace.stream` | Current grants, authoritative revisions, durable intake, registered actions and both trace sinks |
+| Harness integration | `activity`, `work`, `evidence`, `artifacts`, `contracts`, `definitions.effectiveWorkflows` | Authenticated scope, receipts and the effective definition at selection |
+| Execution | `live.command`, `receipt`, `waitRecords`, lane presses, `answer`, `retry`, `runOn`, `approvals.decide` | Run generation, revision, holds, waits and `asking` on new runs, plus an exact target on each approval |
+| Storage and standing sessions | `sessions.incarnation`, `forgetStanding`, `notes`, `talks.head`, `heads`, `page`, `entryRange`, `windows.page`, `watches.tracePage` and `streamRange` | Indexed, versioned reads and complete release cuts for carry |
+
+Require admission, source, basis and effect metadata on the paths that use it. Old rows may
+have unknown provenance. Keep them readable under their original rights and hold any action
+that needs evidence they lack. Outside tools remain opt-in. A picker may omit both
+`ModelChoice.maxReply` (output tokens) and `maxReplySource` when the limit is unknown.
+The source distinguishes a configured override, provider metadata and the catalog.
+
+### Who can call
+
+Build `TrustedScope` in the host from the authenticated request or a verified durable
+submission. Resolve the host, user, principal, current grant, generation and path there.
+`TrustedRunScope` adds the session and `TrustedChatScope` requires a chat. A chatless
+request specifies `chat: undefined` and an authorized space. Check every repeated user,
+chat, turn, run and recipient against that context. Ignore any claimed authority in a body,
+header definition, command, callback payload or tool argument. Structural types cannot
+authenticate a caller.
+
+For a human press or an explicit Assistant mandate, bind `owner.authorize` to the current
+request. Verify the exact action, arguments, target, grant, generation, epoch and intent.
+Recheck at the effect. Return no scope on failure. Never reuse ambient authority from another
+request. The host must also authenticate resumptions and callbacks, binding the originating
+store, seat, producer, submission and attempt when constructing the adapter. Recheck current
+access before reading, publishing, delivering, or changing anything. Reject a mismatched
+scope or an unknown action. A method's presence and a handle in a page grant no rights.
+
+`OWNER_ONLY` covers the six live presses, `live.command`, both approval decisions and
+`sessions.forgetStanding` alongside existing owner calls. Keep host lifecycle operations on
+their own trusted path. The positional lane, player, retry and run-on methods retain the
+earlier argument order and now all return promises. They need the same verified request
+context. For externally retryable calls require `Control` and use
+`live.command(scope, control, variant)`. Persist the operation and compare the revision,
+epoch, attempt and applicable incarnation. Use `live.receipt` to distinguish a request from
+its effect, including affected targets and survivors. A lane release clears only its own
+hold. Stop fences admission and delivery before aborting owned work.
+
+A single durable `WaitRecord` keeps its id through progress and resolution. Decode old
+`WaitOn` and `WaitView` for older callers. Database carry and held waits have no agent.
+An absent `asking` means unknown. For `@player`, compare the open question, run, agent, call
+and revision, including when the answer is empty. Preserve a terminal unanswered question.
+An approval uses `ApprovalTarget` and `ApprovalAnswer` tied to its own tool, lane and
+generation. Replayed decisions return their original disposition. Emit `tried_again` and
+`runs_on` only on actual use.
+
+### Work, evidence and commits
+
+* `Environment.work` resolves recipients, authorizes each edge, checks the basis and records
+  events. Intersect rights, lifetime and budgets at admission and again at each use, including
+  nested calls. The host owns branch, membership, role and grant resolution. The harness
+  owns the Pi tasks, submissions, timers and checkpoints. Keep assignment, slot, piece,
+  attempt and submission distinct. A refused slot retains a receipt and has no executor.
+* `Harness.work` returns the original pieces in slot order. A join pins membership and the
+  event watermark. One selects one id, named selects a nonempty set, any takes the first
+  eligible terminal event by sequence then slot, and all includes finished slots. Reject
+  duplicates, inaccessible pieces and cycles. Detaching releases the waiter. A partial is
+  provisional at its exact revision. A transfer requires acceptance and new limits.
+  Only the admitted executor has `publishPartial`, `ask` and `settle` in the internal
+  `src/contract/executor.ts`. Child steering confers no owner controls.
+* IDs are opaque, times are UTC milliseconds, and a `Ref` identifies immutable content by
+  space, kind, id, revision, optional part and digest. Compare decimal `Sequence` values as
+  integers within one source store. Preserve numeric trace positions. `Basis` includes
+  visibility and collection versions even for an empty query. Validate before reuse.
+  Acknowledge `work.record` and producer-bound `evidence.publish` only after durable intake.
+  Deduplicate by store, sequence and event id, rejecting conflicting reuse.
+* `evidence.coverage` separates offered, admitted, request-visible, transport, response and
+  acknowledged stages for each recipient and request. Measure the actual post-transform
+  material against Pi's ContextView. Record size and unit, form, digest and span. Keep reader
+  and summary deliveries separate. Missing evidence stays unknown. `refresh` replaces stale
+  sources before the next safe request or holds the continuation. Preserve prior requests.
+* Register protected actions and recovery policy on `HostTool.admission`. The harness supplies
+  `ToolCtx.admission` from its checkpoint, including nested invocations. Persist each
+  `EffectIntent` before dispatch. Bind operation and index to actor, target, canonical
+  argument digest, basis and consent. A replay joins pending work or reads the same receipt
+  even after undo. Reject a changed digest. Reconcile uncertain delivery at the destination
+  before retry. Keep receipts and source metadata out of tool arguments and content.
+* Resolve `ContractWorkflowView.header.contracts` through `definitions.effectiveWorkflows`
+  while the older `WorkflowView` carries JSON. Resolve exact versions, roles, conditions and
+  actions against the host registry. Keep source origins and the effective digest. Reject
+  unsafe references, cycles and invalid or changed definitions. An explicit empty contract
+  requires proof that the workflow declared none.
+* `artifacts.create` requires a null expected revision. All subsequent writes compare the
+  exact head. Separate access, binding, lock and signer rights. Binding grants no access.
+  An amendment names the lock and reason, keeps history and rechecks dependants.
+  The owner's `contracts` offers resolve, check and rebind. Only trusted commit participants
+  prepare, finish and recover a fence. Hold the pinned revisions, grants, bindings and ACLs
+  through commit on both sides, including direct, delegated and automatic release before
+  the first visible byte. Recover by durable decision. A timeout leaves the fence unresolved.
+
+### Reading, carrying and stopping
+
+Use `talks.head` for the requested thread even when no run is active. Only `view.run`
+identifies a current run. For chatless `heads`, pass `where.chat` as null with the explicit
+chatless scope. A trace target always names the run and generation. Bind each cursor to
+its reader, scope, query, epoch and cut. Bound bytes, items and visited chunks. Advance
+`through` to the scanned position even if filtering hid every item. Return the retained
+bounds, committed high, gaps and continuation. Report indexing, expired, denied and unknown
+reads distinctly. Cancel superseded reads. Never widen an unavailable target or reconstruct
+a page by reading the whole history.
+
+`ReadRange` distinguishes text from the existing file `Range`. Offsets are half-open UTF-16
+positions at one field revision. `StreamPiece` tracks independent text and thinking offsets
+within a run, agent, numeric call and attempt. Keep gaps explicit. Stream ranges require that
+same identity. `StockTraceRecord` carries the extended event union alongside the older
+`TraceRecord` API. When both sinks are ready, use one delivery path per record. Preserve
+legacy reads and watches. `WorkChange` names the change kinds used by work subscriptions.
+
+For carry require the matching complete `TurnReleasePoint.cut`, with its recorded Pi entry
+positions, session incarnations, inbox revisions, windows, parts and completion. Reject a
+prepared or unresolved cut. Never substitute a later window or fall back to the legacy
+unmarked snapshot. Scope notes by reader, session, source digest and visible ancestry.
+Resolve `names.played` with canonical `playedBy` and `membershipRev` before personal aliases.
+Recheck membership on each delivery. Keep prior private history with its original reader.
+Freeze selected job member ids at admission. For each list in `FactValue.rowGroups`, match
+by source row index and emit each selected row once in source order. A `dropStaged` result
+may be void or one `FlippedChange` per affected outcome. Report each once.
+
+`sessions.forgetStanding` distinguishes a standing key from the existing root forget.
+Authenticate the owner, check the expected incarnation under the alias lock and refuse an
+active or dependent session. Persist the cutoff and recover exact Pi deletion before a new
+incarnation can be listed. Leave other sessions and the shared seat intact.
+
+For shutdown the storage owner maintains counters across all seats of each authenticated
+host and user in `durable/seat.ts` and `durable/work.ts`. Harness integration exposes
+`activity(HostUserScope)` as a synchronous constant-time snapshot. Validate the bound
+principal, grant and generation locally. Count admitted work until checkpointed, pending
+writes through durable completion and unresolved operations. Dormant checkpointed tasks
+alone do not count. Missing counters, an unverifiable scope, stale ownership, incomplete
+recovery or a closed observer preclude an idle result. Return unknown when the counts
+cannot be trusted. The host holds its admission barrier through the final check and stop
+decision. Require idle with three zeros together with no accepted requests, active turns,
+jobs, live runs or unresolved host effects. An absent method, exception, busy or unknown
+blocks idle shutdown. The snapshot neither starts work nor exposes Pi internals.
+
+For outside tools keep `web_search` on `web`. `web_fetch` needs a host-approved
+`webFetch` transport and the exact `http-tool` switch. `bash` needs a `command-tool`
+switch and a restricted Pi `Shell` and root supplied by `bash.restricted` for Pi's
+`createBashTool`. Recheck origin, isolation, rights, lane, byte and time limits and
+cancellation at each direct or nested call. Disable unavailable tools. Never fall back to
+an unrestricted network client or local shell.
+
+### Fixtures and authored keys
+
+* The public contract owner checks `test/contract/{required,owner-calls,helpers}.test.ts`
+  and `test/hosts/folder.test.ts` with `test/hosts/folder-kit.ts`. The optional member list
+  in the owner test expires at pairing. In `src/testing/kit/store.ts`, `traceCases` exercises
+  the extra events and stream offsets when either sink is supplied and requires both.
+  A legacy host with neither sink proves only the older contract.
+* The execution owner extends `src/testing/kit/{approvals,waits,say,standing}.ts`,
+  `test/harness/live-controls.test.ts` and `test/standing/{speech,helpers-async}.test.ts`
+  for exact calls, revoked rights, restarts, duplicate answers and scoped Stop.
+  The storage owner covers cuts, cursors, waits, deletion and the idle fence in
+  `test/durable/{talk,watches,waits-restart,window-past,forget,close-late}.test.ts`.
+* The artifact owner extends `src/testing/kit/windows.ts`, `test/files/workflows.test.ts`,
+  `test/tools/workflow.test.ts`, `test/windows/windows.test.ts` and
+  `test/reply/{draft,message,tags,release}.test.ts` for stale revisions and first-byte checks.
+  At pairing, the application owner exercises both `test/turn/kit.test.ts` and
+  `test/tree/kit.test.ts` plus `test/turn/{live-runs,talk-work,waits-restart,interrupted-effects,shipped-play}.test.ts`
+  with authenticated callbacks and independent read and write scopes.
+
+The Principal owns the file text. The inputs below name the keys in `guidance/.prompts`
+needed by the corresponding handling paths.
+
+| File | Keys and inputs |
+|---|---|
+| `tool-notices.md` | `player_shown` for a nonwaiting call, `player_answered` with `text` and `go_on` for an empty answer, `player_unanswered` for termination before a decision. For an unknown draft part, `no_part` takes `part` and any `parts` with `part_count`. |
+| `delegation.md` | `drop_flipped` takes the drop fields and `text` once per flip. |
+| `notices.md` | `tried_again` takes the failure `kind` and `harness` for a harness failure. `guidance_changed` takes `changed`, `off`, their `changed_count` and `off_count` and applicable `skills`. |
+| `workflow.md` and `window.md` | `loaded`, `already`, `no_phase` take `phases` and `phase_count`. `nothing_named`, `none_chosen`, `not_found` take `names` and `workflow_count`. `phase` takes `skills` and `before` when applicable. `members_changed` takes `window` and the provided `added` and `removed` groups. |
+| `work-answers.md` | Use the exact `PieceState` and `Join.state` keys for state changes, `partial` for provisional results and `interrupted` with the interrupt reason, ready and pending pieces and watermark. Supply only authorized handles, revision, receipt and continuation. |
+| `artifact-answers.md` and `contract-answers.md` | Use receipt state keys for writes and `conflict` for a failed comparison. Checks use `satisfied`, `missing`, `invalid`, `forbidden`, `unlocked`, `approval_needed`, `stale`, `changed_definition` or `unresolved` with the action, visible revisions, missing fields and authorized repair details. |
+
+The corresponding `guidance/.tools` files are
+`work_{list,read,result,wait,detach,watch,steer,answer,cancel,transfer,retry,resume}.md`
+(including unsubscribe in watch),
+`artifact_{list,read,history,diff,create,revise,lock,amend,sign,share,bind}.md` and
+`contract_{check,rebind}.md`. Keep the enabled actions, limits, refusal and replay fields
+consistent across discovery, direct execution and nested calls.
+
 ## Checking a host: the kit
 
 `rp-harness/testing/kit` checks each port against what the contract asks, area by area (`files`,

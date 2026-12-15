@@ -2498,7 +2498,10 @@ export class Standing implements StandingApi {
         stretch.left = true;
         return { kind: "off", why: "stopped" };
       }
-      const plays = await this.#plays(asked, session);
+      // A job without a turn is placed on the latest turn for history.
+      // Resolve its own player at the job's current scope, even on rejoin.
+      const cast = job !== undefined && ranAt.turn === undefined ? scopeOf(chat.user, chat.chat, ranAt.session) : asked;
+      const plays = await this.#plays(cast, session);
       if (splitKey(session.key).plays !== undefined && this.#d.names?.played && !plays) throw new Error("no-session");
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
       if (purposed?.purpose !== undefined) stretch.purpose = purposed.purpose;

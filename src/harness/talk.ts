@@ -302,7 +302,7 @@ export class Talks {
       if (!record || this.#closing) return;
       await seat.harness.commit(async tx => {
         if (seat.readOnly || !index.writer.writable(bound, seat)) throw new Error("talk-authority");
-        await beginTalk(tx, bound, this.#view(scope, record), index.writer.limits(bound));
+        await beginTalk(tx, bound, this.#view(scope, record), index.writer.limits(bound), undefined, record.agents);
       }, seat.own);
     } finally { held.release(); }
   }
@@ -366,7 +366,10 @@ export class Talks {
         const bound = writer.scope(scope);
         const record = await this.#record(scope);
         if (!record || seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-        await seat.harness.commit(tx => beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound)), context);
+        await seat.harness.commit(async tx => {
+          if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
+          await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), undefined, record.agents);
+        }, context);
         finishIndex = new TalkIndex(seat, bound, conversation, agent, writer, talkEntries).follow();
       }
       thread.stored = () => seat.queued(conversation, context, true);
@@ -413,7 +416,10 @@ export class Talks {
     if (writer && record) {
       const bound = writer.scope(scope, id);
       if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-      await seat.harness.commit(tx => beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), id), seat.own);
+      await seat.harness.commit(async tx => {
+        if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
+        await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), id, record.agents, agent);
+      }, seat.own);
     }
     const kept = record?.rules as unknown as RuleMemory | undefined;
     const memory: RuleMemory = kept !== undefined ? { ...kept, turns: kept.turns + 1 } : { turns: 1, fired: {}, held: [] };

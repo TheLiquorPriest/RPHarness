@@ -65,7 +65,12 @@ export async function get<T>(seat: Seat, id: string): Promise<T | undefined> {
 
 export interface Slot { pos: string; id: string }
 interface Node { leaf: boolean; slots: Slot[] }
-export interface Cut { lastAnswer?: string; active?: boolean; incomplete?: Unavailable }
+export interface Cut {
+  answers?: (number | null)[];
+  active?: number;
+  run?: string;
+  incomplete?: Unavailable;
+}
 interface Root { cut?: Cut; id: string; first: string; last: string; incarnation: string }
 
 // Structural fanout, independent of the caller's effective read limits.
@@ -95,6 +100,9 @@ export async function updateTree(tx: Tx, name: string, changes: Map<string, stri
         if (value === null) rows.delete(pos);
         else rows.set(pos, value);
       }
+      if (id && rows.size === node.slots.length && node.slots.every(slot => rows.get(slot.pos) === slot.id)) {
+        return [{ pos: node.slots.at(-1)!.pos, id }];
+      }
       return save(true, [...rows.keys()].sort().map(pos => ({ pos, id: rows.get(pos)! })));
     }
     const children: Slot[] = [];
@@ -106,6 +114,9 @@ export async function updateTree(tx: Tx, name: string, changes: Map<string, stri
       else children.push(...await merge(slot.id, edits.slice(start, end)));
       start = end;
     }
+    if (id && children.length === node.slots.length && children.every((child, i) => child.id === node.slots[i]!.id)) {
+      return [{ pos: children.at(-1)!.pos, id }];
+    }
     return save(false, children);
   };
   let level = await merge(old?.id, [...changes.keys()].sort().map(pos => [pos, changes.get(pos)!]));
@@ -115,6 +126,7 @@ export async function updateTree(tx: Tx, name: string, changes: Map<string, stri
   }
   while (level.length > 1) level = await save(false, level);
   const root = level[0]!;
+  if (old?.id === root.id && JSON.stringify(old.cut) === JSON.stringify(cut)) return;
   let node = (await current<Node>(tx, root.id))!;
   while (!node.leaf) node = (await current<Node>(tx, node.slots[0]!.id))!;
   await put(tx, name, { cut, id: root.id, first: node.slots[0]!.pos, last: root.pos, incarnation: old?.incarnation ?? crypto.randomUUID() });
@@ -253,6 +265,7 @@ export class Read {
   page<T, P extends string | number = string>(name: string, request: PageRequest<P>, options: {
     numeric?: boolean; generation?: string; run?: string; reverse?: boolean;
     invalid?: Unavailable;
+    empty?(seat: Seat): Promise<Unavailable>;
     select?(row: T, pos: string, cut?: Cut): T | undefined;
   } = {}): Promise<Page<T, P>> {
     const { scope, host } = this;
@@ -278,7 +291,7 @@ export class Read {
       const saved = cursor === undefined ? undefined : unpack<{ root: Root; pos: string }>(host, query, cursor);
       if (cursor !== undefined && (!saved || saved.root.incarnation !== latest?.incarnation)) return fail("stale");
       const root = saved?.root ?? latest;
-      if (!root) return fail("unknown");
+      if (!root) return fail(options.empty ? await options.empty(seat) : "unknown");
       if (root.cut?.incomplete) return fail(root.cut.incomplete);
       const convert = (pos: string) => (options.numeric ? Number(pos) : pos) as P;
       const bound = (value?: P) => typeof value === "number" ? position(value) : value;

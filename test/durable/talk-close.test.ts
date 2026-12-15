@@ -46,7 +46,7 @@ test("a talk's run mid-call when the host stops RPH is left parked, its message 
 });
 
 test("two Stops after reopening end a parked talk once and leave a durable terminal after the prior sequence", async () => {
-  const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ hold: gate() }] }] }));
+  const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ hold: gate() }] }, { pieces: [{ text: "Fixture reply" }] }] }));
   const talk = s.harness.talk!(THREAD, "keeper", "Fixture lantern", new WatchedSink());
   await s.trace.seen(r => r.event.kind === "call_started");
   const run = s.trace.of("run_started")[0]!.run;
@@ -65,5 +65,12 @@ test("two Stops after reopening end a parked talk once and leave a durable termi
   expect(records.filter(r => r.event.kind === "run_ended")).toEqual(ends);
   expect(records.every((record, i) => !i || record.seq > records[i - 1]!.seq)).toBe(true);
   expect(await s.harness.talks!.stop(THREAD)).toBe(false);
+  expect(s.trace.of("run_ended").filter(r => r.run === run)).toHaveLength(1);
+  const retry = new WatchedSink();
+  await s.harness.talk!(THREAD, "keeper", "Fixture retry", retry);
+  expect(retry.text).toBe("Fixture reply");
+  const terminal = s.trace.of("run_ended").filter(r => r.run !== run);
+  expect(terminal).toHaveLength(1);
+  expect(terminal[0]?.event).toMatchObject({ outcome: { status: "released", released: true } });
   expect(s.trace.of("run_ended").filter(r => r.run === run)).toHaveLength(1);
 });

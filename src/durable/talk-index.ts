@@ -4,7 +4,7 @@
 import { InboxDoc, type ConversationId, type EntryId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import type { LiveCommand, RunHead, RunScope, TalkEntry, TalkEntrySummary, TalkHead, TalksApi, TalkView, TrustedRunScope, TrustedScope } from "../contract";
-import { aliasField, current, digest, get, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, source, updateTree, writeField } from "./read-index";
+import { aliasField, capacity, charge, type Cut, identifier, trusted, current, digest, get, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, source, updateTree, writeField } from "./read-index";
 import type { Seat } from "./seat";
 import { stampOf } from "./spent";
 import { CUT_RESULTS, PASSED, QUEUED, VIEW, resultOf } from "./view";
@@ -16,48 +16,83 @@ function catalog(scope: TrustedScope) {
   return key("heads", source(scope));
 }
 
+interface Member {
+  agent: string;
+  conversation?: ConversationId;
+  state: "ready" | "indexing" | "unknown" | "overloaded";
+  answered?: number;
+}
+
 interface ThreadState {
   head: TalkHead;
   seq: number;
   latest?: { run: string; generation: string };
-  lastAnswer?: string;
+  activeAgent?: string;
+  ended?: string;
+  members: Member[];
 }
 
 export async function indexHead(tx: Tx, scope: TrustedScope, head: TalkHead): Promise<void> {
   const id = key(catalog(scope), head.view.session, head.rev);
+  const old = await current<TalkHead>(tx, id);
+  if (old) {
+    if (digest(old) !== digest(head)) throw new Error("talk-revision");
+    return;
+  }
   await put(tx, id, head);
   const pos = position(head.view.opened) + ":" + head.view.session;
   await updateTree(tx, catalog(scope), new Map([[pos, id]]));
 }
 
-async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState) {
-  state.head.activitySeq = `${BigInt(++state.seq)}`;
-  state.head.rev = crypto.randomUUID();
-  await put(tx, thread(scope), state);
-  await indexHead(tx, scope, state.head);
+async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState, edits = new Map<string, string | null>()) {
+  const name = thread(scope);
+  const old = await current<ThreadState>(tx, name);
+  const { head, members } = state;
+  head.indexState = members.some(m => m.state === "overloaded") ? "unavailable"
+    : members.some(m => m.state === "unknown") ? "unknown"
+    : members.some(m => m.state !== "ready") ? "indexing" : "ready";
+  const cut = cutOf(state);
+  if (edits.size || !old || digest(cutOf(old)) !== digest(cut)) {
+    await updateTree(tx, key(name, "entries"), edits, cut);
+    head.workRev = digest([head.workRev, cut, [...edits]]);
+  }
+  if (old && digest(old) === digest(state)) return;
+  if (!old || digest(old.head) !== digest(head)) {
+    head.activitySeq = `${BigInt(++state.seq)}`;
+    head.rev = digest(head);
+    await indexHead(tx, scope, head);
+  }
+  await put(tx, name, state);
 }
 
-// Called by the admitting writer before the corresponding run starts. A delayed
-// publication from a different execution must never replace a newer pointer.
-export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, limits: ReadLimits, run?: string) {
-  if (scope.session !== view.session || scope.chat !== view.chat) throw new Error("talk-scope");
-  const { first, ...summary } = view;
+// The record owns the order of conversations. An unvisited member prevents
+// an incomplete catch-up from advertising a ready thread.
+export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, limits: ReadLimits, run?: string,
+  agents: readonly string[] = [view.agent], active = view.agent) {
+  if (!trusted(scope) || !identifier(scope.session) || scope.session !== view.session || scope.chat !== view.chat) throw new Error("talk-scope");
+  const max = capacity(limits);
+  if (charge([view, agents], max) < 0) throw new RangeError("talk-budget");
+  const { first, run: _live, ...summary } = view;
   const name = thread(scope);
   const rev = digest(first);
   const detail = { space: scope.path.space, kind: "talk", id: "first", rev, digest: rev };
   const state: ThreadState = await current<ThreadState>(tx, name) ?? {
-    seq: 0,
+    seq: 0, members: [],
     head: { view: summary, first: { preview: preview(first, limits.preview), size: first.length, detail },
       generation: scope.generation, activitySeq: "0", rev, workRev: rev, indexState: "preparing" },
-  } satisfies ThreadState;
+  };
   if (!state.seq) await writeField(tx, key(name, detail.id, rev, "text"), first, limits.chunk);
-  state.head.view = summary;
-  if (run) {
+  if (!state.members || !agents.includes(active) || state.members.some((m, i) => agents[i] !== m.agent) ||
+      !agents.every(identifier) || new Set(agents).size !== agents.length) throw new Error("talk-members");
+  for (const agent of agents.slice(state.members.length)) state.members.push({ agent, state: "indexing" });
+  state.head.view = { ...summary, ...(state.head.view.run ? { run: state.head.view.run } : {}) };
+  if (run && (state.latest?.run !== run || state.latest.generation !== scope.generation)) {
     if (state.head.latestRun !== run) state.head.previousRun = state.head.latestRun;
     state.latest = { run, generation: scope.generation };
+    state.activeAgent = active;
     state.head.latestRun = run;
     state.head.generation = scope.generation;
-    state.head.indexState = "preparing";
+    delete state.head.view.run;
     delete state.head.stoppable;
   }
   await save(tx, scope, state);
@@ -66,7 +101,7 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
 // A comparison for the private command writer while it holds its admission
 // fence. Only the host can prove the owner intent and the live lease.
 export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Extract<LiveCommand, { kind: "stopTalk" }>): Promise<boolean> {
-  if (scope.session !== target.session || !target.run || !target.generation || !target.rev) return false;
+  if (!trusted(scope) || scope.session !== target.session || !target.run || !target.generation || !target.rev) return false;
   const state = await current<ThreadState>(tx, thread(scope));
   const head = state?.head;
   return head?.rev === target.rev && head.view.session === target.session && head.view.chat === scope.chat &&
@@ -78,26 +113,29 @@ export async function noteRun(tx: Tx, scope: TrustedRunScope, run: RunHead) {
   const state = await current<ThreadState>(tx, thread(scope));
   if (!state || state.latest?.run !== run.run || state.latest.generation !== run.generation) return;
   const { head } = state;
-  // Repeated traffic does not itself change a talk's Stop revision.
-  if (head.indexState !== "preparing" && head.stoppable &&
-      ((run.state === "active" && head.view.run === run.run) || (run.state === "parked" && !head.view.run))) return;
+  if (run.state === "unknown" || run.state === "preparing") return;
+  if (state.ended === run.run || (head.stoppable &&
+      ((run.state === "active" && head.view.run === run.run) || (run.state === "parked" && !head.view.run)))) return;
   if (run.state === "active" || run.state === "parked") {
     head.stoppable = state.latest;
     if (run.state === "active") head.view.run = run.run;
     else delete head.view.run;
   } else if (run.state === "ended") {
+    state.ended = run.run;
     delete head.stoppable;
     delete head.view.run;
   }
-  if (head.indexState === "preparing") head.indexState = "ready";
-  await updateTree(tx, key(thread(scope), "entries"), new Map(), cutOf(state));
   await save(tx, scope, state);
 }
 
-function cutOf(state: ThreadState) {
+function cutOf(state: ThreadState): Cut {
   const { indexState, stoppable } = state.head;
-  return { lastAnswer: state.lastAnswer, active: !!stoppable,
-    ...(indexState === "unknown" || indexState === "indexing" ? { incomplete: indexState } : {}) };
+  return {
+    answers: state.members.map(member => member.answered ?? null),
+    ...(stoppable ? { active: state.members.findIndex(m => m.agent === state.activeAgent), run: stoppable.run } : {}),
+    ...(indexState === "ready" ? {} : { incomplete: indexState === "unavailable" ? "overloaded"
+      : indexState === "unknown" ? "unknown" : "indexing" }),
+  };
 }
 
 export interface TalkWriter {
@@ -110,7 +148,7 @@ export interface TalkWriter {
 
 type Project = (entries: readonly EntryRecord[], agent: string, named: boolean, going: boolean) => TalkEntry[];
 interface Row { pos: string; summary: TalkEntrySummary }
-interface Tail { after?: number; legacy?: boolean; queued: number; offset: number }
+interface Tail { after?: number; part?: number; legacy?: boolean; queued: number; offset: number }
 
 export class TalkIndex {
   constructor(readonly seat: Seat, readonly scope: TrustedRunScope, readonly conversation: ConversationId,
@@ -123,7 +161,9 @@ export class TalkIndex {
     const name = thread(scope);
     const origin = key(name, conversation);
     const limits = writer.limits(scope);
-    if (!Number.isSafeInteger(limits.scan) || limits.scan < 1 || !Number.isSafeInteger(limits.preview) || limits.preview < 0) throw new RangeError("talk-limits");
+    const max = capacity(limits);
+    let remaining = max;
+    let visited = 0;
     const check = () => {
       signal?.throwIfAborted();
       if (!writer.writable(scope, seat) || seat.readOnly) throw new Error("talk-authority");
@@ -132,36 +172,43 @@ export class TalkIndex {
     return seat.harness.commit(async tx => {
       check();
       const state = await current<ThreadState>(tx, name);
-      if (!state) throw new Error("talk-head");
+      if (!state || !trusted(scope)) throw new Error("talk-head");
+      const ordinal = state.members.findIndex(member => member.agent === agent);
+      const member = state.members[ordinal];
+      if (!member || (member.conversation !== undefined && member.conversation !== conversation) ||
+          state.members.some(m => m !== member && m.conversation === conversation)) throw new Error("talk-member");
+      member.conversation = conversation;
       const tailId = key(origin, "tail");
       const tail: Tail = await current<Tail>(tx, tailId) ?? { queued: 0, offset: 0 };
+      const prior = digest(tail);
       if (this.#dirtyInbox) {
         tail.offset = 0;
         this.#dirtyInbox = false;
       }
-      const page = await tx.scanEntries({
-        conversationId: conversation, order: "ascending",
-        ...(tail.after !== undefined ? { minEntryId: (tail.after + 1) as EntryId } : {}),
-      }, limits.scan);
+      let pending = false;
+      let overloaded = false;
       const edits = new Map<string, string | null>();
       const store = async (row: Row, fields: Record<string, string>) => {
+        check();
         const { summary, pos } = row;
         const rev = summary.revision;
         for (const [field, value] of Object.entries(fields)) {
-          await writeField(tx, key(name, summary.id, rev, field), value, limits.chunk);
+          await writeField(tx, key(name, summary.id, rev, field), value, limits.chunk, 0, true, signal);
         }
         const id = key(name, summary.id, rev);
         await put(tx, id, summary);
         await put(tx, key(origin, summary.id), row);
         edits.set(pos, id);
       };
-      const add = async (entry: TalkEntry, pos: string, assistant?: number, queued = false, run?: string) => {
-        const rev = digest([origin, entry]);
+      const add = async (entry: TalkEntry, pos: string, assistant?: number, queued = false, run?: string, interrupted = false) => {
+        check();
+        const rev = digest([origin, entry, run, interrupted]);
         const detail = { space: scope.path.space, kind: "talk", id: entry.id, rev, digest: rev };
         const line = entry.kind === "tool" ? JSON.stringify(entry.arguments) : entry.text;
         const base = {
           id: entry.id, at: entry.at, run, revision: rev, detail, excerpt: preview(line, limits.preview),
-          truncated: { [entry.kind === "tool" ? "arguments" : "text"]: line.length },
+          truncated: { [entry.kind === "tool" ? "arguments" : "text"]: line.length,
+            ...(entry.kind === "agent" && entry.thinking !== undefined ? { thinking: entry.thinking.length } : {}) },
         };
         if (entry.kind === "tool" && assistant !== undefined) {
           const invocation = writer.invocation?.(scope, conversation, assistant, entry.call) ?? null;
@@ -171,29 +218,63 @@ export class TalkIndex {
           const old = await current<string>(tx, link);
           await put(tx, link, old !== undefined && old !== entry.id ? "" : entry.id);
           await store({ pos, summary }, { arguments: line });
-          if (!state.lastAnswer || pos > state.lastAnswer) state.lastAnswer = pos;
+          member.answered = assistant;
         } else if (entry.kind === "agent") {
-          const summary: TalkEntrySummary = { ...base, role: "agent", agent: entry.agent, state: entry.error ? "failed" : "completed", placement: "placed" };
+          const summary: TalkEntrySummary = { ...base, role: "agent", agent: entry.agent, state: interrupted ? "interrupted" : entry.error ? "failed" : "completed", placement: "placed" };
           await store({ pos, summary }, { text: entry.text, ...(entry.thinking !== undefined ? { thinking: entry.thinking } : {}) });
-          if (!state.lastAnswer || pos > state.lastAnswer) state.lastAnswer = pos;
+          member.answered = assistant;
         } else if (entry.kind === "user") {
           const summary: TalkEntrySummary = { ...base, role: "user", state: "pending",
             placement: queued ? "queued" : entry.steer ? "steer" : entry.followUp ? "followUp" : "placed" };
           await store({ pos, summary }, { text: entry.text });
         }
       };
-      for (const entry of page.items) {
+      // Pi's scan API has a row cap only. Fetch a single fork-visible row
+      // before charging it, so one outsized message cannot expand a whole page.
+      do {
         check();
+        const page = await tx.scanEntries({
+          conversationId: conversation, order: "ascending",
+          ...(tail.after !== undefined ? { minEntryId: (tail.after + 1) as EntryId } : {}),
+        }, 1);
+        const entry = page.items[0];
+        if (!entry) break;
+        pending = !!page.next;
+        const left = charge(entry, remaining, signal);
+        if (left < 0 && visited) { pending = true; break; }
+        if (left < 0) {
+          overloaded = true;
+          break;
+        }
+        visited++;
+        remaining = left;
+        const previous = tail.after;
         tail.after = entry.id;
+        const offset = tail.part ?? 0;
+        delete tail.part;
+        const exhausted = (i: number) => {
+          if (i === offset) return false;
+          if (visited < limits.scan) {
+            visited++;
+            return false;
+          }
+          tail.part = i;
+          tail.after = previous;
+          pending = true;
+          return true;
+        };
         if (entry.kind === QUEUED || entry.kind === VIEW) tail.legacy = true;
         if (entry.kind === "pi.tool-result") {
           const answer = resultOf(entry);
           const task = entry.byTaskId !== undefined ? await tx.task(entry.byTaskId) : undefined;
           const input = task?.input as { kind?: string; assistant?: number; callId?: string } | undefined;
-          if (!answer || task?.kind !== "pi.tool" || task.conversationId !== entry.conversationId || input?.kind !== "model" || input.callId !== answer.toolCallId) continue;
+          if (!answer || task?.kind !== "pi.tool" || task.conversationId !== entry.conversationId ||
+              input?.kind !== "model" || input.assistant === undefined || input.callId !== answer.toolCallId) continue;
+          check();
           const id = await current<string>(tx, key(origin, input.assistant, input.callId));
           const row = id ? await current<Row>(tx, key(origin, id)) : undefined;
-          if (!row || row.summary.role !== "tool") continue;
+          if (!row || row.summary.role !== "tool" || row.summary.tool !== answer.toolName || row.summary.result !== null) continue;
+          row.summary.invocation ??= writer.invocation?.(scope, conversation, input.assistant, input.callId) ?? null;
           const summary = row.summary;
           const cut = CUT_RESULTS.has(answer);
           const text = cut ? "" : answer.content.flatMap(p => p.type === "text" ? [p.text] : []).join("");
@@ -208,7 +289,11 @@ export class TalkIndex {
           continue;
         }
         if (entry.kind === PASSED) {
-          for (const edit of entry.edits ?? []) {
+          const editsOf = entry.edits ?? [];
+          for (let i = offset; i < editsOf.length; i++) {
+            if (exhausted(i)) break;
+            const edit = editsOf[i]!;
+            check();
             const row = await current<Row>(tx, key(origin, agent + ":" + edit.target + ".0"));
             if (row?.summary.role !== "user") continue;
             row.summary.state = "failed";
@@ -220,19 +305,35 @@ export class TalkIndex {
           continue;
         }
         if (entry.kind === QUEUED || entry.kind === VIEW) continue;
-        for (const part of this.project([entry], agent, true, true)) {
-          const pos = "0" + position(part.at) + position(entry.id) + position(Number(part.id.slice(part.id.lastIndexOf(".") + 1)));
+        const parts = this.project([entry], agent, true, true);
+        for (let i = offset; i < parts.length; i++) {
+          if (exhausted(i)) break;
+          const part = parts[i]!;
+          const pos = "0" + position(part.at) + position(ordinal) + position(entry.id) + position(Number(part.id.slice(part.id.lastIndexOf(".") + 1)));
           const message = entry.model?.[0];
-          await add(part, pos, entry.id, false, message?.role === "assistant" ? stampOf(message)?.run : undefined);
+          await add(part, pos, entry.id, false, message?.role === "assistant" ? stampOf(message)?.run : undefined,
+            message?.role === "assistant" && message.stopReason === "aborted");
         }
-      }
-      let pending = !!page.next;
-      if (!pending) {
+      } while (pending && visited < limits.scan && remaining > 0);
+      check();
+      if (!pending && !overloaded) {
         const inbox = await tx.doc(InboxDoc, conversation);
+        if (tail.offset >= tail.queued && tail.queued !== inbox.items.length) tail.offset = 0;
         const end = Math.max(tail.queued, inbox.items.length);
-        const stop = Math.min(end, tail.offset + limits.scan);
-        for (let i = tail.offset; i < stop; i++) {
+        let stop = tail.offset;
+        while (stop < end && visited < limits.scan && remaining > 0) {
+          check();
+          const i = stop;
           const item = inbox.items[i];
+          const left = charge(item, remaining, signal);
+          if (left < 0 && visited) break;
+          if (left < 0) {
+            overloaded = true;
+            break;
+          }
+          visited++;
+          stop++;
+          remaining = left;
           const slot = key(origin, "inbox", i);
           const old = await current<number | null>(tx, slot);
           const next = !item || item.mode === "write" || item.entry?.kind === "rph.said" ? null : item.id;
@@ -251,14 +352,16 @@ export class TalkIndex {
         tail.offset = stop;
         pending = stop < end;
       }
-      await put(tx, tailId, tail);
-      state.head.indexState = tail.legacy ? "unknown" : pending ? "indexing" : "ready";
-      await updateTree(tx, key(name, "entries"), edits, cutOf(state));
-      if (edits.size) state.head.workRev = crypto.randomUUID();
-      await save(tx, scope, state);
+      if (digest(tail) !== prior) await put(tx, tailId, tail);
+      member.state = overloaded ? "overloaded" : tail.legacy ? "unknown" : pending ? "indexing" : "ready";
+      await save(tx, scope, state, edits);
       check();
-      return pending;
-    }, seat.own);
+      return pending && !overloaded;
+    }, seat.own).catch(error => {
+      // Pi rolled back the durable tail, so retry the inbox from its first slot.
+      this.#dirtyInbox = true;
+      throw error;
+    });
   }
 
   // No Session calls inside the observer. Fold bursts into one sweep and yield
@@ -312,6 +415,7 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
   return {
     head(scope, budget = {}) {
       return new Read(host, scope, budget).run<TalkHead | { unavailable: import("../contract").Unavailable }>("summary", unavailable => ({ unavailable }), async seat => {
+        if (!identifier(scope.session)) return { unavailable: "forbidden" };
         const state = await get<ThreadState>(seat, thread(scope));
         return state ? present(scope, state.head) : { unavailable: "unknown" };
       });
@@ -325,13 +429,27 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
     },
     page(scope, request) {
       return new Read(host, scope, request).page<TalkEntrySummary>(key(thread(scope), "entries"), request, {
+        invalid: !identifier(scope.session) ? "forbidden" : undefined,
+        empty: async seat => {
+          const state = await get<ThreadState>(seat, thread(scope));
+          return state ? cutOf(state).incomplete ?? "unknown" : "unknown";
+        },
         select(row, pos, cut) {
           if (request.agent !== undefined && (row.role === "user" || row.agent.id !== request.agent)) return;
           const copy = plain(row);
           if (request.fields === "none") delete copy.excerpt;
+          if (copy.role === "tool" && copy.state === "pending" && (!copy.run || copy.run !== cut?.run)) {
+            // The run can be known to have ended without evidence of how
+            // this invocation settled. Only a linked result proves its outcome.
+            copy.state = "unknown";
+          }
           if (copy.role === "user" && copy.placement !== "tooLarge" && copy.placement !== "queued") {
-            if (cut?.lastAnswer && pos < cut.lastAnswer) copy.state = "completed";
-            else if (!cut?.active) {
+            const ordinal = Number(pos.slice(17, 33));
+            const entry = Number(pos.slice(33, 49));
+            const answered = cut?.answers?.[ordinal];
+            if (answered === undefined) copy.state = copy.placement = "unknown";
+            else if (answered !== null && entry < answered) copy.state = "completed";
+            else if (cut?.active !== ordinal) {
               copy.placement = "unanswered";
               copy.state = "interrupted";
             }
@@ -341,7 +459,9 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
       });
     },
     entryRange(scope, id, field, revision, from, to, budget = {}) {
-      return new Read(host, scope, budget).range(key(thread(scope), id, revision, field), field, revision, from, to);
+      return new Read(host, scope, budget).range(key(thread(scope), id, revision, field), field, revision, from, to,
+        ![scope.session, id, revision].every(identifier) || !["text", "thinking", "arguments", "answer"].includes(field)
+          ? { invalid: "forbidden" } : {});
     },
   } satisfies Required<Pick<TalksApi, "head" | "heads" | "page" | "entryRange">>;
 }

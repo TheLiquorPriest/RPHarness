@@ -223,6 +223,12 @@ if (process.env.WAITS_CHILD !== undefined) {
     try {
       await told(s, "gm");
       await wentOn(s);
+      expect(asked.gm).toHaveLength(1);
+      expect(s.trace.of("stretch_began").filter(r => r.event.stretch.key === "gm")).toHaveLength(0);
+      for (const text of ["Fixture words: is the light sound?", GO_ON]) expect(all(asked.gm[0]!).split(text)).toHaveLength(2);
+      expect((await s.harness.sessions.standing(USER, CHAT)).find(view => view.key === "gm")).toMatchObject({
+        stretches: 1, waiting: { words: 0, payloads: 0 },
+      });
       expect(asked.chief.length).toBeGreaterThan(0);
       expect(resultOf(asked.chief[0]!, "s-1")).toContain(GM_DONE);
     } finally {
@@ -354,11 +360,21 @@ if (process.env.WAITS_CHILD !== undefined) {
   test("a piece that waited for a place among the chat's agents when a restart came takes the words that woke it at the next words to its session", async () => {
     const { s, asked } = await after("place", (whom) => ({ pieces: [{ text: whom === "keeper" ? KEEPER_DONE : WATCH_DONE }] }));
     try {
+      const keeper = async () => (await s.harness.sessions.standing(USER, CHAT)).find(view => view.key === "keeper");
+      expect(await keeper()).toMatchObject({ stretches: 1, waiting: { words: 1, payloads: 0 } });
+      expect(asked.keeper).toHaveLength(0);
       await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words after the restart: light the lamp.");
       await s.trace.seen(() => asked.keeper.some((r) => all(r).includes("light the lamp")));
       await s.trace.seen(of("keeper", "agent_ended"));
-      expect(asked.keeper.length).toBeGreaterThan(0);
-      expect(all(asked.keeper[0]!)).toContain("Fixture words before the restart: trim the wick.");
+      expect(asked.keeper).toHaveLength(1);
+      const input = all(asked.keeper[0]!);
+      const before = "Fixture words before the restart: trim the wick.";
+      const after = "Fixture words after the restart: light the lamp.";
+      expect(input.split(before)).toHaveLength(2);
+      expect(input.split(after)).toHaveLength(2);
+      expect(input.indexOf(before)).toBeLessThan(input.indexOf(after));
+      expect(s.trace.of("stretch_began").filter(r => r.event.stretch.key === "keeper")).toHaveLength(1);
+      expect(await keeper()).toMatchObject({ stretches: 2, waiting: { words: 0, payloads: 0 } });
     } finally {
       await s.close();
     }

@@ -230,6 +230,31 @@ function conversationKey(key: SessionKey): string {
   return `standing:${key}`;
 }
 
+/** A new stretch can reuse a conversation whose last run still has an ABOUT.
+ * Pin that identity to the placed submission until the runner records its own. */
+async function openingPin(seat: Seat, conversation: ConversationId, input: SubmissionId | undefined) {
+  if (input === undefined) return {};
+  return { opening: { input, prior: (await seat.about(conversation, seat.own))?.run ?? null } };
+}
+
+/** Only the original, still untouched opening can be cut before a runner claimed it. */
+export async function unclaimedOpening(seat: Seat, conversation: ConversationId, first: EntryId, inputs: readonly SubmissionId[], run: unknown): Promise<boolean> {
+  const handle = await seat.harness.conversation(conversation, seat.own);
+  const last = (await handle?.entries({ minEntryId: first, order: "descending" }, 1, undefined, seat.own))?.items[0];
+  if (last?.kind !== ENTRY_STRETCH || !isObject(last.data) || typeof last.data.id !== "string" || !inputs.length) return false;
+  const stretch = await seat.harness.snapshot(STRETCH, last.data.id, seat.own);
+  const took = stretch?.took;
+  if (stretch?.status !== "working" || stretch.id !== last.data.id || stretch.conversation !== conversation ||
+      stretch.from !== first - 1 || stretch.opening !== inputs.length || !isStrings(took) || took.length !== inputs.length) return false;
+  const pin = last.data.opening;
+  if (!isObject(pin) || pin.input !== inputs[0] || pin.prior !== (run ?? null)) return false;
+  const placed = await seat.placedSaidOf(conversation, inputs, seat.own);
+  const key = placed[0]?.data.to;
+  return !!key && placed[0]?.entryId === first && placed.length === inputs.length &&
+    placed.every((p, i) => p.data.to === key && p.data.id === took[i]) &&
+    await seat.find(conversationKey(key), seat.own) === conversation;
+}
+
 /** The records of a process's standing sessions, each on its chat's seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
@@ -1818,8 +1843,9 @@ class StandingRecord implements SessionRecord {
           ...(start.ran !== undefined ? { ran: start.ran } : {}),
           fired: [],
         };
+        const pin = await openingPin(seat, targetConv, liveNow?.inputs[0]);
         record.took = await seat.harness.commit(async (tx) => {
-          await tx.appendEntry(targetConv, { kind: ENTRY_STRETCH, data: plain({ id, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: [], at: record.began }) });
+          await tx.appendEntry(targetConv, { kind: ENTRY_STRETCH, data: plain({ id, ...pin, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: [], at: record.began }) });
           await tx.doc(STRETCH, id, plain(record));
           const idx = await tx.doc(INDEX, this.key, null);
           idx.stretches = [...this.#index(idx).stretches, id];
@@ -2144,10 +2170,11 @@ class StandingRecord implements SessionRecord {
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
       };
+      const pin = await openingPin(seat, targetConv, migratedLive ? undefined : liveNow?.inputs[0]);
       record.took = await seat.harness.commit(async (tx) => {
         await tx.appendEntry(targetConv, {
           kind: ENTRY_STRETCH,
-          data: plain({ id, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: record.replayed, at: record.began }),
+          data: plain({ id, ...pin, turn: start.turn, ...(start.scene !== undefined ? { scene: start.scene } : {}), ...(base !== undefined ? { base: base.id } : {}), replayed: record.replayed, at: record.began }),
         });
         await tx.doc(STRETCH, id, plain(record));
         const index = await tx.doc(INDEX, this.key, null);

@@ -1,5 +1,5 @@
 ---
-description: The words RPH's base tools answer with - chat_read, chat_search, lore_read, lore_search, gap_check, skill_load, suggest, archive_search and web_search - and how a message of the chat, a lore entry, a thing kept in another store and a search hit are laid out in their answers. A gap check names the places it searched chat, lore, and each other place by the system's own name for it, which is how its saved evidence names them too. One line per name, a name, a colon, then its text. Change the words freely. Delete a line and that answer is given with no words; on some connections the model is then shown its provider's own note that the tool gave nothing, such as "(no tool output)".
+description: The words RPH's base tools answer with - chat_read, chat_search, lore_read, lore_search, gap_check, skill_load, suggest, archive_search and web_search - and how a message of the chat, a lore entry, a thing kept in another store and a search hit are laid out in their answers. A gap check names the places it searched chat, lore, and each other place by the system's own name for it, which is how its saved evidence names them too. lore_refused gives the reason a lore read or search could not return a reliable result. The field retryable says whether the same request may succeed later. One line per name, a name, a colon, then its text. Change the words freely. Delete a line and that answer is given with no words; on some connections the model is then shown its provider's own note that the tool gave nothing, such as "(no tool output)".
 format: lines
 ---
 none_found: Nothing found.
@@ -15,6 +15,7 @@ lore_known_by: Known only to {{names}}.
 lore_gate: Known only to whoever passes its gate, {{gate}}, which {{#open}}holds{{/open}}{{^open}}does not hold{{/open}} now.
 lore_hit: [{{id}}] {{title}} ({{source}}): {{snippet}}{{#meaning}} (found by meaning){{/meaning}}
 no_entry: There is no lore entry {{id}}.
+lore_refused: No lore reading was available ({{reason}}).{{#retryable}} You can ask again against the current sources.{{/retryable}}{{^retryable}} The request or its sources exceeded the read limit. Try a narrower selection.{{/retryable}} The entry may still exist.
 lore_unread: Not read, since one read gives at most {{most}} entries: {{ids}}.
 gap_head: Looked for {{topic}}{{#terms}}, with {{.}}{{/terms}} (look {{id}}).
 gap_place: {{where}}: {{count}} found.

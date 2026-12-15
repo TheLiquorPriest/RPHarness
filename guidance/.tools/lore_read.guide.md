@@ -5,6 +5,8 @@ lore_read reads lore entries, each with its title, its source, the words that ac
 
 **ids** - The ids of the entries to read, such as e-112 or w-31.
 
+When people in a group know different parts of one entry, its id can appear more than once. Each reading names the people who can use it. Keep those readings separate, even when a reader answers a question about them.
+
 **how** - How much of each entry:
 - whole: its text in full, which is what it gives when you leave this out;
 - part: some of its lines;

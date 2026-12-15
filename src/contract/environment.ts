@@ -1,9 +1,14 @@
 // What a host gives RPH: its environment (Appendix A). RPE is one host; the folder host is another.
 //
-// The contract carries means and facts. It has no call by which a host makes an agent do a step of
-// a turn, and none by which RPH asks a host whether an agent may take one, but `approvals`: the
-// user's own word on a write to a lane set to Confirm.
+// The host verifies authority and facts. Effective workflow declarations specify requirements.
+// Outside calls (§16) need a switched-on transport or restricted Pi Durable Shell.
 
+import type { Shell } from "@earendil-works/pi-durable/env";
+import type { ContractsPort } from "./contracts";
+import type { Control, LiveCommand } from "./controls";
+import type { EvidencePort, Id, OwnerScope, TrustedRunScope } from "./evidence";
+import type { WorkPort } from "./work";
+import type { Switchable } from "./switches";
 import type { ApprovalsPort } from "./approvals";
 import type { ChatPort } from "./chat";
 import type { AgentRef, Clock, Log, RunScope, Scope } from "./common";
@@ -24,7 +29,40 @@ import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 /** Pi's telemetry context (`@earendil-works/pi-telemetry`): the host's own, given at the opening (`Environment.telemetry`). */
 export type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 
+/** Server-approved transport only. Recheck the exact switch, policy and rights for each call. */
+export interface OutsideRequest {
+  scope: TrustedRunScope;
+  agent: AgentRef;
+  op: Id;
+  signal: AbortSignal;
+  maxBytes: number;
+  timeoutMs: number;
+}
+
+export interface WebFetchPort {
+  switchable: Switchable & { kind: "http-tool" };
+  fetch(request: OutsideRequest, url: string): Promise<{ status: number; text: string; truncated: boolean }>;
+}
+
+/** A restricted Pi Shell for createBashTool. No fallback to the host machine shell. */
+export interface BashPort {
+  switchable: Switchable & { kind: "command-tool" };
+  restricted(request: OutsideRequest): Promise<{ shell: Shell; root: string } | undefined>;
+}
+
+/** Verify the current human press or explicit mandate at the server boundary.
+ * Legacy positional calls need the same authenticated request context. */
+export interface OwnerPort {
+  authorize(user: Id, action: LiveCommand["kind"] | "approval" | "forgetStanding", target: Id, control?: Control): Promise<OwnerScope | undefined>;
+}
+
 export interface Environment {
+  owner?: OwnerPort;
+  work?: WorkPort;
+  evidence?: EvidencePort;
+  contracts?: ContractsPort;
+  webFetch?: WebFetchPort;
+  bash?: BashPort;
   /** The host's name (`rpe`, `folder`), in traces and logs. */
   readonly id: string;
   /** The host's version, in traces and logs. */
@@ -138,7 +176,7 @@ export interface NamesPort {
    * for that person. A standing session of a definition that plays one is keyed by the id. Without
    * it, no call that names `plays` reaches a standing session: it starts a one-off agent.
    */
-  played?(scope: Scope, plays: string, definition?: string): Promise<{ id: string; name: string; user?: true } | undefined>;
+  played?(scope: Scope, plays: string, definition?: string): Promise<{ id: string; name: string; user?: true; playedBy?: { definition: string; key: string }; membershipRev?: string } | undefined>;
   /**
    * The names the host holds for `definition` that are nearest to `name`, a name `played` found
    * nobody for, nearest first. Asked only then; its names go into the answer to whoever named

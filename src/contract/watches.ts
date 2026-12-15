@@ -6,6 +6,7 @@
 import type { LiveItem } from "./harness";
 import type { JsonObject, JsonValue } from "./json";
 import type { TraceRecord } from "./trace";
+import type { PageRequest, StreamField, StreamRange, Target, TracePage } from "./reads";
 
 /** Identifies a seat by its chat (or a root session of no chat). */
 export interface WatchSeatTarget {
@@ -304,6 +305,8 @@ export interface WatchSubscription {
  * (`Harness.watches`, task 4.95).
  */
 export interface WatchesApi {
+  tracePage?(target: Target, request: PageRequest<number>): Promise<TracePage>;
+  streamRange?(target: Target, agent: string, call: number, attempt: number, field: StreamField, from: number, to: number, signal?: AbortSignal): Promise<StreamRange>;
   /**
    * Attaches to Pi Durable's structural view (`ConversationView`) for a conversation, delivering the
    * initial snapshot and every subsequent revision in order. Re-opening with `window: { from: lastEntryId + 1 }`

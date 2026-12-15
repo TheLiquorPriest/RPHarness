@@ -16,6 +16,25 @@ import type { PromptMapApi } from "./prompt";
 import type { ExternalApi, SwitchState } from "./switches";
 import type { ApprovalAnswer } from "./approvals";
 import type { WatchesApi } from "./watches";
+import type { ArtifactsApi, ContractsApi, ContractWorkflowView } from "./contracts";
+import type { CommandReceipt, CommandResult, Control, ForgetStandingResult, HoldReason, LiveCommand, PlayerAsk, RetryResult, RunOnChange, WaitRecord } from "./controls";
+import type { EvidenceApi, Id, OwnerScope, Ref, ReleaseCut, Revision, SourceNote, TrustedChatScope, TrustedRunScope, TrustedScope } from "./evidence";
+import type { Page, PageRequest, ReadRange, TalkEntrySummary, TalkField, TalkHead, Unavailable, WindowPage, WindowRow } from "./reads";
+import type { WorkApi, WorkRef } from "./work";
+import type { ApprovalTarget } from "./approvals";
+
+/** §5.resiliency. Bound to the authenticated host and user across all their seats. */
+export interface HostUserScope extends UserScope {
+  readonly host: Id;
+  readonly principal: Id;
+  readonly grant: Ref;
+  readonly generation: Id;
+}
+
+export type ActivitySnapshot =
+  | { state: "idle"; uncheckpointed: 0; pendingWrites: 0; unresolved: 0 }
+  | { state: "busy"; uncheckpointed: number; pendingWrites: number; unresolved: number }
+  | { state: "unknown"; reason: "unavailable" | "unresolved" | "stale" | "closed" | "forbidden" };
 
 // ---------------------------------------------------------------- approvals
 
@@ -28,6 +47,7 @@ export type ApprovalDelivery = { answered: true } | { answered: false; why: "set
 
 /** The user's word on a question a call waits on (`ApprovalsPort.asked`), from whichever client he gave it in. */
 export interface ApprovalsApi {
+  decide?(scope: OwnerScope, control: Control, target: ApprovalTarget, answer: ApprovalAnswer): Promise<{ delivery: ApprovalDelivery; receipt: CommandReceipt }>;
   /**
    * His word on the question of `id`, as `ApprovalAsk.id` gave it. The host authenticates the sender: the harness
    * checks only that the question is his. A question kept across a restart is answered the same way.
@@ -55,6 +75,9 @@ export type JobStopper = { by: "agent"; agent: AgentRef; run: string } | { by: "
 
 /** A job as the Jobs page lists it. */
 export interface JobView {
+  work?: WorkRef;
+  /** Selected at admission, independent of later changes to groups. */
+  memberIds?: Id[];
   id: string;
   /** The definition its agent runs as. */
   agent: string;
@@ -171,6 +194,7 @@ export interface JobLimits {
 
 /** A job the user starts: the definition its agent runs as, what to do, what it is given by name, the character its agent plays, and limits of its own. A job held to one of them ends with what it has, and its record says which (`JobView.limit`). */
 export interface JobStart {
+  memberIds?: Id[];
   agent: string;
   brief: string;
   attach?: string[];
@@ -424,6 +448,11 @@ export interface SessionView {
 }
 
 export interface SessionsApi {
+  /** Address the source and reader explicitly, including at a branch cut. */
+  notes?(scope: TrustedChatScope, reader: Id, refs: readonly Ref[], request: PageRequest): Promise<Page<SourceNote>>;
+  /** Standing-key deletion requires a current incarnation. Root forget is a separate operation. */
+  forgetStanding?(user: string, chat: string, key: string, expectedIncarnation: Id, control?: Control): Promise<ForgetStandingResult>;
+  incarnation?(scope: TrustedChatScope, key: Id): Promise<Id | undefined>;
   /**
    * Opens the session `scope.session` (a scene opens, §11), starting from `summary`: the summary
    * the previous scene's session closed with.
@@ -543,6 +572,7 @@ export interface SessionsApi {
 
 /** One item held in a standing session's window (`SessionsApi.holding`, 4.48 (d)). */
 export interface HeldWindowItem {
+  source?: Ref;
   name: string;
   kind: string;
   /** Human-readable description of what the item is (rendered from `.prompts/window.md`). */
@@ -582,6 +612,7 @@ export type StandingHandoffResult =
 
 /** Entry cursors and turn-window watermarks recorded when a turn's reply went out (`SessionsApi.releasePoint`, task 4.90). */
 export interface TurnReleasePoint {
+  cut?: ReleaseCut;
   turn: string;
   at: number;
   lead?: { conversation: number; entry: number };
@@ -734,6 +765,7 @@ export interface SessionAtWork {
 
 /** One line spoken into a shared window's conversation (`SharedWindowView.conversation`). */
 export interface WindowConversationLine {
+  source?: Ref;
   /** Monotonic id assigned to the line within its window (`l1`, `l2`, …); absent on lines kept by an earlier build. */
   id?: string;
   from: string;
@@ -775,6 +807,8 @@ export interface SharedWindowView {
 
 /** Options for carrying turn-owned shared windows from an earlier attempt onto another turn (`WindowsApi.carry`). */
 export interface CarryWindowsOptions {
+  /** If present, require the matching complete cut. Never fall back to a later snapshot. */
+  cut?: ReleaseCut;
   /**
    * Point of `from.turn` to snapshot the windows at:
    * - `"release"` (default): as each window stood when `from.turn`'s reply went out (post-reply writes excluded; falls back to all lines of `from.turn` if no release mark exists).
@@ -788,11 +822,13 @@ export interface CarryWindowsOptions {
 
 /** Result of `WindowsApi.carry`: carried window names and any skipped names. */
 export interface CarriedWindowsView {
+  unavailable?: Unavailable;
   carried: string[];
   skipped: string[];
 }
 
 export interface WindowsApi {
+  page?(scope: TrustedChatScope, name: string, revision: Revision, section: WindowRow["section"], request: PageRequest): Promise<WindowPage>;
   /** A shared window read whole, as the line of `scope.turn` stands (at the chat's head where it names none); undefined where there is none of that name. A read: it changes nothing. */
   read(scope: Scope, name: string): Promise<SharedWindowView | undefined>;
   /**
@@ -948,6 +984,12 @@ export interface PartsApi {
 
 /** A run going on now. */
 export interface RunView {
+  /** Missing on older hosts. Only a verified empty list means there are no open asks. */
+  asking?: PlayerAsk[];
+  generation?: Id;
+  rev?: Revision;
+  holds?: HoldReason[];
+  waits?: WaitRecord[];
   run: string;
   /** Where it works; a piece's run names the turn it is tagged with (`turn`), so a host finds a turn's pieces among the runs whose scope names that turn. */
   scope: RunScope;
@@ -1016,6 +1058,16 @@ export interface LiveFilter {
 export type LiveItem = { type: "event"; record: TraceRecord } | { type: "delta"; scope: RunScope; delta: TraceDelta } | { type: "cut"; behind: number };
 
 export interface LiveApi {
+  /** Durable owner commands. Check the mandate and exact target again at the effect. */
+  command?<C extends LiveCommand>(scope: OwnerScope, control: Control, variant: C): Promise<CommandResult<C>>;
+  receipt?(scope: OwnerScope, op: Id): Promise<CommandReceipt | undefined>;
+  waitRecords?(scope: TrustedScope, request: PageRequest): Promise<Page<WaitRecord>>;
+  pauseLane?(user: string, chat: string, lane: string, control?: Control): Promise<boolean>;
+  letGoLane?(user: string, chat: string, lane: string, control?: Control): Promise<boolean>;
+  stopLane?(user: string, chat: string, lane: string, control?: Control): Promise<boolean>;
+  answer?(user: string, run: string, agent: string, call: string, text: string, control?: Control): Promise<boolean>;
+  retry?(user: string, run: string, agent: string, control?: Control): Promise<RetryResult>;
+  runOn?(user: string, run: string, agent: string, on: RunOnChange, control?: Control): Promise<boolean>;
   /** The user's runs going on now. */
   running(user: string): RunView[];
   /** Sends every item of the runs that match, as it happens. The returned function stops it. */
@@ -1509,6 +1561,7 @@ export interface GeneralRunView {
 }
 
 export interface DefinitionsApi {
+  effectiveWorkflows?(scope: TrustedChatScope): Promise<ContractWorkflowView[]>;
   /** The definitions for a scope, each with what it runs on among the scope's user's connections (C28), resolved for `run` where given. */
   list(scope: Scope, run?: RunAs): Promise<ListedDefinition[]>;
   /** The exact stack an agent will get, and where each part came from (§5.2), resolved for `options.run` where given. */
@@ -1669,6 +1722,10 @@ export type TalkEntry = { id: string; at: number } & (
 );
 
 export interface TalksApi {
+  head?(scope: TrustedRunScope): Promise<TalkHead | { unavailable: Unavailable }>;
+  heads?(user: string, where: { chat: string | null; scope: TrustedScope }, request: PageRequest): Promise<Page<TalkHead>>;
+  page?(scope: TrustedRunScope, request: PageRequest): Promise<Page<TalkEntrySummary>>;
+  entryRange?(scope: TrustedRunScope, id: Id, field: TalkField, revision: Revision, from: number, to: number, signal?: AbortSignal): Promise<ReadRange>;
   /** A page of the user's threads of the chat `where.chat` names, or of no chat (`null`), newest opened first: `talk.page` of them unless `limit` asks for fewer or more, from after the thread `after` names; `next` while more are left. */
   list(user: string, where: { chat: string | null }, page?: { after?: string; limit?: number }): Promise<{ talks: TalkView[]; next?: string }>;
   /** The thread; undefined where no message opened it. */
@@ -1684,6 +1741,13 @@ export interface TalksApi {
 // ---------------------------------------------------------------- the harness
 
 export interface Harness {
+  /** Synchronous, under the host admission barrier. Absence or unknown blocks idle shutdown. */
+  activity?(scope: HostUserScope): ActivitySnapshot;
+  /** During migration, absence means unavailable. No implicit delegation or contract exemption. */
+  work?: WorkApi;
+  evidence?: EvidenceApi;
+  artifacts?: ArtifactsApi;
+  contracts?: ContractsApi;
   /** What the harness keeps in memory now that can grow with play, each by its name: for a host's page of what its process holds. Counting walks only the harness's own maps. */
   kept(): KeptCount[];
   /**

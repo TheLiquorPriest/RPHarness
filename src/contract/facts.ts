@@ -49,6 +49,9 @@ export interface FactValue {
    * (`stage.unperceived(principal, supporting)`) can name only theirs.
    */
   namesBy?: Record<string, string[]>;
+  /** By list field, one group list per source row in order. Pick a matching row once,
+   * regardless of overlaps. Never infer membership from row text. */
+  rowGroups?: Record<string, string[][]>;
   /** The value of each field `FactDef.fields` declares, by its name; what a dotted one names is carried in the items of its field. */
   fields?: Record<string, JsonValue>;
 }

@@ -3,6 +3,9 @@
 // `tool_search` and `tool_use`. Each does one neutral thing when asked and reports what it did.
 
 import type { AgentRef, RunScope } from "./common";
+import type { ActionId, Fence } from "./contracts";
+import type { Basis, EffectIntent, Id, Receipt, Ref, SourceMaterial, TrustedRunScope } from "./evidence";
+import type { WorkRef } from "./work";
 import type { JsonSchema, JsonValue } from "./json";
 import type { Switchable } from "./switches";
 import type { CallPermission } from "./trace";
@@ -19,6 +22,9 @@ export type ToolContent = { type: "text"; text: string } | { type: "image"; data
 
 /** A tool's answer. It is clean when it has no `error` and no `reports`, as the trace records it. */
 export interface ToolResult {
+  /** Host-only evidence, never forwarded as content, details or arguments. */
+  sources?: SourceMaterial[];
+  receipts?: Receipt[];
   /** What the model is shown, in order. Every write's answer says what changed and how it now stands (§6.8). */
   content: ToolContent[];
   /** The call failed; `content` says how, in words that tell the model what it can do next. */
@@ -58,12 +64,28 @@ export interface ToolResult {
 
 /** A text a reader is handed, by the name it is told it under (an entry's id, a stretch of the chat, a file's path, a record's name). */
 export interface ReaderSource {
+  material?: SourceMaterial;
   name: string;
   text: string;
 }
 
+/** §5.recovery. Persisted with the Pi tool checkpoint and propagated through nested calls. */
+export interface ToolAdmission {
+  readonly scope: TrustedRunScope;
+  readonly invocation: Id;
+  readonly parent?: Id;
+  readonly work: WorkRef;
+  readonly basis: Basis;
+  readonly op: Id;
+  readonly intents: readonly EffectIntent[];
+  readonly approvals: readonly Ref[];
+  readonly fences: readonly Fence[];
+}
+
 /** What a tool's call runs with. */
 export interface ToolCtx {
+  /** Supplied by the harness only, never by the call's JSON. Required for protected effects. */
+  readonly admission?: ToolAdmission;
   /** Where the call happens: a chat's, or a job's of no chat (C-23), where a tool that needs a chat says it has none. */
   scope: RunScope;
   /** The agent that called it. */
@@ -106,6 +128,8 @@ export interface CallLane {
  * checked, permitted, ruled on, hooked and traced under its own name (§6.8).
  */
 export interface HostTool {
+  /** Trusted registration metadata. A missing policy never exempts a protected operation. */
+  admission?: { actions: readonly ActionId[]; recovery: "receipt" | "reconcile" };
   /**
    * Unique among the host's tools, and not the name of one of RPH's base tools (Y18). Letters,
    * digits, `_` and `-`, at most 64 long: a name every provider takes.

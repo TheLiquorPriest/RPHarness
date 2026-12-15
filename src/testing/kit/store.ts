@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
-import type { AgentRef, JobView, JsonValue, Scope, TraceEvent, TraceKind, TraceRecord, Usage } from "../../contract/index";
+import type { AgentRef, ControlEvent, JobView, JsonValue, Scope, TraceEvent, TraceKind, TraceRecord, Usage } from "../../contract/index";
 import type { KitContext } from "./context";
 import { KIT_OTHER_USER, unlessRefused } from "./context";
 import { idOfSegment, keySegment } from "../../keys";
@@ -248,6 +248,11 @@ export function traceCases(ctx: KitContext<"trace">): void {
   test("the trace takes an event of every kind, and streaming text, without throwing, and its flush resolves", async () => {
     const lead: AgentRef = { id: "kit-lead", definition: "author" };
     const scope: Scope = ctx.scope;
+    const controls = {
+      player_answered: { kind: "player_answered", call: "kit-call-3", text: "" },
+      tried_again: { kind: "tried_again", call: 2, how: "now" },
+      runs_on: { kind: "runs_on", call: 3, model: "kit-model", effort: "low" },
+    } satisfies { [K in ControlEvent["kind"]]: Extract<ControlEvent, { kind: K }> };
     const events = Object.values(everyKind(lead));
     for (const [i, event] of events.entries()) {
       const record: TraceRecord = { seq: i + 1, run: ctx.scope.turn, scope, at: 1_000 + i, agent: lead, event };
@@ -256,6 +261,15 @@ export function traceCases(ctx: KitContext<"trace">): void {
     const sub: TraceRecord = { seq: events.length + 1, run: ctx.scope.turn, scope, at: 2_000, agent: { id: "kit-gm-1", definition: "gm", parent: "kit-lead" }, parent: { agent: "kit-lead", run: ctx.scope.turn, call: "kit-call-3" }, event: { kind: "agent_started", definition: "gm", connection: "kit-connection", model: "kit-model", session: "kit-gm-session", given: [] } };
     expect(() => ctx.env.trace.event(sub)).not.toThrow();
     expect(() => ctx.env.trace.delta({ run: ctx.scope.turn, agent: "kit-lead", call: 1, text: "Wren", thinking: "quietly", at: 1_500 })).not.toThrow();
+    const trace = ctx.env.trace;
+    if (trace.record || trace.stream) {
+      expect(typeof trace.record).toBe("function");
+      expect(typeof trace.stream).toBe("function");
+      for (const [i, event] of Object.values(controls).entries()) {
+        trace.record!({ scope, run: "kit-controls", seq: i + 1, agent: lead, at: 3_000 + i, generation: "kit-generation", event });
+      }
+      trace.stream!({ run: "kit-controls", agent: lead.id, call: 3, attempt: 1, fromSeq: 1, toSeq: 2, text: "ab", textAt: 0, at: 3_100 });
+    }
     await expect(ctx.env.trace.flush()).resolves.toBeUndefined();
   });
 }

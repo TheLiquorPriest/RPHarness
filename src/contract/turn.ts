@@ -5,6 +5,8 @@ import type { AgentRef, Effort, Scope, Usage } from "./common";
 import type { ContextBlock } from "./events";
 import type { PromptMessage } from "./prompt";
 import type { CallFailureKind } from "./trace";
+import type { Basis, Receipt, Ref } from "./evidence";
+import type { WorkRef } from "./work";
 
 /** What a generation asks for (§10.10): a new reply, another attempt at one, more of one, or a draft for the player's own character. */
 export type TurnKind = "new" | "swipe" | "regenerate" | "continue" | "impersonate";
@@ -63,6 +65,9 @@ export interface SessionBeginPoint {
 
 /** One request to answer. */
 export interface TurnRequest {
+  /** Trusted input and pinned workflow evidence for this particular attempt. */
+  basis?: Basis;
+  work?: WorkRef;
   /** Where the turn is played; `turn` is the turn being answered, made by the host before it asks (§10.1 step 4). */
   scope: Scope & { turn: string };
   /**
@@ -208,6 +213,8 @@ export type ReleaseForm = "tags" | "message" | "narrator" | "narrator-live" | "f
 
 /** The reply's release, as the host is told it (once per generation). */
 export interface Release {
+  receipt?: Receipt;
+  sources?: Ref[];
   /** The agent whose text was released, or who released a file. */
   by: AgentRef;
   form: ReleaseForm;

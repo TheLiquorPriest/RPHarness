@@ -1,8 +1,8 @@
 // What RPH tells the host as a turn goes (Appendix A `TurnEvents`). None of these returns a
-// decision: the host records, shows and ties to the turn. The one call that returns something,
-// `attachments`, returns text the host owns, never a ruling.
+// decision. The host records outcomes and supplies its own text for attachments and flipped changes.
 
 import type { AgentRef, RunScope, Scope, SearchHit, Usage, UserScope } from "./common";
+import type { Receipt, Ref, SourceMaterial } from "./evidence";
 import type { FactValue } from "./facts";
 import type { LayerLevel } from "./files";
 import type { JobView } from "./harness";
@@ -14,6 +14,7 @@ import type { Release, RunOutcome } from "./turn";
  * own views (`world:scene(full, map)`, `story:brief`).
  */
 export interface AttachmentRef {
+  material?: SourceMaterial;
   /** The name as the definition, the lead's call or the pin wrote it. */
   ref: string;
   /**
@@ -75,6 +76,7 @@ export interface AttachMoment {
  * where its own template puts it.
  */
 export interface ContextBlock {
+  material?: SourceMaterial;
   /** For a briefing part, the name the briefing's template places it by (`world-state`, `lore-map`); for an attachment, the ref as written. */
   name: string;
   text: string;
@@ -219,6 +221,8 @@ export interface PictureKept {
 
 /** A part of the reply released to the player (`reply_release` with `through` or final release, 4.48 (c)). */
 export interface ReleasedPart {
+  receipt?: Receipt;
+  sources?: Ref[];
   part: string;
   order: number;
   text: string;
@@ -227,7 +231,12 @@ export interface ReleasedPart {
   final: boolean;
 }
 
-/** RPH tells the host. None of these returns a decision; a suggestion is answered with whether it was kept. */
+/** A remaining staged change whose outcome flipped on a drop. Text comes from the host's files. */
+export interface FlippedChange {
+  text: string;
+}
+
+/** RPH tells the host. A suggestion returns its disposition and a drop may return flips. */
 export interface TurnEvents {
   /** The lead's intent record for the turn (§10.3): kept and shown, never read by code. */
   intent(scope: Scope, text: string): Promise<void>;
@@ -246,7 +255,7 @@ export interface TurnEvents {
   /** A gap check run, with its evidence. */
   gapCheck(scope: Scope, check: GapCheck): Promise<void>;
   /** The lead drops a sub-agent's writes, which the host staged under the turn (§13.4). */
-  dropStaged(scope: RunScope, agent: AgentRef): Promise<void>;
+  dropStaged(scope: RunScope, agent: AgentRef): Promise<void | FlippedChange[]>;
   /** A rule fired: which, on what, and what the agent did next. Told once the agent's next step is known (or its run ended). */
   ruleFired(scope: Scope, firing: RuleFiring): Promise<void>;
   /** An agent's suggestion, for the user to accept, edit or dismiss; answered with whether it was kept, which the agent is told. */

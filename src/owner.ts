@@ -15,18 +15,28 @@
 // `<harness member>.<name> <field>:<value>`: a call of that member whose last argument gives that
 // field that value (`sessions.close by:user`, his own close, S-3; the host's own close and a turn's
 // stay the host's turn lane's to call).
-import type { DefinitionsApi, ExternalApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi } from "./contract";
+import type { ApprovalsApi, DefinitionsApi, ExternalApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi } from "./contract";
+
+// New live operations need explicit classification. Only these observations and existing
+// host lifecycle methods can be omitted from the list of owner presses.
+type LivePress = Exclude<keyof LiveApi, "running" | "subscribe" | "waiting" | "waitRecords" | "receipt"
+  | "pauseTurn" | "letGoTurn" | "stopTurn" | "pauseJob" | "letGoJob">;
+const LIVE = {
+  pause: true, letGo: true, say: true, tell: true, pauseSession: true, letGoSession: true, stopSession: true,
+  pauseLane: true, letGoLane: true, stopLane: true, answer: true, retry: true, runOn: true, command: true,
+} satisfies Record<LivePress, true>;
 
 /** The owner-only members, by the member of the harness they are on. */
 const MEMBERS = {
-  live: ["pause", "letGo", "say", "tell", "pauseSession", "letGoSession", "stopSession"],
+  live: Object.keys(LIVE) as LivePress[],
+  approvals: ["answer", "decide"],
   definitions: ["apply"],
   jobs: ["start", "cancel", "setSwitches", "hold", "letGo", "again", "carryOn", "resume", "answer", "tagCheck"],
-  sessions: ["compact", "reopen", "uncompact"],
+  sessions: ["compact", "reopen", "uncompact", "forgetStanding"],
   models: ["save", "setToolSecret"],
   rules: ["switch"],
   external: ["signIn"],
-} as const satisfies { live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[]; external: readonly (keyof ExternalApi)[] };
+} as const satisfies { approvals: readonly (keyof ApprovalsApi)[]; live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[]; external: readonly (keyof ExternalApi)[] };
 
 /** The calls that are the owner's in one form only: the member, and the field and value of its last argument that make a call of it his. */
 const FORMS = [{ api: "sessions", name: "close", field: "by", value: "user" }] as const satisfies readonly { api: "sessions"; name: keyof SessionsApi; field: keyof NonNullable<Parameters<SessionsApi["close"]>[1]>; value: NonNullable<Parameters<SessionsApi["close"]>[1]>["by"] }[];

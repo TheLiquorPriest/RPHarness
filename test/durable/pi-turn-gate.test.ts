@@ -17,6 +17,8 @@ import { obj } from "@earendil-works/pi-schema";
 // Bun's SQLite under Pi's storage, as the harness opens a seat; Pi's own tests open Node's.
 import { openSeatDatabase } from "../../src/durable/sqlite";
 
+import { Rearm, reconcileGeneration } from "../../src/durable/recovery";
+
 const Go = defineSignal({ name: "test.go", version: 1, schema: obj({}) });
 
 /** A gate that parks the run until `test.go` is delivered under `go`: the generation's task id is kept, so the test can deliver it. Every pass is counted. */
@@ -95,7 +97,30 @@ describe("beforeTurn", () => {
     expect(requests).toHaveLength(0);
     expect((await harness.snapshot(LiveDoc, root.id, context))?.generation?.gate).toBe("sleeping");
     expect(harness.wake().active).toBe(false);
-    expect(await harness.signal(gate.seen.taskId!, Go, "go", {}, context)).toBe("delivered");
+    const task = gate.seen.taskId!;
+    const wake = (authority: "held" | "owned" | "unknown", key = "go", id = task, claimed = submission.id, fail = false) =>
+      harness.commit(tx => reconcileGeneration(tx, { kind: "generation", task: id, conversation: root.id },
+        claimed, Go.name, key, () => authority, () => fail ? Promise.resolve("closed") : tx.signal(id, Go, key, {})), context);
+    expect(await wake("owned", "stale")).toBe("pending");
+    expect(await wake("owned", "go", (task + 1) as TaskId)).toBe("unknown");
+    expect(await wake("owned", "go", task, (submission.id + 1) as typeof submission.id)).toBe("unknown");
+    expect(await wake("unknown")).toBe("unknown");
+    expect(await wake("held")).toBe("held");
+    expect(await wake("owned", "go", task, submission.id, true)).toBe("unknown");
+    expect((await harness.snapshot(LiveDoc, root.id, context))?.generation?.gate).toBe("sleeping");
+    expect(requests).toHaveLength(0);
+    const retry = new Rearm();
+    const hold = Promise.withResolvers<void>();
+    let count = 0;
+    const resume = async () => {
+      count++;
+      retry.after(hold.promise, resume, () => count++);
+      expect(await wake("owned")).toBe("poll");
+    };
+    hold.resolve();
+    retry.after(hold.promise, resume, () => count++);
+    await settle();
+    expect(count).toBe(1);
     expect((await submission.wait(context)).status).toBe("done");
     expect(requests).toHaveLength(1);
     expect((await harness.snapshot(LiveDoc, root.id, context))?.generation).toBeUndefined();

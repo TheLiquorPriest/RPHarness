@@ -203,6 +203,8 @@ if (process.env.HELPERS_CHILD !== undefined) {
       } finally { await seat.close(); }
     };
     try {
+      await expect(open("missing.sqlite", true)).rejects.toThrow();
+      expect(ledger.snapshot(scope).state).toBe("idle");
       const a = await seed("one.sqlite", true);
       const b = await seed("two.sqlite", false);
       expect(a.reporter).toBe(b.reporter);
@@ -210,6 +212,7 @@ if (process.env.HELPERS_CHILD !== undefined) {
         const seat = await open("one.sqlite", readOnly);
         try {
           expect((await seat.harness.getTask(a.reporter, seat.own))?.state.status).toBe("sleeping");
+          expect(ledger.snapshot(scope).state).toBe("idle");
           expect(results).toEqual(readOnly ? [] : ["held"]);
         } finally { await seat.close(); }
       }

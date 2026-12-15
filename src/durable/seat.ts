@@ -105,7 +105,7 @@ import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } fro
 import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
-import { activeTasks, helperOf, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
+import { activeTasks, helperOf, Rearm, reconcileGeneration, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
 import type { SeatActivity } from "./activity";
 import type { KeptWindow } from "../loop/window";
 
@@ -618,9 +618,11 @@ export class Seat {
   readonly #notifiedUnclaimed = new Set<SubmissionId>();
   /** Listeners notified when a newly created run (not from a restart) parks unclaimed at `beforeTurn`. */
   readonly #unclaimedListeners = new Set<(conversation: ConversationId, runKey: SubmissionId) => void>();
-  /** How many times a run of each conversation was taken up in this open: the gate it parks on next is named by the count, so a take-up that came before its park still wakes it, and none after. */
-  readonly #epochs = new Map<ConversationId, number>();
-  /** How many times a run parked on the owner's hold in this open: each park's key is its own. */
+  readonly #claimant = new Map<ConversationId, SeatWork>();
+  readonly #arms = new Map<ConversationId, {
+    task: TaskId; claimed: SubmissionId; gate: string; signal: typeof TAKEN_UP | typeof HOLD; rearm: Rearm;
+  }>();
+  /** Each park in this open has its own signal key. */
   #holds = 0;
   /** The runs of the seat at work or waiting, of the work that said what each is (`loop`'s `about`), by their conversations. */
   readonly #entries = new Map<ConversationId, RunEntry>();
@@ -706,6 +708,11 @@ export class Seat {
    * before its next request until a run of this process takes it up (`run`).
    */
   static async open(options: SeatOptions): Promise<Seat> {
+    try { return await Seat.#open(options); }
+    finally { options.activity?.ready(); }
+  }
+
+  static async #open(options: SeatOptions): Promise<Seat> {
     let storage: Storage;
     let db: NodeSqliteDatabase | undefined;
     const readOnly = "file" in options && options.readOnly === true;
@@ -800,7 +807,6 @@ export class Seat {
     if (!readOnly && !("ownCopy" in options && options.ownCopy === true)) {
       seat.#recovered = seat.#recover(storage, options);
       await seat.#recovered;
-      seat.activity?.ready();
     }
     return seat;
   }
@@ -2671,7 +2677,6 @@ export class Seat {
     this.#loops.delete(conversation);
     this.#texts.delete(conversation);
     this.#takenRun.delete(conversation);
-    this.#epochs.delete(conversation);
     const entry = this.#entries.get(conversation);
     if (entry === undefined || entry.wait?.on !== "taken-up") {
       this.#entries.delete(conversation);
@@ -3023,6 +3028,7 @@ export class Seat {
     const take = (): void => {
       if (took) return;
       took = true;
+      this.#claimant.set(conversation, loop);
       this.#taken.set(conversation, (this.#taken.get(conversation) ?? 0) + 1);
     };
     let claimedRun: SubmissionId | undefined;
@@ -3088,13 +3094,13 @@ export class Seat {
         }
         // Mark taken only after `markSaidSeen` and `join` so a generation hitting `beforeTurn` cannot run `loop.gate()` before `this.#messages` is initialized.
         take();
-        await this.#takeUp(conversation, context);
+        if (claimedRun !== undefined) await this.#takeUp(loop, claimedRun, live.run.taskId);
         // Any parked helper tool calls of this conversation wake and take up their live child conversations now.
         await loop.resumeParked?.();
         // A producer may have settled while this seat was closed. Re-evaluate the predicate, not the work.
         for (const task of await this.parkedTasks(conversation, context)) {
           if (claimedRun !== undefined && isParkedListenCheckpoint(task.checkpoint)) {
-            await this.#restoreListen(loop, claimedRun, task.taskId, task.callId, task.checkpoint.seq);
+            await this.#restoreListen(loop, claimedRun, live.run.taskId, task.taskId, task.callId, task.checkpoint.seq);
           }
         }
         submit?.onAdmitted?.();
@@ -3142,11 +3148,15 @@ export class Seat {
       const go = async (submitIn: Context): Promise<void> => {
         const draft = submit !== undefined ? { type: "continue" as const, requestId: submit.requestId, notify: submit.notify } : { type: "continue" as const };
         this.#claiming.add(conversation);
+        let generation: TaskId | undefined;
         let submitted: Awaited<ReturnType<Conversation["submit"]>>;
         try {
           submitted = await handle.submit(draft, submitIn);
           const startedLive = await this.harness.snapshot(LiveDoc, conversation, context);
-          claimedRun = startedLive?.run?.inputs[0] ?? submitted.id;
+          const started = startedLive?.run;
+          const placed = started !== undefined && started.inputs.includes(submitted.id);
+          generation = placed ? started.taskId : undefined;
+          claimedRun = (placed ? started.inputs[0] : undefined) ?? submitted.id;
           this.#takenRun.set(conversation, claimedRun);
           const afterView = await handle.context(context);
           loop.markSaidSeen(
@@ -3160,7 +3170,7 @@ export class Seat {
         } finally {
           this.#claiming.delete(conversation);
         }
-        await this.#takeUp(conversation, context);
+        if (generation !== undefined) await this.#takeUp(loop, claimedRun, generation);
         loop.requeue(held);
         submit?.onAdmitted?.();
         checkpoint?.();
@@ -3178,6 +3188,7 @@ export class Seat {
         if (left > 0) this.#taken.set(conversation, left);
         else {
           this.#taken.delete(conversation);
+          this.#claimant.delete(conversation);
           this.#takenRun.delete(conversation);
           // Ended, unless a close cut it (the seat closing or its own context cancelled), which leaves it at work for the next open to find.
           if (!this.#closing && this.own.abortSignal?.aborted !== true) {
@@ -3279,7 +3290,8 @@ export class Seat {
         Object.assign(doc, JSON.parse(JSON.stringify(about)));
       }, this.own);
     }
-    this.#entries.set(conversation, { ...about, conversation, since: Date.now() });
+    const waiting = this.#entries.get(conversation);
+    this.#entries.set(conversation, { ...about, conversation, since: waiting?.wait ? waiting.since : Date.now(), wait: waiting?.wait });
     await this.#changed();
   }
 
@@ -3479,64 +3491,54 @@ export class Seat {
     };
   }
 
-  /**
-   * Takes up the conversation's run that a restart left: its gate, parked or about to park on the
-   * count of take-ups so far, is raised on it, and the count moves on, so a park after this one waits
-   * for the next take-up. A gate that has not parked yet finds the run taken and passes.
-   */
-  async #takeUp(conversation: ConversationId, context: Context): Promise<void> {
-    const key = this.#gateKey(conversation);
-    this.#epochs.set(conversation, (this.#epochs.get(conversation) ?? 0) + 1);
-    this.#parks.delete(conversation);
-    const claim = this.#takenRun.get(conversation);
-    await this.harness.commit(async tx => {
-      const run = (await tx.doc(LiveDoc, conversation)).run;
-      if (!run || (claim !== undefined && run.inputs[0] !== claim)) return;
-      const task = await tx.task(run.taskId);
-      if (!task || task.kind !== "pi.generation" || task.conversationId !== conversation || task.abortRequested) return;
-      const state = task.state;
-      // A running gate may already have read the key but not yet committed its
-      // sleep. Pi re-evaluates older gates on open. Never wake a retry timer.
-      if (state.status !== "running" && !(state.status === "sleeping" && state.until === undefined &&
-          state.signals?.some(s => s.signal === TAKEN_UP.name && s.key === key))) return;
-      const identity: RecoveryKey = { task: task.id, conversation, kind: "generation" };
-      if (this.#authority(identity) === "unknown" || !this.#taken.has(conversation) ||
-          this.#takenRun.get(conversation) !== claim || this.#stopping.has(conversation)) return;
-      await tx.signal(task.id, TAKEN_UP, key, {});
-    }, context);
-    const entry = this.#entries.get(conversation);
-    if (entry?.wait !== undefined) {
-      delete entry.wait;
-      entry.since = Date.now();
-      void this.#changed();
+  #owns(loop: SeatWork, claimed: SubmissionId): boolean {
+    const id = loop.conversation;
+    return this.#loops.get(id) === loop && this.#claimant.get(id) === loop && this.#taken.get(id) === 1 &&
+      this.#takenRun.get(id) === claimed && !loop.aborted && !this.#stopping.has(id) && !this.#closing;
+  }
+
+  #permission(key: RecoveryKey, loop: SeatWork, claimed: SubmissionId, rearm: Rearm, resume: () => Promise<void>) {
+    if (!this.#owns(loop, claimed)) return "unknown";
+    const authority = this.#authority(key);
+    if (authority === "unknown") return authority;
+    const until = authority === "held" ? this.#recovery?.until?.(key) : undefined;
+    const hold = until ? undefined : loop.heldAt?.();
+    if (!hold && authority === "owned") return authority;
+    this.#heldAt(key.conversation, hold?.reason ?? "paused");
+    rearm.after(until ?? hold?.until, async () => {
+      if (this.#owns(loop, claimed)) await resume();
+    }, () => this.activity?.uncertain());
+    return "held";
+  }
+
+  // The gate installs its arm synchronously after reading LiveDoc. If take-up
+  // gets here first, beforeTurn itself observes the claim. Only passing that
+  // gate can clear the visible wait, never an attempted or even queued signal.
+  async #takeUp(loop: SeatWork, claimed: SubmissionId, task: TaskId, expected?: Rearm): Promise<void> {
+    const conversation = loop.conversation;
+    const arm = this.#arms.get(conversation);
+    if (!arm || (expected && expected !== arm.rearm) || arm.task !== task || arm.claimed !== claimed || !this.#owns(loop, claimed)) return;
+    const key: RecoveryKey = { task, conversation, kind: "generation" };
+    const check = () => this.#arms.get(conversation) !== arm ? "unknown" :
+      this.#permission(key, loop, claimed, arm.rearm, () => this.#takeUp(loop, claimed, task, arm.rearm));
+    const result = await this.harness.commit(tx => reconcileGeneration(tx, key, claimed, arm.signal.name,
+      arm.gate, check, () => tx.signal(task, arm.signal, arm.gate, {})), this.own);
+    if (this.#arms.get(conversation) === arm) {
+      if (result === "poll") this.#arms.delete(conversation);
+      else if (result === "unknown" || result === "held") this.#reportRecovery(key, result);
     }
   }
 
-  async #restoreListen(loop: SeatWork, claimed: SubmissionId, task: TaskId, call: string, seq: number): Promise<void> {
+  async #restoreListen(loop: SeatWork, claimed: SubmissionId, generation: TaskId, task: TaskId, call: string, seq: number,
+    rearm = new Rearm()): Promise<void> {
     const conversation = loop.conversation;
     const key: RecoveryKey = { task, conversation, kind: "listen" };
-    const check = () => {
-      if (loop.aborted || this.#loops.get(conversation) !== loop || this.#takenRun.get(conversation) !== claimed ||
-          !this.#taken.has(conversation) || this.#stopping.has(conversation)) return "unknown";
-      return this.#authority(key);
-    };
-    const held = loop.heldAt?.();
-    if (held && check() !== "unknown") {
-      this.#reportRecovery(key, "held");
-      void held.until.then(() => {
-        if (check() === "owned") return this.#restoreListen(loop, claimed, task, call, seq);
-      }).catch(() => this.activity?.uncertain());
-      return;
-    }
+    const check = () => this.#permission(key, loop, claimed, rearm,
+      () => this.#restoreListen(loop, claimed, generation, task, call, seq, rearm));
     const before = check();
     const result = before === "owned" ? await this.harness.commit(
-      tx => reconcileListen(tx, key, claimed, call, seq, () => loop.heldAt?.() ? "held" : check()), this.own) : before;
+      tx => reconcileListen(tx, key, claimed, generation, call, seq, check), this.own) : before;
     this.#reportRecovery(key, result);
-  }
-
-  /** The key of the gate a run of the conversation parks on now, until it is taken up. */
-  #gateKey(conversation: ConversationId): string {
-    return `${this.#openId}:${conversation}:${this.#epochs.get(conversation) ?? 0}`;
   }
 
   /** A run of the conversation held at its gate by the owner: listed so. */
@@ -3575,6 +3577,7 @@ export class Seat {
 
   /** The conversation's run ended, or was stopped: it is listed no more. */
   #ended(conversation: ConversationId): void {
+    this.#arms.delete(conversation);
     this.#parks.delete(conversation);
     this.#parked.get(conversation)?.resolve();
     this.#parked.delete(conversation);
@@ -4091,34 +4094,30 @@ export class Seat {
             // The gate before each request: a run no run of this process works on (one a restart left, or a fresh run started by `rph.said` at a boundary) parks here until one takes it up (`run`). Runs are identified by `pi.live.run.inputs[0]` (shared across every tool round of the same run, distinct across consecutive runs).
             beforeTurn: async (turn, api, hookContext) => {
               const conversation = api.conversationId;
-              const key = this.#gateKey(conversation);
               const live = await api.snapshot(LiveDoc, conversation, hookContext);
               const runKey = live?.run?.inputs[0];
-              const takenRun = this.#takenRun.get(conversation);
-              const taken = this.#taken.has(conversation) && (takenRun === undefined || runKey === undefined || takenRun === runKey);
-              if (!taken) {
-                this.#parkedAt(conversation);
-                if (runKey !== undefined && !this.#claiming.has(conversation) && !this.#fromRestart.has(runKey) && !this.#notifiedUnclaimed.has(runKey)) {
+              const task = api.taskId;
+              const loop = this.#loops.get(conversation);
+              const taken = loop && runKey !== undefined && live?.run?.taskId === task && this.#owns(loop, runKey);
+              const rearm = new Rearm();
+              const allowed = taken && this.#permission({ task, conversation, kind: "generation" }, loop, runKey,
+                rearm, () => this.#takeUp(loop, runKey, task, rearm));
+              if (allowed !== "owned") {
+                const signal = allowed === "held" ? HOLD : TAKEN_UP;
+                const gate = `${this.#openId}:${conversation}:${++this.#holds}`;
+                if (runKey !== undefined && live?.run?.taskId === task) {
+                  this.#arms.set(conversation, { task, claimed: runKey, gate, signal, rearm });
+                }
+                if (allowed !== "held") this.#parkedAt(conversation);
+                if (allowed === "unknown") this.activity?.uncertain();
+                if (!taken && runKey !== undefined && !this.#claiming.has(conversation) && !this.#fromRestart.has(runKey) && !this.#notifiedUnclaimed.has(runKey)) {
                   this.#notifiedUnclaimed.add(runKey);
                   for (const listener of [...this.#unclaimedListeners]) queueMicrotask(() => outsideCall(() => listener(conversation, runKey)));
                 }
-                return { sleep: { signals: [TAKEN_UP.key(key)] } };
+                return { sleep: { signals: [signal.key(gate)] } };
               }
-              if (takenRun === undefined && runKey !== undefined) this.#takenRun.set(conversation, runKey);
-              // Held by the owner: the run parks until he lets it go, its runner telling it paused and resumed. Each park has a key of its own, so a letting go that came before the park still wakes it.
-              const loop = this.#loops.get(conversation);
-              const held = loop?.heldAt?.();
-              if (held !== undefined) {
-                const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
-                this.#heldAt(conversation, held.reason);
-                void held.until
-                  .then(() => {
-                    if (loop?.aborted !== true) return this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own);
-                    return undefined;
-                  })
-                  .catch(() => undefined);
-                return { sleep: { signals: [HOLD.key(holdKey)] } };
-              }
+              this.#arms.delete(conversation);
+              this.#parks.delete(conversation);
               this.#unheld(conversation);
               if (turn.poll === true) return undefined;
               // Held at the child's concurrency gate (`limits.turn.agentsAtOnce` / `limits.chat.agentsAtOnce`): parks on `PLACE` until a place is granted.

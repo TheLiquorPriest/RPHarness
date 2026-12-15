@@ -13,6 +13,7 @@ export interface Recovery {
   // Bound by the host to this exact store and writer generation. No asynchronous
   // user code inside Pi transactions. Return held for an outstanding owner hold.
   check(key: RecoveryKey): "owned" | "held" | "unknown";
+  until?(key: RecoveryKey): Promise<void> | undefined;
   report(key: RecoveryKey, result: RecoveryResult): void;
 }
 
@@ -103,7 +104,38 @@ export async function reconcileReporter(tx: Tx, key: RecoveryKey, launchers: rea
   return authority === "owned" ? "impossible" : authority;
 }
 
-export async function reconcileListen(tx: Tx, key: RecoveryKey, claimed: SubmissionId, call: string, sequence: number,
+// The caller must also match its local arm. Only that arm can authorize a
+// signal while Pi is still committing the sleep returned by beforeTurn.
+export async function reconcileGeneration(tx: Tx, key: RecoveryKey, claimed: SubmissionId,
+  signal: string, gate: string, check: () => ReturnType<Recovery["check"]>,
+  wake: () => Promise<string>): Promise<RecoveryResult> {
+  const run = (await tx.doc(LiveDoc, key.conversation)).run;
+  if (key.kind !== "generation" || run?.taskId !== key.task || run.inputs[0] !== claimed) return "unknown";
+  const task = await tx.task(key.task);
+  const input = await tx.submission(claimed);
+  if (!task || task.kind !== "pi.generation" || task.conversationId !== key.conversation || task.abortRequested ||
+      input?.conversationId !== key.conversation || input.status !== "placed") return "unknown";
+  const cp = task.state.checkpoint as { phase?: string; gated?: boolean } | undefined;
+  if ((cp?.phase !== "prepare" && cp?.phase !== "poll") ||
+      (task.state.status !== "running" && !(cp.gated && exactSleep(task, signal, gate)))) return "pending";
+  const authority = check();
+  if (authority !== "owned") return authority;
+  const outcome = await wake();
+  return outcome === "delivered" ? "poll" : outcome === "duplicate" ? outcome : "unknown";
+}
+
+// Subscribe at the check which saw the hold, including the last check in the
+// transaction. A stale resolved promise must never schedule another retry.
+export class Rearm {
+  readonly #seen = new WeakSet<Promise<void>>();
+  after(until: Promise<void> | undefined, resume: () => Promise<void>, failed: () => void) {
+    if (!until || this.#seen.has(until)) return;
+    this.#seen.add(until);
+    void until.then(resume).catch(failed);
+  }
+}
+
+export async function reconcileListen(tx: Tx, key: RecoveryKey, claimed: SubmissionId, expected: TaskId, call: string, sequence: number,
   check: () => ReturnType<Recovery["check"]>): Promise<RecoveryResult> {
   const task = await tx.task(key.task);
   if (!task || task.kind !== "pi.tool" || task.conversationId !== key.conversation) return "unknown";
@@ -114,7 +146,7 @@ export async function reconcileListen(tx: Tx, key: RecoveryKey, claimed: Submiss
   if (cp?.phase !== "parked" || !isParkedListenCheckpoint(checkpoint) || checkpoint.callId !== call ||
       checkpoint.seq !== sequence || !exactSleep(task, HEARD_SIGNAL.name, signal)) return "unknown";
   const live = await tx.doc(LiveDoc, key.conversation);
-  if (live.run?.inputs[0] !== claimed) return "unknown";
+  if (live.run?.taskId !== expected || live.run.inputs[0] !== claimed) return "unknown";
   const generation = await tx.task(live.run.taskId);
   const input = await tx.submission(claimed);
   if (!generation || generation.kind !== "pi.generation" || generation.conversationId !== key.conversation ||

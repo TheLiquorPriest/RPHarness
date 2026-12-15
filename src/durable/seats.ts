@@ -352,7 +352,10 @@ export class Seats {
     this.#telemetry = means.telemetry !== undefined ? guardedLive(means.telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
     this.#log = log;
     this.latest = settings;
-    this.#open = open;
+    this.#open = async options => {
+      try { return await open(options); }
+      finally { options.activity?.ready(); }
+    };
     this.records = means.records;
     if (this.records && this.activity) this.records.activity = this.activity;
     this.roots = undefined;

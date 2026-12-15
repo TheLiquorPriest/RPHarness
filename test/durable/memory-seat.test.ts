@@ -46,6 +46,9 @@ test("shutdown sees all seats of an authenticated user, durable receipts, concur
   const scope = { user: OWNER.user, host: "fixture", generation: "1", principal: "owner",
     grant: { space: "fixture", id: "g", rev: "1", kind: "grant", digest: "d" } };
   const activity = new Activity("fixture", (s) => s.generation !== "1" ? "stale" : s.grant.id !== "g" || s.principal !== "owner" ? "forbidden" : "ready");
+  const refused = new Seats(undefined, LOG, SETTINGS, async () => { throw new Error("fixture"); }, { activity });
+  await expect(refused.hold(OWNER, SETTINGS)).rejects.toThrow("fixture");
+  expect(activity.snapshot(scope).state).toBe("idle");
   const seats = new Seats(undefined, LOG, SETTINGS, undefined, { activity });
   const opening = seats.hold(OWNER, SETTINGS);
   expect(activity.snapshot(scope).state).toBe("unknown");

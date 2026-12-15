@@ -251,7 +251,7 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     await seat.harness.commit(tx => beginTalk(tx, scope, view, limits, execution), seat.own);
     let allowed = true;
     const recorder = new TraceRecorder({ seats, store: host.store, log: host.log,
-      writable: (issuer, current) => allowed && issuer === scope && current === seat,
+      writable: (issuer, current, proof) => allowed && issuer === scope && current === seat && (!proof || proof(issuer, current)),
       project: record => {
       const { event, ...common } = record;
       if (event.kind === "run_started" || event.kind === "run_ended") return { scope, limits, record: { ...common, path, generation: "g", event } };
@@ -277,7 +277,14 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     }
     recorder.record({ ...start, seq: 3, event: { kind: "run_ended", outcome: { status: "stopped", released: false, usage: emptyUsage() } } });
     await recorder.flush(owner);
-    recorder.stream(scope, { ...piece, text: "revoked", textAt: 0, attempt: 4 }, limits);
+    let currentGrant = true;
+    recorder.stream(scope, { ...piece, text: "gone", textAt: 0, attempt: 5 }, limits, () => currentGrant);
+    recorder.stream(scope, { ...piece, text: "kept", textAt: 0, attempt: 6 }, limits, () => true);
+    currentGrant = false;
+    await recorder.flush(owner);
+    expect((await watches.streamRange(target, "a", 1, 5, "text", 0, 4)).unavailable).toBe("unknown");
+    expect((await watches.streamRange(target, "a", 1, 6, "text", 0, 4)).text).toBe("kept");
+    recorder.stream(scope, { ...piece, text: "revoked", textAt: 0, attempt: 4 }, limits, () => true);
     allowed = false;
     await recorder.flush(owner);
     expect((await watches.streamRange(target, "a", 1, 4, "text", 0, 7)).unavailable).toBe("unknown");

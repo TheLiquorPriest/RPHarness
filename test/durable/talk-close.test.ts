@@ -5,6 +5,7 @@
 // invented.
 import { afterEach, expect, test } from "bun:test";
 import type { RunScope } from "../../src/contract";
+import { emitDeadTrace } from "../../src/harness/usage";
 import { createHarness } from "../../src/index";
 import { scriptedModel } from "../../src/testing/rig";
 import { CHAT, gate, type Stage, stage, USER, WatchedSink } from "../harness/support";
@@ -45,6 +46,13 @@ test("a talk's run mid-call when the host stops RPH is left parked, its message 
   }
 });
 
+test("an interrupted request starts its host suffix beyond the published recovery cut", () => {
+  const sequence: number[] = [];
+  emitDeadTrace({ run: "retained", scope: THREAD, agent: { id: "keeper-1", definition: "keeper" }, calls: [], answers: [],
+    afterSeq: 39, cut: { call: 4, at: "text", takenUp: false } }, [], record => sequence.push(record.seq), 123);
+  expect(sequence).toEqual([40]);
+});
+
 test("two Stops after reopening end a parked talk once and leave a durable terminal after the prior sequence", async () => {
   const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ hold: gate() }] }, { pieces: [{ text: "Fixture reply" }] }] }));
   const talk = s.harness.talk!(THREAD, "keeper", "Fixture lantern", new WatchedSink());
@@ -63,6 +71,10 @@ test("two Stops after reopening end a parked talk once and leave a durable termi
   await s.restart(true);
   const records = await s.harness.watches.runRecords(USER, { chat: CHAT, session: THREAD.session, run });
   expect(records.filter(r => r.event.kind === "run_ended")).toEqual(ends);
+  const recovered = s.trace.records.filter(r => r.run === run && r.seq > prior);
+  expect(recovered.map(r => r.seq)).toEqual(recovered.map((_, i) => prior + i + 1));
+  expect(records.filter(r => r.seq > prior).map(r => [r.seq, r.event.kind])).toEqual(recovered.map(r => [r.seq, r.event.kind]));
+  expect(s.trace.records.filter(r => r.run === run).map(r => r.seq)).toEqual(s.trace.records.filter(r => r.run === run).map((_, i) => i + 1));
   expect(records.every((record, i) => !i || record.seq > records[i - 1]!.seq)).toBe(true);
   expect(await s.harness.talks!.stop(THREAD)).toBe(false);
   expect(s.trace.of("run_ended").filter(r => r.run === run)).toHaveLength(1);

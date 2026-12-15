@@ -8,7 +8,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationRecord } from "@earendil-works/pi-durable";
+import { defineDocFamily, type TaskId, type ConversationRecord } from "@earendil-works/pi-durable";
+import { admitSayTargets, PLAYER_SIGNAL, type PlayerCaller, type PlayerDelivery } from "../../src/agents/say";
+import { loadGuidance } from "../../src/files";
+import type { LoopToolCtx } from "../../src/loop/types";
+import { SAID_REPORTER } from "../../src/durable/said";
+import type { ParkedSayPlan, ParkedSayTarget } from "../../src/standing/api";
 import { keptLoop } from "../../src/durable/kept";
 import { Seat } from "../../src/durable/seat";
 import type { Answer, RecordedRequest } from "../../src/testing/rig";
@@ -94,4 +99,161 @@ test("a kept agent on a seat lives under a task of its own: two messages of one 
   await played.team.over();
   expect(await keptTasks(own)).toBe(0);
   expect((await own.harness.getTask(anchor!.id, BACKGROUND_CONTEXT))?.state.status).toBe("terminal");
+});
+
+// An invented service boundary. Pi stores the decision and signals the original task.
+const question = defineDocFamily<{ state: string; text: string }, null>({
+  kind: "fixture.question", version: 1, scope: "session", family: true, checkpointWhen: () => true, initial: () => ({ state: "", text: "" }),
+});
+
+for (const storage of ["memory", "sqlite"] as const) test(`player speech sleeps only the caller, then reads the committed decision on ${storage}`, async () => {
+  dir = await mkdtemp(join(tmpdir(), "rph-questions-"));
+  const file = join(dir, "questions.sqlite");
+  const options = { restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined };
+  const own = (seat = await Seat.open(storage === "memory" ? { ...options, memory: true } : { ...options, file }));
+  const ready = Promise.withResolvers<void>();
+  const parked = Promise.withResolvers<TaskId>();
+  const calls: PlayerDelivery[] = [];
+  const resumed: TaskId[] = [];
+  const refusals = ["anonymous", "wildcard", "revoked", "stopped", "interrupted", "receipt", "unanswered"];
+  const s = (opened = await stage({
+    seat: own,
+    files: { ".agents/lead.md": LEAD.replace("[delegate, agent_message]", "[say]").replace("model:", 'speaks: ["@player"]\nmodel:') },
+    models: { "lead-model": [
+      async () => {
+        await ready.promise;
+        return { pieces: refusals.map((id) => ({ call: "say", args: { to: "@player", text: id }, id })) };
+      },
+      { pieces: [{ call: "say", args: { to: "@player", text: "A", attach: ["a", "b"], urgent: true, wake: true, for: "owed", leave: ["b"] }, id: "show" }] },
+      { pieces: [{ call: "say", args: { to: "@player", text: "B", wait: true }, id: "ask" }] },
+      { pieces: [{ text: "C" }] },
+    ] },
+  }));
+  const turn = await s.play("start");
+  Object.assign(turn.team, {
+    async player(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> {
+      if (ctx.callId === "anonymous") return undefined;
+      const guidance = loadGuidance(s.env.files, ctx.scope);
+      const notices = await guidance.part("tool-notices");
+      const op = ctx.callId;
+      const definition = await guidance.definition(ctx.agent.definition);
+      const speaker = definition && op === "wildcard" ? { ...definition, speaks: ["*"] } : definition;
+      return {
+        scope: { ...ctx.scope, chat: "lighthouse", host: "fixture", principal: "reader", generation: "g", path: { space: "s", branch: "b", epoch: "e" },
+          grant: { id: "reader", space: "s", kind: "speak", rev: "1", digest: "a" } },
+        op, reserved: true, speaker,
+        notices: (key, fields) => notices?.format === "lines" ? notices.line(key, fields) : undefined,
+        words: () => undefined,
+        handed: async (refs) => ({ attached: refs.filter((name) => name === "a").map((name) => ({ name })), reports: [] }),
+        away: (task) => parked.resolve(task),
+        back: async (task) => { resumed.push(task); },
+        async deliver(tx, delivery) {
+          const receipt = { op, index: 0, state: "committed" as const, attempt: "a", changes: [], prior: [], resultRefs: [], seq: "1" as const };
+          if (op === "revoked" || op === "stopped" || op === "interrupted" || op === "unanswered") return { state: op };
+          if (op === "receipt") return { state: "shown", receipt: { ...receipt, state: "pending" } };
+          const doc = await tx.doc(question, op, null);
+          if (doc.state === "") {
+            calls.push(delivery);
+            doc.state = delivery.event.wait ? "open" : "shown";
+          }
+          if (doc.state === "shown") return { state: "shown", receipt };
+          const ref = { id: op, rev: "1" };
+          if (doc.state === "open") return { state: "open", question: ref, receipt };
+          if (delivery.question?.id !== op || doc.state !== "answered") return { state: "interrupted" };
+          return { state: "answered", question: ref, text: doc.text, receipt };
+        },
+      };
+    },
+  });
+  ready.resolve();
+  const task = await Promise.race([parked.promise, turn.done.then(() => { throw Error(JSON.stringify(s.trace.of("tool_ended"))); })]);
+  expect(calls.map((call) => call.event)).toEqual([
+    { kind: "spoke", to: "@player", text: "A", attach: ["a"], wait: false, urgent: false, wake: false, callId: "show" },
+    { kind: "spoke", to: "@player", text: "B", wait: true, urgent: false, wake: false, callId: "ask" },
+  ]);
+  const text = storage === "memory" ? "" : "blue";
+  const decide = () => own.harness.commit(async (tx) => {
+    const doc = await tx.doc(question, "ask", null);
+    if (doc.state !== "open") return false;
+    doc.state = "answered";
+    doc.text = text;
+    return await tx.signal(task, PLAYER_SIGNAL, "ask", { id: "ask", rev: "1" }) === "delivered";
+  }, BACKGROUND_CONTEXT);
+  expect(await decide()).toBe(true);
+  expect(await decide()).toBe(false);
+  expect((await turn.done).status).toBe("done");
+  expect(resumed).toEqual([task]);
+  for (const id of refusals) {
+    const result = s.trace.of("tool_ended").find((r) => r.event.callId === id)?.event.result;
+    expect(result).toMatchObject({ error: true, details: { answer: id === "wildcard" ? "revoked" : id === "receipt" ? "interrupted" : id } });
+  }
+  expect(calls).toHaveLength(2);
+  const notices = await loadGuidance(s.env.files, { user: "reader", chat: "lighthouse", session: "s1", turn: "t1" }).part("tool-notices");
+  if (notices?.format !== "lines") throw Error("tool-notices");
+  expect(sent(s.models["lead-model"]!.requests.at(-1)!)).toContain(notices.line("player_answered", { text, ...(text ? {} : { go_on: true }) })!);
+  if (storage === "sqlite") {
+    await s.close();
+    await own.close();
+    seat = await Seat.open({ ...options, file });
+    expect((await seat.harness.snapshot(question, "ask", BACKGROUND_CONTEXT))?.text).toBe(text);
+  }
+});
+
+test("the reporter loses unavailable slots, retains one productive submission across replay and closes an empty selection", async () => {
+  const own = (seat = await Seat.open({ memory: true, restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined }));
+  const ready = Promise.withResolvers<void>();
+  const s = (opened = await stage({
+    seat: own,
+    files: { ".agents/lead.md": LEAD.replace("[delegate, agent_message]", "[say]") },
+    models: { "lead-model": [
+      async () => {
+        await ready.promise;
+        return { pieces: [{ call: "say", args: { to: "fire", text: "A", wait: true }, id: "a" }] };
+      },
+      { pieces: [{ text: "B" }] },
+    ] },
+  }));
+  const turn = await s.play("start");
+  const results: ParkedSayPlan[] = [];
+  const drops: string[] = [];
+  const ids: number[] = [];
+  Object.assign(turn.team, {
+    async say(_call: unknown, ctx: LoopToolCtx) {
+      const pi = ctx.pi!;
+      const { api, context } = pi;
+      const conversation = api.conversationId;
+      const plan = (keys: string[]) => {
+        const targets = keys.map((key, i): ParkedSayTarget => ({
+          key, conversation, who: key, signalKey: `t:${i}`, requestId: `r:${key}`, whenBusy: "steer",
+          eligible: async () => key !== "gone", drop: () => { drops.push(key); },
+          data: { id: key, to: key, from: { owner: true }, text: "A", attached: [], turn: "t1", wake: true, urgent: false, waits: true, at: 1 },
+        }));
+        return { kind: "park" as const, callerKey: "lead", session: "s1", turn: "t1", window: "fire", targets, directTargets: [], waitingOn: keys };
+      };
+      for (const keys of [["lost"], ["busy", "gone", "revoked"]]) {
+        const prepared = plan(keys);
+        const reporter = await api.createTask(SAID_REPORTER, {
+          callerTaskId: api.taskId, callerConversation: conversation, callerKey: "lead", session: "s1", turn: "t1", window: "fire",
+          targets: prepared.targets.map(({ key, signalKey }) => ({ key, signalKey, conversation, itemId: key })),
+        }, { ownership: { kind: "conversation" }, background: true, abandonOnRestart: false, key: keys[0]! }, context);
+        const admit = () => admitSayTargets(plan(keys), reporter, pi, async (_tx, key) => key === "busy");
+        results.push(await admit());
+        if (keys.includes("busy")) {
+          const read = () => api.commit(async (tx) => (await tx.submissionByRequest(conversation, "r:busy"))!.id, context);
+          ids.push(await read());
+          results.push(await admit());
+          ids.push(await read());
+        }
+      }
+      return { content: [] };
+    },
+  });
+  ready.resolve();
+  expect((await turn.done).status).toBe("done");
+  expect(results[0]).toEqual({ kind: "immediate", answer: { kind: "off", why: "no-session", nobody: [{ who: "lost" }] } });
+  expect(results).toHaveLength(3);
+  for (const result of results.slice(1)) expect(result).toMatchObject({ kind: "park", waitingOn: ["busy"], nobody: [{ who: "gone" }, { who: "revoked" }] });
+  expect(ids).toHaveLength(2);
+  expect(ids[0]).toBe(ids[1]);
+  expect(drops).toEqual(["lost", "gone", "revoked", "busy", "gone", "revoked"]);
 });

@@ -1150,7 +1150,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
 
   // Enrollment and preparing a resumed request can fail before runner.start.
   // Keep the same registration through asynchronous control retirement on every exit.
-  const registered = (execute: (signal: AbortSignal, hearing: JobHearing, startedAt: number) => Promise<JobEnd>): PreparedJob["run"] =>
+  const withRunActivity = (execute: (signal: AbortSignal, hearing: JobHearing, startedAt: number) => Promise<JobEnd>): PreparedJob["run"] =>
     async (signal, hearing) => {
       const startedAt = env.clock.now();
       const what = ask.talk !== undefined ? "talk" : "job";
@@ -1203,7 +1203,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       if (session !== undefined) cause?.stopAtNextRequest?.();
       for (const entry of working) entry.work.stopAtNextRequest?.();
     },
-    run: registered(async (signal, hearing, startedAt) => {
+    run: withRunActivity(async (signal, hearing, startedAt) => {
       heard = hearing;
       trace.watch((record) => {
         core.usage.record(record);

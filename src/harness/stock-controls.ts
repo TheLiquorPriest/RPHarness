@@ -31,6 +31,7 @@ function target({ variant: v }: OwnerCandidate) {
     case "letGoItems": case "handoff": return ["session", v.target.key];
     case "tell": return [v.to.startsWith("@") ? "session" : "window", v.to];
     case "stopTalk": return ["talk", v.session];
+    case "closeTalk": throw new TypeError("live_variant");
     case "answer": return ["player", v.question];
     case "retry": case "runOn": return ["agent", v.agent];
     case "approval": return ["approval", v.target.id];
@@ -118,7 +119,7 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
           if ("waits" in request) return use.kind === (request.fields ? "detail" : "summary") && use.field === request.fields &&
             same(use.target, { space: scope.path.space, kind: "waits", id: scope.path.branch, rev: scope.generation,
               digest: digest(["waits", scope.path.branch, scope.generation, request.fields ?? null, null]) });
-          return use.kind === "command" && use.op === ("op" in request ? request.op : request.control.op)
+          return use.kind === "command" && use.action !== "closeTalk" && use.op === ("op" in request ? request.op : request.control.op)
             && (!("answer" in request) || use.action === "answer");
         }, async binding => {
           if (!active() || !binding.current() || ("variant" in request && !addressed(binding, request))) return denied();
@@ -281,8 +282,9 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
       if (!["answerJob", "cancelJob", "approval", "stopTalk", "stopSession", "stopLane", "stopTurn"].includes(c.variant.kind)) return;
       const ctx = calls.getStore();
       if (!ctx || !("binding" in ctx) || !ctx.current()) return;
-      const { actor, agent, run, store, root, checkpoint, origin, basis, use } = ctx.binding.lease;
-      return digest([actor, agent, run, store, root, checkpoint, origin, basis, use]);
+      const { actor, agent, run, store, root, checkpoint, origin, basis, use, catalog } = ctx.binding.lease;
+      const proof = [actor, agent, run, store, root, checkpoint, origin, basis, use];
+      return digest(c.variant.kind === "stopTalk" && c.scope.chat === undefined ? [...proof, catalog ?? null] : proof);
     },
     async forgetReceipt(scope, op) {
       const ctx = calls.getStore();

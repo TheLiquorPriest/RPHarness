@@ -7,6 +7,7 @@ import type {
 import { Seat } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
 import { createHarness } from "../../src/harness";
+import { digest } from "../../src/harness/authority";
 import { candidateOf } from "../../src/harness/controls/identity";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { beginControls, createLiveHub, endControls, publicControls, runnerControls } from "../../src/harness/stock-controls";
@@ -18,14 +19,18 @@ import { CHAT, gate, stage, USER, WatchedSink } from "./support";
 
 const invalid = async (): Promise<never> => { throw new Error("unexpected"); };
 
-async function fixture(turn?: string) {
+async function fixture(turn?: string, joined?: "chat" | "chatless") {
   const hold = gate();
-  const s = await stage({ durable: true, answers: [{ pieces: [{ hold }, { text: "4" }] }] });
+  const s = await stage({ durable: true, answers: [
+    { pieces: [{ hold }, { text: "4" }] },
+    ...(joined ? [{ pieces: [{ text: "5" }] }, { pieces: [{ text: "6" }] }] : []),
+  ] });
   await s.harness.close();
   const run = "round";
   const session = "thread";
   const ref = { space: "port", kind: "grant", id: "viewer", rev: "one", digest: "grant" };
-  const root = { user: USER, chat: CHAT, session, ...(turn && { turn }) };
+  const root = joined === "chatless" ? { user: USER, chat: undefined, session, turn: undefined }
+    : { user: USER, chat: CHAT, session, ...(turn && { turn }) };
   const scope: TrustedRunScope = { ...root, principal: "reader", grant: ref, host: s.env.id, generation: "first",
     path: { space: ref.space, branch: "main", epoch: "one", attempt: "start", ...(turn && { turn }) } };
   const agent = { id: "lead-1", definition: "lead", ...(turn && { key: "leader" }) };
@@ -34,22 +39,38 @@ async function fixture(turn?: string) {
   const state = {
     allowed: true, owned: true, parked: false, active: new AbortController(), leases: 0, enrolled: 0,
     observed: undefined as LiveObservation | undefined, conversation: undefined as string | undefined,
-    before: undefined as (() => void) | undefined,
+    before: undefined as ((c: OwnerCandidate) => void | Promise<void>) | undefined,
+    shelf: "shelf",
   };
   const trace: StockTraceRecord[] = [];
   const context = new AsyncLocalStorage<AuthorityUse>();
   const record = talkUse(ref.space, session, run, agent.definition, "4");
+  const records = [record, talkUse(ref.space, "neighbour", "second", agent.definition, "5"),
+    talkUse(ref.space, session, "next", agent.definition, "6")];
+  const catalog = { ...scope, session: "catalog", grant: { ...ref, id: "catalog" } };
+  const owners = new Map<string, OwnerScope & TrustedRunScope>();
   const original = new Map<string, string>();
   const owner = (op: string): OwnerScope & TrustedRunScope => ({ ...scope, intent: { ...ref, kind: "intent", id: op } });
   const approved = (c: OwnerCandidate) => state.allowed && original.get(c.control.op) === c.argsDigest;
   const lease = (use: AuthorityUse): AuthorityLease => {
     let released = false;
     state.leases++;
+    const listing = use.kind === "summary" && use.target.kind === "talk-heads";
+    const closing = use.kind === "command" && use.action === "closeTalk";
+    const item = use.kind === "evidence" ? use.target : record.target;
+    const selected = use.kind === "command" ? owners.get(use.op) ?? owner(use.op) :
+      listing ? catalog : { ...scope, session: item.id };
+    const shelf = state.shelf;
     return {
-      scope: use.kind === "command" ? owner(use.op) : scope,
-      use, store: "book", root: session, run, agent, actor: agent.id, checkpoint: "cut",
-      origin: { run, assignment: "first", attempt: "start", session,
-        ...(turn ? { turn, conversation: state.conversation } : { talk: session }) },
+      scope: selected, use, root: selected.session, checkpoint: "cut",
+      store: joined === "chatless" ? listing ? "shelf" : selected.session : "book",
+      ...(joined === "chatless" && shelf && (use.kind === "evidence" || use.kind === "command") &&
+        { catalog: { scope: catalog, root: catalog.session, store: shelf } }),
+      ...(closing || listing ? { actor: scope.principal, origin: { root: selected.grant } } : {
+        run: item.rev, agent, actor: agent.id,
+        origin: { run: item.rev, assignment: "first", attempt: "start", session: item.id,
+          ...(turn ? { turn, conversation: state.conversation } : { talk: item.id }) },
+      }),
       basis: { scope: scope.path, sources: [], contracts: [], reads: [] },
       cursorKey: new Uint8Array(32).fill(1),
       limits: { rows: 30, bytes: 32768, scan: 100, preview: 32, chunk: 128, nodes: 128, depth: 10, documentBytes: 32768,
@@ -64,8 +85,14 @@ async function fixture(turn?: string) {
     authority: {
       inventory: () => "ready",
       producer: {
-        capture: () => call => context.run(record, call),
-        record: () => ({ session, role: "lead", parts: [], withdrawn: [] }),
+        capture: () => {
+          const held = context.getStore() ?? record;
+          return call => context.run(held, call);
+        },
+        record: () => {
+          const held = context.getStore();
+          return { session: held?.kind === "evidence" ? held.target.id : session, role: "lead", parts: [], withdrawn: [] };
+        },
         authorize: invalid,
         recover: (op, index, call) => context.run({ kind: "recover", op, index }, call),
       },
@@ -74,16 +101,18 @@ async function fixture(turn?: string) {
     },
     owner: {
       async authorize(c, phase) {
-        if (phase === "effect") state.before?.();
+        if (phase === "effect") await state.before?.(c);
         return approved(c);
       },
       live: {
         activation: () => ({ signal: state.active.signal, lifetime: "original" }),
         head: () => state.observed,
         actor(id, actual) {
-          if (id !== run || actual.id !== agent.id) return;
+          const entry = records.find(r => r.target.rev === id);
+          if (!entry || actual.id !== agent.id) return;
           return {
-            member, lease: lease(record), approved,
+            member: id === run ? member : { ...member, id, run: id, scope: { ...root, session: entry.target.id } },
+            lease: lease(entry), approved,
             observe() { state.enrolled++; return () => { state.enrolled--; }; },
           };
         },
@@ -101,6 +130,25 @@ async function fixture(turn?: string) {
   const history = (h: Harness) => context.run(readUse(ref.space, "trace-page", run, scope.generation),
     () => h.watches.tracePage!({ scope, run, generation: scope.generation }, {}));
   const talk = (h: Harness) => context.run(record, () => h.talk!(root, agent.definition, "4", new WatchedSink()));
+  const more = (h: Harness, message: "5" | "6") => {
+    const entry = records[message === "5" ? 1 : 2]!;
+    return context.run(entry, () => h.talk!({ ...root, session: entry.target.id }, agent.definition, message, new WatchedSink()));
+  };
+  const list = (h: Harness) => context.run(readUse(ref.space, "talk-heads", catalog.path.branch, catalog.path.epoch),
+    () => h.talks!.heads!(USER, { scope: catalog, chat: catalog.chat ?? null }, { limit: 2 }));
+  const close = (op: string, rev: string) => {
+    const control = { op, expectedRev: rev, epoch: scope.path.epoch, attempt: scope.path.attempt };
+    const target = { id: session, rev, generation: scope.generation, run: null };
+    const variant = { kind: "closeTalk", target } as const;
+    const use = { kind: "command", action: variant.kind, op, target: { ...ref, kind: "talk", id: session, rev } } as const;
+    const signed = { ...scope, intent: { ...ref, kind: "command", id: op, rev, digest: digest([scope, control, variant]) } };
+    owners.set(op, signed);
+    original.set(op, candidateOf(signed, control, variant).argsDigest);
+    return {
+      send: (h: Harness) => context.run(use, () => h.talks!.closeThread!(signed, control, target)),
+      read: (h: Harness) => context.run(use, () => h.talks!.closeReceipt!(signed, op)),
+    };
+  };
   const press = (op: string, rev: string, selected = session) => {
     const control = { op, run, epoch: scope.path.epoch, expectedRev: rev, attempt: scope.path.attempt,
       ...(turn && { turn, sessionIncarnation: member.incarnation }) };
@@ -116,8 +164,160 @@ async function fixture(turn?: string) {
       read: (api: LiveApi) => context.run(use, () => api.receipt!(owner(op), op)),
     };
   };
-  return { s, state, trace, hold, open, press, talk, head, history, run, scope, env, root, agent, member };
+  return { s, state, trace, hold, open, press, talk, head, history, run, scope, env, root, agent, member, more, list, close };
 }
+
+for (const mode of ["chat", "chatless"] as const) for (const parked of [false, true])
+test(`Close and Stop keep separate receipts on an exact ${mode} ${parked ? "parked" : "active"} thread`, async () => {
+  const x = await fixture(undefined, mode);
+  const { state, run, scope, press, close } = x;
+  let h = x.open();
+  const head = async () => {
+    const value = await x.head(h);
+    if (!("rev" in value)) throw new Error(value.unavailable);
+    return value;
+  };
+  const rows = async () => {
+    const page = await x.list(h);
+    expect(page.items).toHaveLength(2);
+    return new Map(page.items.map(item => [item.view.session, item]));
+  };
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const talking = x.talk(h);
+  try {
+    await Promise.race([x.s.model.received(1), talking.then(() => { throw new Error("missing-request"); })]);
+    await x.more(h, "5");
+    if (parked) {
+      await h.close();
+      await talking;
+      state.parked = true;
+      h = x.open();
+    }
+    const before = await head();
+    expect(before.stoppable).toEqual({ run, generation: scope.generation });
+    const sibling = (await rows()).get("neighbour")!;
+    expect(sibling).toMatchObject({ latestRun: "second", view: { state: "open" } });
+    const pending = press("waiting", before.rev);
+    let checks = 0;
+    state.before = async c => {
+      if (c.control.op === "waiting" && ++checks === 2) {
+        entered.resolve();
+        await resume.promise;
+      }
+    };
+    const stopping = pending.send(h.live);
+    await Promise.race([entered.promise, stopping.then(() => { throw new Error("missing-reservation"); })]);
+    expect((await pending.read(h.live))?.state).toBe("pending");
+    const closing = close("close", before.rev);
+    await expect(closing.send(h).then(() => { throw new Error("disconnect"); })).rejects.toThrow("disconnect");
+    const closed = await closing.read(h);
+    expect(closed).toMatchObject({ requested: "closeTalk", state: "effective", observed: before.rev });
+    resume.resolve();
+    expect((await stopping).receipt.state).toBe("pending");
+    state.before = undefined;
+    const current = await head();
+    expect(current.rev).not.toBe(before.rev);
+    expect(current.view.state).toBe("closed");
+    expect(current.stoppable).toEqual(before.stoppable);
+    expect((await rows()).get(scope.session)).toEqual(current);
+    expect((await press("stale", before.rev).send(h.live)).receipt.state).toBe("refused");
+    expect((await close("old", before.rev).send(h)).state).toBe("refused");
+    if (mode === "chatless") {
+      state.shelf = "wrong";
+      await expect(closing.read(h)).rejects.toThrow("forbidden");
+      expect((await press("wrong", current.rev).send(h.live)).receipt.state).toBe("refused");
+      state.shelf = "";
+      expect((await press("missing", current.rev).send(h.live)).receipt.state).toBe("refused");
+      state.shelf = "shelf";
+      expect(await head()).toEqual(current);
+    }
+    expect(x.trace.filter(r => r.run === run && r.event.kind === "run_ended")).toHaveLength(0);
+    const stop = press("stop", current.rev);
+    await expect(stop.send(h.live).then(() => { throw new Error("disconnect"); })).rejects.toThrow("disconnect");
+    expect((await rows()).get(scope.session)).toEqual(await head());
+    await talking;
+    const receipt = await stop.read(h.live);
+    expect(receipt).toMatchObject({ requested: "stopTalk", state: "effective", observed: current.rev });
+    await h.close();
+    h = x.open();
+    const terminal = await head();
+    expect(terminal.view.state).toBe("closed");
+    expect(terminal.stoppable).toBeUndefined();
+    const catalog = await rows();
+    expect(catalog.get("neighbour")).toEqual(sibling);
+    expect(catalog.get(scope.session)).toEqual(terminal);
+    expect(await stop.read(h.live)).toEqual(receipt);
+    expect(await closing.read(h)).toEqual(closed);
+    if (mode === "chatless") {
+      state.shelf = "wrong";
+      expect(await stop.read(h.live)).toBeUndefined();
+      expect((await stop.send(h.live)).receipt.state).toBe("refused");
+      state.shelf = "shelf";
+    }
+    expect((await pending.send(h.live)).receipt.state).toBe("pending");
+    state.parked = false;
+    await x.more(h, "6");
+    const next = await head();
+    expect(next).toMatchObject({ latestRun: "next", view: { state: "open" } });
+    expect(receipt).toEqual((await stop.send(h.live)).receipt);
+    expect(await closing.send(h)).toEqual(closed!);
+    expect(await head()).toEqual(next);
+    expect((await rows()).get(scope.session)).toEqual(next);
+    expect((await x.history(h)).items.filter(row => row.kind === "run_ended")).toHaveLength(1);
+    expect(x.trace.filter(r => r.run === run && r.event.kind === "run_ended")).toHaveLength(1);
+    expect(x.s.model.requests).toHaveLength(3);
+  } finally {
+    resume.resolve();
+    x.hold.open();
+    await h.close();
+    await talking;
+  }
+  expect(state.leases).toBe(0);
+});
+
+test("a parked Stop waits for the selected chatless Close projection and cannot redeliver on recovery", async () => {
+  const x = await fixture(undefined, "chatless");
+  let h = x.open();
+  const talking = x.talk(h);
+  try {
+    await Promise.race([x.s.model.received(1), talking.then(() => { throw new Error("missing-request"); })]);
+    await x.more(h, "5");
+    await h.close();
+    await talking;
+    x.state.parked = true;
+    h = x.open();
+    const before = await x.head(h);
+    if (!("rev" in before)) throw new Error("missing-head");
+    const closing = x.close("close", before.rev);
+    let checks = 0;
+    x.state.before = () => { if (++checks === 2) throw new Error("interrupted"); };
+    await expect(closing.send(h)).rejects.toThrow("interrupted");
+    x.state.before = undefined;
+    await h.close();
+    h = x.open();
+    expect((await closing.read(h))?.state).toBe("pending");
+    const local = await x.head(h);
+    if (!("rev" in local)) throw new Error("missing-head");
+    expect(local.view.state).toBe("closed");
+    const listed = async () => (await x.list(h)).items.find(row => row.view.session === x.scope.session);
+    expect(await listed()).toEqual(before);
+    const stale = x.press("stale-catalog", local.rev);
+    expect((await stale.send(h.live)).receipt.state).toBe("pending");
+    expect(await x.head(h)).toEqual(local);
+    expect(await listed()).toEqual(before);
+    expect((await closing.send(h)).state).toBe("effective");
+    expect(await listed()).toEqual(local);
+    expect((await stale.send(h.live)).receipt.state).toBe("pending");
+    expect(x.trace.some(row => row.run === x.run && row.event.kind === "run_ended")).toBe(false);
+    expect((await x.press("fresh", local.rev).send(h.live)).receipt.state).toBe("effective");
+    const final = await x.head(h);
+    if (!("rev" in final)) throw new Error("missing-head");
+    expect(await listed()).toEqual(final);
+    expect(x.trace.filter(row => row.run === x.run && row.event.kind === "run_ended")).toHaveLength(1);
+  } finally { x.hold.open(); await h.close(); await talking; }
+  expect(x.state.leases).toBe(0);
+});
 
 for (const parked of [false, true]) test(`the original ${parked ? "parked" : "active"} Assistant stops once on its authenticated writer`, async () => {
   const x = await fixture();
@@ -165,6 +365,12 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     const after = await x.history(h);
     expect(after.items.filter(row => row.kind === "run_ended")).toHaveLength(1);
     expect(after.items.at(-1)?.seq).toBe(trace.at(-1)?.seq);
+    const stopped = await head(h);
+    if (!("rev" in stopped)) throw new Error("missing-head");
+    expect(stopped.view.state).toBe("open");
+    expect((await x.close("before-stop", before.rev).send(h)).state).toBe("refused");
+    expect((await x.close("after-stop", stopped.rev).send(h)).state).toBe("effective");
+    expect(await stop.read(h.live)).toEqual(result.receipt);
     expect(x.s.model.requests).toHaveLength(1);
   } finally { hold.open(); await h.close(); }
   expect(state.leases).toBe(0);

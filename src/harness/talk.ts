@@ -69,6 +69,8 @@ interface Thread {
   /** Settles once its agent is made, or once it could not be. */
   made: Promise<void>;
   done: Promise<void>;
+  /** The original admission, through the producer's final catalog write and release. */
+  settled: Promise<void>;
   /** Stops its run: the host's signal for the message that began it, or `TalksApi.stop`. */
   stop: AbortController;
   /** The run going on now (`RunView.run`). */
@@ -196,7 +198,7 @@ export class Talks {
       if (thread?.run !== run || !thread.producer || thread.left || thread.producer.scope.generation !== generation ||
           source(scope) !== source(thread.producer.scope)) return "unknown";
       try { thread.producer.check(); return "active"; } catch { return "unknown"; }
-    }));
+    }, deps.core.sessions));
     else if (deps.index) Object.assign(this.api, talkReads(deps.index.host, deps.index.live));
   }
 
@@ -232,7 +234,7 @@ export class Talks {
     const execute = async (producer?: TalkProducer) => {
       if (before !== undefined) await before;
       producer?.check();
-      const { run } = await this.#admit(key, scope, agent, message, sink, signal, options, producer);
+      const { run } = await this.#admit(key, scope, agent, message, sink, next.promise, signal, options, producer);
       if (!producer) admitted();
       if (!run) return;
       try {
@@ -253,7 +255,7 @@ export class Talks {
     }
   }
 
-  async #admit(key: string, scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: TalkOptions, producer?: TalkProducer): Promise<{ run?: Promise<void> }> {
+  async #admit(key: string, scope: RunScope, agent: string, message: string, sink: ReplySink, settled: Promise<void>, signal?: AbortSignal, options?: TalkOptions, producer?: TalkProducer): Promise<{ run?: Promise<void> }> {
     if (!this.#closing && !producer) await this.#written(scope, agent, message);
     for (;;) {
       if (this.#closing) {
@@ -289,7 +291,7 @@ export class Talks {
       if (signal.aborted) stop.abort(signal.reason);
       else signal.addEventListener("abort", () => stop.abort(signal.reason), { once: true });
     }
-    const thread: Thread = { producer, made: made.promise, done: done.promise, stop };
+    const thread: Thread = { producer, made: made.promise, done: done.promise, settled, stop };
     this.#threads.set(key, thread);
     const run = this.#run(scope, agent, message, sink, thread, made.resolve, options).finally(() => {
       made.resolve();
@@ -427,11 +429,14 @@ export class Talks {
         const bound = writer.scope(scope);
         const record = await this.#record(scope);
         if (!record || seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-        await seat.harness.commit(async tx => {
+        const publish = await seat.harness.commit(async tx => {
           if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-          await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), undefined, record.agents);
+          const reopened = await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), producer?.run,
+            record.agents, producer && agent, producer && { writer: producer.owner, sessions: this.#d.core.sessions });
           producer?.check();
+          return reopened;
         }, context);
+        publish?.();
         if (producer) {
           for (const name of record.agents) {
             if (name === agent) continue;

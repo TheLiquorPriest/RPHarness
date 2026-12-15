@@ -2,10 +2,10 @@
 // including the original key's fork, passive inbox and a reopened SQLite seat.
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHarness, type OwnerPort } from "../../src";
+import { createHarness, observeWriter, type OwnerPort } from "../../src";
 import { createLiveHub, stockControls } from "../../src/harness/stock-controls";
 import { putWait } from "../../src/harness/controls/waits";
 import { candidateOf } from "../../src/harness/controls/identity";
@@ -512,6 +512,63 @@ test("mounted standing retirement checks the live owner, activity, generation an
 async function hostKeys(f: Awaited<ReturnType<typeof mounted>>) {
   return Object.keys(await f.host.store.get(address, f.listing) as object);
 }
+
+test("the physical writer stays pinned through interrupted retirement and retry on one harness", async () => {
+  const f = await mounted();
+  await f.interrupt();
+  const { dev, ino } = await stat(await f.port.file(address), { bigint: true });
+  const signal = new AbortController().signal;
+  const enroll = () => observeWriter(f.port, {
+    current: () => ({ scope, chat: address.chat, session: address.session, file: { dev, ino },
+      writer: "primary", store: "book", history: [], barred: true }),
+    original: () => undefined,
+  }, signal);
+  let held = await enroll();
+  cleanup.push(async () => held.close());
+  const pending = () => held.pending(scope.generation, undefined, 1, 65536, signal);
+  // Standing retirement has its own receipt and is never a pending effect key.
+  expect(await pending()).toEqual({ items: [], done: true });
+  f.flag.allowed = false;
+  const authority = f.env.authority!;
+  authority.seat = owner => owner.user === scope.user && owner.chat === scope.chat && held.writer.current() ? held.writer : undefined;
+  authority.inventory = () => held.writer.current() ? "ready" : "unavailable";
+  const port = f.env.owner!.retirement!;
+  const recover = port.recover.bind(port);
+  let withdraw = false, opens = 0;
+  port.recover = async (...args) => {
+    expect(held.writer.current()).toEqual({ ...address, store: "book", generation: scope.generation, writer: "primary" });
+    await expect(pending()).rejects.toThrow("unavailable");
+    opens++;
+    const proof = await recover(...args);
+    if (withdraw) held.close();
+    return proof;
+  };
+  const restarted = f.start();
+  const list = () => restarted.sessions.standing(scope.user, scope.chat);
+  f.flag.owner = false;
+  await expect(list()).rejects.toThrow();
+  expect(await hostKeys(f)).toContain(key);
+  f.flag.owner = true;
+  f.flag.store = "other";
+  await expect(list()).rejects.toThrow();
+  expect(await hostKeys(f)).toContain(key);
+  f.flag.store = "book";
+  withdraw = true;
+  await expect(list()).rejects.toThrow();
+  expect(await hostKeys(f)).toContain(key);
+  expect(held.writer.current()).toBeUndefined();
+  await expect(pending()).rejects.toThrow();
+  withdraw = false;
+  held = await enroll();
+  expect((await list()).map(v => v.key)).toEqual([other]);
+  expect(await hostKeys(f)).toEqual([other]);
+  expect(await pending()).toEqual({ items: [], done: true });
+  f.flag.allowed = true;
+  expect(await f.press(restarted)).toMatchObject({ forgot: true });
+  expect((await list()).map(v => v.key)).toEqual([other]);
+  expect(opens).toBe(4);
+  expect(f.flag.recoveries).toBe(4);
+});
 
 test("startup requires the original authenticated inventory and physical writer even for the same user and chat", async () => {
   const f = await mounted();

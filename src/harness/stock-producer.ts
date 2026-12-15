@@ -382,13 +382,16 @@ export function stockProducer(env: Environment, closing: () => boolean,
           return live() && validBasis(scope, value) && refsOf(value).every(visible) &&
             value.reads.every(r => reads.has(key(r)));
         },
-        confirms(_, proof, tx) {
+        confirms(requested, proof, tx) {
           if (!live()) return false;
           if ("part" in proof) return proof.recipient === actor && parts.has(key(proof.part));
           if ("alternative" in proof) return proof.recipient === actor && visible(proof.alternative) &&
             alternatives.has(key(proof.source, proof.field, proof.alternative));
           if ("receipt" in proof) {
             if (!same(proof.intent.origin, origin) || !same(proof.intent.basis, basis)) return false;
+            // A work refusal may have no destinationRef. Its intent still
+            // requires the assignment writer's proof under the original scope.
+            if (proof.intent.kind === "work") return !!tx && local?.confirms(requested, proof, tx) === true;
             if (["artifact-effect", "window-effect"].includes(proof.receipt.destinationRef?.kind ?? "")) {
               return !!tx && local?.confirms(scope, proof, tx) === true;
             }

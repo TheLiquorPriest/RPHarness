@@ -11,6 +11,9 @@ import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
+import type { StockWorkTools } from "../harness/stock-work-tools";
+import { WORK_TOOLS } from "../tools/work";
+import { workChildren } from "../work/children";
 import { stockSpeech } from "../harness/stock-speech";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
@@ -78,6 +81,7 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 /** What every job's run shares: the harness's. */
 export interface JobCore {
   evidence?: StockEvidence;
+  workTools?: StockWorkTools;
   contractTools?: import("../harness/stock-contract-tools").ContractMount;
   controlProducer?: import("../harness/stock-evidence").EvidenceProducer;
   env: Environment;
@@ -353,8 +357,16 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     }
     return out;
   };
+  const children = workChildren(core.env);
+  // A protected Talk's trace issuer is enrolled for the lead alone. Keep
+  // child events on the Team, outside that issuer's record and stream.
+  const sink: Environment["trace"] = ask.talk && children ? {
+    event(record) { if (record.agent?.id === firstAt.id) env.trace.event(record); },
+    delta(delta) { if (delta.agent === firstAt.id) env.trace.delta(delta); },
+    flush: () => env.trace.flush(),
+  } : env.trace;
   const trace = new RunTrace(
-    core.hub.tee(env.trace, scope, () => settings.liveBacklog),
+    core.hub.tee(sink, scope, () => settings.liveBacklog),
     scope,
     ask.id,
     env.clock,
@@ -679,8 +691,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     stretches: ownShared.stretches,
   };
   const teamDeps: TeamDeps = {
+    children,
     speech: stockSpeech(core.hub),
     evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
+    cancelWork: core.workTools?.cleanup(() => seated?.seat),
     env,
     ...(core.watches !== undefined ? { watches: core.watches } : {}),
     // A dropped agent's pictures do not go with the reply of the turn this run is tagged with, where it is open.
@@ -760,7 +774,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       asyncFork: (callId, input, slot) => onCall(async (one) => one.asyncFork?.(callId, input, slot)),
       kept: () => onCall(async (one) => one.kept?.()),
       own: (agent) => loops().own(agent),
-      resume: (conversation) => loops().resume!(conversation),
+      get attachWork() { return loops().attachWork; },
+      resume: (conversation, placement) => loops().resume!(conversation, placement),
       parkedTasks: (conversation) => loops().parkedTasks!(conversation),
       isLive: (conversation) => loops().isLive!(conversation),
       isTaken: (conversation) => loops().isTaken?.(conversation) ?? false,
@@ -807,7 +822,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       asyncFork: (callId, input, slot) => on().asyncFork?.(callId, input, slot) ?? Promise.resolve(undefined),
       kept: async () => on().kept?.(),
       own: (agent) => on().own(agent),
-      resume: (conversation) => on().resume!(conversation),
+      get attachWork() { return on().attachWork; },
+      resume: (conversation, placement) => on().resume!(conversation, placement),
       parkedTasks: (conversation) => on().parkedTasks!(conversation),
       isLive: (conversation) => on().isLive!(conversation),
       isTaken: (conversation) => on().isTaken?.(conversation) ?? false,
@@ -854,7 +870,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // A stretch's own run made while the turn it is tagged with is open holds the reply's tools, as the pieces the turn ran as its guests did: the turn's draft is theirs while its run is open, and after, a call of one is answered as one after the reply went out is.
   const replying = turn() !== undefined;
   const own = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.contractTools ? CONTRACT_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.contractTools ? CONTRACT_TOOLS : []), ...(core.workTools ? WORK_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) own.set(name, text);
   }
@@ -964,6 +980,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       // The scene's copy of the prompt map, while the turn a stretch's own run is tagged with is open; none keeps none.
       ...(piece !== undefined ? { sceneMap: { standing: async () => turn()?.sceneMap.standing(), keep: async (text: string, meta?: JsonObject) => turn()?.sceneMap.keep(text, meta) } } : {}),
     }),
+    ...core.workTools?.tools(guidance, own, () => seated?.seat) ?? [],
     ...baseTools({
       env,
       guidance,

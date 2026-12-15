@@ -8,7 +8,7 @@ import type { Ref, TrustedScope } from "../contract/evidence";
 import type { Interruption, WorkChange, WorkEvent, WorkMessage, WorkRef } from "../contract/work";
 import { bases, eventPositions, claims, decode, trusted, inputOf, size, identity, row, messageLinks, joins, clocks, detail, digest, dispatch, events, heads, id, locate, messages, owners,
   packets, rights, same, seq, status, terminal, versions, latest, pieces, evidence, type State, type Job, type Slot, type WorkHost } from "./records";
-import { clear, edges, progress, Refusal } from "./waits";
+import { beforeAdmission, clear, edges, progress, Refusal } from "./waits";
 
 export const joined = defineSignal({ name: "rph.work-join", version: 1, schema: obj({ rev: str() }) });
 const changed = defineSignal({ name: "rph.work-clock", version: 1, schema: obj({}) });
@@ -109,7 +109,7 @@ export function workTask(retryMs: number, bind: (phase: Phase, run: (execution: 
             await runtime.commit(async tx => {
               host.writer?.check();
               if (host.writer && (await clocks.get(tx))?.store !== host.writer.store) throw new Error("work_store");
-              const next = await advance(tx);
+              const next = await engine.command(tx, () => advance(tx));
               host.writer?.check();
               return next;
             }, context);
@@ -141,17 +141,44 @@ export class Runtime {
     this.installed.add(seat);
   }
 
+  // Pi forbids table reads after createTask. Keep the packet documents in
+  // this Tx and postpone only their task creation until the command has
+  // checked every selected queue, including a join made at start.
+  readonly #creates = new WeakMap<Tx, Array<() => Promise<void>>>();
+
+  async command<T>(tx: Tx, apply: () => Promise<T>) {
+    if (this.#creates.has(tx)) return apply();
+    const creates: Array<() => Promise<void>> = [];
+    this.#creates.set(tx, creates);
+    try {
+      const value = await apply();
+      for (const create of creates) await create();
+      return value;
+    } finally {
+      this.#creates.delete(tx);
+    }
+  }
+
   async enqueue(tx: Tx, state: State, job?: Job) {
+    const key = id();
+    if (job) await packets.put(tx, job, key);
+    const creates = this.#creates.get(tx);
+    if (creates && job) {
+      creates.push(() => this.#create(tx, state, key, false));
+      return;
+    }
+    await this.#create(tx, state, key, !job);
+  }
+
+  async #create(tx: Tx, state: State, key: string, alarm: boolean) {
     let conversationId = await owners.get(tx, state.source);
     if (conversationId === undefined) {
       conversationId = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
       await owners.put(tx, conversationId, state.source);
     }
-    const key = id();
-    if (job) await packets.put(tx, job, key);
-    const task = await tx.createTask(this.task, { assignment: state.summary.assignment, key, alarm: !job },
+    const task = await tx.createTask(this.task, { assignment: state.summary.assignment, key, alarm },
       { ownership: { kind: "conversation" }, conversationId, background: true, abandonOnRestart: false });
-    if (!job) {
+    if (alarm) {
       state.task = task;
       state.wake = key;
     }
@@ -259,11 +286,12 @@ export class Runtime {
     await this.save(tx, state);
   }
 
-  async stage(tx: Tx, state: State, slot: Slot, current: WorkMessage, stage: WorkMessage["state"], rev = id(), work?: WorkRef) {
+  async stage(tx: Tx, state: State, slot: Slot, current: WorkMessage, stage: WorkMessage["state"], rev = id(), work?: WorkRef,
+    checked?: Map<string, Refusal>) {
     const message: WorkMessage = { ...current, state: stage, rev };
     const ref = detail(state.scope, "message", message.id, message.rev, message.bodyRef);
     await row(tx, slot, "deliveries", ref);
-    await this.emit(tx, state, "delivery", slot, { payload: ref, cause: message.id, work });
+    await this.emit(tx, state, "delivery", slot, { payload: ref, cause: message.id, work, checked });
     message.seq = state.high;
     await messages.put(tx, message, message.id);
     await messages.put(tx, message, message.id, message.rev);
@@ -280,7 +308,7 @@ export class Runtime {
   }
 
   async emit(tx: Tx, state: State, kind: WorkChange, slot?: Slot, options: {
-    work?: WorkRef; sender?: TrustedScope; payload?: Ref; interrupt?: Interruption | "detach"; only?: string; message?: WorkMessage; generation?: string; cause?: string
+    checked?: Map<string, Refusal>; work?: WorkRef; sender?: TrustedScope; payload?: Ref; interrupt?: Interruption | "detach"; only?: string; message?: WorkMessage; generation?: string; cause?: string
   } = {}) {
     const clock = (await clocks.get(tx))!;
     state.high = clock.seq = seq(BigInt(clock.seq) + 1n);
@@ -317,7 +345,6 @@ export class Runtime {
         placement: slot.placement && { owed: slot.placement.owed } }, view.id, view.rev);
     }
     await events.put(tx, event, assignment, ++state.events);
-    await this.enqueue(tx, state, { type: "record", event, scope: producer });
 
     if (options.message) {
       options.message.seq = state.high;
@@ -326,7 +353,8 @@ export class Runtime {
     const claimed = new Set<string>();
     const appointments = new Set<string>();
     const destination = (recipient: string, generation: string) => digest([recipient, generation]);
-    const finished = await progress(this.host, tx, state, event, options.interrupt, options.only);
+    const finished = await progress(this.host, tx, state, event, options.interrupt, options.only, options.checked);
+    await this.enqueue(tx, state, { type: "record", event, scope: producer });
     for (const item of finished) {
       const { join, scope } = item;
       const recipient = scope.principal;
@@ -397,6 +425,7 @@ export class Runtime {
     const active = state.slots.filter(s => ["waiting", "running"].includes(s.view.state)).length;
     const valid = await this.valid(state, slot);
     if (valid && active >= (slot.limits.budgetLimit.atOnce ?? Infinity)) return "capacity" as const;
+    const checked = valid ? await beforeAdmission(this.host, tx, state, slot.view.id) : undefined;
     const result = valid ? await this.host.admit(tx, { ...dispatch(slot), input: { ...await inputOf(tx, slot), ...slot.limits } }, slot.owner) : "refused";
     if (result === "held") return false;
     if (result === "admitted") slot.started ??= this.host.now();
@@ -405,7 +434,7 @@ export class Runtime {
       slot.reason = result;
       slot.view.freshness = result === "unknown" ? "unknown" : "stale";
     }
-    await this.emit(tx, state, slot.view.state, slot);
+    await this.emit(tx, state, slot.view.state, slot, { checked });
     await this.save(tx, state);
     return true;
   }
@@ -434,6 +463,8 @@ export class Runtime {
     const item = join && await joins.get(tx, join.assignment, join.id);
     if (join && (!item || item.join.rev !== join.rev || item.caller.tool !== tool ||
       item.caller.checkpoint !== notice.checkpoint || !same(identity(item.scope), identity(scope)))) return true;
+
+    const checked = message && slot ? await beforeAdmission(this.host, tx, state, slot.view.id) : undefined;
 
     // Only a revision travels on the private Pi signal. A dead destination or
     // revoked reader still needs to unwind its exact parked checkpoint.
@@ -479,7 +510,7 @@ export class Runtime {
       ? { ...notice, message: { ...message, state: "admitted", rev: admission } } : notice);
     if (result === "held") return false;
     if (slot && current?.state === "queued") {
-      await this.stage(tx, state, slot, current, result, admission, event.work);
+      await this.stage(tx, state, slot, current, result, admission, event.work, checked);
       await this.save(tx, state);
     }
     await claims.put(tx, result, ...claim);

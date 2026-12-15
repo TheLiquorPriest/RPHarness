@@ -11,10 +11,13 @@
 // stop before it was laid, holds none of it, and a stretch stopped so gives its words back. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { LiveDoc, type TaskId } from "@earendil-works/pi-durable";
+import { observeWriter } from "../../src";
 import type { DurablePort, JsonObject, Log, Scope } from "../../src/contract";
+import { pendingStanding } from "../../src/durable/forget-intent";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
 import { machineClock } from "../../src/hosts/folder/basics";
@@ -57,9 +60,10 @@ function keeping(state: KeptWindow): RequestPoint {
 }
 
 /** Words given to the session under `turn` and one stretch that takes them, is handed `handed`, and answers `answer`, its window holding `window` to keep: its start, and its first request's messages after the system's, as `role:text`. */
-async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string, handed: HandedItems = {}, window?: KeptWindow) {
+async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string, handed: HandedItems = {}, window?: KeptWindow,
+  about?: Parameters<SessionRecord["begin"]>[0]["about"]) {
   const given = await record.give({ to: KEY, from: { owner: true }, text: words, attached: [], turn, wake: true, urgent: false });
-  const begun = await record.begin({ turn, cause: { run: `run-${turn}`, turn }, line: on, took: [given.id] });
+  const begun = await record.begin({ turn, cause: { run: `run-${turn}`, turn }, line: on, took: [given.id], about });
   await record.handed(begun.record.id, handed);
   const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop, ...(window !== undefined ? { point: keeping(window) } : {}) });
   const outcome = await rig.runner.start({ messages: [user(words)] }).done;
@@ -74,9 +78,17 @@ if (process.env.STANDING_CHILD !== undefined) {
   const port = portOver(process.env.STANDING_CHILD);
   const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG, machineClock);
   const record = await records.open(scopeOf("c-1"), KEY);
+  const opening = process.argv[2] === "opening";
+  if (opening) await stretch(record, "t1", line("t1"), "1", "2", {}, undefined, () => ({
+    what: "stretch", run: "prior", scope: scopeOf("c-1"), agent: { id: "keeper-1", definition: "keeper" },
+  }));
   const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
   await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
   const begun = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: line("t1"), took: [first.id] });
+  if (opening) {
+    process.stdout.write("asked\n");
+    await new Promise(() => undefined);
+  }
   const tools = [tool("note_read", async () => said("The oil is low."))];
   const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "oil" }, id: "n-1" }] }, () => {
     process.stdout.write("asked\n");
@@ -214,11 +226,8 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(four.sent.filter((one) => one === "user:The dog is loose.")).toHaveLength(1);
   });
 
-  /** A stretch killed in the middle, by this build or (`earlier`) the one before the seat ran on the real model, its database opened again: what the stretch after it is sent, and the words logged. */
-  async function cutAndGoneOn(earlier: boolean): Promise<{ sent: string[]; logged: string[]; file: string; before: Rows | undefined }> {
-    const logged: string[] = [];
-    const { records, port } = await made({ ...LOG, warn: (message) => void logged.push(message) });
-    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, STANDING_CHILD: dir!, ...(earlier ? { STANDING_EARLIER: "1" } : {}) }, stdout: "pipe", stderr: "inherit" });
+  async function interrupt(earlier: boolean, opening = false) {
+    const child = Bun.spawn([process.execPath, import.meta.path, ...(opening ? ["opening"] : [])], { env: { ...process.env, STANDING_CHILD: dir!, ...(earlier ? { STANDING_EARLIER: "1" } : {}) }, stdout: "pipe", stderr: "inherit" });
     const reader = child.stdout.getReader();
     let heard = "";
     while (!heard.includes("asked")) {
@@ -229,6 +238,101 @@ if (process.env.STANDING_CHILD !== undefined) {
     child.kill(9);
     await child.exited;
     expect(heard).toContain("asked");
+  }
+
+  test("the guarded writer rechecks the interrupted opening before resetting it", async () => {
+    const { records, port } = await made();
+    await interrupt(false, true);
+    const USER = "u-1", CHAT = "c-1";
+    const owner = { user: USER, chat: CHAT, session: records.sessionOf(KEY) };
+    const { dev, ino } = await stat(await port.file(owner), { bigint: true });
+    const signal = new AbortController().signal;
+    const scope = { user: USER, host: "folder", generation: "g1", principal: USER,
+      grant: { space: CHAT, kind: "writer", id: "reader", rev: "one", digest: "first" } };
+    const enroll = () => observeWriter(port, {
+      current: () => ({ scope, chat: CHAT, session: owner.session, file: { dev, ino },
+        store: "book", writer: "primary", history: [], barred: true }),
+      original: () => undefined,
+    }, signal);
+    let held = await enroll();
+    const holder = seats!;
+    let opening = 0;
+    let phase: "withdraw" | "missing" | "held" | "recover" = "withdraw";
+    const checks: string[] = [];
+    const tasks: TaskId[] = [];
+    holder.guardRecovery({
+      acquire: async () => undefined, inventory: () => held.writer.current() ? "ready" : "unavailable",
+      seat: () => phase === "missing" ? undefined : held.writer.current() && {
+        interrupted: held.writer.interrupted,
+        check(key) {
+          const witness = held.writer.check(key);
+          const state = phase === "held" && witness === "owned" ? "held" : witness;
+          if (key.kind === "generation" && key.task === tasks[0]) {
+            checks.push(state);
+            if (phase === "withdraw" && state === "owned") held.close();
+          }
+          return state;
+        },
+      },
+    });
+    const pending = () => held.pending(scope.generation, undefined, 1, 65536, signal);
+    holder.beforeStandingResume = async seat => {
+      opening++;
+      expect(held.writer.current()).toBeDefined();
+      expect(await pendingStanding(seat)).toBeUndefined();
+      await expect(pending()).rejects.toThrow("unavailable");
+      const conv = await seat.find("standing:" + KEY, seat.own);
+      expect((await seat.about(conv!, seat.own))?.run).toBe("prior");
+      const live = (await seat.harness.snapshot(LiveDoc, conv!, seat.own))?.run;
+      tasks.push(live!.taskId);
+      if (opening === 1) throw new Error("interrupted");
+    };
+    try {
+      await expect(holder.hold(owner, holder.latest)).rejects.toThrow("interrupted");
+      expect(checks).toEqual([]);
+      for (phase of ["withdraw", "missing", "held"] as const) {
+        const paused = await holder.hold(owner, holder.latest);
+        const { seat } = paused;
+        try {
+          const conv = await seat.find("standing:" + KEY, seat.own);
+          expect((await seat.harness.snapshot(LiveDoc, conv!, seat.own))?.run?.taskId).toBe(tasks[0]!);
+          expect((await seat.harness.getTask(tasks[0]!, seat.own))?.state.status).not.toBe("terminal");
+          expect(await seat.fromRestart(conv!, seat.own)).toBeUndefined();
+          expect(await seat.parked(conv!, seat.own)).toBe(false);
+          expect(await seat.runs(seat.own)).toEqual([]);
+          await expect(records.open(scopeOf(CHAT), KEY)).rejects.toThrow("unresolved");
+          expect(await records.stopParked(USER, CHAT, KEY)).toBe(false);
+        } finally { paused.release(); await paused.close(); }
+        if (phase === "withdraw") {
+          expect(held.writer.current()).toBeUndefined();
+          held = await enroll();
+        }
+      }
+      phase = "recover";
+      const recovered = await holder.hold(owner, holder.latest);
+      const warm = await holder.hold(owner, holder.latest);
+      recovered.release();
+      try {
+        expect(warm.seat).toBe(recovered.seat);
+        expect(tasks).toEqual(Array(5).fill(tasks[0]!));
+        expect(checks).toEqual(["owned", "unknown", "held", "owned", "owned"]);
+        expect((await warm.seat.harness.getTask(tasks[0]!, warm.seat.own))?.state).toMatchObject({
+          status: "terminal", outcome: { status: "aborted" },
+        });
+        expect(await pending()).toEqual({ done: true, items: [] });
+      } finally { warm.release(); }
+      const record = await records.open(scopeOf(CHAT), KEY);
+      expect(await record.settle()).toMatchObject([{ status: "cut", took: [] }]);
+      expect(await record.settle()).toEqual([]);
+      expect((await record.waiting(line("t1"))).map(item => item.text)).toEqual(["Light the lamp.", "And trim the wick."]);
+    } finally { held.close(); }
+  });
+
+  /** A stretch killed in the middle, by this build or (`earlier`) the one before the seat ran on the real model, its database opened again: what the stretch after it is sent, and the words logged. */
+  async function cutAndGoneOn(earlier: boolean): Promise<{ sent: string[]; logged: string[]; file: string; before: Rows | undefined }> {
+    const logged: string[] = [];
+    const { records, port } = await made({ ...LOG, warn: (message) => void logged.push(message) });
+    await interrupt(earlier);
     const file = await port.file({ user: "u-1", chat: "c-1", session: "st-keeper-c-7" });
     const before = earlier ? rowsOf(file) : undefined;
     if (earlier) expect(await modelsNamed(file)).toEqual(["rph/seat"]);

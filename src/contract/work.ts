@@ -1,7 +1,7 @@
 // §5.delegation. Assignment and delivery projections over Pi Durable tasks, submissions,
 // signals, timers and checkpoints. A join observes existing pieces and never owns them.
 import type { AuthorityUse } from "./authority";
-import type { AgentRef } from "./common";
+import type { AgentRef, RunScope } from "./common";
 import type { Basis, BasisCheck, EventAck, Id, Receipt, Ref, Revision, ScopeRef, Sequence, SourceMaterial, TrustedRunScope, TrustedScope } from "./evidence";
 import type { JobLimits } from "./harness";
 import type { Page, PageRequest, RangeRequest, ReadRange, Unavailable } from "./reads";
@@ -318,10 +318,30 @@ export interface AssignmentMember {
   parent: number;
 }
 
+/** Immutable comparisons for one admitted launch. The slot is the requested piece index. */
+export interface AssignmentChild {
+  readonly scope: Readonly<RunScope>;
+  readonly run: string;
+  readonly parent: number;
+  readonly call: string;
+  readonly task: number;
+  readonly slot: number;
+  readonly agent: Readonly<AgentRef>;
+  readonly session: string;
+  readonly role: "sub" | "task";
+  readonly conversation: number;
+  readonly kept: boolean;
+  readonly fork: boolean;
+}
+
 /** Host facts for assignments. No writer, executor or transaction crosses
  * this boundary. Retain and revalidate custody through the callback, including
  * when resolving a secondary subject or a producer after a restart. */
 export interface AssignmentAuthority {
+  /** Enter the independently enrolled child producer for one capture. */
+  child?(facts: AssignmentChild, capture: () => void): Promise<void>;
+  /** Observation only. All commands and placements still require their own custody. */
+  saved?(facts: AssignmentChild): Promise<void>;
   writer(owner: { user: Id; chat: Id | undefined; session: Id }, file: string): Promise<{ store: Id; retryMs: number } | undefined>;
   request(): Extract<AuthorityUse, { kind: "work" }> | undefined;
   producer<T>(locator: AssignmentLocator, run: (scope: TrustedRunScope, use: AuthorityUse) => Promise<T>): Promise<T>;

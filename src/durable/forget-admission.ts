@@ -34,6 +34,12 @@ export class StandingAdmissions {
     if (this.blocked(user, chat, key)) throw new StandingRefusal("at-work");
   }
 
+  // Ordinary opening may recover a pending cut. A copy may neither do so
+  // nor accept an absent or replaced source as evidence of completion.
+  checkCopy(user: string, chat: string) {
+    if (this.#pending.has(JSON.stringify([user, chat]))) throw new StandingRefusal("unresolved");
+  }
+
   enter(user: string, chat: string, keys: readonly string[], exclusive = false) {
     const id = JSON.stringify([user, chat]);
     if (this.#pending.has(id) && keys.some(key => this.#unresolved(user, chat, key))) throw new StandingRefusal("unresolved");

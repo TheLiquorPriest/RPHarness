@@ -33,9 +33,9 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
   function pending({ user, chat }: Address, op: string, active: boolean, aliases?: readonly string[]) {
     const id = digest([user, chat, op]);
     if (activity && active && !unresolved.has(id)) {
-      const clear = aliases && admissions.pending(user, chat, aliases);
+      const clear = admissions.pending(user, chat, aliases ?? []);
       const release = activity.begin(user, "unresolved");
-      unresolved.set(id, () => { clear?.(); release(); });
+      unresolved.set(id, () => { clear(); release(); });
     }
     if (!active && unresolved.has(id)) {
       unresolved.get(id)!();
@@ -137,23 +137,33 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
     if (await store.get({ user }, lastCut(chat)) !== undefined) throw new StandingRefusal("unresolved");
   };
 
-  // Invoked inside Seat.open before restart repair, carry or worker resume.
-  seats.beforeStandingResume = async (seat, address, file) => {
-    if (paired && port) files.set(seat, { file, stamp: await physical(file) });
-    const { user, chat } = address;
-    if (!chat) throw new StandingRefusal("unresolved");
+  async function inspect(seat: Seat, user: string, chat: string) {
     const intent = await pendingStanding(seat).catch(error => {
       activity?.uncertain(user);
       throw error;
     });
     if (!intent) {
       const prior = await store.get({ user }, lastCut(chat));
-      if (prior !== undefined && (!prior || typeof prior !== "object" || Array.isArray(prior) ||
-        typeof prior.id !== "string" || !same(prior, await standingCutoff(seat, prior.id)))) throw new StandingRefusal("unresolved");
+      if (prior !== undefined) {
+        if (!prior || typeof prior !== "object" || Array.isArray(prior) || typeof prior.id !== "string")
+          throw new StandingRefusal("unresolved");
+        const cutoff = await standingCutoff(seat, prior.id);
+        if (!cutoff || !same(prior, cutoff)) throw new StandingRefusal("unresolved");
+      }
       return;
     }
+    pending({ user, chat }, intent.receipt.op, true, intent.aliases);
+    return intent;
+  }
+
+  // Invoked inside Seat.open before restart repair, carry or worker resume.
+  seats.beforeStandingResume = async (seat, address, file) => {
+    if (paired && port) files.set(seat, { file, stamp: await physical(file) });
+    const { user, chat } = address;
+    if (!chat) throw new StandingRefusal("unresolved");
+    const intent = await inspect(seat, user, chat);
+    if (!intent) return;
     const op = intent.receipt.op;
-    pending({ user, chat }, op, true, intent.aliases);
     if (!paired || !port || !installed() || intent.user !== user || intent.host !== env.id ||
       intent.writer.physical !== original(seat, intent.writer).physical) throw new StandingRefusal("unresolved");
     const proof = await port.recover(user, chat, op);
@@ -173,6 +183,10 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
   };
   if (!paired) return;
   seats.standingAdmissions = admissions;
+  seats.checkStandingCopy = async (seat, user, chat) => {
+    if (await inspect(seat, user, chat)) throw new StandingRefusal("unresolved");
+    if (port && !seat.readOnly) await verifyWriter(seat);
+  };
   standing.retirement = {
     admissions,
     async listed(user, chat, keys) {

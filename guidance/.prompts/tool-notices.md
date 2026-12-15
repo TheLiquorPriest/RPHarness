@@ -3,7 +3,7 @@ description: The words an agent is told about its tool calls - what RPH's own to
 format: lines
 ---
 failed: {{tool}} failed.
-unfinished: {{tool}} was stopped before it finished. It may have done its work, or not.
+unfinished: {{tool}} was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.
 not_started: {{tool}} did not run: a limit was already spent when it was called, so it never started.
 rule_unasked: A rule on what {{tool}} answered could not be asked. The answer stands as it is.
 not_kept: The whole of {{tool}}'s answer could not be kept, so no file holds what was left out.

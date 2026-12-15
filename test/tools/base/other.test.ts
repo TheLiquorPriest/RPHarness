@@ -1,6 +1,7 @@
 // `skill_load` and `suggest` over the folder host's seed: a skill's text by its name, and a
 // suggestion handed to the host for the user while nothing it names is changed.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { ctxOf } from "../search/support";
 import type { AgentRef, Suggestion, TurnEvents } from "../../../src/contract";
 import { type Bench, bench, type Extra, LEAD, SCOPE, textOf } from "./support";
 
@@ -122,4 +123,26 @@ describe("suggest", () => {
     expect(textOf(outside)).toBe(notices?.format === "lines" ? (notices.line("refused_outside", { path: "../other-chat/WORLD.md", writable }) ?? "") : "no tool answers' file");
     expect(handed.map((h) => h.suggestion.target)).toEqual([{ file: "WORLD.md" }]);
   });
+});
+
+test("a refused, mismatched or cancelled lore check never files a suggestion", async () => {
+  const { extra, handed } = host();
+  const stop = new AbortController();
+  const ctx = { ...ctxOf(), signal: stop.signal };
+  let calls = 0;
+  const env = extra.env!;
+  const tool = b.tools({ env: { ...env, lore: { ...env.lore, async read(scope, ids, reader, signal) {
+    expect(signal).toBe(ctx.signal);
+    calls++;
+    if (calls === 1) throw Object.assign(new Error("private-detail"), { name: "ReadRefused", reason: "timeout" });
+    if (calls === 2) return env.lore.read(scope, ["w-7"], reader);
+    stop.abort();
+    return env.lore.read(scope, ids, reader);
+  } } } }).find((t) => t.name === "suggest")!;
+  const args = { lore: "e-101", text: "Lamp", reason: "Oil" };
+  expect(textOf(await tool.run(args, ctx))).toContain("timeout");
+  expect(textOf(await tool.run(args, ctx))).toContain("unavailable");
+  await expect(tool.run(args, ctx)).rejects.toMatchObject({ name: "AbortError" });
+  expect(calls).toBe(3);
+  expect(handed).toEqual([]);
 });

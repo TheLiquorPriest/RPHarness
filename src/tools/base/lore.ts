@@ -5,11 +5,68 @@
 // decides what a reader may know (an agent that plays a character is given only what that character
 // may know) and renders an entry's secrets in its text (§9.6); these tools mark who may know each
 // entry, which is how the lead and the GM see every one. One call takes at most the user's
-// `tools.perCall` entries or hits.
-import type { JsonValue, LoreEntry } from "../../contract";
+// `tools.perCall` ids or hits. Chord observes cancellation even for older ports.
+import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { AgentRef, JsonValue, LoreEntry, LorePort, Scope } from "../../contract";
 import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, lineCount, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
+
+type Refusal = { reason: "oversized" | "stale" | "timeout" | "unavailable" | "overload"; retryable: boolean };
+
+export function checkLoreAbort(signal?: AbortSignal, error?: unknown): void {
+  if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw new DOMException("", "AbortError");
+}
+
+// The host owns authorization. Reject a malformed batch before showing or keeping any of it.
+function strings(values: string[]): boolean {
+  return Array.isArray(values) && values.every((value) => typeof value === "string");
+}
+
+function validEntry(entry: LoreEntry): boolean {
+  const { knowing, secrets } = entry;
+  return typeof entry.text === "string" && strings(entry.keys)
+    && (entry.gist === undefined || typeof entry.gist === "string")
+    && (entry.revision === undefined || typeof entry.revision === "string")
+    && (secrets === undefined || (Array.isArray(secrets) && secrets.every((secret) => typeof secret.id === "string" && strings(secret.heldBy))))
+    && (knowing === undefined || knowing.by === "anyone"
+      || (knowing.by === "characters" && strings(knowing.names))
+      || (knowing.by === "gate" && typeof knowing.open === "boolean" && typeof knowing.gate === "string"));
+}
+
+async function checkedLore<T extends Pick<LoreEntry, "id" | "title" | "source">>(
+  signal: AbortSignal | undefined, read: () => Promise<T[]>, valid: (item: T) => boolean,
+): Promise<T[] | Refusal> {
+  try {
+    signal?.throwIfAborted();
+    const context = signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+    const items = structuredClone(await awaitWithContext(read(), context));
+    signal?.throwIfAborted();
+    if (Array.isArray(items)) {
+      for (const item of items) {
+        if (typeof item.id !== "string" || !item.id.trim() || typeof item.title !== "string" || typeof item.source !== "string" || !valid(item)) {
+          return { reason: "unavailable", retryable: true };
+        }
+      }
+      return items;
+    }
+  } catch (error) {
+    // Neither an exception's message nor an arbitrary cancellation reason belongs in a tool answer.
+    checkLoreAbort(signal, error);
+    if (error instanceof Error && error.name === "ReadRefused" && "reason" in error) {
+      const { reason } = error;
+      if (reason === "oversized" || reason === "stale" || reason === "timeout" || reason === "unavailable" || reason === "overload") {
+        return { reason, retryable: reason !== "oversized" };
+      }
+    }
+  }
+  return { reason: "unavailable", retryable: true };
+}
+
+export function readLore(port: LorePort, scope: Scope, ids: string[], reader: AgentRef, signal?: AbortSignal) {
+  const asked = new Set(ids);
+  return checkedLore(signal, () => port.read(scope, [...ids], reader, signal), (entry) => asked.has(entry.id) && validEntry(entry));
+}
 
 /**
  * An entry as the call asks for it, under its head (its id, title, source and keys, and who may know
@@ -58,32 +115,40 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
       // One read takes the first ids up to the bound; the rest are named, to be asked for again.
       const ids = named.slice(0, deps.perCall);
       const unread = named.slice(deps.perCall);
-      const [words, notices, entries] = await Promise.all([wordsOf(deps.guidance), noticesOf(deps.guidance), ids.length === 0 ? [] : deps.env.lore.read(at.scope, ids, ctx.agent)]);
+      const [words, notices, entries] = await Promise.all([wordsOf(deps.guidance), noticesOf(deps.guidance), ids.length === 0 ? [] : readLore(deps.env.lore, at.scope, ids, ctx.agent, ctx.signal)]);
+      checkLoreAbort(ctx.signal);
+      if (!Array.isArray(entries)) return answer(words("lore_refused", entries), true);
       const left = unread.length > 0 ? words("lore_unread", { most: deps.perCall, ids: unread }) : undefined;
       if (entries.length === 0) return ids.length === 0 ? answer(words("none_found"), true) : linesAnswer([...ids.map((id) => words("no_entry", { id })), left], "\n", true);
-      const byId = new Map(entries.map((entry) => [entry.id, entry]));
-      // Asked a question, a reader reads the entries whole, each under its id, and answers it: nothing of them is the caller's to keep.
+      const byId = Map.groupBy(entries, (entry) => entry.id);
       const question = questionOf(given);
+      const sizes = deps.sizes(ctx.agent, "lore_read");
       if (question !== undefined) {
-        const sources = ids.flatMap((id) => {
-          const entry = byId.get(id);
-          return entry === undefined ? [] : [{ name: entry.id, text: laid(words, notices, entry, {}, deps.sizes(ctx.agent, "lore_read")) }];
-        });
+        // Reserve real ids before naming variants, including names as normalized for kept files.
+        const key = (id: string) => id.replace(/[^A-Za-z0-9._-]/g, "_").toLowerCase();
+        const reserved = new Set(named.map(key));
+        const used = new Set<string>();
+        let next = 0;
+        const sources = ids.flatMap((id) => (byId.get(id) ?? []).map((entry) => {
+          let name = id;
+          if (used.has(key(id))) {
+            do name = `lore-${++next}`; while (reserved.has(name));
+          }
+          used.add(key(name));
+          return { name, text: laid(words, notices, entry, {}, sizes) };
+        }));
         return readerAnswer(ctx, notices, "lore_read", question, sources, [...ids.filter((id) => !byId.has(id)).map((id) => words("no_entry", { id })), left]);
       }
-      // Each entry read in full is kept in the session's cache, where the turn keeps it (§11, R-111); a gist or a part is not the entry.
-      if (pull.how === undefined || pull.how === "whole") for (const entry of entries) deps.keepLore?.(ctx, entry);
-      // In the order asked: an entry the reader may not know is left out by the host, and said here as one it does not have.
-      return linesAnswer(
-        [
-          ...ids.map((id) => {
-            const entry = byId.get(id);
-            return entry === undefined ? words("no_entry", { id }) : laid(words, notices, entry, pull, deps.sizes(ctx.agent, "lore_read"));
-          }),
-          left,
-        ],
-        "\n\n",
-      );
+      const lines = ids.flatMap((id) => {
+        const variants = byId.get(id);
+        if (!variants) return [words("no_entry", { id })];
+        // The shared session cache has just one slot per id and no reader or visibility field.
+        const [entry] = variants;
+        if ((pull.how === undefined || pull.how === "whole") && ctx.agent.plays === undefined && variants.length === 1 && entry
+          && (!entry.knowing || entry.knowing.by === "anyone") && !entry.secrets?.length) deps.keepLore?.(ctx, entry);
+        return variants.map((variant) => laid(words, notices, variant, pull, sizes));
+      });
+      return linesAnswer([...lines, left], "\n\n");
     },
   };
 }
@@ -109,8 +174,13 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
       const given = fieldsOf(args);
       const sources = textsOf(given["sources"]);
       const limit = heldLimit(whole(given, "limit"), deps.perCall);
-      const query = { text: text(given, "query") ?? "", ...(sources.length > 0 ? { sources } : {}), ...(limit !== undefined ? { limit } : {}) };
-      const [words, found] = await Promise.all([wordsOf(deps.guidance), deps.env.lore.search(at.scope, query, ctx.agent)]);
+      const query = { text: text(given, "query") ?? "", ...(sources.length > 0 ? { sources: [...sources] } : {}), ...(limit !== undefined ? { limit } : {}) };
+      const [words, found] = await Promise.all([wordsOf(deps.guidance), checkedLore(ctx.signal,
+        () => deps.env.lore.search(at.scope, query, ctx.agent),
+        (hit) => typeof hit.snippet === "string" && (hit.how === "words" || hit.how === "meaning") && (!sources.length || sources.includes(hit.source)),
+      )]);
+      checkLoreAbort(ctx.signal);
+      if (!Array.isArray(found)) return answer(words("lore_refused", found), true);
       const hits = found.slice(0, limit ?? deps.perCall);
       const fields = hits.map((hit) => ({ id: hit.id, title: hit.title, source: hit.source, snippet: hit.snippet, ...(hit.how === "meaning" ? { meaning: true as const } : {}) }));
       const data: JsonValue = { hits: fields };

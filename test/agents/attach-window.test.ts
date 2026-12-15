@@ -5,6 +5,7 @@
 // written at-hand: is found as any other, marked at hand where the agent can bring it back, and
 // at-hand:prompt:kind(<kind>) gives each slice of the kind by itself.
 import { describe, expect, test } from "bun:test";
+import { bench } from "../tools/base/support";
 import { attach, type AttachDeps, thingOf } from "../../src/agents/attachments";
 import type { AgentRef, AttachMoment, AttachmentRef, ContextBlock } from "../../src/contract";
 
@@ -130,4 +131,32 @@ describe("given by name", () => {
     const given = await attach({ ...base, env }, MARA, [{ ref: "story:news", from: "definition" }, { ref: "story:state", from: "definition" }]);
     expect(given.blocks).toEqual([{ name: "story:news", text: "Fixture story:news.", adds: true }, { name: "story:state", text: "Fixture story:state." }]);
   });
+});
+
+test("a lore attachment keeps each group reading under its own marks and never falls through to a host view", async () => {
+  const b = await bench();
+  try {
+    const asked: AttachmentRef[][] = [];
+    const d = deps({ task: "Read." }, asked);
+    const part = await b.guidance.part("delegation");
+    if (part?.format !== "lines") throw new Error();
+    d.lines = part;
+    const wanted = [{ ref: "lore:e-9", from: "delegate" as const }];
+    const entry = { id: "e-9", title: "Tides", keys: [], text: "Flood", source: "East" };
+    d.env.lore = { ...b.host.lore, read: async (_scope, _ids, reader) => reader === SCOUT ? [
+      { ...entry, knowing: { by: "characters", names: ["Reed"] } },
+      { ...entry, source: "West", text: "Ebb", knowing: { by: "characters", names: ["Slate"] } },
+    ] : [] };
+    const given = await attach(d, SCOUT, wanted);
+    expect(given.blocks).toHaveLength(1);
+    expect(given.blocks[0]?.text).toMatch(/East.*Reed.*Flood.*West.*Slate.*Ebb/s);
+    expect((await attach(d, MARA, wanted)).missing).toEqual(["lore:e-9"]);
+    d.env.lore.read = async () => [{ ...entry, id: "other" }];
+    expect((await attach(d, SCOUT, wanted)).blocks).toEqual([]);
+    expect(asked.flat().every((ref) => ref.own)).toBe(true);
+    d.env.lore.read = async () => { throw new DOMException("private-detail", "AbortError"); };
+    await expect(attach(d, SCOUT, wanted)).rejects.toMatchObject({ name: "AbortError", message: "" });
+  } finally {
+    await b.close();
+  }
 });

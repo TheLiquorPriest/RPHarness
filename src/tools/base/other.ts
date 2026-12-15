@@ -15,6 +15,7 @@ import { skillStanding } from "../../files/definitions";
 import { SKILLS_PART, skillsLaidOut, skillsWhole } from "../../files/skills";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text } from "../kit";
 import { type BaseToolsDeps, inChat, noticesOf, textsOf, wordsOf } from "./deps";
+import { checkLoreAbort, readLore } from "./lore";
 
 /** The tool that gives a skill's text by its name. */
 export const SKILL_LOAD = "skill_load";
@@ -91,7 +92,12 @@ export function suggest(deps: BaseToolsDeps): OwnTool {
       const [target] = targets;
       if (target === undefined || targets.length > 1) return answer(words("suggest_target"), true);
       // An entry the agent may not read is one it cannot have a change for.
-      if (lore !== undefined && (await deps.env.lore.read(at.scope, [lore], ctx.agent)).length === 0) return answer(words("no_entry", { id: lore }), true);
+      if (lore !== undefined) {
+        const entries = await readLore(deps.env.lore, at.scope, [lore], ctx.agent, ctx.signal);
+        checkLoreAbort(ctx.signal);
+        if (!Array.isArray(entries)) return answer(words("lore_refused", entries), true);
+        if (!entries.length) return answer(words("no_entry", { id: lore }), true);
+      }
       let handed = target;
       if (file !== undefined) {
         // A path that leaves the view, or passes through a link, is no file of the user's that anyone could change (§5.1).

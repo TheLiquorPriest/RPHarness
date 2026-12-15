@@ -1023,6 +1023,10 @@ test("SQLite recovery can find a chatless reservation by its Pi task and cancel 
         store: "local", writer: "writer", barred: true }),
       original: (op, n) => op === intent.op && n === 0 ? s : undefined,
     }, signal);
+    const current = held.writer.current()!;
+    expect(Object.hasOwn(current, "chat")).toBe(true);
+    expect(current.chat).toBeUndefined();
+    expect(Object.hasOwn(current, "attempt")).toBe(false);
     const pending = (after?: { op: string; index: number }) => held.pending(s.generation, after, 1, 65536, signal);
     const page = await pending();
     expect(page).toEqual({ items: [{ op: intent.op, index: 0 }], done: false });

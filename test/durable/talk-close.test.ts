@@ -100,6 +100,15 @@ test("a saved Stop survives unknown and held writers and ends only the interrupt
     };
     try {
       if (state === "owned") {
+        let tries = 0;
+        seats.beforeStandingResume = async () => {
+          expect(observed.writer.current()).toBeDefined();
+          await expect(observed.pending("g1", undefined, 1, 65536, signal)).rejects.toThrow("unavailable");
+          if (++tries === 1) throw new Error("interrupted");
+        };
+        await expect(seats.hold(THREAD, seats.latest)).rejects.toThrow("interrupted");
+        expect((await records.stopsOf(THREAD)).get(conversation)?.has(run)).toBe(true);
+        expect(ended).toEqual([]);
         expect(observed.writer.interrupted(run)).toBe(false);
         expect((await records.waiting(USER, CHAT, () => false)).some(entry => entry.run === run)).toBe(true);
         expect(observed.writer.check({ task, conversation, kind: "generation" })).toBe("unknown");

@@ -645,6 +645,8 @@ export class Seat {
   readonly #claiming = new Set<ConversationId>();
   /** Surviving runs (`pi.live.run.inputs[0]`) found at `#recover()`: they stay parked until explicitly taken up, never triggering `#unclaimedListeners`. */
   readonly #fromRestart = new Set<SubmissionId>();
+  /** Untouched standing openings whose reset this writer could not authorize. */
+  readonly #deferredOpenings = new Set<ConversationId>();
   /** Newly created unclaimed runs already announced to `#unclaimedListeners`. */
   readonly #notifiedUnclaimed = new Set<SubmissionId>();
   /** Listeners notified when a newly created run (not from a restart) parks unclaimed at `beforeTurn`. */
@@ -979,18 +981,42 @@ export class Seat {
       if (owner !== undefined && parkedTools.has(owner)) return true;
       return notify.get(conversation)?.some(id => parkedTools.has(id)) === true;
     };
+    const interruptedOpening = async (generation: (typeof generations)[number], active: Awaited<ReturnType<Seat["liveGeneration"]>>) => {
+      const { conversationId: conversation, state, id } = generation.record;
+      if (active?.taskId !== id || !active.first || !active.inputs[0] || state.status !== "sleeping" ||
+          owners.has(conversation) || !named.has(conversation) || awaitedByParked(conversation)) return false;
+      const cp = state.checkpoint as { phase?: unknown; gated?: unknown; attempt?: unknown } | undefined;
+      if (cp?.phase !== "prepare" || cp.gated !== true || cp.attempt !== 1 || state.signals?.length !== 1 ||
+          state.signals[0]?.signal !== TAKEN_UP.name || await this.#earlier(conversation, context) ||
+          (await this.harness.snapshot(SIDES, String(conversation), context)) !== undefined) return false;
+      const prior = await this.about(conversation, context);
+      return await unclaimedOpening(this, conversation, active.first, active.inputs, prior?.run) &&
+        !(await this.workTeams?.owns(conversation, active.inputs[0]));
+    };
     for (const generation of generations) {
       const conversation = generation.record.conversationId;
       const key: RecoveryKey = { task: generation.record.id, conversation, kind: "generation" };
       const active = (await this.harness.snapshot(LiveDoc, conversation, context))?.run;
       const permission = this.#authority(key);
+      // An untouched standing input has no runner. ABOUT (and any Stop naming
+      // it) belongs to the preceding stretch. If ownership is missing or lost,
+      // preserve the opening proof for the next authenticated writer.
+      const opening = await interruptedOpening(generation, active);
       if (permission !== "owned" || active?.taskId !== generation.record.id || generation.state.kind === "blocked" ||
           generation.record.state.status === "completing" || generation.record.abortRequested) {
         this.#reportRecovery(key, permission === "held" ? permission : "unknown");
         surviving.add(conversation);
+        if (opening) {
+          this.#deferredOpenings.add(conversation);
+          continue;
+        }
         const held = await this.harness.snapshot(ABOUT, String(conversation), context);
         if (held) this.#entries.set(conversation, { ...held as unknown as RunAbout, conversation, since: now,
           wait: permission === "held" ? { on: "hold", reason: "paused" } : { on: "taken-up" } });
+        continue;
+      }
+      if (opening) {
+        if (!(await endGeneration(generation, true))) this.#deferredOpenings.add(conversation);
         continue;
       }
       const owner = owners.get(conversation);
@@ -1015,17 +1041,6 @@ export class Seat {
       // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
       const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
       const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
-      // A placed submission may still be waiting for its first runner.
-      // Never charge its abort to a previous stretch's ABOUT.
-      if (takeable && owner === undefined && active.first && generation.record.state.status === "sleeping" && !awaitedByParked(conversation)) {
-        const { signals } = generation.record.state;
-        const cp = generation.record.state.checkpoint as { phase?: unknown; gated?: unknown; attempt?: unknown } | undefined;
-        if (cp?.phase === "prepare" && cp.gated === true && cp.attempt === 1 && signals?.length === 1 &&
-            signals[0]?.signal === TAKEN_UP.name && await unclaimedOpening(this, conversation, active.first, active.inputs, about?.run)) {
-          await endGeneration(generation, true);
-          continue;
-        }
-      }
       if (about !== undefined) {
         // Cut off by RPH stopping while it ran (pi durable counts that at its open, its model call or a tool call under way): counted with the run, and ended at the limit. A job's ends by pi durable's own count.
         const cut = kind !== "rph.job" && cuts.has(conversation);
@@ -1345,6 +1360,7 @@ export class Seat {
 
   /** Live run (`pi.live.run.inputs[0]`) of `conversation` left parked from a restart (and not yet taken up); none otherwise. */
   async fromRestart(conversation: ConversationId, context: Context): Promise<SubmissionId | undefined> {
+    if (this.#deferredOpenings.has(conversation)) return undefined;
     const live = await this.harness.snapshot(LiveDoc, conversation, context);
     const runKey = live?.run?.inputs[0];
     if (runKey === undefined || !this.#fromRestart.has(runKey)) return undefined;
@@ -1354,6 +1370,9 @@ export class Seat {
 
   /** Live generation run info on `conversation` (`pi.live.run`), if any. */
   async liveGeneration(conversation: ConversationId, context: Context): Promise<{ taskId: TaskId; inputs: readonly SubmissionId[]; first?: EntryId } | undefined> {
+    // Settling a stretch while this input is still placed would mark it cut
+    // and destroy the proof needed to return its words on a later open.
+    if (this.#deferredOpenings.has(conversation)) throw new StandingRefusal("unresolved");
     return (await this.harness.snapshot(LiveDoc, conversation, context))?.run;
   }
 
@@ -1590,6 +1609,7 @@ export class Seat {
     context: Context,
     predicate: (item: { submissionId: SubmissionId; startsRun: boolean; data: SaidData }) => boolean = (item) => item.startsRun || item.data.wake,
   ): Promise<boolean> {
+    if (this.#deferredOpenings.has(conversation)) return false;
     const queued = await this.queuedSaid(conversation, context);
     let disarmed = false;
     for (const one of queued) {
@@ -2948,6 +2968,7 @@ export class Seat {
     current(): boolean;
     matches(tx: Tx): Promise<boolean>;
   }): Promise<boolean> {
+    if (this.#deferredOpenings.has(conversation)) return false;
     const under = this.#stopping.get(conversation);
     if (under !== undefined) {
       await awaitWithContext(under, context);
@@ -3121,6 +3142,7 @@ export class Seat {
    */
   async parked(conversation: ConversationId, context: Context): Promise<boolean> {
     await awaitWithContext(this.#recovered, context);
+    if (this.#deferredOpenings.has(conversation)) return false;
     for (;;) {
       if (this.#taken.has(conversation)) return false;
       if (this.#parks.has(conversation)) return true;
@@ -3203,6 +3225,7 @@ export class Seat {
   async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit, checkpoint?: () => void): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
+    if (this.#deferredOpenings.has(conversation)) throw new StandingRefusal("unresolved");
     if (this.workTeams) await this.workTeams.require(conversation, this.#placements.get(loop));
     // Re-register loop in case a previously evicted unkept conversation is explicitly continued.
     this.#loops.set(conversation, loop);

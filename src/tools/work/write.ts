@@ -158,17 +158,17 @@ export interface Answer {
 export async function write(b: Bound, pi: PiCall): Promise<Answer | Pick<LoopToolResult, "park">> {
   const { api, context } = pi;
   const { joined } = b.deps;
-  const { reply, proof } = await api.commit(async tx => {
+  const { reply, proof, receipt } = await api.commit(async tx => {
     const decision = await change(b, pi, tx);
+    const receipt = b.binding.record ? await b.binding.record(tx, decision.receipt) : decision.receipt;
     b.call.signal.throwIfAborted();
     const proof = decision.ok && decision.join?.state === "waiting"
       ? b.binding.seal({ kind: "park", receipt: decision.receipt, assignment: decision.join.assignment,
         join: decision.join.id, task: api.taskId, invocation: b.call.admission.invocation })
       : undefined;
-    return { reply: decision, proof };
+    return { reply: decision, proof, receipt };
   }, context);
-  const { receipt } = reply;
-  const status = { state: receipt.state, seq: receipt.seq };
+  const status = { state: reply.receipt.state, seq: reply.receipt.seq };
   if (!reply.ok) return { key: receipt.state, receipt, error: true, data: { ...status, cause: causeOf(reply.cause) } };
   const { join } = reply;
   if (join) {
@@ -187,7 +187,8 @@ export async function write(b: Bound, pi: PiCall): Promise<Answer | Pick<LoopToo
       return { park: { kind: "sleep", signals: [joined.key(join.id)],
         checkpoint: { type: "work_wait", assignment: join.assignment, join: join.id, invocation, op, proof } } };
     }
-    return { key: join.state, receipt, data: { ...status, join: joinView(join), ...await outcomes(b, join) } };
+    const rows = b.call.name === "work_wait" ? await outcomes(b, join) : {};
+    return { key: join.state, receipt, data: { ...status, join: joinView(join), ...rows } };
   }
   return { key: receipt.state, receipt, data: {
     ...status, ...(reply.message && { message: message(b, reply.message) }),

@@ -49,6 +49,8 @@ export interface WorkBinding {
   // Recheck the exact invocation, parent, role, reach, current grant, attempt,
   // arguments, payload rights and any independent mandate at each boundary.
   authorize(phase: "admit" | "return" | "write", tx?: Tx): Promise<Access | undefined>;
+  // A mounted destination closes the producer unit in the assignment writer.
+  record?(tx: Tx, receipt: Receipt): Promise<Receipt>;
   seal(value: Handle): string;
   open(handle: string): Handle | undefined;
   // Only authorized, bounded excerpts, never the contents of a private queue.
@@ -76,6 +78,10 @@ export interface WorkToolDeps {
   refusal(error: unknown): string | undefined;
 }
 
+export interface ScopedWorkTools extends Omit<WorkToolDeps, "limits" | "bind"> {
+  within<T>(call: WorkCall, run: (binding: WorkBinding, limits: WorkToolDeps["limits"]) => Promise<T>): Promise<T>;
+}
+
 export class Forbidden extends Error {}
 export class Unavailable extends Error {}
 
@@ -91,7 +97,7 @@ export function causeOf(value: string) {
 export interface Bound {
   call: WorkCall;
   binding: WorkBinding;
-  deps: WorkToolDeps;
+  deps: Pick<WorkToolDeps, "limits" | "joined">;
   access?: Access;
 }
 

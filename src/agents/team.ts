@@ -176,6 +176,8 @@ export interface KeptLoop {
 
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
+  cancelWork?(options: Pick<RunnerOptions, "agent" | "operation" | "session">, loop: WorkMaker):
+    (callId: string, task: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
   evidence?: import("../harness/stock-evidence").RunnerEvidence;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log" | "names">;
   /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
@@ -2193,7 +2195,7 @@ export class Team implements TeamWork {
       loop,
       placeAt: () => placeHolder.gate?.(),
       ...(conversation !== undefined ? { resumeParked: () => this.resumeParked(conversation) } : {}),
-      cancelParked: (callId, tool, taskId, cp) => this.cancelParked(callId, tool, taskId, cp),
+      cancelParked: this.parkCleanup(options, loop),
     });
     const compactAtClose =
       stand !== undefined && typeof netClose === "number" && netClose > 0
@@ -2490,7 +2492,7 @@ export class Team implements TeamWork {
       loop,
       placeAt: () => placeHolder.gate?.(),
       ...(conversation !== undefined ? { resumeParked: () => this.resumeParked(conversation) } : {}),
-      cancelParked: (callId, tool, taskId, cp) => this.cancelParked(callId, tool, taskId, cp),
+      cancelParked: this.parkCleanup(options, loop),
     });
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
     const laidText = await this.#laidTexts(attachments, ratio());
@@ -4729,6 +4731,12 @@ export class Team implements TeamWork {
     }
   }
 
+  /** Capture the same producer as this runner, including a resumed member. */
+  parkCleanup(options: Pick<RunnerOptions, "agent" | "operation" | "session">, loop: WorkMaker): NonNullable<RunnerOptions["cancelParked"]> {
+    const cancel = this.#d.cancelWork?.(options, loop);
+    return (id, tool, task, cp) => tool === "work_wait" && cancel ? cancel(id, task, cp) : this.cancelParked(id, tool, task, cp);
+  }
+
   /** Called when a parked tool task is aborted while parked: releases caller away holds and aborts helper conversations not owned by the task. */
   async cancelParked(_callId: string, _tool: string, taskId: TaskId, checkpoint: JsonValue | undefined): Promise<void> {
     await this.#unparkAway(taskId, true);
@@ -4924,7 +4932,7 @@ export class Team implements TeamWork {
       loop: resumed.loop,
       placeAt: () => placeHolder.gate?.(),
       resumeParked: () => this.resumeParked(conv),
-      cancelParked: (callId, tool, taskId, nestedCp) => this.cancelParked(callId, tool, taskId, nestedCp),
+      cancelParked: this.parkCleanup(options, resumed.loop),
     });
     const holds = tools.some((tool) => tool.name === "window") && agentWindow !== undefined;
     const member: Member = {

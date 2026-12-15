@@ -6,7 +6,7 @@ import type { JsonObject, JsonValue, SourceMaterial } from "../contract";
 import type { LoopToolCtx, LoopToolResult } from "../loop/types";
 import { answer, argumentsOf, type OwnTool } from "./kit";
 import { schema } from "./work/data";
-import { causeOf, Forbidden, isRead, Unavailable, verify, type Bound, type WorkCall, type WorkToolDeps } from "./work/binding";
+import { causeOf, Forbidden, isRead, Unavailable, verify, type Bound, type ScopedWorkTools, type WorkCall, type WorkToolDeps } from "./work/binding";
 import { definitions, Invalid, type Request } from "./work/inputs";
 import { list, range, read } from "./work/read";
 import { write, type Answer } from "./work/write";
@@ -17,7 +17,7 @@ export { detachParkedWork, parkedWork } from "./work/write";
 export const WORK_TOOLS = definitions.map(d => d.name);
 export const WORK_ANSWERS = "work-answers";
 
-function invocation(deps: WorkToolDeps, request: Request, ctx: LoopToolCtx): WorkCall {
+function invocation(deps: WorkToolDeps | ScopedWorkTools, request: Request, ctx: LoopToolCtx): WorkCall {
   const { admission, pi, agent, callId, run, signal } = ctx;
   if (!admission) throw new Forbidden();
   const { scope, work, basis, op, invocation } = admission;
@@ -30,7 +30,8 @@ function invocation(deps: WorkToolDeps, request: Request, ctx: LoopToolCtx): Wor
     (work.session !== undefined && work.session !== scope.session) || work.job !== agent.job ||
     (!!parent !== !!admission.parent) || (parent && parent.key !== "found" && !ctx.scriptMay?.(request.name)) ||
     (!isRead(request.name) && !pi)) throw new Forbidden();
-  return { ...request, agent, admission, run, callId, signal, task: pi?.api.taskId, parent, resuming: !!pi?.api.wake };
+  if (parent?.key === "found" && callId !== parent.callId) throw new Forbidden();
+  return { ...request, agent, admission, run, callId: pi?.api.callId ?? callId, signal, task: pi?.api.taskId, parent, resuming: !!pi?.api.wake };
 }
 
 async function execute(b: Bound, ctx: LoopToolCtx, sources: SourceMaterial[]): Promise<Answer | Pick<LoopToolResult, "park">> {
@@ -49,34 +50,21 @@ async function execute(b: Bound, ctx: LoopToolCtx, sources: SourceMaterial[]): P
   }
 }
 
-async function run(deps: WorkToolDeps, d: typeof definitions[number], args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
+async function run(deps: WorkToolDeps | ScopedWorkTools, d: typeof definitions[number], args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
   const words = await deps.words(ctx.agent);
   const render = (key: string, data: JsonObject, error = false) =>
     ({ ...answer(words(key, { tool: d.name, data: JSON.stringify(data) }), error), data });
   try {
     ctx.signal.throwIfAborted();
-    if (Buffer.byteLength(JSON.stringify(args)) > deps.limits.inputBytes) throw new Invalid();
+    if ("limits" in deps && Buffer.byteLength(JSON.stringify(args)) > deps.limits.inputBytes) throw new Invalid();
     const parsed = d.parse(args);
     if (!parsed) throw new Invalid();
     const call = invocation(deps, parsed, ctx);
+    if ("within" in deps) return await deps.within(call, (binding, limits) =>
+      bound({ call, binding, deps: { limits, joined: deps.joined } }));
     const binding = await deps.bind(call);
     if (!binding) throw new Forbidden();
-    const b = { call, binding, deps };
-    const sources: SourceMaterial[] = [];
-    const result = await execute(b, ctx, sources);
-    if (!("key" in result)) return { content: [], park: result.park };
-    const { key, data, receipt } = result;
-    await verify(b, "return");
-    // Host-issued handles and excerpts may be larger than a service row.
-    // Never drop the original evidence if a write's projection exceeds the cap.
-    if (Buffer.byteLength(JSON.stringify(data)) > deps.limits.bytes) {
-      return { ...render("unavailable", { unavailable: "overloaded" }, true), ...(receipt && { receipts: [receipt] }) };
-    }
-    const failed = !!data.unavailable && !receipt;
-    return {
-      ...render(failed ? "unavailable" : key, data, failed || result.error),
-      ...(receipt && { receipts: [receipt] }), ...(sources.length && { sources }),
-    };
+    return await bound({ call, binding, deps });
   } catch (error) {
     if (ctx.signal.aborted) return { content: [], error: true };
     if (error instanceof Invalid) return render("invalid", {}, true);
@@ -85,11 +73,31 @@ async function run(deps: WorkToolDeps, d: typeof definitions[number], args: Json
     if (cause) return render(cause === "conflict" ? "conflict" : "refused", { cause: causeOf(cause) }, true);
     return render("unavailable", {}, true);
   }
+
+  async function bound(b: Bound): Promise<LoopToolResult> {
+    const { limits } = b.deps;
+    if ("within" in deps && Buffer.byteLength(JSON.stringify(args)) > limits.inputBytes) throw new Invalid();
+    const sources: SourceMaterial[] = [];
+    const result = await execute(b, ctx, sources);
+    if (!("key" in result)) return { content: [], park: result.park };
+    const { key, data, receipt } = result;
+    await verify(b, "return");
+    // Host-issued handles and excerpts may be larger than a service row.
+    // Never drop the original evidence if a write's projection exceeds the cap.
+    if (Buffer.byteLength(JSON.stringify(data)) > limits.bytes) {
+      return { ...render("unavailable", { unavailable: "overloaded" }, true), ...(receipt && { receipts: [receipt] }) };
+    }
+    const failed = !!data.unavailable && !receipt;
+    return {
+      ...render(failed ? "unavailable" : key, data, failed || result.error),
+      ...(receipt && { receipts: [receipt] }), ...(sources.length && { sources }),
+    };
+  }
 }
 
 // Preview has declarations only. No service, admission, seat or material lookup.
-export function workTools(deps: WorkToolDeps | { texts: WorkToolDeps["texts"]; bind?: never }): OwnTool[] {
-  if (deps.bind && !Object.values(deps.limits).every(n => Number.isSafeInteger(n) && n > 0)) throw new Invalid();
+export function workTools(deps: WorkToolDeps | ScopedWorkTools | Pick<WorkToolDeps, "texts">): OwnTool[] {
+  if ("limits" in deps && !Object.values(deps.limits).every(n => Number.isSafeInteger(n) && n > 0)) throw new Invalid();
   return definitions.map(d => {
     const text = deps.texts.get(d.name);
     const { properties, required } = d.schema;
@@ -101,7 +109,7 @@ export function workTools(deps: WorkToolDeps | { texts: WorkToolDeps["texts"]; b
       // Writes use the original authenticated Pi op and the service's durable
       // receipt. An interrupted invocation can only reattach to that operation.
       replay: "safe",
-      run: (args, ctx) => deps.bind ? run(deps, d, args, ctx) : Promise.resolve({ content: [], error: true }),
+      run: (args, ctx) => "bind" in deps || "within" in deps ? run(deps, d, args, ctx) : Promise.resolve({ content: [], error: true }),
     };
   });
 }

@@ -15,6 +15,7 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import type { StockWorkTools } from "./stock-work-tools";
 import { stockRunner, type StockEvidence } from "./stock-evidence";
 import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
@@ -328,6 +329,7 @@ export class LeftStops {
 
 export interface TurnCore {
   evidence?: StockEvidence;
+  workTools?: StockWorkTools;
   env: Environment;
   ids(): string;
   /** The models agents run on: the model layer's, or scripted ones. */
@@ -1329,7 +1331,7 @@ export class Turn {
     this.#rules = rules;
     for (const problem of rules.problems) env.log.warn("A rule cannot be used.", { path: problem.path, problem: problem.message });
 
-    const texts = await ownTexts(guidance);
+    const texts = await ownTexts(guidance, !!this.#c.workTools);
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
     // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
@@ -1359,6 +1361,7 @@ export class Turn {
     });
     const teamDeps: TeamDeps = {
       evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
+      cancelWork: this.#c.workTools?.cleanup(() => this.#seat?.seat),
       env: this.#env,
       ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
       // A dropped agent's pictures do not go with the reply; their files stay.
@@ -1929,7 +1932,7 @@ export class Turn {
       compaction: compactor,
       loop,
       resumeParked: () => team.resumeParked(conversation),
-      cancelParked: (callId, tool, taskId, cp) => team.cancelParked(callId, tool, taskId, cp),
+      cancelParked: team.parkCleanup(leadOptions, loop),
       ...(inboxPart !== undefined ? { inboxPart } : {}),
     });
     this.#leadRunner = runner;
@@ -2400,6 +2403,7 @@ export class Turn {
 
   #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance, scripts?: Scripts): OwnTool[] {
     return ownTools({
+      assignmentTools: this.#c.workTools?.tools(guidance, texts, () => this.#seat?.seat),
       // The agents' tools read through the turn's files, so a view still being written is waited for.
       env: this.#env,
       guidance,
@@ -3612,7 +3616,7 @@ export class Turn {
       ...(window !== undefined ? { point: window.point() } : {}),
       loop,
       resumeParked: () => (loop.conversation !== undefined && this.#team !== undefined ? this.#team.resumeParked(loop.conversation) : Promise.resolve()),
-      cancelParked: (callId, tool, taskId, cp) => this.#team?.cancelParked(callId, tool, taskId, cp) ?? Promise.resolve(),
+      cancelParked: this.#team?.parkCleanup({ agent: ref, operation: "writer", session }, loop),
     });
     const writer: TurnWriter = { ref, definition, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };

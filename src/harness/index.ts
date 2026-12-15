@@ -19,6 +19,8 @@ import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { participating } from "./authority";
 import { createStockEvidence } from "./stock-evidence";
+import { mountWorkTools } from "./stock-work-tools";
+import { workDestination } from "./stock-work-proof";
 import { stockProducer } from "./stock-producer";
 import { mountStockWork } from "./stock-work-mount";
 import { stockArtifacts } from "./stock-artifacts";
@@ -556,16 +558,18 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const producers = paired ? stockProducer(env, () => closing) : undefined;
+  const destination = workDestination();
+  const producers = paired ? stockProducer(env, () => closing, destination.destination) : undefined;
   const evidence = producers && storageReads ? createStockEvidence({
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
   }) : undefined;
-  const jobs = new Jobs({ env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
-  const jobCore: JobCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  const workTools = mountWorkTools(env, assignments, evidence, destination);
+  const jobs = new Jobs({ env, workTools, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobCore: JobCore = { env, workTools, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  const core: TurnCore = { env, workTools, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
@@ -744,10 +748,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // The registry as a run builds it for a scope, for the pages: RPH's own tools as a page lists them, and the host's. A scope of no chat is given no host tool.
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
-    const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
+    const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance, !!workTools)]);
     // Code mode is listed where the owner has switched it on for the user, as his runs are given it.
     const listedScripts = (await codemodeAllowed(env.switches, scope.user)) ? scripts : undefined;
-    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts), "chat" in scope ? await env.tools.all(scope) : []];
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts, !!workTools), "chat" in scope ? await env.tools.all(scope) : []];
     return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name))) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given

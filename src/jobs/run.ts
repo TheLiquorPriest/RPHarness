@@ -8,6 +8,8 @@
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
+import type { StockWorkTools } from "../harness/stock-work-tools";
+import { WORK_TOOLS } from "../tools/work";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
@@ -73,6 +75,7 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 /** What every job's run shares: the harness's. */
 export interface JobCore {
   evidence?: StockEvidence;
+  workTools?: StockWorkTools;
   env: Environment;
   ids(): string;
   models: ModelSource;
@@ -671,6 +674,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   const teamDeps: TeamDeps = {
     evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
+    cancelWork: core.workTools?.cleanup(() => seated?.seat),
     env,
     ...(core.watches !== undefined ? { watches: core.watches } : {}),
     // A dropped agent's pictures do not go with the reply of the turn this run is tagged with, where it is open.
@@ -844,7 +848,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // A stretch's own run made while the turn it is tagged with is open holds the reply's tools, as the pieces the turn ran as its guests did: the turn's draft is theirs while its run is open, and after, a call of one is answered as one after the reply went out is.
   const replying = turn() !== undefined;
   const own = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.workTools ? WORK_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) own.set(name, text);
   }
@@ -945,6 +949,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       // The scene's copy of the prompt map, while the turn a stretch's own run is tagged with is open; none keeps none.
       ...(piece !== undefined ? { sceneMap: { standing: async () => turn()?.sceneMap.standing(), keep: async (text: string, meta?: JsonObject) => turn()?.sceneMap.keep(text, meta) } } : {}),
     }),
+    ...core.workTools?.tools(guidance, own, () => seated?.seat) ?? [],
     ...baseTools({
       env,
       guidance,
